@@ -653,3 +653,43 @@ fn an_artifact_is_found_by_payload_id_live_and_in_the_archive() {
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(output.stdout, FIRST);
 }
+
+/// INVARIANT (#17): a receipt range selects only the segments holding an artifact received
+/// inside `[from, until)`, and a damaged segment outside that range is still reported corrupt
+/// by `verify`, so a selection cannot hide damage. An unmatched `--store` selects nothing.
+#[test]
+fn list_and_verify_select_by_receipt_range_without_hiding_damage() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, first) = archive(
+        root.path(),
+        ArchivePolicy::default(),
+        &[("req-a", "host-a", "log", FIRST, T1)],
+    );
+    let (_, second) = archive(
+        root.path(),
+        ArchivePolicy::default(),
+        &[("req-b", "host-b", "jsonl", SECOND, T2)],
+    );
+    let (first, second) = (first[0].clone(), second[0].clone());
+    let root_text = root.path().to_str().unwrap();
+    let from = sparrow_core::format_instant(T2).unwrap();
+    let until = sparrow_core::format_instant(T2 + 1).unwrap();
+
+    let listed = run(&["list", root_text, "--from", &from, "--until", &until]);
+    assert!(listed.status.success(), "{listed:?}");
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains(second.to_str().unwrap()), "{text}");
+    assert!(!text.contains(first.to_str().unwrap()), "{text}");
+
+    let unmatched = run(&["verify", root_text, "--store", "store:0000"]);
+    let text = String::from_utf8_lossy(&unmatched.stdout);
+    assert!(text.contains("\"segments\":0"), "{text}");
+    assert!(text.contains("\"corrupt\":0"), "{text}");
+
+    std::fs::write(&first, b"not a segment").unwrap();
+    let verified = run(&["verify", root_text, "--from", &from, "--until", &until]);
+    let text = String::from_utf8_lossy(&verified.stdout);
+    assert_eq!(verified.status.code(), Some(1), "{text}");
+    assert!(text.contains("\"segments\":2"), "{text}");
+    assert!(text.contains("\"corrupt\":1"), "{text}");
+}

@@ -14,7 +14,77 @@ use purrdf_lex::json::{self, Value};
 
 use sparrow_archive::{ArchiveError, Segment, Summary, extract, list_segments};
 
-const USAGE: &str = "usage: sparrow-archive list|verify DIR | extract DIR ARTIFACT_ID";
+const USAGE: &str = "usage: sparrow-archive list|verify DIR [--store store:HEX] [--from RFC3339] [--until RFC3339] | extract DIR ARTIFACT_ID";
+
+/// Which intact segments a `list` or `verify` covers. A segment is selected when its store
+/// directory matches `store` and, when a receipt range is given, one of its artifacts was
+/// received in `[from, until)` (UTC, milliseconds). Damaged segments are never filtered out.
+#[derive(Default)]
+struct Selection {
+    store: Option<String>,
+    from: Option<u64>,
+    until: Option<u64>,
+}
+
+impl Selection {
+    fn selects(&self, path: &Path, segment: &Segment) -> bool {
+        if let Some(store) = &self.store
+            && store_dir(path) != Some(store.as_str())
+        {
+            return false;
+        }
+        if self.from.is_none() && self.until.is_none() {
+            return true;
+        }
+        segment.artifacts().iter().any(|artifact| {
+            self.from.is_none_or(|from| artifact.received_at >= from)
+                && self.until.is_none_or(|until| artifact.received_at < until)
+        })
+    }
+}
+
+fn store_dir(path: &Path) -> Option<&str> {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+}
+
+/// Parse the options after `DIR`. Each option appears at most once and takes one value.
+fn selection(options: &[String]) -> Result<Selection, String> {
+    let mut selection = Selection::default();
+    let mut rest = options.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        match flag.as_str() {
+            "--store" => {
+                if selection.store.replace(value.clone()).is_some() {
+                    return Err("--store given twice".to_owned());
+                }
+            }
+            "--from" | "--until" => {
+                let instant = sparrow_core::parse_instant(value)
+                    .map_err(|error| format!("{flag} {value}: {error}"))?;
+                let slot = if flag == "--from" {
+                    &mut selection.from
+                } else {
+                    &mut selection.until
+                };
+                if slot.replace(instant).is_some() {
+                    return Err(format!("{flag} given twice"));
+                }
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    if let (Some(from), Some(until)) = (selection.from, selection.until)
+        && from >= until
+    {
+        return Err("--from must be before --until".to_owned());
+    }
+    Ok(selection)
+}
 
 /// One output line: `members` as a compact JSON object, quoted by the supplier's writer so
 /// a path or an error detail with a quote, a backslash or a control character stays valid.
@@ -85,7 +155,7 @@ fn binding_refusal(path: &Path, store: Option<&str>) -> Option<String> {
         .then(|| format!("segment is in directory {directory:?} but STORE_ID names {store}"))
 }
 
-fn run(command: &str, root: &Path) -> Result<ExitCode, ExitCode> {
+fn run(command: &str, root: &Path, selection: &Selection) -> Result<ExitCode, ExitCode> {
     let segments = list_segments(root).map_err(|error| {
         let _ = writeln!(std::io::stderr(), "sparrow-archive: {error}");
         ExitCode::FAILURE
@@ -100,6 +170,7 @@ fn run(command: &str, root: &Path) -> Result<ExitCode, ExitCode> {
     };
     let mut corrupt = 0usize;
     let mut duplicates = 0usize;
+    let mut unselected = 0usize;
     let mut first_of: std::collections::HashMap<String, std::path::PathBuf> =
         std::collections::HashMap::new();
     for path in &segments {
@@ -114,6 +185,8 @@ fn run(command: &str, root: &Path) -> Result<ExitCode, ExitCode> {
                             ("ok", false.into()),
                             ("error", Value::from(refusal.as_str())),
                         ]))?;
+                    } else if !selection.selects(path, &segment) {
+                        unselected += 1;
                     } else if let Some(original) = first_of.get(segment.digest()) {
                         duplicates += 1;
                         let mut members = vec![
@@ -146,16 +219,15 @@ fn run(command: &str, root: &Path) -> Result<ExitCode, ExitCode> {
         }
         match open(path) {
             Ok((segment, summary)) => {
+                if !selection.selects(path, &segment) {
+                    unselected += 1;
+                    continue;
+                }
                 let mut members = vec![
                     ("path", name),
                     (
                         "store_dir",
-                        Value::from(
-                            path.parent()
-                                .and_then(Path::file_name)
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_default(),
-                        ),
+                        Value::from(store_dir(path).unwrap_or_default()),
                     ),
                 ];
                 members.extend(counts(summary));
@@ -169,9 +241,10 @@ fn run(command: &str, root: &Path) -> Result<ExitCode, ExitCode> {
         }
     }
     if command == "verify" {
+        let considered = segments.len() - unselected;
         emit(&line(vec![
-            ("segments", segments.len().into()),
-            ("ok", (segments.len() - corrupt).into()),
+            ("segments", considered.into()),
+            ("ok", (considered - corrupt).into()),
             ("corrupt", corrupt.into()),
             ("duplicates", duplicates.into()),
         ]))?;
@@ -211,7 +284,7 @@ fn main() -> ExitCode {
     {
         return take(Path::new(root), artifact_id);
     }
-    let [command, root] = args.as_slice() else {
+    let [command, root, options @ ..] = args.as_slice() else {
         let _ = writeln!(std::io::stderr(), "{USAGE}");
         return ExitCode::from(2);
     };
@@ -219,7 +292,14 @@ fn main() -> ExitCode {
         let _ = writeln!(std::io::stderr(), "{USAGE}");
         return ExitCode::from(2);
     }
-    match run(command, Path::new(root)) {
+    let selection = match selection(options) {
+        Ok(selection) => selection,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "sparrow-archive: {error}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(command, Path::new(root), &selection) {
         Ok(code) | Err(code) => code,
     }
 }
