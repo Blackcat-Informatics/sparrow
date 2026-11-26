@@ -10,7 +10,7 @@ use super::{
 };
 use purrdf_lex::json::{Object, Value};
 use rocksdb::{DB, WriteBatch};
-use sparrow_limits::MAX_PUBLICATION_RECORDS;
+use sparrow_limits::{MAX_PUBLICATION_RECORDS, SYSLOG_MESSAGE_BYTES};
 
 /// Fixed raw staging unit; only the final unit may be shorter.
 pub const IMPORT_CHUNK_BYTES: usize = CHUNK;
@@ -1382,6 +1382,16 @@ impl Writer {
                 "INVALID_ARGUMENT",
                 "require canonical complete blake3 payload identity",
             ));
+        }
+        // A consume-root request is cut into ordered parts of at most one packet before
+        // staging, so only a direct import reaches this bound with an oversized packet.
+        if format == "syslog"
+            && !request_id.starts_with("consume:")
+            && byte_length > SYSLOG_MESSAGE_BYTES as u64
+        {
+            return Err(Error::input_bound(format!(
+                "syslog input of {byte_length} bytes exceeds the {SYSLOG_MESSAGE_BYTES}-byte (64 KiB) syslog packet limit; a direct import cannot split it. Ship the file through a consume root, which cuts it into ordered parts of at most {SYSLOG_MESSAGE_BYTES} bytes"
+            )));
         }
         let writer = self;
         let consumption = writer.require_consumption(request_id, source, format, byte_length)?;
