@@ -11437,27 +11437,56 @@ async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdio) -> Daemo
     start_with(config, socket, stderr, &[]).await
 }
 
+/// The longest wait for a daemon's `READY=1`. The guard ends only a daemon that never announces
+/// readiness; a daemon that announces it is never timed out, however loaded the host is.
+const READY_GUARD: Duration = Duration::from_secs(900);
+
 async fn start_with(config: &Path, socket: &Path, stderr: Stdio, args: &[&str]) -> Daemon {
+    // Each start binds its own notification socket: a bound socket file outlives its owner, so a
+    // second start beside the first in the same directory would find its name taken.
+    static NOTIFY_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let notify_path = config.with_file_name(format!(
+        "notify-{}.sock",
+        NOTIFY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
             .arg("--config")
             .arg(config)
             .args(args)
+            .env("NOTIFY_SOCKET", &notify_path)
             .stderr(stderr)
             .stdout(Stdio::null())
             .admitted_spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while tokio::net::UnixStream::connect(socket).await.is_err() {
+    // The daemon sends `READY=1` once its endpoints are bound and it serves (`session.rs`).
+    // Its start-up holds retry without end on a socket another owner holds, so the guard is
+    // what ends that case.
+    let deadline = Instant::now() + READY_GUARD;
+    let mut buffer = [0_u8; 1024];
+    loop {
+        if let Ok(received) =
+            tokio::time::timeout(Duration::from_millis(50), notify.recv(&mut buffer)).await
+        {
+            let length = received.unwrap();
+            if std::str::from_utf8(&buffer[..length])
+                .is_ok_and(|message| message.lines().any(|line| line == "READY=1"))
+            {
+                return daemon;
+            }
+        }
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited before readiness"
+            "daemon exited before READY=1"
         );
-        assert!(Instant::now() < deadline, "daemon startup timed out");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            Instant::now() < deadline,
+            "no readiness signal (READY=1) arrived within {READY_GUARD:?}; the daemon never reported ready; socket {}",
+            socket.display()
+        );
     }
-    daemon
 }
 
 fn rpc_error_code<T: capnp::traits::Owned + 'static>(
