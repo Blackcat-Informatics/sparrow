@@ -1409,7 +1409,7 @@ async fn quarantine_retirement_retries_after_storage_pressure_clears() {
         .unwrap()
         .import_id;
     assert!(matches!(
-        crate::consumption::block_on(owner.recover(&id, crate::now().unwrap())).unwrap(),
+        owner.recover(&id, crate::now().unwrap()).await.unwrap(),
         Recovery::Claimed(_)
     ));
     let refusal = Refusal::of(&Error::Upload(sparrow_client::Error::Domain {
