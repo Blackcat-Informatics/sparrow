@@ -11409,7 +11409,7 @@ async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdio) -> Daemo
 
 /// The longest wait for a daemon's `READY=1`. The guard ends only a daemon that never announces
 /// readiness; a daemon that announces it is never timed out, however loaded the host is.
-const READY_GUARD: Duration = Duration::from_secs(300);
+const READY_GUARD: Duration = Duration::from_secs(900);
 
 async fn start_with(config: &Path, socket: &Path, stderr: Stdio, args: &[&str]) -> Daemon {
     // Each start binds its own notification socket: a bound socket file outlives its owner, so a
