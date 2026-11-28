@@ -86,6 +86,11 @@ the release test suite, and runs the census self-tests and pinned cross-workspac
 check. `make all` runs the same gate. Release builds of RocksDB are slow the
 first time. Later runs reuse the target directory.
 
+The gate builds and tests the release profile because the release profile is
+what ships. The debug-profile test suite is not a gate. A test that passes in
+release and fails in debug shows a timing dependence; file it and fix it
+instead of ignoring it.
+
 GitHub CI runs the compile and census checks alongside the release tests on
 separate runners. The `make check` status passes only when both jobs succeed.
 
