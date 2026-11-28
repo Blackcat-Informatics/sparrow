@@ -596,7 +596,8 @@ Below `min_free_bytes` the daemon keeps working; only writes wait.
   without a restart), the store's `LOCK` file while another process holds it, and a TCP port, Unix socket name or syslog
   port a departing owner still holds. Each wait journals
   `sparrowd: waiting to ...` with its reason, checks again (one second for space, a held lock and addresses, 30 seconds
-  for an open refused for space or allowance), repeats the line each minute while its reason stands, ends at once on SIGINT and journals when it proceeds.
+  for an open refused for space or allowance), repeats the line each minute while its reason stands, states how long the wait has run and how it ends, ends at once on SIGINT and journals when it proceeds.
+  A TCP port, Unix socket name or syslog port still held after 150 seconds (the unit's 120 second stop timeout plus 30 seconds) ends the start with a failure that is not classified as permanent. For a Unix socket path the failure names the process ID and command of each holder, read from `/proc/net/unix` and `/proc/<pid>/fd`; where no holder can be read, or the address is not a Unix socket path, it says the holder is not determined and why.
   A start condition that cannot pass without a change of configuration, image or store (configuration,
   a format, identity, analyzer or archive mismatch, a missing `[archive]` table after the archive fence, a
   watch configuration that contradicts a pending claim) is not waited for: the daemon journals `sparrowd: refused to start: ...` and exits
