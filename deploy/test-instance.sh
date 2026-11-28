@@ -5,7 +5,7 @@
 # A disposable test instance for rehearsing start.sh, stop.sh, restart.sh and check.sh without
 # root and without touching the production unit: install.sh stages the files under
 # SCRATCH/root, the configuration gets a scratch store and socket and no TCP listener, and a user
-# unit sparrow-deploytest.service is rendered from deploy/systemd/sparrow.service into the user
+# unit (named below) is rendered from deploy/systemd/sparrow.service into the user
 # manager's runtime directory ($XDG_RUNTIME_DIR/systemd/user, gone at logout).
 #
 # The rendered unit keeps the production sandbox (seccomp filter, MemoryDenyWriteExecute,
@@ -13,6 +13,9 @@
 # unprivileged user manager cannot apply: the user and group, the credential, the AppArmor
 # profile, the capability, negative nice and OOM adjustment. ProtectHome= becomes
 # read-only because the scratch directory is under /home.
+#
+# The unit's name is sparrow-deploytest-<hash>.service, where <hash> is the first 12 hex digits of
+# the SHA-256 of the canonical scratch path, so each scratch directory has its own unit.
 #
 # The instance serves test loads too (deploy/README.md, "Test instance"): a second socket for
 # senders, readable by one group (SPARROW_TEST_INGEST_GROUP, default the invoking user's primary
@@ -53,7 +56,9 @@ ACTION=$1
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 SCRATCH=${2:-$REPO_DIR/.stage/test-instance}
-UNIT=sparrow-deploytest.service
+# One unit per scratch directory: the name is a stable function of the canonical scratch path, so
+# instances side by side never share a unit file and each lifecycle step acts on its own instance.
+UNIT=sparrow-deploytest-$(readlink -m -- "$SCRATCH" | sha256sum | cut -c1-12).service
 UNIT_DIR=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}/systemd/user
 ROOT=$SCRATCH/root
 DATA=$SCRATCH/data
@@ -104,6 +109,10 @@ environment() {
 case $ACTION in
     setup)
         [[ $SCRATCH == /* ]] || { echo "test-instance.sh: SCRATCH must be absolute" >&2; exit 2; }
+        [[ ! -e $UNIT_DIR/$UNIT ]] \
+            || die "$UNIT_DIR/$UNIT already exists: $SCRATCH already has a rendered test instance; run 'deploy/test-instance.sh teardown $SCRATCH' first"
+        ! systemctl --user is-active --quiet "$UNIT" 2>/dev/null \
+            || die "$UNIT is active: $SCRATCH already has a running test instance; run 'deploy/test-instance.sh teardown $SCRATCH' first"
         require_socket_length "$DATA/store/rpc.sock"
         require_socket_length "$INGEST/ingest.sock"
         # A store made before the role row existed has none, and the daemon refuses to start on it
