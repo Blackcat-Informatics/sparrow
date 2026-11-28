@@ -1152,7 +1152,7 @@ async fn pending_tail_completion_recovers_bounded_drains_and_reports_changed_or_
             std::fs::remove_file(root.join("missing.log")).unwrap();
             let daemon = start(&config_path, &socket).await;
             let client = sparrow_client::Client::connect(&socket).await.unwrap();
-            let receipts = tokio::time::timeout(Duration::from_secs(5), async {
+            let receipts = tokio::time::timeout(HANG_GUARD, async {
                 loop {
                     let mut receipts = Vec::new();
                     for intent in &intents {
@@ -4782,7 +4782,7 @@ async fn watch_until(
     client: &wire::sparrow::Client,
     condition: impl Fn(wire::consume_watch_status::Reader<'_>) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         let response = client.status_request().send().promise.await.unwrap();
         let status = rpc_ok(response.get().unwrap().get_result().unwrap());
@@ -5347,11 +5347,16 @@ async fn retire_claim_clears_only_an_unrecoverable_claim_and_lets_the_drain_reac
             // `watch claims` names each stuck claim as pending, with the reason its latest
             // attempt stayed pending and how long since it was first seen (issue 160).
             let mut claims = cli(&socket, &["watch", "claims"]);
-            for _ in 0..100 {
+            let claims_deadline = Instant::now() + HANG_GUARD;
+            loop {
                 let rows = claims["claims"].as_array().unwrap();
                 if rows.len() == 2 && rows.iter().all(|row| row["attempts"].as_u64() >= Some(1)) {
                     break;
                 }
+                assert!(
+                    Instant::now() < claims_deadline,
+                    "the stuck claims never recorded an attempt: {claims:?}"
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 claims = cli(&socket, &["watch", "claims"]);
             }
@@ -7324,20 +7329,7 @@ async fn consume_coverage_limit_and_root_replacement_park_the_watch_without_sour
             if replace_root { 16 } else { 1 },
             16,
         );
-        let mut daemon = Daemon(
-            Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
-                .arg("--config")
-                .arg(&config)
-                .stdout(Stdio::null())
-                .admitted_spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !socket.exists() {
-            assert!(daemon.0.try_wait().unwrap().is_none());
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let mut daemon = start(&config, &socket).await;
         let preserved = if replace_root {
             let old = dir.path().join("old-root");
             std::fs::rename(&root, &old).unwrap();
@@ -7347,7 +7339,7 @@ async fn consume_coverage_limit_and_root_replacement_park_the_watch_without_sour
         } else {
             root.clone()
         };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             assert!(
                 daemon.0.try_wait().unwrap().is_none(),
@@ -8358,7 +8350,7 @@ async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
     );
     let _daemon = start(&daemon_config, &socket).await;
     let producer = Delivery::start_async(config).await.unwrap();
-    let timeout = Duration::from_secs(20);
+    let timeout = HANG_GUARD;
     let fence = producer.flush_async(timeout).await.unwrap();
     assert_eq!(fence.durable_sequence, accepted);
     assert_eq!(producer.stats().unwrap().spool.unwrap().bytes, 0);
@@ -9481,7 +9473,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             Duration::from_millis(30),
             Duration::from_millis(30),
         );
-        let deadline = Duration::from_secs(10);
+        let deadline = HANG_GUARD;
         let delivery = Delivery::start_async(config.clone()).await.unwrap();
         delivery
             .send_with_token(delivery_event("lost reply"), b"one")
@@ -9505,20 +9497,21 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
-        let stats = delivery.stats().unwrap();
-        assert!(stats.held.is_none());
-        assert!(
+        let stats = stats_where(&delivery, "the immutable batch refusal recorded", |stats| {
             matches!(stats.last_transient_failure.as_deref(), Some(Error::Unsupported(message)) if message.contains("immutable batch"))
-        );
+        })
+        .await;
+        assert!(stats.held.is_none());
         assert_eq!(state.calls.borrow().len(), 1);
         state.artifact_limits.set(None);
         assert!(matches!(
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
-        assert!(
-            matches!(delivery.stats().unwrap().held.as_deref(),Some(Error::Domain{code,..}) if code=="CONFLICT")
-        );
+        stats_where(&delivery, "the CONFLICT hold recorded", |stats| {
+            matches!(stats.held.as_deref(), Some(Error::Domain { code, .. }) if code == "CONFLICT")
+        })
+        .await;
         delivery
             .send_with_token(delivery_event("held intake"), b"two")
             .await
@@ -9539,10 +9532,10 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
-        assert!(matches!(
-            delivery.stats().unwrap().last_transient_failure.as_deref(),
-            Some(Error::Io(_))
-        ));
+        stats_where(&delivery, "the obstructed checkpoint recorded", |stats| {
+            matches!(stats.last_transient_failure.as_deref(), Some(Error::Io(_)))
+        })
+        .await;
         std::fs::remove_dir(checkpoint).unwrap();
         // Only the second batch still needs the daemon. The first checkpoints offline
         // using its already certified receipt, even when a new discovery is refused.
@@ -9550,6 +9543,13 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
+        stats_where(&delivery, "the first batch checkpointed offline", |stats| {
+            stats
+                .spool
+                .as_ref()
+                .is_some_and(|spool| spool.confirmed_token == b"one")
+        })
+        .await;
         assert_eq!(delivery.confirmed_token().unwrap(), b"one");
         assert_eq!(state.calls.borrow().len(), 3);
         state.refuse_discovery.set(false);
@@ -9618,25 +9618,33 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         for _ in 0..5 {
             admit(&delivery, delivery_event("queued across upgrade"));
         }
-        let deadline = Duration::from_secs(5);
+        let deadline = HANG_GUARD;
         tokio::time::timeout(deadline, state.discovered.notified())
             .await
             .unwrap();
         let held = delivery.flush_async(Duration::from_millis(250)).await;
         assert!(matches!(held, Err(FlushError::TimedOut(_))));
-        let stats = delivery.stats().unwrap();
-        assert!(matches!(stats.last_transient_failure.as_deref(),
-            Some(Error::Domain { code, .. }) if code == "INVALID_ARGUMENT"));
+        let stats = stats_where(&delivery, "the refused discovery recorded", |stats| {
+            matches!(stats.last_transient_failure.as_deref(),
+                Some(Error::Domain { code, .. }) if code == "INVALID_ARGUMENT")
+        })
+        .await;
         assert_eq!(stats.quarantined_events, 0);
         assert!(state.calls.borrow().is_empty());
         state.refuse_discovery.set(false);
         let timeout = delivery.flush_async(Duration::from_millis(250)).await;
         assert!(matches!(timeout, Err(FlushError::TimedOut(_))));
-        let stats = delivery.stats().unwrap();
-        assert!(matches!(
-            stats.last_transient_failure.as_deref(),
-            Some(Error::Unsupported(PRODUCER_PROFILE))
-        ));
+        let stats = stats_where(
+            &delivery,
+            "the missing producer profile recorded",
+            |stats| {
+                matches!(
+                    stats.last_transient_failure.as_deref(),
+                    Some(Error::Unsupported(PRODUCER_PROFILE))
+                )
+            },
+        )
+        .await;
         assert!(stats.terminal_failure.is_none());
         assert!(state.calls.borrow().is_empty());
 
@@ -9684,13 +9692,16 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         state.artifact_limits.set(Some((1, u64::MAX)));
         let held = delivery.flush_async(Duration::from_secs(1)).await;
         assert!(matches!(held, Err(FlushError::TimedOut(_))));
-        let stats = delivery.stats().unwrap();
-        assert!(matches!(
-            stats.last_transient_failure.as_deref(),
-            Some(Error::Unsupported(message)) if message.contains("immutable batch")
-        ));
+        let stats = stats_where(&delivery, "the immutable batch refusal recorded", |stats| {
+            matches!(stats.last_transient_failure.as_deref(),
+                Some(Error::Unsupported(message)) if message.contains("immutable batch"))
+        })
+        .await;
         assert_eq!(stats.quarantined_events, 0);
-        assert_eq!(state.calls.borrow().len(), initial_attempts + 1);
+        // The reply to the first attempt was lost, and a loaded host can let the producer retry that
+        // batch before the lowered ceiling is set; every later attempt is checked to be the same
+        // batch below.
+        assert!(state.calls.borrow().len() > initial_attempts);
         state.artifact_limits.set(None);
         let watermark = delivery.shutdown_async(deadline).await.unwrap();
         assert_eq!(watermark.durable_events, 7);
@@ -11437,9 +11448,36 @@ async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdio) -> Daemo
     start_with(config, socket, stderr, &[]).await
 }
 
-/// The longest wait for a daemon's `READY=1`. The guard ends only a daemon that never announces
-/// readiness; a daemon that announces it is never timed out, however loaded the host is.
-const READY_GUARD: Duration = Duration::from_secs(900);
+/// The longest any test waits for an event it expects: a daemon's `READY=1`, a relay's
+/// notification, a flush fence, a status transition. The guard ends a hang; it never decides
+/// whether a healthy run passes, however loaded the host is.
+const HANG_GUARD: Duration = Duration::from_secs(900);
+
+/// The longest wait for a daemon's `READY=1`; see [`HANG_GUARD`].
+const READY_GUARD: Duration = HANG_GUARD;
+
+/// Poll `delivery.stats()` until `condition` holds, and return those stats. A flush that times out
+/// reports only that its fence did not arrive; the producer records the cause on its own thread, so
+/// a check made at that instant races it. The wait ends on the observed state, bounded only by
+/// [`HANG_GUARD`].
+async fn stats_where(
+    delivery: &sparrow_client::Delivery,
+    what: &str,
+    condition: impl Fn(&sparrow_client::DeliveryStats) -> bool,
+) -> sparrow_client::DeliveryStats {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        let stats = delivery.stats().unwrap();
+        if condition(&stats) {
+            return stats;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delivery never reached: {what}: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 async fn start_with(config: &Path, socket: &Path, stderr: Stdio, args: &[&str]) -> Daemon {
     // Each start binds its own notification socket: a bound socket file outlives its owner, so a
@@ -12673,13 +12711,10 @@ impl Mcp {
     async fn receive(&mut self) -> purrdf_lex::json::Value {
         use tokio::io::AsyncBufReadExt;
         let mut bytes = Vec::new();
-        let length = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.output.read_until(b'\n', &mut bytes),
-        )
-        .await
-        .expect("MCP response timeout")
-        .unwrap();
+        let length = tokio::time::timeout(HANG_GUARD, self.output.read_until(b'\n', &mut bytes))
+            .await
+            .expect("MCP response timeout")
+            .unwrap();
         assert!(length > 0, "MCP closed stdout before responding");
         purrdf_lex::json::read_slice(&bytes, purrdf_lex::json::Limits::default()).unwrap()
     }
@@ -18418,11 +18453,15 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
                     .unwrap()
             };
             let receipt = async |child: tokio::process::Child| {
-                let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+                let output = tokio::time::timeout(CHILD_DEADLINE, child.wait_with_output())
                     .await
                     .unwrap()
                     .unwrap();
-                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 purrdf_lex::json::read_slice(&output.stdout, purrdf_lex::json::Limits::default())
                     .unwrap()
             };
@@ -18444,7 +18483,7 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
             tokio::select! {
                 () = relay_state.first_accepted.notified() => {}
                 result = interrupted.wait() => panic!("CLI ended before interruption: {result:?}"),
-                () = tokio::time::sleep(Duration::from_secs(30)) => panic!("no durable part reached the relay"),
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no durable part reached the relay"),
             }
             interrupted.kill().await.unwrap();
             let second = relay_state.accepted.borrow().as_ref().unwrap().id.clone();
@@ -18460,7 +18499,10 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
             for (part, (_, artifact)) in accepted["parts"].as_array().unwrap().iter().zip(parts) {
                 assert_eq!(part["artifact_id"].as_str(), Some(artifact.as_str()));
             }
-            assert_eq!(receipt(run(&harness.socket, "large", "jsonl", &file)).await, accepted);
+            assert_eq!(
+                receipt(run(&harness.socket, "large", "jsonl", &file)).await,
+                accepted
+            );
             assert_eq!(std::fs::read(&file).unwrap(), input);
 
             let large_packet = vec![b's'; sparrow_core::SYSLOG_MESSAGE_BYTES + 1];
