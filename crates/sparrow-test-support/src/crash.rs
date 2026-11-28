@@ -64,8 +64,23 @@ impl Drop for OwnedChild {
     }
 }
 
+/// The longest wait for a checkpoint marker. This is a hang guard, not a condition under
+/// test: it ends only a child that neither writes its marker nor exits, and a child that
+/// is merely slow under host load is never failed by it. Its value matches the daemon
+/// readiness guard of the server RPC tests.
+const HANG_GUARD: Duration = Duration::from_secs(900);
+
 /// Kill and reap this owned child after its complete checkpoint marker appears.
-/// Unexpected exit, malformed marker and the finite deadline are hard failures.
+///
+/// The outcome depends on events, not elapsed time: the complete marker is success, a
+/// marker that is not a prefix of `phase` and a child that exits before writing the
+/// complete marker are hard errors. A child that does none of these for `HANG_GUARD`
+/// is killed and reported as [`io::ErrorKind::TimedOut`].
+///
+/// # Errors
+///
+/// Returns an error when the child cannot be spawned, polled, killed or reaped, when it
+/// writes a different checkpoint, when it exits first, or when the hang guard passes.
 pub fn kill_at_checkpoint(
     command: &mut Command,
     marker: &Path,
@@ -77,7 +92,7 @@ pub fn kill_at_checkpoint(
             .expect("test process-start admission poisoned");
         command.spawn()?
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         match fs::read(marker) {
             Ok(bytes) if bytes == phase.as_bytes() => break,
@@ -94,7 +109,9 @@ pub fn kill_at_checkpoint(
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("checkpoint {phase} was not reached"),
+                format!(
+                    "child neither reached checkpoint {phase} nor exited within the {HANG_GUARD:?} hang guard"
+                ),
             ));
         }
         std::thread::sleep(Duration::from_millis(5));
