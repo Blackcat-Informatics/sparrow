@@ -1168,7 +1168,7 @@ async fn pending_tail_completion_recovers_bounded_drains_and_reports_changed_or_
                 }
             })
             .await
-            .unwrap();
+            .expect("the pending tail completion was not observed before the hang guard");
             assert!(receipts[0].finished_at.is_some());
             assert_eq!(receipts[0].offset, intents[0].observed.length);
             assert_eq!(receipts[0].records, 301);
@@ -9481,7 +9481,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             .unwrap();
         tokio::time::timeout(deadline, state.first_accepted.notified())
             .await
-            .unwrap();
+            .expect("the first batch was not accepted before the hang guard");
         delivery.close_local(deadline).await.unwrap();
         drop(backend);
         drop(daemon);
@@ -9526,7 +9526,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
         delivery.retry_held();
         tokio::time::timeout(deadline, state.first_accepted.notified())
             .await
-            .unwrap();
+            .expect("the retried batch was not accepted before the hang guard");
         state.refuse_discovery.set(true);
         assert!(matches!(
             delivery.flush_async(short).await,
@@ -9621,7 +9621,7 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         let deadline = HANG_GUARD;
         tokio::time::timeout(deadline, state.discovered.notified())
             .await
-            .unwrap();
+            .expect("the producer did not discover the profile before the hang guard");
         let held = delivery.flush_async(Duration::from_millis(250)).await;
         assert!(matches!(held, Err(FlushError::TimedOut(_))));
         let stats = stats_where(&delivery, "the refused discovery recorded", |stats| {
@@ -9687,7 +9687,7 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         }
         tokio::time::timeout(deadline, state.first_accepted.notified())
             .await
-            .unwrap();
+            .expect("the first batch was not accepted before the hang guard");
         // The record cap lowers the effective count while the event cap remains two.
         state.artifact_limits.set(Some((1, u64::MAX)));
         let held = delivery.flush_async(Duration::from_secs(1)).await;
@@ -9698,10 +9698,15 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         })
         .await;
         assert_eq!(stats.quarantined_events, 0);
-        // The reply to the first attempt was lost, and a loaded host can let the producer retry that
-        // batch before the lowered ceiling is set; every later attempt is checked to be the same
-        // batch below.
-        assert!(state.calls.borrow().len() > initial_attempts);
+        // The relay does not enforce the lowered ceiling, so the call count at the refusal is the
+        // baseline: a loaded host can let the producer retry the identical batch before the ceiling
+        // is set, but once the refusal is recorded the producer sends nothing more until the ceiling
+        // is lifted. Every attempt is checked to be the same batch below.
+        let calls_at_refusal = state.calls.borrow().len();
+        assert!(calls_at_refusal > initial_attempts);
+        let held = delivery.flush_async(Duration::from_secs(1)).await;
+        assert!(matches!(held, Err(FlushError::TimedOut(_))));
+        assert_eq!(state.calls.borrow().len(), calls_at_refusal);
         state.artifact_limits.set(None);
         let watermark = delivery.shutdown_async(deadline).await.unwrap();
         assert_eq!(watermark.durable_events, 7);
