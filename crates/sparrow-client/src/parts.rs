@@ -408,6 +408,35 @@ pub fn is_one_part(
     Ok(next_cut(source, length, 0, 0, format, limits)?.length == length)
 }
 
+/// [`next_cut`] on the blocking pool. A cut reads the source, so a large file's read never holds
+/// the caller's thread, which polls its publication deadline and its RPC connection.
+pub(crate) async fn next_cut_off_thread(
+    file: &File,
+    length: u64,
+    start: u64,
+    index: u32,
+    format: Format,
+    limits: PartLimits,
+) -> Result<PartSpan, Error> {
+    let file = file.try_clone()?;
+    tokio::task::spawn_blocking(move || next_cut(&file, length, start, index, format, &limits))
+        .await
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?
+}
+
+/// [`is_one_part`] on the blocking pool, for the reason given at [`next_cut_off_thread`].
+pub(crate) async fn is_one_part_off_thread(
+    file: &File,
+    length: u64,
+    format: Format,
+    limits: PartLimits,
+) -> Result<bool, Error> {
+    let file = file.try_clone()?;
+    tokio::task::spawn_blocking(move || is_one_part(&file, length, format, &limits))
+        .await
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?
+}
+
 /// Durable progress of one claim's upload, ordered as it advances: completed parts, then
 /// received bytes of the current part, its seal and layout stage, prepared records and raw
 /// chunks of the record being prepared.
@@ -1064,7 +1093,7 @@ pub async fn upload_parts(
             span
         } else {
             let limits = limits.map_err(|missing| missing_pending(index, missing))?;
-            next_cut(file, length, start, index, format, limits)?
+            next_cut_off_thread(file, length, start, index, format, *limits).await?
         };
         if span.start + span.length == length {
             progress.parts_total.store(index + 1, Ordering::Relaxed);

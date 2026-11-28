@@ -142,6 +142,56 @@ const RETRY_CEILING: Duration = Duration::from_secs(15 * 60);
 const PUBLICATION_DEADLINE: Duration = Duration::from_secs(45);
 const _: () = assert!(PUBLICATION_DEADLINE.as_secs() < crate::transport::CONNECTION_IDLE.as_secs());
 
+/// The phases one publication attempt has reached, with the time each was reached. A timed-out
+/// attempt names them in its deadline error, so the next occurrence shows where it stopped.
+struct PublicationTiming {
+    started: Instant,
+    marks: std::cell::RefCell<Vec<(&'static str, Duration)>>,
+}
+
+impl PublicationTiming {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            marks: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn mark(&self, phase: &'static str) {
+        self.marks
+            .borrow_mut()
+            .push((phase, self.started.elapsed()));
+    }
+
+    /// The deadline text: the phases reached, each with its elapsed time, and those not reached.
+    fn report(&self) -> String {
+        const PHASES: [&str; 3] = ["recovered", "published", "removed"];
+        let marks = self.marks.borrow();
+        let reached: Vec<String> = marks
+            .iter()
+            .map(|(phase, at)| format!("{phase} at {} ms", at.as_millis()))
+            .collect();
+        let missing: Vec<&str> = PHASES
+            .into_iter()
+            .filter(|phase| !marks.iter().any(|(mark, _)| mark == phase))
+            .collect();
+        format!(
+            "consume publication deadline expired after {} ms; reached: {}; not reached: {}; retain the original journal and retry",
+            self.started.elapsed().as_millis(),
+            if reached.is_empty() {
+                "none".to_owned()
+            } else {
+                reached.join(", ")
+            },
+            if missing.is_empty() {
+                "none".to_owned()
+            } else {
+                missing.join(", ")
+            },
+        )
+    }
+}
+
 /// Delay before retrying a claim after `failures` consecutive failed publication
 /// attempts: 5 seconds, doubling, at most 15 minutes. A claim that cannot finish
 /// within the publication deadline otherwise repeats its work every few seconds.
@@ -662,14 +712,13 @@ impl Detector {
     /// Move one claim of this publish-held watch into the private in-flight directory, exactly
     /// as an interrupted claim is, and stop there: publication waits for the hold to clear. The
     /// move is idempotent once recorded. A move that fails is recorded on the watch.
-    fn move_held_claim(&mut self, store: &Store, id: &str) -> Result<(), Error> {
+    async fn move_held_claim(&mut self, store: &Store, id: &str) -> Result<(), Error> {
         let now = crate::now()?;
-        let Err(error) = self
-            .owner
-            .claim()
-            .and_then(|claim| claim.recover(id, now))
-            .map(drop)
-        else {
+        let moved = match self.owner.claim() {
+            Ok(claim) => claim.recover(id, now).await.map(drop),
+            Err(error) => Err(error),
+        };
+        let Err(error) = moved else {
             self.held_move_failures.remove(id);
             return Ok(());
         };
@@ -2315,7 +2364,9 @@ async fn pass(
             .held_move_failures
             .retain(|id, _| held.contains(id));
         for id in held {
-            let _ = detector.attempt(|detector| detector.move_held_claim(store, &id));
+            if let Err(error) = detector.move_held_claim(store, &id).await {
+                detector.degrade(&error);
+            }
         }
     }
     let mut work = publishable(&pending, detectors, |id| {
@@ -2365,9 +2416,11 @@ async fn pass(
                         detector.candidates.remove(&path);
                         // Under a publish hold the claim is moved in flight now and not published.
                         if detector.config.publish_hold {
-                            let _ = detector.attempt(|detector| {
-                                detector.move_held_claim(store, &journal.import_id)
-                            });
+                            if let Err(error) =
+                                detector.move_held_claim(store, &journal.import_id).await
+                            {
+                                detector.degrade(&error);
+                            }
                         } else {
                             work = Some((detector.config.id.clone(), journal.import_id, false));
                         }
@@ -2503,10 +2556,11 @@ async fn pass(
             .ok_or(Error::State(
                 "pending consumption journal has no configured watch owner",
             ))?;
+        let timing = PublicationTiming::start();
         let operation = async {
-            if let Recovery::Claimed(mut claimed) =
-                detector.owner.claim()?.recover(&id, crate::now()?)?
-            {
+            let recovery = detector.owner.claim()?.recover(&id, crate::now()?).await?;
+            timing.mark("recovered");
+            if let Recovery::Claimed(mut claimed) = recovery {
                 if is_tail {
                     detector.owner.claim()?.publish_tail(&mut claimed)?;
                 } else {
@@ -2523,13 +2577,23 @@ async fn pass(
                         )
                         .await?;
                 }
-                detector.owner.claim()?.remove(&claimed, crate::now()?)?;
+                timing.mark("published");
+                detector
+                    .owner
+                    .claim()?
+                    .remove(&claimed, crate::now()?)
+                    .await?;
+                timing.mark("removed");
             }
             Ok::<_, Error>(())
         };
         let result = tokio::select! {
             () = stopped(waiting.stop) => return Ok(Flow::Stop),
-            result = tokio::time::timeout(PUBLICATION_DEADLINE, operation) => result.unwrap_or(Err(Error::State("consume publication deadline expired; retain the original journal and retry"))),
+            result = tokio::time::timeout(PUBLICATION_DEADLINE, operation) => result,
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(_elapsed) => Err(Error::Deadline(timing.report())),
         };
         if let Err(error) = result {
             // The counts lead the text, which the journal keeps by prefix; the deadline

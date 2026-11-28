@@ -36,7 +36,10 @@ fn only_a_non_retryable_input_refusal_is_permanent() {
             }),
             false,
         ),
-        (Error::State("consume publication deadline expired"), false),
+        (
+            Error::Deadline("consume publication deadline expired after 45000 ms".into()),
+            false,
+        ),
         (
             Error::Storage(sparrow_core::Error::new("RESOURCE_LIMIT", "advertise")),
             false,
@@ -73,7 +76,7 @@ fn claimed() -> Fixture {
         .unwrap();
     let now = crate::now().unwrap();
     assert!(matches!(
-        root.recover(&journal.import_id, now).unwrap(),
+        super::block_on(root.recover(&journal.import_id, now)).unwrap(),
         Recovery::Claimed(_)
     ));
     Fixture {

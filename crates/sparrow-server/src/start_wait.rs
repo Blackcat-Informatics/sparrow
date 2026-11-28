@@ -170,8 +170,8 @@ pub fn consume_start_failure(error: crate::consumption::Error) -> Box<dyn Error>
     use crate::consumption::Error as Start;
     let refused = match &error {
         Start::State(_) | Start::FinishedGeneration(_) | Start::PrivateRootShared { .. } => true,
-        // An I/O error is not named as deterministic.
-        Start::Io(_) => false,
+        // An I/O error is not named as deterministic, and a deadline is a timing outcome.
+        Start::Io(_) | Start::Deadline(_) => false,
         Start::Storage(error) => matches!(error.code, "UNSUPPORTED" | "INVALID_ARGUMENT"),
         Start::Upload(_) => false,
     };
