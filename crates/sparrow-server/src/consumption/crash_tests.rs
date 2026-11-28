@@ -51,7 +51,7 @@ fn finish(config_path: &Path, import: &str) -> Snapshot {
         });
         let client = Client::connect(&config.socket_path).await.unwrap();
         let now = crate::now().unwrap();
-        match root.recover(import, now).unwrap() {
+        match root.recover(import, now).await.unwrap() {
             Recovery::Claimed(mut claim) => {
                 if original.exists() {
                     assert_eq!(fs::read(&original).unwrap(), REPLACEMENT);
@@ -62,7 +62,7 @@ fn finish(config_path: &Path, import: &str) -> Snapshot {
                     .publish(&client, &mut claim, &Default::default())
                     .await
                     .unwrap();
-                let removed = root.remove(&claim, crate::now().unwrap()).unwrap();
+                let removed = root.remove(&claim, crate::now().unwrap()).await.unwrap();
                 assert_eq!(
                     removed.published_artifact.as_deref(),
                     Some(receipt.as_str())
@@ -87,7 +87,7 @@ fn finish(config_path: &Path, import: &str) -> Snapshot {
         );
         assert_eq!(fs::read(&original).unwrap(), REPLACEMENT);
         assert!(!producer.join(".sparrow-inflight").join(import).exists());
-        match root.recover(import, now + 1).unwrap() {
+        match root.recover(import, now + 1).await.unwrap() {
             Recovery::Removed(retry) => assert_eq!(retry, removed),
             Recovery::Claimed(_) => panic!("removed source was reclaimed on retry"),
         }

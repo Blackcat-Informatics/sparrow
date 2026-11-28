@@ -5243,6 +5243,7 @@ async fn another_claims_publication_leaves_a_stuck_claims_failure_in_status() {
                     .unwrap();
                 owner
                     .recover(&journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .unwrap();
                 std::fs::remove_file(root.join(".sparrow-inflight").join(&journal.import_id))
                     .unwrap();
@@ -5305,7 +5306,8 @@ async fn retire_claim_clears_only_an_unrecoverable_claim_and_lets_the_drain_reac
             let [lost, replaced] = {
                 let store = ServerConfig::read(&config).unwrap().open_store().unwrap();
                 let owner = ClaimRoot::open(store, "completed", &root).unwrap();
-                ["lost.jsonl", "replaced.jsonl"].map(|name| {
+                let mut ids = Vec::new();
+                for name in ["lost.jsonl", "replaced.jsonl"] {
                     let path = root.join(name);
                     std::fs::write(&path, format!("{{\"name\":\"{name}\"}}\n")).unwrap();
                     let identity =
@@ -5315,9 +5317,11 @@ async fn retire_claim_clears_only_an_unrecoverable_claim_and_lets_the_drain_reac
                         .unwrap();
                     owner
                         .recover(&journal.import_id, sparrow_server::now().unwrap())
+                        .await
                         .unwrap();
-                    journal.import_id
-                })
+                    ids.push(journal.import_id);
+                }
+                <[String; 2]>::try_from(ids).unwrap()
             };
             let inflight = root.join(".sparrow-inflight");
             // One private source is gone; the other is a different file, so neither recovers.
@@ -5538,6 +5542,7 @@ async fn removed_watch_keeps_durable_claim_recovery_and_refuses_root_rebinding()
                     .unwrap();
                 owner
                     .recover(&journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .unwrap();
                 journal.import_id
             };
@@ -7241,6 +7246,7 @@ async fn configured_consumer_recovers_confirmed_journal_and_reports_late_write_w
                     assert!(matches!(
                         owner
                             .recover(&journal.import_id, sparrow_server::now().unwrap())
+                            .await
                             .unwrap(),
                         Recovery::Claimed(_)
                     ));
@@ -7545,6 +7551,7 @@ async fn completed_tail_claim_worker_recovers_without_upload_and_preserves_repla
         if phase != "reserved" {
             let Recovery::Claimed(mut claim) = owner
                 .recover(&reserved.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             else {
                 panic!("unpublished source must be claimed")
@@ -7552,6 +7559,7 @@ async fn completed_tail_claim_worker_recovers_without_upload_and_preserves_repla
             assert!(
                 owner
                     .remove(&claim, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             std::fs::write(&path, b"replacement stays independent").unwrap();
@@ -7712,6 +7720,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             let mut claim = match root
                 .recover(&reservation.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7722,7 +7731,11 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 .join(&reservation.import_id);
             assert!(!original.exists());
             assert_eq!(std::fs::read(&private).unwrap(), input);
-            assert!(root.remove(&claim, sparrow_server::now().unwrap()).is_err());
+            assert!(
+                root.remove(&claim, sparrow_server::now().unwrap())
+                    .await
+                    .is_err()
+            );
             assert!(private.exists());
             std::fs::write(&original, b"replacement generation\n").unwrap();
             std::fs::rename(producer.join("nested"), producer.join("old-nested")).unwrap();
@@ -7743,6 +7756,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             let mut claim = match root
                 .recover(&reservation.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7754,7 +7768,10 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     .unwrap(),
                 receipt
             );
-            let removed = root.remove(&claim, sparrow_server::now().unwrap()).unwrap();
+            let removed = root
+                .remove(&claim, sparrow_server::now().unwrap())
+                .await
+                .unwrap();
             assert!(removed.removed_at.is_some());
             assert!(!private.exists());
             assert_eq!(
@@ -7766,7 +7783,9 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 b"replacement generation\n"
             );
             assert_eq!(
-                root.remove(&claim, sparrow_server::now().unwrap()).unwrap(),
+                root.remove(&claim, sparrow_server::now().unwrap())
+                    .await
+                    .unwrap(),
                 removed
             );
             drop(claim);
@@ -7788,6 +7807,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             let mut claim = match root
                 .recover(&renamed.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7805,6 +7825,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             match root
                 .recover(&renamed.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Removed(saved) => {
@@ -7834,6 +7855,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 .unwrap();
             let mut claim = match root
                 .recover(&journal.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7844,7 +7866,11 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 .unwrap();
             let path = producer.join(".sparrow-inflight").join(&journal.import_id);
             std::fs::write(&path, b"changed\n").unwrap();
-            assert!(root.remove(&claim, sparrow_server::now().unwrap()).is_err());
+            assert!(
+                root.remove(&claim, sparrow_server::now().unwrap())
+                    .await
+                    .is_err()
+            );
             assert_eq!(std::fs::read(&path).unwrap(), b"changed\n");
             assert!(
                 store
@@ -7872,6 +7898,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             std::fs::write(&collision_private, b"never overwrite these bytes\n").unwrap();
             assert!(
                 root.recover(&collision_journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             assert_eq!(
@@ -7903,6 +7930,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 .unwrap();
             let claim = match root
                 .recover(&missing_journal.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7917,6 +7945,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             std::fs::write(&missing, b"unaccepted replacement\n").unwrap();
             assert!(
                 root.recover(&missing_journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             assert_eq!(
@@ -7946,6 +7975,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             std::fs::write(&file, b"new parent\n").unwrap();
             assert!(
                 root.recover(&parent_claim.import_id, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             assert_eq!(std::fs::read(&file).unwrap(), b"new parent\n");
@@ -17455,7 +17485,7 @@ impl SetHarness {
         format: &str,
         input: &[u8],
     ) -> (String, sparrow_server::consumption::ClaimedFile) {
-        let mut claim = self.claim(name, format, input);
+        let mut claim = self.claim(name, format, input).await;
         let published = self
             .root
             .publish(&self.client, &mut claim, &Default::default())
@@ -17521,7 +17551,7 @@ fn chunk_lines(first: usize, count: usize, pad: u8) -> Vec<u8> {
 
 impl SetHarness {
     /// Reserve and claim `name` holding `input`, without publishing it.
-    fn claim(
+    async fn claim(
         &self,
         name: &str,
         format: &str,
@@ -17542,6 +17572,7 @@ impl SetHarness {
         let Recovery::Claimed(claim) = self
             .root
             .recover(&journal.import_id, sparrow_server::now().unwrap())
+            .await
             .unwrap()
         else {
             panic!("a fresh claim is not removed");
@@ -17735,7 +17766,7 @@ async fn a_consume_file_above_the_metadata_record_ceiling_publishes_ordered_part
             }
 
             let now = sparrow_server::now().unwrap();
-            let removed = harness.root.remove(&claim, now).unwrap();
+            let removed = harness.root.remove(&claim, now).await.unwrap();
             assert_eq!(
                 removed.published_artifact.as_deref(),
                 Some(manifest.as_str())
@@ -17773,7 +17804,7 @@ async fn a_set_claims_source_stays_held_while_the_claim_is_pending() {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
                 let input = chunk_lines(0, 50, b'p');
-                let mut claim = harness.claim("held.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("held.jsonl", "jsonl", &input).await;
                 let uploaded = harness
                     .upload(
                         &harness.client,
@@ -17802,7 +17833,7 @@ async fn a_set_claims_source_stays_held_while_the_claim_is_pending() {
                     ));
                 }
                 let now = sparrow_server::now().unwrap();
-                harness.root.remove(&claim, now).unwrap_err();
+                harness.root.remove(&claim, now).await.unwrap_err();
                 assert_eq!(
                     std::fs::read(
                         harness
@@ -17822,7 +17853,7 @@ async fn a_set_claims_source_stays_held_while_the_claim_is_pending() {
                     .publish_claim(&harness.client, &mut claim)
                     .await
                     .unwrap();
-                harness.root.remove(&claim, now).unwrap();
+                harness.root.remove(&claim, now).await.unwrap();
             }
         })
         .await;
@@ -17839,7 +17870,7 @@ async fn a_set_part_without_an_archive_is_held_by_eviction_and_read_exactly_once
             let dir = tempfile::tempdir().unwrap();
             let harness = set_harness(dir.path()).await;
             let input = chunk_lines(0, 50, b'p');
-            let mut claim = harness.claim("held-parts.jsonl", "jsonl", &input);
+            let mut claim = harness.claim("held-parts.jsonl", "jsonl", &input).await;
             let first = harness
                 .upload(
                     &harness.client,
@@ -17871,7 +17902,7 @@ async fn a_set_part_without_an_archive_is_held_by_eviction_and_read_exactly_once
             }
             harness.assert_lines_read_once(&manifest, 50);
             let now = sparrow_server::now().unwrap();
-            harness.root.remove(&claim, now).unwrap();
+            harness.root.remove(&claim, now).await.unwrap();
         })
         .await;
 }
@@ -17896,7 +17927,7 @@ async fn a_restarted_attempt_under_grown_limits_skips_its_recorded_parts() {
             for grown in [40, 60] {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("grown.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("grown.jsonl", "jsonl", &input).await;
                 let first = parts::next_cut(
                     &input[..],
                     input.len() as u64,
@@ -17919,7 +17950,7 @@ async fn a_restarted_attempt_under_grown_limits_skips_its_recorded_parts() {
             // Every part recorded: the manifest needs no limit.
             let dir = tempfile::tempdir().unwrap();
             let harness = set_harness(dir.path()).await;
-            let mut claim = harness.claim("all.jsonl", "jsonl", &input);
+            let mut claim = harness.claim("all.jsonl", "jsonl", &input).await;
             let uploaded = harness
                 .upload(&harness.client, &claim, &parts::Resume::fresh())
                 .await;
@@ -18014,7 +18045,7 @@ async fn a_frontier_draft_under_shrunk_limits_is_cancelled_and_recut_at_its_inde
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("shrunk.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("shrunk.jsonl", "jsonl", &input).await;
                 harness
                     .publish_prefix(
                         &claim,
@@ -18072,7 +18103,7 @@ async fn a_frontier_refused_by_shrunk_limits_waits_for_reclaim_then_completes() 
             let dir = tempfile::tempdir().unwrap();
             let harness = set_harness(dir.path()).await;
             let input = chunk_lines(0, 50, b'p');
-            let mut claim = harness.claim("lapsed.jsonl", "jsonl", &input);
+            let mut claim = harness.claim("lapsed.jsonl", "jsonl", &input).await;
             harness
                 .publish_prefix(
                     &claim,
@@ -18119,6 +18150,7 @@ async fn a_frontier_refused_by_shrunk_limits_waits_for_reclaim_then_completes() 
             harness
                 .root
                 .remove(&claim, sparrow_server::now().unwrap())
+                .await
                 .unwrap();
         })
         .await;
@@ -18135,7 +18167,7 @@ async fn a_draft_at_index_zero_never_takes_the_single_path() {
             for lapsed in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("zero.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("zero.jsonl", "jsonl", &input).await;
                 let now = if lapsed {
                     1
                 } else {
@@ -18202,7 +18234,7 @@ async fn over_bound_consume_file_is_split_into_ordered_parts_and_removed() {
             assert!(parts.iter().all(|(format, _)| format == "jsonl"));
             let now = sparrow_server::now().unwrap();
             assert!(harness.store.records(now).unwrap().len() >= 50);
-            let removed = harness.root.remove(&claim, now).unwrap();
+            let removed = harness.root.remove(&claim, now).await.unwrap();
             assert!(removed.removed_at.is_some());
             assert!(
                 !harness
@@ -18657,6 +18689,7 @@ async fn over_bound_non_line_consume_file_is_taken_as_opaque_parts() {
                 harness
                     .root
                     .remove(&claim, sparrow_server::now().unwrap())
+                    .await
                     .unwrap();
             }
         })
@@ -18764,7 +18797,7 @@ async fn recorded_set_claim_with_a_missing_manifest_receipt_plans_uploads_and_be
             let harness = set_harness(dir.path()).await;
             let now = sparrow_server::now().unwrap();
             let sparrow_server::consumption::Recovery::Claimed(mut claim) =
-                harness.root.recover(&set.import_id, now).unwrap()
+                harness.root.recover(&set.import_id, now).await.unwrap()
             else {
                 panic!("a recorded set claim is not removed");
             };
@@ -18808,7 +18841,7 @@ async fn recorded_set_claim_with_a_missing_manifest_receipt_plans_uploads_and_be
                 sparrow_core::SetManifest::Absent
             ));
             let sparrow_server::consumption::Recovery::Claimed(mut claim) =
-                harness.root.recover(&single, now).unwrap()
+                harness.root.recover(&single, now).await.unwrap()
             else {
                 panic!("a recorded single claim is not removed");
             };
