@@ -52,6 +52,9 @@ fi
 # Preconditions, all read-only, before anything changes.
 problems=()
 getent passwd "$account" >/dev/null || problems+=("no account $account to give /var/lib/sparrow to")
+if [[ $account == root ]] || [[ $(id -u -- "$account" 2>/dev/null || echo none) == 0 ]]; then
+    problems+=("account $account is root; give /var/lib/sparrow to the account that runs the user unit")
+fi
 units=()
 for unit in "$DEPLOY_DIR"/systemd/*.service "$DEPLOY_DIR"/systemd/*.timer; do
     units+=("${unit##*/}")
@@ -65,6 +68,15 @@ else
         case $state in
             active | activating | deactivating | reloading | refreshing)
                 problems+=("$unit is $state; stop it first (deploy/stop.sh for sparrow.service, systemctl stop for the timers and their services)") ;;
+        esac
+    done
+    # The account's own user units hold the store and intake as well; a unit that is up would
+    # keep using them after the hand-back.
+    for unit in katamari-journal-spool.service sparrow-ship.timer sparrow.service; do
+        state=$(runuser -u "$account" -- systemctl --user is-active "$unit" 2>/dev/null || true)
+        case $state in
+            active | activating | deactivating | reloading | refreshing)
+                problems+=("$account's user unit $unit is $state; stop it first") ;;
         esac
     done
     profiles=$(cat /sys/kernel/security/apparmor/profiles) || exit 1

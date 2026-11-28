@@ -388,18 +388,37 @@ directory on btrfs; run it after changing the script.
 namespace and writes JSON Lines to `~/.local/state/sparrow/katamari-journal/katamari-stored-STAMP.jsonl`,
 one file per ten minutes of entry time, with the fields `event`, `vault`, `vault_name`,
 `priority`, `realtime_usec`, `time`, `unit` and `message`. Its cursor is
-`~/.local/state/sparrow/katamari-journal-ns.cursor`. At each start the unit removes the spool
-files unchanged for four days or more (`find -mtime +3`). It needs `jq` and read access to that journal namespace. A
-shipper source in the account's `ship.toml` reads the directory. `sparrow-unit-spool` is a
-different program with different records: the two are not interchangeable.
+`~/.local/state/sparrow/katamari-journal-ns.cursor`. At each start the unit creates the spool
+directory (`ExecStartPre=mkdir -p`, the one directive the installed unit does not carry, since its
+directory exists) and removes nothing: this repository does not prune spool files. Retention is a
+separate decision that depends on the shipper's settle rule. The program needs `jq` and read
+access to that journal namespace. A shipper source in the account's `ship.toml` reads the
+directory.
+
+Which spool serves `katamari.stored` after an install from this repository: `katamari-journal-spool`,
+the program above. It has no quiet period. It appends an entry to the ten-minute file named by the
+entry's own timestamp, whenever the entry arrives, and it never closes a file. The shipper's
+`settle_seconds = 120` for that source therefore ships partial files, and each partial file ships
+again whole when it grows. This gap is known and is carried unchanged by this change; its evidence
+is on the tracker. `sparrow-unit-spool` (closes a bucket after 600 seconds, writes
+`unit-spool-*.jsonl`) is a different program with different records, and the two are not
+interchangeable. This change does not replace `katamari-journal-spool` with it, and no step here
+does.
 `deploy/tests/katamari-journal-spool.sh` checks the program and its unit against a recorded fixture.
 
 `sudo deploy/uninstall.sh --account ACCOUNT` removes what `install.sh` installed (the system
 units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-reload` and gives
 `/var/lib/sparrow`, its store and its intake tree to ACCOUNT with mode 0700 and no ACLs, so
-that account's user unit can serve a store there. It keeps `/etc/sparrow`, the users and group,
-the images, helpers, lexicons and documents, and `/var/lib/sparrow/ship`. It starts and stops
-nothing: stop the units first. `deploy/tests/uninstall.sh` checks it in staging mode.
+that account's user unit can serve a store there. It refuses root as ACCOUNT, and it refuses while
+ACCOUNT's user units `katamari-journal-spool.service`, `sparrow-ship.timer` or `sparrow.service`
+are active. It keeps `/etc/sparrow`, the users and group, the images, helpers, lexicons and
+documents, and `/var/lib/sparrow/ship`. It starts and stops nothing: stop the units first.
+
+The hand-back changes owners, modes and ACLs only. It deletes no data. Undoing it means giving the
+store and intake back to `sparrow:sparrow` (`chown -R`), then reapplying the intake's ACLs. This
+repository does not document the ACL commands, so restoring them is a manual step. A rerun of
+`install.sh` re-owns the three directories through tmpfiles but not the files beneath them.
+`deploy/tests/uninstall.sh` checks it in staging mode.
 
 ## Moving a store
 

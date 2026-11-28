@@ -66,6 +66,7 @@ if SPARROW_DESTDIR=$dest bash "$script" >/dev/null 2>&1; then fail "a run withou
 if SPARROW_DESTDIR=$dest bash "$script" --account no-such-account-for-uninstall-test >/dev/null 2>&1; then
     fail "an account that does not exist was accepted"
 fi
+if SPARROW_DESTDIR=$dest bash "$script" --account root >/dev/null 2>&1; then fail "root was accepted as the hand-back account"; fi
 [[ -e $dest/etc/systemd/system/sparrow.service && -e $dest/etc/apparmor.d/sparrow && -L $dest/usr/local/bin/sparrow ]] \
     || fail "a refused run changed the staged files"
 

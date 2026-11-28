@@ -136,6 +136,27 @@ run "$w" SPARROW_SCOPE=user SPARROW_UNIT=sparrow.service
 ((rc == 0)) || { echo "$out" >&2; fail "a test instance's SPARROW_SCOPE and SPARROW_UNIT stopped the switch ($rc)"; }
 echo "ok   test-instance environment: cleared, switched"
 
+# 1c. A drop-in directory that already holds the bytes the installed host has (the fixture is the
+#     a50820e copy, which is installed on production) is accepted, and the switch proceeds.
+w=$(world installed-dropin)
+mkdir -p "$w/home/.config/systemd/user/sparrow.service.d"
+cp -- "$here/fixtures/limits.conf.installed-a50820e" "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
+touch "$w/state/sparrow-ship.timer.active"
+run "$w"
+((rc == 0)) || { echo "$out" >&2; fail "an installed drop-in stopped the switch ($rc)"; }
+echo "ok   installed drop-in: accepted, switched"
+
+# 1d. A different drop-in in that directory is refused before anything changes.
+w=$(world foreign-dropin)
+mkdir -p "$w/home/.config/systemd/user/sparrow.service.d"
+printf '[Service]\nLimitNOFILE=4096\n' > "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
+touch "$w/state/sparrow-ship.timer.active"
+run "$w"
+((rc != 0)) || fail "a foreign drop-in was accepted"
+grep -q 'foreign drop-in' <<<"$out" || { echo "$out" >&2; fail "a foreign drop-in was refused without naming it"; }
+[[ -e $w/state/sparrow-ship.timer.active ]] || fail "a refused foreign drop-in stopped the shipper timer"
+echo "ok   foreign drop-in: refused before any change"
+
 # 2. Abort with the shipper timer active before: it comes back, nothing else changed (no
 #    sparrow.service stop).
 w=$(world abort-active)

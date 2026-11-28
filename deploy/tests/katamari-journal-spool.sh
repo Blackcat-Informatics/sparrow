@@ -27,16 +27,18 @@ export PATH=$work/bin:$PATH JOURNAL_FIXTURE=$fixtures/journal.jsonl JOURNAL_ARGS
 
 fail() { printf 'katamari-journal-spool: FAIL: %s\n' "$*" >&2; exit 1; }
 
-# The unit runs the installed program on katamari-stored.service, spools under the state directory
-# and prunes only the files that program writes.
+# The unit runs the installed program on katamari-stored.service and spools under the state
+# directory, which its ExecStartPre creates. It removes no file.
 exec_line=$(sed -n 's/^ExecStart=//p' "$unit_file")
 read -r -a argv <<< "$exec_line"
 [[ ${#argv[@]} -eq 4 ]] || fail "the unit's ExecStart does not have the program and three arguments"
 [[ ${argv[0]} == %h/.local/libexec/sparrow/katamari-journal-spool ]] || fail "the unit does not run the installed katamari-journal-spool"
 [[ ${argv[1]} == katamari-stored.service ]] || fail "the unit does not spool katamari-stored.service"
-prune=$(sed -n 's/^ExecStartPre=//p' "$unit_file")
-[[ $prune == "/usr/bin/find ${argv[2]} -name 'katamari-stored-*.jsonl' "* ]] \
-    || fail "the unit's prune does not name the spool directory and the program's file names"
+pre=$(sed -n 's/^ExecStartPre=//p' "$unit_file")
+[[ $pre == "/usr/bin/mkdir -p -m 0700 ${argv[2]}" ]] \
+    || fail "the unit's ExecStartPre does not create the spool directory the program writes"
+grep -Eq '(^|[[:space:]])(find|-delete|-mtime)([[:space:]]|$)' "$unit_file" \
+    && fail "the unit removes files; no prune is carried by this change"
 
 # Render ExecStart the way systemd does (%h, %S) and run the program with those arguments.
 home=$work/home state=$work/home/.local/state
