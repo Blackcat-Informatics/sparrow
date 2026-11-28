@@ -310,10 +310,7 @@ pub async fn until<T, E: std::fmt::Display>(
                 interval.as_secs().max(1),
                 waited.as_secs()
             );
-            notify(&status(&format!(
-                "waiting to {what} ({} s so far, {ending}): {error}",
-                waited.as_secs()
-            )));
+            notify(&status(&format!("waiting to {what}: {error}")));
             last = Some((key, Instant::now()));
         }
         // The last check lands on the limit, not past it.
