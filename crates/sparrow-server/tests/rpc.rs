@@ -11412,7 +11412,13 @@ async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdio) -> Daemo
 const READY_GUARD: Duration = Duration::from_secs(300);
 
 async fn start_with(config: &Path, socket: &Path, stderr: Stdio, args: &[&str]) -> Daemon {
-    let notify_path = config.with_file_name("notify.sock");
+    // Each start binds its own notification socket: a bound socket file outlives its owner, so a
+    // second start beside the first in the same directory would find its name taken.
+    static NOTIFY_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let notify_path = config.with_file_name(format!(
+        "notify-{}.sock",
+        NOTIFY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
