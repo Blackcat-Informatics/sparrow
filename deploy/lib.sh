@@ -44,12 +44,21 @@ note() {
 [[ $SPARROW_SCOPE != user || ${SPARROW_UNIT%.service} != sparrow ]] \
     || die "SPARROW_SCOPE=user needs SPARROW_UNIT naming a test unit (deploy/test-instance.sh env), never sparrow.service"
 
+# unit_answer_is_down ANSWER: succeeds only for the explicit answer of systemctl is-active that a
+# unit is down. An empty answer, from a query that could not reach the manager, is not down.
+unit_answer_is_down() {
+    case ${1-} in
+        inactive | failed) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Host changes made so far, for the final report and for report_partial: CHANGED lists files and
 # links written, RAN the host commands run (their effects are not itemized).
 CHANGED=() RAN=()
 
-# Run a host-changing command, or print it when staging (DEST set, as install.sh does for
-# SPARROW_DESTDIR).
+# Run a host-changing command, or print it when staging (DEST set, as install.sh and uninstall.sh
+# do for SPARROW_DESTDIR).
 host() {
     if [[ -n ${DEST:-} ]]; then
         note "staged, not run: $*"
