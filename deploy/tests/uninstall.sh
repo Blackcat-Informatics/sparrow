@@ -67,6 +67,17 @@ if SPARROW_DESTDIR=$dest bash "$script" --account no-such-account-for-uninstall-
     fail "an account that does not exist was accepted"
 fi
 if SPARROW_DESTDIR=$dest bash "$script" --account root >/dev/null 2>&1; then fail "root was accepted as the hand-back account"; fi
+# The guard that refuses while the account's user units run accepts only an explicit inactive or
+# failed answer. An empty answer (the manager was not reached) and any other answer refuse.
+# A separate shell sources lib.sh; its answers are checked there.
+bash -c '
+    SPARROW_SCOPE=system . "$1"
+    unit_answer_is_down "inactive" && unit_answer_is_down "failed" || exit 1
+    if unit_answer_is_down ""; then exit 1; fi
+    if unit_answer_is_down "active"; then exit 1; fi
+    if unit_answer_is_down "unknown"; then exit 1; fi
+    exit 0
+' _ "$deploy/lib.sh" || fail "the guard's answer decision is wrong"
 [[ -e $dest/etc/systemd/system/sparrow.service && -e $dest/etc/apparmor.d/sparrow && -L $dest/usr/local/bin/sparrow ]] \
     || fail "a refused run changed the staged files"
 

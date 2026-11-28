@@ -72,12 +72,12 @@ else
     done
     # The account's own user units hold the store and intake as well; a unit that is up would
     # keep using them after the hand-back.
+    # Only an explicit inactive or failed answer passes; an empty answer means the manager was not
+    # reached, and that refuses too.
     for unit in katamari-journal-spool.service sparrow-ship.timer sparrow.service; do
-        state=$(runuser -u "$account" -- systemctl --user is-active "$unit" 2>/dev/null || true)
-        case $state in
-            active | activating | deactivating | reloading | refreshing)
-                problems+=("$account's user unit $unit is $state; stop it first") ;;
-        esac
+        answer=$(systemctl --user --machine="$account@.host" is-active "$unit" 2>/dev/null || true)
+        unit_answer_is_down "$answer" \
+            || problems+=("cannot confirm that $account's user unit $unit is stopped (answer: '${answer:-none}'); stop it and make the account's user manager reachable")
     done
     profiles=$(cat /sys/kernel/security/apparmor/profiles) || exit 1
     if grep -q '^sparrow (' <<<"$profiles"; then profile_loaded=1; fi
