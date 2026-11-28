@@ -190,11 +190,18 @@ LIMITS_SOURCE=$(dirname -- "${BASH_SOURCE[0]}")/systemd/user/sparrow.service.d/l
 DROPIN_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sparrow.service.d
 LIMIT_NOFILE=65536
 [[ -r $LIMITS_SOURCE ]] || die "cannot read $LIMITS_SOURCE"
+# The one earlier copy this script accepts, by sha256: the drop-in the a50820e image installed. The
+# stopped window replaces it with LIMITS_SOURCE, so a host converges and this digest can be retired.
+# SPARROW_TEST_LIMITS_EARLIER_SHA256 replaces the digest for the timers check only.
+EARLIER_LIMITS_SHA256=a6153c21e948a4e22209a19b352f5843ee4f6a48d45a1280d2114a40149637b3
+earlier_sha256=${SPARROW_TEST_LIMITS_EARLIER_SHA256:-$EARLIER_LIMITS_SHA256}
 for dropin in "$DROPIN_DIR"/*.conf; do
     [[ -e $dropin ]] || continue
-    if [[ $dropin != "$DROPIN_DIR/limits.conf" ]] || ! cmp -s -- "$LIMITS_SOURCE" "$dropin"; then
-        die "foreign drop-in $dropin; only $LIMITS_SOURCE is installed there. Move it aside or bring it into the repository first"
+    if [[ $dropin == "$DROPIN_DIR/limits.conf" ]]; then
+        cmp -s -- "$LIMITS_SOURCE" "$dropin" && continue
+        [[ $(sha256sum -- "$dropin" | cut -d' ' -f1) == "$earlier_sha256" ]] && continue
     fi
+    die "foreign drop-in $dropin; only $LIMITS_SOURCE or the earlier copy with sha256 $earlier_sha256 is accepted there. Move it aside or bring it into the repository first"
 done
 command -v getcap >/dev/null || die "getcap is missing; it checks the --to daemon's bind capability"
 getcap -- "$LIBEXEC/$TO" 2>/dev/null | grep -q cap_net_bind_service \

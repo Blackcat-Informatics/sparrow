@@ -136,25 +136,33 @@ run "$w" SPARROW_SCOPE=user SPARROW_UNIT=sparrow.service
 ((rc == 0)) || { echo "$out" >&2; fail "a test instance's SPARROW_SCOPE and SPARROW_UNIT stopped the switch ($rc)"; }
 echo "ok   test-instance environment: cleared, switched"
 
-# 1c. A drop-in directory that already holds the bytes the installed host has (the fixture is the
-#     a50820e copy, which is installed on production) is accepted, and the switch proceeds.
-w=$(world installed-dropin)
+# 1c. A drop-in that is the earlier copy, by digest, is accepted: the switch proceeds and the
+#     stopped window replaces it with the tracked copy. The test supplies the earlier digest through
+#     SPARROW_TEST_LIMITS_EARLIER_SHA256; the production digest is the script's constant.
+w=$(world earlier-dropin)
 mkdir -p "$w/home/.config/systemd/user/sparrow.service.d"
-cp -- "$here/fixtures/limits.conf.installed-a50820e" "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
+printf '[Service]\nLimitNOFILE=65536\n# an earlier copy\n' > "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
+earlier=$(sha256sum -- "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" | cut -d' ' -f1)
 touch "$w/state/sparrow-ship.timer.active"
-run "$w"
-((rc == 0)) || { echo "$out" >&2; fail "an installed drop-in stopped the switch ($rc)"; }
-echo "ok   installed drop-in: accepted, switched"
+run "$w" SPARROW_TEST_LIMITS_EARLIER_SHA256="$earlier"
+((rc == 0)) || { echo "$out" >&2; fail "the earlier drop-in stopped the switch ($rc)"; }
+cmp -s -- "$here/../deploy/systemd/user/sparrow.service.d/limits.conf" \
+    "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" \
+    || fail "the earlier drop-in was not replaced by the tracked copy"
+echo "ok   earlier drop-in by digest: accepted, replaced, switched"
 
-# 1d. A different drop-in in that directory is refused before anything changes.
+# 1d. Any other drop-in in that directory is refused before anything changes, even with the earlier
+#     digest supplied for a different file.
 w=$(world foreign-dropin)
 mkdir -p "$w/home/.config/systemd/user/sparrow.service.d"
 printf '[Service]\nLimitNOFILE=4096\n' > "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
 touch "$w/state/sparrow-ship.timer.active"
-run "$w"
+run "$w" SPARROW_TEST_LIMITS_EARLIER_SHA256="$earlier"
 ((rc != 0)) || fail "a foreign drop-in was accepted"
 grep -q 'foreign drop-in' <<<"$out" || { echo "$out" >&2; fail "a foreign drop-in was refused without naming it"; }
 [[ -e $w/state/sparrow-ship.timer.active ]] || fail "a refused foreign drop-in stopped the shipper timer"
+grep -q 'LimitNOFILE=4096' "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" \
+    || fail "a refused foreign drop-in was changed"
 echo "ok   foreign drop-in: refused before any change"
 
 # 2. Abort with the shipper timer active before: it comes back, nothing else changed (no
