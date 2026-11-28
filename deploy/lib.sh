@@ -48,8 +48,8 @@ note() {
 # links written, RAN the host commands run (their effects are not itemized).
 CHANGED=() RAN=()
 
-# Run a host-changing command, or print it when staging (DEST set, as install.sh does for
-# SPARROW_DESTDIR).
+# Run a host-changing command, or print it when staging (DEST set, as install.sh and uninstall.sh
+# do for SPARROW_DESTDIR).
 host() {
     if [[ -n ${DEST:-} ]]; then
         note "staged, not run: $*"

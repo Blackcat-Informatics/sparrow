@@ -1,0 +1,6 @@
+{"__CURSOR":"s=fixture;i=1","__REALTIME_TIMESTAMP":"1795785000000000","MESSAGE":"stored vault=abcdefghijklmnopqrstuvwxyz name=\"example vault\" bytes=4096","PRIORITY":"6"}
+{"__CURSOR":"s=fixture;i=2","__REALTIME_TIMESTAMP":"1795785001000000","MESSAGE":"compacted segments=3","PRIORITY":"5"}
+{"__CURSOR":"s=fixture;i=3","__REALTIME_TIMESTAMP":"1795785002000000","MESSAGE":"rejected vault=NOT-A-VAULT-ID name=\"other\"","PRIORITY":"4"}
+{"__CURSOR":"s=fixture;i=4","__REALTIME_TIMESTAMP":"1795785600000000","MESSAGE":"stored vault=abcdefghijklmnopqrstuvw234 bytes=1","PRIORITY":"6"}
+{"__CURSOR":"s=fixture;i=5","__REALTIME_TIMESTAMP":"1795785601000000","MESSAGE":[104,105],"PRIORITY":"3"}
+{"__CURSOR":"s=fixture;i=6","__REALTIME_TIMESTAMP":"1795785602000000","MESSAGE":"no priority field"}
