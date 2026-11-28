@@ -142,14 +142,13 @@ fn whole_process_crashes_preserve_claims_publication_and_replacements() {
         let config = ServerConfig::read(&config_path).unwrap();
         let store = config.open_store().unwrap();
         let root = ClaimRoot::open(store.clone(), "crash-watch", &producer).unwrap();
-        let reserved = root
-            .reserve(
-                Path::new("finished.bin"),
-                CompletedFileIdentity::capture(&original.metadata().unwrap()),
-                "crash-source",
-                "opaque",
-            )
-            .unwrap();
+        let reserved = crate::consumption::block_on(root.reserve(
+            Path::new("finished.bin"),
+            CompletedFileIdentity::capture(&original.metadata().unwrap()),
+            "crash-source",
+            "opaque",
+        ))
+        .unwrap();
         drop(root);
         drop(store);
         let ready = directory.path().join("ready");

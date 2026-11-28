@@ -5240,6 +5240,7 @@ async fn another_claims_publication_leaves_a_stuck_claims_failure_in_status() {
                         "consume-acceptance",
                         "jsonl",
                     )
+                    .await
                     .unwrap();
                 owner
                     .recover(&journal.import_id, sparrow_server::now().unwrap())
@@ -5314,6 +5315,7 @@ async fn retire_claim_clears_only_an_unrecoverable_claim_and_lets_the_drain_reac
                         sparrow_client::CompletedFileIdentity::capture(&path.metadata().unwrap());
                     let journal = owner
                         .reserve(Path::new(name), identity, "consume-acceptance", "jsonl")
+                        .await
                         .unwrap();
                     owner
                         .recover(&journal.import_id, sparrow_server::now().unwrap())
@@ -5544,6 +5546,7 @@ async fn removed_watch_keeps_durable_claim_recovery_and_refuses_root_rebinding()
                         "consume-acceptance",
                         "jsonl",
                     )
+                    .await
                     .unwrap();
                 owner
                     .recover(&journal.import_id, sparrow_server::now().unwrap())
@@ -7247,6 +7250,7 @@ async fn configured_consumer_recovers_confirmed_journal_and_reports_late_write_w
                         sparrow_client::CompletedFileIdentity::capture(&path.metadata().unwrap());
                     let journal = owner
                         .reserve(Path::new(name), identity, "consume-acceptance", "jsonl")
+                        .await
                         .unwrap();
                     assert!(matches!(
                         owner
@@ -7398,8 +7402,13 @@ fn anchored_claim_open_refuses_fifos_and_replaced_coordination_locks() {
     let expected = CompletedFileIdentity::capture(&fifo.metadata().unwrap());
     let (sent, received) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         assert!(
-            root.reserve(Path::new("pipe"), expected, "source", "log")
+            runtime
+                .block_on(root.reserve(Path::new("pipe"), expected, "source", "log"))
                 .is_err()
         );
         let file = producer.join("file");
@@ -7408,13 +7417,14 @@ fn anchored_claim_open_refuses_fifos_and_replaced_coordination_locks() {
         std::fs::rename(&lock, producer.join(".sparrow-inflight/old-lock")).unwrap();
         std::fs::write(&lock, b"replacement lock").unwrap();
         assert!(
-            root.reserve(
-                Path::new("file"),
-                CompletedFileIdentity::capture(&file.metadata().unwrap()),
-                "source",
-                "log"
-            )
-            .is_err()
+            runtime
+                .block_on(root.reserve(
+                    Path::new("file"),
+                    CompletedFileIdentity::capture(&file.metadata().unwrap()),
+                    "source",
+                    "log"
+                ))
+                .is_err()
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"keep source");
         sent.send(()).unwrap();
@@ -7689,11 +7699,13 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let expected = CompletedFileIdentity::capture(&outside.metadata().unwrap());
             assert!(
                 root.reserve(Path::new("link"), expected, "source", "log")
+                    .await
                     .is_err()
             );
             symlink(dir.path(), producer.join("escape")).unwrap();
             assert!(
                 root.reserve(Path::new("escape/outside"), expected, "source", "log")
+                    .await
                     .is_err()
             );
 
@@ -7707,6 +7719,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "claim-source",
                     "jsonl",
                 )
+                .await
                 .unwrap();
             drop(root); // Interrupted after durable reservation, before rename.
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
@@ -7792,6 +7805,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "renamed-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let renamed_private = producer.join(".sparrow-inflight").join(&renamed.import_id);
             std::fs::rename(&before, &renamed_private).unwrap();
@@ -7844,6 +7858,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "changing-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let mut claim = match root
                 .recover(&journal.import_id, sparrow_server::now().unwrap())
@@ -7883,6 +7898,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "collision-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let collision_private = producer
                 .join(".sparrow-inflight")
@@ -7919,6 +7935,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "missing-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let claim = match root
                 .recover(&missing_journal.import_id, sparrow_server::now().unwrap())
@@ -7961,6 +7978,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "parent-source",
                     "log",
                 )
+                .await
                 .unwrap();
             std::fs::rename(producer.join("parent"), producer.join("old-parent")).unwrap();
             std::fs::create_dir(producer.join("parent")).unwrap();
@@ -17608,6 +17626,7 @@ impl SetHarness {
                 "set-source",
                 format,
             )
+            .await
             .unwrap();
         let Recovery::Claimed(claim) = self
             .root

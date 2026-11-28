@@ -577,14 +577,14 @@ impl ClaimRoot {
 
     /// Reserve a scheduler-admitted, stable completed generation before moving it.
     /// This is not a readiness detector; expected identity comes from quiet/handoff evidence.
-    pub fn reserve(
+    pub async fn reserve(
         &self,
         relative: &Path,
         expected: CompletedFileIdentity,
         source: &str,
         format: &str,
     ) -> Result<ConsumptionJournal, Error> {
-        let (_file, directories) = self.prepare_source(relative, expected)?;
+        let (_file, directories) = self.prepare_source(relative, expected).await?;
         Ok(self.store.consumption_reserve(
             &self.watch,
             relative.as_os_str().as_bytes(),
@@ -598,7 +598,7 @@ impl ClaimRoot {
         )?)
     }
 
-    pub(crate) fn handoff(
+    pub(crate) async fn handoff(
         &self,
         intent: &sparrow_core::ConsumptionHandoff,
         source: &str,
@@ -609,13 +609,15 @@ impl ClaimRoot {
             return Err(Error::State("handoff belongs to another claim root"));
         }
         let relative = Path::new(std::ffi::OsStr::from_bytes(&intent.relative_path));
-        let (_file, directories) = self.prepare_source(relative, identity(&intent.observed))?;
+        let (_file, directories) = self
+            .prepare_source(relative, identity(&intent.observed))
+            .await?;
         Ok(self
             .store
             .consumption_handoff_reserve(intent, source, format, directories, now)?)
     }
 
-    fn prepare_source(
+    async fn prepare_source(
         &self,
         relative: &Path,
         expected: CompletedFileIdentity,
@@ -638,8 +640,8 @@ impl ClaimRoot {
             ));
         }
         expected.require(&file)?;
-        file.sync_all()?;
-        parent.sync_all()?;
+        sync_off_thread(&file).await?;
+        sync_off_thread(&parent).await?;
         expected.require(&file)?;
         Ok((file, self.directories(&parent)?))
     }
@@ -799,7 +801,7 @@ impl ClaimRoot {
     /// consume root contains it (roots never overlap) and the scanner never reads it. It is
     /// created on first use. The root's own identity is checked first, so a replaced root is
     /// never given a directory.
-    fn quarantine_dir(
+    async fn quarantine_dir(
         &self,
         root_path: &Path,
         roots: &[std::path::PathBuf],
@@ -845,7 +847,7 @@ impl ClaimRoot {
             .to_owned();
         if create {
             match fs::mkdirat(&parent, dirname.as_os_str(), Mode::from_raw_mode(0o700)) {
-                Ok(()) => parent.sync_all()?,
+                Ok(()) => sync_off_thread(&parent).await?,
                 Err(error) if error == rustix::io::Errno::EXIST => {}
                 Err(error) => return Err(error.into()),
             }
@@ -893,7 +895,7 @@ impl ClaimRoot {
     /// has one name at every instant, and every step is idempotent. A claim whose source already
     /// sits in quarantine (an earlier run stopped before retiring it) skips the move. A claim
     /// with a recorded publication is refused here: its source is removed by recovery.
-    pub(crate) fn quarantine(
+    pub(crate) async fn quarantine(
         &self,
         root_path: &Path,
         roots: &[std::path::PathBuf],
@@ -919,7 +921,7 @@ impl ClaimRoot {
                 "the retired claim record is full (1024 rows): the refused source stays in its private claim directory and the claim stays pending, holding one of 16 journal slots; at 16 such claims no watch claims a new file",
             ));
         }
-        let (directory, dirname) = self.quarantine_dir(root_path, roots, true)?;
+        let (directory, dirname) = self.quarantine_dir(root_path, roots, true).await?;
         let moved = match open(&directory, Path::new(id), OFlags::RDONLY, BENEATH) {
             Ok(_) => {
                 // A source in both places is never retired: the claim stays pending and
@@ -947,10 +949,10 @@ impl ClaimRoot {
                 BENEATH,
             )?;
             std::io::Write::write_all(&mut note, refusal.sidecar(&journal).as_bytes())?;
-            note.sync_all()?;
+            sync_off_thread(&note).await?;
             fs::renameat_with(&self.inflight, id, &directory, id, RenameFlags::NOREPLACE)?;
-            directory.sync_all()?;
-            self.inflight.sync_all()?;
+            sync_off_thread(&directory).await?;
+            sync_off_thread(&self.inflight).await?;
         }
         let reason = refusal.reason(&dirname.to_string_lossy(), id);
         Ok(self
@@ -961,7 +963,7 @@ impl ClaimRoot {
     /// The refusal of claim `id` when an earlier run moved its source into quarantine and
     /// stopped before retiring the claim: the private source is gone and the quarantine holds
     /// it with its refusal. None when the private source exists or nothing was quarantined.
-    pub(crate) fn interrupted_quarantine(
+    pub(crate) async fn interrupted_quarantine(
         &self,
         root_path: &Path,
         roots: &[std::path::PathBuf],
@@ -972,7 +974,7 @@ impl ClaimRoot {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let (directory, _) = match self.quarantine_dir(root_path, roots, false) {
+        let (directory, _) = match self.quarantine_dir(root_path, roots, false).await {
             Ok(found) => found,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(None);

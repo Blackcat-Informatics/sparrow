@@ -71,9 +71,9 @@ fn claimed() -> Fixture {
     std::fs::write(&path, b"{}\n").unwrap();
     let identity = CompletedFileIdentity::capture(&path.metadata().unwrap());
     let root = ClaimRoot::open(store.clone(), "refused", &producer).unwrap();
-    let journal = root
-        .reserve(Path::new("big.json"), identity, "refused-source", "json")
-        .unwrap();
+    let journal =
+        super::block_on(root.reserve(Path::new("big.json"), identity, "refused-source", "json"))
+            .unwrap();
     let now = crate::now().unwrap();
     assert!(matches!(
         super::block_on(root.recover(&journal.import_id, now)).unwrap(),
@@ -99,10 +99,8 @@ fn refusal() -> Refusal {
 fn a_refused_source_is_quarantined_and_its_claim_retired_with_the_refusal() {
     let f = claimed();
     let now = crate::now().unwrap();
-    let retired = f
-        .root
-        .quarantine(&f.producer, &[], &f.id, &refusal(), now)
-        .unwrap();
+    let retired =
+        super::block_on(f.root.quarantine(&f.producer, &[], &f.id, &refusal(), now)).unwrap();
     let quarantine = f
         .producer
         .parent()
@@ -129,9 +127,7 @@ fn a_move_interrupted_before_the_retirement_is_finished_from_its_refusal_file() 
     let f = claimed();
     let now = crate::now().unwrap();
     assert_eq!(
-        f.root
-            .interrupted_quarantine(&f.producer, &[], &f.id)
-            .unwrap(),
+        super::block_on(f.root.interrupted_quarantine(&f.producer, &[], &f.id)).unwrap(),
         None
     );
     let quarantine = f
@@ -151,15 +147,11 @@ fn a_move_interrupted_before_the_retirement_is_finished_from_its_refusal_file() 
         quarantine.join(&f.id),
     )
     .unwrap();
-    let found = f
-        .root
-        .interrupted_quarantine(&f.producer, &[], &f.id)
+    let found = super::block_on(f.root.interrupted_quarantine(&f.producer, &[], &f.id))
         .unwrap()
         .unwrap();
     assert_eq!(found, refusal());
-    f.root
-        .quarantine(&f.producer, &[], &f.id, &found, now)
-        .unwrap();
+    super::block_on(f.root.quarantine(&f.producer, &[], &f.id, &found, now)).unwrap();
     assert_eq!(std::fs::read(quarantine.join(&f.id)).unwrap(), b"{}\n");
     assert!(f.store.consumption_pending().unwrap().is_empty());
 }
@@ -171,9 +163,13 @@ fn an_unwritable_quarantine_leaves_the_source_and_the_claim_in_place() {
     let f = claimed();
     let parent = f.producer.parent().unwrap();
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let result = f
-        .root
-        .quarantine(&f.producer, &[], &f.id, &refusal(), crate::now().unwrap());
+    let result = super::block_on(f.root.quarantine(
+        &f.producer,
+        &[],
+        &f.id,
+        &refusal(),
+        crate::now().unwrap(),
+    ));
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.is_err());
     assert!(f.producer.join(".sparrow-inflight").join(&f.id).exists());
@@ -195,19 +191,17 @@ fn quarantine_refuses_a_duplicated_source_and_a_configured_root() {
     let now = crate::now().unwrap();
     let as_root = [quarantine.clone()];
     assert!(
-        f.root
-            .quarantine(&f.producer, &as_root, &f.id, &refusal(), now)
-            .is_err()
+        super::block_on(
+            f.root
+                .quarantine(&f.producer, &as_root, &f.id, &refusal(), now)
+        )
+        .is_err()
     );
     assert!(!quarantine.exists());
     std::fs::create_dir(&quarantine).unwrap();
     std::fs::set_permissions(&quarantine, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(quarantine.join(&f.id), b"{}\n").unwrap();
-    assert!(
-        f.root
-            .quarantine(&f.producer, &[], &f.id, &refusal(), now)
-            .is_err()
-    );
+    assert!(super::block_on(f.root.quarantine(&f.producer, &[], &f.id, &refusal(), now)).is_err());
     assert!(f.producer.join(".sparrow-inflight").join(&f.id).exists());
     assert_eq!(f.store.consumption_pending().unwrap().len(), 1);
 }
@@ -226,13 +220,13 @@ fn a_root_reaching_the_quarantine_through_dotdot_is_refused_by_identity() {
         .join("watch")
         .join("..")
         .join("watch.sparrow-quarantine");
-    let result = f.root.quarantine(
+    let result = super::block_on(f.root.quarantine(
         &f.producer,
         &[alias],
         &f.id,
         &refusal(),
         crate::now().unwrap(),
-    );
+    ));
     let error = result.unwrap_err().to_string();
     assert!(
         error.contains("same directory as a configured consume root"),
@@ -249,14 +243,13 @@ fn a_missing_configured_root_does_not_stop_the_quarantine() {
     let f = claimed();
     let missing = f.producer.parent().unwrap().join("gone");
     let roots = [missing, f.producer.clone()];
-    f.root
-        .quarantine(
-            &f.producer,
-            &roots,
-            &f.id,
-            &refusal(),
-            crate::now().unwrap(),
-        )
-        .unwrap();
+    super::block_on(f.root.quarantine(
+        &f.producer,
+        &roots,
+        &f.id,
+        &refusal(),
+        crate::now().unwrap(),
+    ))
+    .unwrap();
     assert!(f.store.consumption_pending().unwrap().is_empty());
 }

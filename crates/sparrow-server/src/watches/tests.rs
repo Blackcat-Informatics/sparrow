@@ -446,9 +446,13 @@ fn retiring_a_claim_clears_only_the_failure_that_claim_caused() {
         std::fs::write(&path, name.as_bytes()).unwrap();
         let identity = CompletedFileIdentity::capture(&path.metadata().unwrap());
         let owner = detectors[0].owner.claim().unwrap();
-        let journal = owner
-            .reserve(Path::new(name), identity, "retire", "opaque")
-            .unwrap();
+        let journal = crate::consumption::block_on(owner.reserve(
+            Path::new(name),
+            identity,
+            "retire",
+            "opaque",
+        ))
+        .unwrap();
         crate::consumption::block_on(owner.recover(&journal.import_id, crate::now().unwrap()))
             .unwrap();
         std::fs::remove_file(producer.join(".sparrow-inflight").join(&journal.import_id)).unwrap();
@@ -1406,6 +1410,7 @@ async fn quarantine_retirement_retries_after_storage_pressure_clears() {
             &detector.config.source,
             &detector.config.format,
         )
+        .await
         .unwrap()
         .import_id;
     assert!(matches!(
@@ -1721,12 +1726,13 @@ fn reserve_two_claims(detector: &mut Detector, producer: &Path) -> Vec<String> {
             let path = producer.join(name);
             std::fs::write(&path, name.as_bytes()).unwrap();
             let identity = CompletedFileIdentity::capture(&path.metadata().unwrap());
-            let journal = detector
-                .owner
-                .claim()
-                .unwrap()
-                .reserve(Path::new(name), identity, &detector.config.source, "opaque")
-                .unwrap();
+            let journal = crate::consumption::block_on(detector.owner.claim().unwrap().reserve(
+                Path::new(name),
+                identity,
+                &detector.config.source,
+                "opaque",
+            ))
+            .unwrap();
             journal.import_id
         })
         .to_vec()
@@ -1896,13 +1902,14 @@ fn reserve_file(detector: &mut Detector, producer: &Path, name: &str) -> String 
     let path = producer.join(name);
     std::fs::write(&path, name.as_bytes()).unwrap();
     let identity = CompletedFileIdentity::capture(&path.metadata().unwrap());
-    detector
-        .owner
-        .claim()
-        .unwrap()
-        .reserve(Path::new(name), identity, &detector.config.source, "opaque")
-        .unwrap()
-        .import_id
+    crate::consumption::block_on(detector.owner.claim().unwrap().reserve(
+        Path::new(name),
+        identity,
+        &detector.config.source,
+        "opaque",
+    ))
+    .unwrap()
+    .import_id
 }
 
 /// Reserve files for `detector` the way the worker's claim pass does for one watch: only while
@@ -2203,18 +2210,21 @@ fn consume_root_binds_by_inode_across_a_renumbered_device_and_refuses_a_changed_
         observed: crate::consumption::generation(observed).unwrap(),
         tail_generation_id: None,
     };
-    let admitted = owner
-        .handoff(&intent(stale), "consume-boot", "log", crate::now().unwrap())
-        .unwrap();
+    let admitted = crate::consumption::block_on(owner.handoff(
+        &intent(stale),
+        "consume-boot",
+        "log",
+        crate::now().unwrap(),
+    ))
+    .unwrap();
     let current = CompletedFileIdentity::capture(&std::fs::metadata(&handed).unwrap());
-    let retried = owner
-        .handoff(
-            &intent(current),
-            "consume-boot",
-            "log",
-            crate::now().unwrap(),
-        )
-        .unwrap();
+    let retried = crate::consumption::block_on(owner.handoff(
+        &intent(current),
+        "consume-boot",
+        "log",
+        crate::now().unwrap(),
+    ))
+    .unwrap();
     assert_eq!(retried.import_id, admitted.import_id);
 }
 
