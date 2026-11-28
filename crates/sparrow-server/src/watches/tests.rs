@@ -449,8 +449,7 @@ fn retiring_a_claim_clears_only_the_failure_that_claim_caused() {
         let journal = owner
             .reserve(Path::new(name), identity, "retire", "opaque")
             .unwrap();
-        owner
-            .recover(&journal.import_id, crate::now().unwrap())
+        crate::consumption::block_on(owner.recover(&journal.import_id, crate::now().unwrap()))
             .unwrap();
         std::fs::remove_file(producer.join(".sparrow-inflight").join(&journal.import_id)).unwrap();
         journal.import_id
@@ -1410,7 +1409,7 @@ async fn quarantine_retirement_retries_after_storage_pressure_clears() {
         .unwrap()
         .import_id;
     assert!(matches!(
-        owner.recover(&id, crate::now().unwrap()).unwrap(),
+        crate::consumption::block_on(owner.recover(&id, crate::now().unwrap())).unwrap(),
         Recovery::Claimed(_)
     ));
     let refusal = Refusal::of(&Error::Upload(sparrow_client::Error::Domain {
@@ -1752,7 +1751,7 @@ fn a_claim_made_under_a_publish_hold_stays_journaled_and_publishes_when_the_hold
     let claims = reserve_two_claims(&mut detector, &producer);
     // The worker's pass moves each held claim in flight (`move_held_claim`) before any publish pick.
     for claim in &claims {
-        detector.move_held_claim(&store, claim).unwrap();
+        crate::consumption::block_on(detector.move_held_claim(&store, claim)).unwrap();
     }
 
     let pending = store.consumption_pending().unwrap();
@@ -1998,7 +1997,7 @@ fn a_held_claim_that_cannot_move_records_one_attempt_until_its_failure_changes()
     let id = reserve_file(&mut detector, &producer, "gone.bin");
     std::fs::remove_file(producer.join("gone.bin")).unwrap();
     for _ in 0..5 {
-        detector.move_held_claim(&store, &id).unwrap();
+        crate::consumption::block_on(detector.move_held_claim(&store, &id)).unwrap();
     }
     assert_eq!(store.consumption_get(&id).unwrap().history.attempts, 1);
     assert!(detector.status_failure().is_some());
@@ -2176,7 +2175,8 @@ fn consume_root_binds_by_inode_across_a_renumbered_device_and_refuses_a_changed_
     // parent or file identity checks; it moves the source into the private claim directory.
     let journal = reserve("renumbered", root.dev() + 1, root.ino());
     let owner = ClaimRoot::open(store.clone(), "renumbered", &producer).unwrap();
-    let recovered = owner.recover(&journal.import_id, crate::now().unwrap());
+    let recovered =
+        crate::consumption::block_on(owner.recover(&journal.import_id, crate::now().unwrap()));
     assert!(
         matches!(recovered, Ok(crate::consumption::Recovery::Claimed(_))),
         "the renumbered root and file are bound by inode: {:?}",
@@ -2284,4 +2284,15 @@ fn unresolved_roots_still_fail_the_structural_checks() {
     assert!(ConsumeWatch::validate(&[watch("a", outer.clone()), watch("b", inner)]).is_err());
     assert!(ConsumeWatch::validate(&[watch("a", PathBuf::from("relative"))]).is_err());
     ConsumeWatch::validate(&[watch("a", outer)]).unwrap();
+}
+
+/// INVARIANT: a timed-out publication's deadline error names each phase it reached and each
+/// phase it did not reach, so the journal shows where the attempt stopped.
+#[test]
+fn a_deadline_names_the_phases_reached_and_those_not_reached() {
+    let timing = super::PublicationTiming::start();
+    timing.mark("recovered");
+    let text = timing.report();
+    assert!(text.contains("reached: recovered at "), "{text}");
+    assert!(text.contains("not reached: published, removed"), "{text}");
 }

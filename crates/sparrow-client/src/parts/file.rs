@@ -4,8 +4,8 @@
 //! Durable receipts for an ordered set read from a caller-owned completed file.
 
 use super::{
-    PartInput, PartLimits, PartSpan, is_one_part, manifest_body, manifest_part, next_cut,
-    part_request,
+    PartInput, PartLimits, PartSpan, is_one_part_off_thread, manifest_body, manifest_part,
+    next_cut_off_thread, part_request,
 };
 use crate::{
     ArtifactReceipt, Client, CompletedFileIdentity, Durability, Error, ExclusiveFileLock, Expect,
@@ -61,7 +61,7 @@ pub async fn import_file_or_set(
     let packet_limit = sparrow_limits::SYSLOG_MESSAGE_BYTES as u64;
     let limits = PartLimits::from_discovery(discovery, packet_limit);
     let split = match &limits {
-        Ok(limits) => resume || !is_one_part(&file, length, format, limits)?,
+        Ok(limits) => resume || !is_one_part_off_thread(&file, length, format, *limits).await?,
         Err(_) => {
             resume
                 || (discovery.max_import_bytes != 0 && length > discovery.max_import_bytes)
@@ -335,7 +335,9 @@ async fn publish_file_set(
             }
             None => {
                 identity.require(file)?;
-                let span = next_cut(file, identity.length, start, index, format, limits)?;
+                let span =
+                    next_cut_off_thread(file, identity.length, start, index, format, *limits)
+                        .await?;
                 let member = Member {
                     start,
                     length: span.length,
