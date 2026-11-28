@@ -1581,7 +1581,7 @@ enum AdminFailure {
     Refused(sparrow_core::Error),
 }
 
-fn admit_handoff(
+async fn admit_handoff(
     store: &Store,
     detectors: &[Detector],
     intent: &sparrow_core::ConsumptionHandoff,
@@ -1628,6 +1628,7 @@ fn admit_handoff(
             &detector.config.format,
             now,
         )
+        .await
         .map_err(|error| match error {
             Error::Storage(error) => AdminFailure::Refused(error),
             Error::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2248,7 +2249,7 @@ async fn pass(
                 acknowledge(reply, result, store, registry, roster)?;
             }
             watch_admin::Command::Handoff { intent, reply } => {
-                let result = admit_handoff(store, &roster.detectors, &intent);
+                let result = admit_handoff(store, &roster.detectors, &intent).await;
                 acknowledge(reply, result, store, registry, roster)?;
             }
             watch_admin::Command::TailFinish { intent, reply } => {
@@ -2403,14 +2404,19 @@ async fn pass(
                 if *waiting.stop.borrow() {
                     break;
                 }
-                let reserved = detector.owner.claim().and_then(|owner| {
-                    owner.reserve(
-                        &path,
-                        identity,
-                        &detector.config.source,
-                        &detector.config.format,
-                    )
-                });
+                let reserved = match detector.owner.claim() {
+                    Ok(owner) => {
+                        owner
+                            .reserve(
+                                &path,
+                                identity,
+                                &detector.config.source,
+                                &detector.config.format,
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
                 match reserved {
                     Ok(journal) => {
                         detector.candidates.remove(&path);
@@ -2485,7 +2491,7 @@ async fn pass(
                 .get(&id)
                 .and_then(|entry| entry.refusal.clone())
                 .ok_or(Error::State("refused claim lost its refusal"))?;
-            if quarantine_claim(detector, &roots, &id, &refusal)? {
+            if quarantine_claim(detector, &roots, &id, &refusal).await? {
                 if let Some(fill) = retired_logged.as_mut() {
                     note_retired(store, fill)?;
                 }
@@ -2628,11 +2634,12 @@ async fn pass(
                     Some(refusal) => Some(refusal),
                     // An earlier run may have moved the source and stopped before it
                     // retired the claim; its refusal is on file beside the source.
-                    None => match detector.owner.claim()?.interrupted_quarantine(
-                        &detector.config.root,
-                        &roots,
-                        &id,
-                    ) {
+                    None => match detector
+                        .owner
+                        .claim()?
+                        .interrupted_quarantine(&detector.config.root, &roots, &id)
+                        .await
+                    {
                         Ok(found) => found,
                         Err(error) => {
                             eprintln!(
@@ -2725,17 +2732,21 @@ fn note_retired(store: &Store, logged: &mut RetiredFill) -> Result<(), Error> {
 
 /// Move the refused source of claim `id` into quarantine and retire the claim. True when the
 /// claim is retired. Any failure stays on the claim and the watch's status, is logged once per change of its text, and leaves the source where it is.
-fn quarantine_claim(
+async fn quarantine_claim(
     detector: &mut Detector,
     roots: &[PathBuf],
     id: &str,
     refusal: &Refusal,
 ) -> Result<bool, Error> {
     let now = crate::now()?;
-    let outcome = detector
-        .owner
-        .claim()
-        .and_then(|claim| claim.quarantine(&detector.config.root, roots, id, refusal, now));
+    let outcome = match detector.owner.claim() {
+        Ok(claim) => {
+            claim
+                .quarantine(&detector.config.root, roots, id, refusal, now)
+                .await
+        }
+        Err(error) => Err(error),
+    };
     match outcome {
         Ok(retired) => {
             detector.held_move_failures.remove(id);
