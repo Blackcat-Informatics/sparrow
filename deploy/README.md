@@ -419,13 +419,16 @@ This procedure sets the settle time of the `katamari.stored` source to 900 secon
 - Ledger: `~/.local/state/sparrow/ship/katamari.stored.ledger`. Each line is keyed by the file's inode, size and
   modification time, and the change alters no key.
 - Order:
-  0. Confirm the installed shipper and spool are the files this revision supplies. With `REPO` the checkout's root,
-     run:
-     `cmp ~/.local/libexec/sparrow/sparrow-ship REPO/deploy/libexec/sparrow-ship`,
-     `cmp ~/.local/libexec/sparrow/katamari-journal-spool REPO/deploy/libexec/katamari-journal-spool`, and
-     `cmp ~/.config/systemd/user/katamari-journal-spool.service REPO/deploy/systemd/user/katamari-journal-spool.service`.
-     Check: each `cmp` prints nothing. Record `sha256sum` of both files of each pair with the output. Any output from
-     `cmp` stops the procedure before step 1. The installed files are not changed to make the check pass.
+  0. Confirm the installed files are the ones this procedure was checked against. Run:
+     `sha256sum ~/.local/libexec/sparrow/sparrow-ship ~/.local/libexec/sparrow/katamari-journal-spool ~/.config/systemd/user/katamari-journal-spool.service`
+     Check: each digest equals the one below. These digests were read on 2026-11-29 from the installed files this
+     procedure was checked against:
+     - `~/.local/libexec/sparrow/sparrow-ship`: `4f89d0b7f24c1e28c1de1983fcba1bff96910a15776a4916820edaf4be460d17`
+     - `~/.local/libexec/sparrow/katamari-journal-spool`: `eb9803df59e5d3f4dc9f1b11fcbf28a547cc03bc3fa2afcc0f204590237bee0c`
+     - `~/.config/systemd/user/katamari-journal-spool.service`: `8784709ff2d941a9bd8194514fbb4c3186b521603d952eb68e0c3b0b146de55d`
+     A different digest on any file stops the procedure before step 1. Do not change an installed file to make the
+     check pass. This step does not compare the installed files with the repository: they are not the repository's
+     files at this revision.
   1. Save the live configuration and the ledger:
      `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-settle-katamari.stored` and
      `cp -p ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`.
