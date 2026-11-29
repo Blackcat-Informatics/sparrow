@@ -4,6 +4,7 @@
 //! Typed wire acceptance through a real daemon and private Unix socket.
 
 use sparrow_server::{connect, sparrow_capnp as wire};
+use sparrow_test_support::clock::wall_millis;
 use sparrow_test_support::write_server_config;
 use std::{
     path::Path,
@@ -14625,15 +14626,6 @@ async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_withou
         .await;
 }
 
-/// The wall clock in Unix milliseconds, for event times placed relative to the receipts a test
-/// ingests now.
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
 /// One record whose event time is `start + 10 s`, ingested now, so its receipt precedes an
 /// event window that starts at `start`.
 fn early_fixture(endpoint: &str, directory: &std::path::Path, source: &str, start: u64) {
@@ -14685,7 +14677,7 @@ async fn event_window_reads_a_receipt_inside_the_allowance_before_its_start() {
             let _daemon = start(&config, &socket).await;
             let endpoint = format!("tcp://{address}");
             // The window starts 10 minutes after the receipt, inside the 30-minute allowance.
-            let start = now_millis() + 10 * 60 * 1000;
+            let start = wall_millis() + 10 * 60 * 1000;
             early_fixture(&endpoint, directory.path(), "early-in", start);
             let answer = early_query(&endpoint, "early-in", start);
             assert_eq!(
@@ -14714,7 +14706,7 @@ async fn event_window_does_not_read_a_receipt_before_the_allowance_and_says_so()
             let _daemon = start(&config, &socket).await;
             let endpoint = format!("tcp://{address}");
             // The window starts 2 hours after the receipt, so the receipt is before its bound.
-            let start = now_millis() + 2 * 60 * 60 * 1000;
+            let start = wall_millis() + 2 * 60 * 60 * 1000;
             early_fixture(&endpoint, directory.path(), "early-out", start);
             let answer = early_query(&endpoint, "early-out", start);
             assert!(

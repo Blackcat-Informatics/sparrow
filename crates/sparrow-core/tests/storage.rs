@@ -6,6 +6,7 @@
 use sparrow_core::{
     Config, ImportStart, PartReceiptState, PinPageBody, PinRead, PinSelector, QueryScope, Store,
 };
+use sparrow_test_support::clock::wall_millis;
 use sparrow_test_support::{catalog_db, remove_artifact_rdf_upgrade, remove_tail_range_index};
 
 #[path = "storage/reverse_migration.rs"]
@@ -22918,13 +22919,6 @@ fn rewritten_tables(dir: &std::path::Path) -> std::collections::BTreeMap<String,
         .filter(|file| file.column_family_name != "rdf_reverse")
         .map(|file| (file.name, file.level))
         .collect()
-}
-
-fn wall_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 /// Each rewritten family's periodic window in the newest native OPTIONS file.

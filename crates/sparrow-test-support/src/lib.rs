@@ -9,6 +9,9 @@ pub mod deadline;
 /// Process-crash coordination for test-only production checkpoints.
 pub mod crash;
 
+/// Wall-clock reads for tests that place event times relative to ingested receipts.
+pub mod clock;
+
 /// Production flush default used by the shared storage fixture macro.
 pub use sparrow_core::DEFAULT_FLUSH_INTERVAL_MS as STORAGE_FLUSH_INTERVAL_MS;
 /// Production import journal default used by the shared storage fixture macro.
