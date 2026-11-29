@@ -45,6 +45,7 @@ use std::{
         },
     },
     path::Path,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -305,12 +306,13 @@ pub async fn until<T, E: std::fmt::Display>(
                 || "it ends when the condition clears".to_owned(),
                 |limit| format!("the start fails after {} s", limit.as_secs()),
             );
+            let described = error.to_string();
             eprintln!(
-                "sparrowd: waiting to {what}: {error}; checking again every {} s; waited {} s so far, {ending}",
+                "sparrowd: waiting to {what}: {described}; checking again every {} s; waited {} s so far, {ending}",
                 interval.as_secs().max(1),
                 waited.as_secs()
             );
-            notify(&status(&format!("waiting to {what}: {error}")));
+            notify(&status(&format!("waiting to {what}: {described}")));
             last = Some((key, Instant::now()));
         }
         // The last check lands on the limit, not past it.
@@ -353,8 +355,12 @@ struct Process {
 /// Who holds a name, as read from `/proc`.
 #[derive(Debug, PartialEq, Eq)]
 enum Owner {
-    /// Every process with a descriptor on a socket bound to the name.
-    Processes(Vec<Process>),
+    /// Every readable process with a descriptor on a socket bound to the name, and the count of
+    /// processes whose descriptors could not be read, so the line states what the scan missed.
+    Processes {
+        found: Vec<Process>,
+        unreadable: usize,
+    },
     /// The lookup could not name an owner, and why. Never a guess.
     Undetermined(String),
 }
@@ -362,15 +368,18 @@ enum Owner {
 impl std::fmt::Display for Owner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Processes(processes) => {
+            Self::Processes { found, unreadable } => {
                 formatter.write_str("held by ")?;
-                for (index, Process { pid, command }) in processes.iter().enumerate() {
+                for (index, Process { pid, command }) in found.iter().enumerate() {
                     if index > 0 {
                         formatter.write_str(", ")?;
                     }
                     write!(formatter, "process {pid} ({command})")?;
                 }
-                Ok(())
+                write!(
+                    formatter,
+                    "; the descriptors of {unreadable} processes could not be read"
+                )
             }
             Self::Undetermined(reason) => {
                 write!(formatter, "the holder is not determined: {reason}")
@@ -379,17 +388,38 @@ impl std::fmt::Display for Owner {
     }
 }
 
-/// A held name's bind failure together with its owner. Keeps the I/O error's kind, so the
-/// hold and the start's classification read it as they read the bare error.
+/// Where a held name's owner is looked up.
+#[derive(Debug)]
+enum Holder {
+    /// A Unix socket path, matched against `/proc` when the error is formatted.
+    Socket(PathBuf),
+    /// A name the lookup cannot match, with the reason stated as the owner.
+    Unnamed(String),
+}
+
+/// A held name's bind failure together with where its owner is looked up. Keeps the I/O error's
+/// kind, so the hold and the start's classification read it as they read the bare error.
+///
+/// The owner is looked up when the error is formatted. The wait formats an error only on a step
+/// that writes a journal line, so a step that writes none reads no `/proc`.
 #[derive(Debug)]
 struct Held {
     cause: io::Error,
-    owner: Owner,
+    holder: Holder,
+}
+
+impl Held {
+    fn owner(&self) -> Owner {
+        match &self.holder {
+            Holder::Socket(path) => socket_owner(path),
+            Holder::Unnamed(reason) => Owner::Undetermined(reason.clone()),
+        }
+    }
 }
 
 impl std::fmt::Display for Held {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}; {}", self.cause, self.owner)
+        write!(formatter, "{}; {}", self.cause, self.owner())
     }
 }
 
@@ -415,13 +445,12 @@ pub fn held_path(path: &Path, error: io::Error) -> io::Error {
     if !is_held(&error) {
         return error;
     }
-    let owner = socket_owner(path);
     let kind = error.kind();
     io::Error::new(
         kind,
         Held {
             cause: error,
-            owner,
+            holder: Holder::Socket(path.to_owned()),
         },
     )
 }
@@ -433,7 +462,7 @@ pub fn held_unnamed(what: &str, error: io::Error) -> io::Error {
     if !is_held(&error) {
         return error;
     }
-    let owner = Owner::Undetermined(format!(
+    let holder = Holder::Unnamed(format!(
         "the lookup reads Unix socket paths only, and {what} is not one"
     ));
     let kind = error.kind();
@@ -441,7 +470,7 @@ pub fn held_unnamed(what: &str, error: io::Error) -> io::Error {
         kind,
         Held {
             cause: error,
-            owner,
+            holder,
         },
     )
 }
@@ -534,7 +563,7 @@ fn socket_owner(path: &Path) -> Owner {
         ))
     } else {
         found.sort_by_key(|process| process.pid);
-        Owner::Processes(found)
+        Owner::Processes { found, unreadable }
     }
 }
 
@@ -968,6 +997,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(name), "{text}");
+        assert!(text.contains("could not be read"), "{text}");
     }
 
     /// Value: an owner that leaves in time must not cost the start. Protects: a socket released
