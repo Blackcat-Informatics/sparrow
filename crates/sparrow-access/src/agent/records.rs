@@ -4,8 +4,8 @@
 //! One generated-client operation for same-record queries in CLI and MCP.
 
 use super::{
-    Options, Result, failure, fill_scope, instant, invalid, kind_name, optional, optional_value,
-    parse_kind, receipt, search, wire,
+    Options, Result, failure, fill_scope_received, instant, invalid, kind_name, optional,
+    optional_value, parse_kind, receipt, search, wire,
 };
 use purrdf_lex::json::{
     Object, Value,
@@ -105,12 +105,40 @@ pub(super) fn read_control_file(path: &str, max_depth: usize) -> Result<Value> {
     Ok(value)
 }
 
+/// Receipt lateness, after an event's end, that the event walk reads first.
+///
+/// Thirty minutes covers the settle of a ten-minute bucket (up to 900 s) and the measured write
+/// lateness past a bucket close, so most matches are read before the walk continues. It orders
+/// the walk only: receipts after it are still read while the scan budget lasts, and the reply
+/// reports the boundary as `fast_part_received_before_ms`.
+pub(super) const RECEIPT_ALLOWANCE_MS: u64 = 30 * 60 * 1000;
+
 impl Input {
+    /// The receipt window the walk reads. A plain query reads the caller's receipt window.
+    /// An event window starts at its own start, narrowed by the caller's receipt lower bound, and
+    /// ends at the caller's receipt upper bound: the walk is ordered by receipt, so the fast part
+    /// (receipts up to the event end plus `RECEIPT_ALLOWANCE_MS`) is read first and later receipts
+    /// follow while the scan budget lasts. The allowance orders the walk and is not a cutoff.
+    fn receipt_window(&self) -> Result<(u64, u64)> {
+        let Some(interval) = self.event_interval else {
+            return Ok((self.options.from, self.options.before));
+        };
+        let from = self.options.from.max(interval.from);
+        let before = self.options.before;
+        if from >= before {
+            return Err(invalid(
+                "the event window does not overlap the receipt window given",
+            ));
+        }
+        Ok((from, before))
+    }
+
     pub(super) async fn execute(&self, client: &wire::sparrow::Client) -> Result<Value> {
         let mut call = client.records_search_request();
         let mut input = call.get().init_query();
         input.set_group_by_artifact(self.group_by_artifact);
-        fill_scope(input.reborrow().init_scope(), &self.options)?;
+        let (from, before) = self.receipt_window()?;
+        fill_scope_received(input.reborrow().init_scope(), &self.options, from, before)?;
         optional(input.reborrow().init_cursor(), &self.options.cursor);
         optional(input.reborrow().init_text(), &self.text);
         input.set_require_complete_index(self.options.require_complete_index);
@@ -159,7 +187,32 @@ impl Input {
         if (basis == wire::TimeBasis::EventTime) != self.event_interval.is_some() {
             return Err(super::AgentError { code: "UNSUPPORTED".into(), message: "daemon did not honor the requested time basis; use the matching schema-10 executable".into(), retryable: false });
         }
-        render(found)
+        let mut reply = render(found)?;
+        if let Some(interval) = self.event_interval {
+            let (from, before) = self.receipt_window()?;
+            let reply = reply
+                .as_object_mut()
+                .ok_or_else(|| invalid("records reply is not an object"))?;
+            reply.insert(
+                "receipt_window",
+                Value::from(
+                    Object::new()
+                        .with("event_from_ms", interval.from.to_string())
+                        .with("event_before_ms", interval.before.to_string())
+                        .with("received_from_ms", from.to_string())
+                        .with("received_before_ms", before.to_string())
+                        .with(
+                            "fast_part_received_before_ms",
+                            interval
+                                .before
+                                .saturating_add(RECEIPT_ALLOWANCE_MS)
+                                .to_string(),
+                        )
+                        .with("receipt_allowance_ms", RECEIPT_ALLOWANCE_MS.to_string()),
+                ),
+            );
+        }
+        Ok(reply)
     }
 }
 

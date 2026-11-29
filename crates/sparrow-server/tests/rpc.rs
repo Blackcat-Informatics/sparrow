@@ -402,6 +402,16 @@ async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture
             assert_eq!(first["time_basis"].as_str(), Some("event_time"));
             assert_eq!(first["rows"][0]["record_id"], artifact["record_ids"][1]);
             assert_eq!(first["event_coverage"]["unknown"].as_str(), Some("1"));
+            // The fast part (receipts to the event end plus the allowance) orders the walk; the
+            // reply names it and does not cut the walk at it.
+            let window = &first["receipt_window"];
+            let event_before: u64 = window["event_before_ms"].as_str().unwrap().parse().unwrap();
+            assert_eq!(window["receipt_allowance_ms"].as_str(), Some("1800000"));
+            assert_eq!(
+                window["fast_part_received_before_ms"].as_str(),
+                Some((event_before + 1_800_000).to_string().as_str())
+            );
+            assert!(window["received_before_ms"].as_str().is_some());
             let mirrored = mcp
                 .tool(
                     4,
