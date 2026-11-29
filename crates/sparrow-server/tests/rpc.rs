@@ -4,6 +4,7 @@
 //! Typed wire acceptance through a real daemon and private Unix socket.
 
 use sparrow_server::{connect, sparrow_capnp as wire};
+use sparrow_test_support::clock::wall_millis;
 use sparrow_test_support::write_server_config;
 use std::{
     path::Path,
@@ -402,6 +403,16 @@ async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture
             assert_eq!(first["time_basis"].as_str(), Some("event_time"));
             assert_eq!(first["rows"][0]["record_id"], artifact["record_ids"][1]);
             assert_eq!(first["event_coverage"]["unknown"].as_str(), Some("1"));
+            // The fast part (receipts to the event end plus the allowance) orders the walk; the
+            // reply names it and does not cut the walk at it.
+            let window = &first["receipt_window"];
+            let event_before: u64 = window["event_before_ms"].as_str().unwrap().parse().unwrap();
+            assert_eq!(window["receipt_allowance_ms"].as_str(), Some("1800000"));
+            assert_eq!(
+                window["fast_part_received_before_ms"].as_str(),
+                Some((event_before + 1_800_000).to_string().as_str())
+            );
+            assert!(window["received_before_ms"].as_str().is_some());
             let mirrored = mcp
                 .tool(
                     4,
@@ -14387,6 +14398,422 @@ async fn mcp_pin_pages(socket: &Path, store: &str, artifact: &str, record: &str)
     cursor
 }
 
+/// Define a receipt-independent log time profile for `source`: the first token of each line is its
+/// RFC 3339 event time.
+fn walk_define(endpoint: &str, directory: &std::path::Path, source: &str) {
+    use purrdf_lex::json::{self, Object};
+    let definition = Object::new()
+        .with("source", source)
+        .with("representation", "rfc3339")
+        .with(
+            "log_capture",
+            Object::new()
+                .with("pattern", "([^ ]+) .*")
+                .with("group", 1_u32)
+                .with("flags", "s"),
+        );
+    let file = directory.join(format!("{source}-time-profile.json"));
+    std::fs::write(&file, json::write_compact(&definition.clone().into())).unwrap();
+    cli(endpoint, &["source-time-define", file.to_str().unwrap()]);
+}
+
+/// Ingest log lines for `source` as one artifact, so their receipts follow earlier ingests.
+fn walk_ingest(
+    endpoint: &str,
+    directory: &std::path::Path,
+    source: &str,
+    name: &str,
+    lines: &[String],
+) {
+    let input = directory.join(format!("{name}.log"));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&input, text).unwrap();
+    cli(
+        endpoint,
+        &["ingest", name, source, "log", input.to_str().unwrap()],
+    );
+}
+
+/// Records of `source` whose event time is inside the walk window, in one page with a scan budget.
+fn walk_query(
+    endpoint: &str,
+    source: &str,
+    budget: &str,
+    cursor: Option<&str>,
+) -> purrdf_lex::json::Value {
+    let mut args = vec![
+        "records",
+        "--source",
+        source,
+        "--event-from",
+        "2026-10-07T03:00:00Z",
+        "--event-before",
+        "2026-10-07T03:01:00Z",
+        "--page-size",
+        "100",
+        "--scan-budget",
+        budget,
+    ];
+    if let Some(cursor) = cursor {
+        args.extend(["--cursor", cursor]);
+    }
+    cli(endpoint, &args)
+}
+
+fn walk_ids(value: &purrdf_lex::json::Value) -> Vec<String> {
+    value["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["record_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Two sources in one store: 30 background records received first, then 4 target records whose
+/// event times are inside the walk window. The walk from the window start visits the background
+/// records first, so a small scan budget must end the walk before the targets.
+fn walk_fixture(directory: &std::path::Path, endpoint: &str) -> Vec<String> {
+    walk_define(endpoint, directory, "walk-bg");
+    walk_define(endpoint, directory, "walk-target");
+    let background: Vec<String> = (0..30)
+        .map(|i| format!("2026-10-06T01:00:{i:02}Z bg-{i}"))
+        .collect();
+    walk_ingest(endpoint, directory, "walk-bg", "walk-bg-input", &background);
+    let target: Vec<String> = (0..4)
+        .map(|i| format!("2026-10-07T03:00:{i:02}Z target-{i}"))
+        .collect();
+    walk_ingest(
+        endpoint,
+        directory,
+        "walk-target",
+        "walk-target-input",
+        &target,
+    );
+    let answer = walk_query(endpoint, "walk-target", "1000", None);
+    let mut ids = walk_ids(&answer);
+    ids.sort();
+    assert_eq!(ids.len(), 4, "the unbudgeted walk must find every target");
+    ids
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_late_in_a_store_answers_complete_within_budget() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            walk_fixture(directory.path(), &endpoint);
+            // The walk visits 34 candidates; a budget covering them answers complete, once.
+            let answer = walk_query(&endpoint, "walk-target", "40", None);
+            assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"));
+            assert_eq!(
+                answer["receipt_window"]["possibly_missed"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(walk_ids(&answer).len(), 4);
+            assert!(answer["page"]["next_cursor"].is_null());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_whose_source_predicate_rejects_most_candidates_pages_to_completion() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            let expected = walk_fixture(directory.path(), &endpoint);
+            // Budget 10 over 34 candidates, of which 30 fail the source predicate: each page
+            // stops on the budget and the next cursor resumes the walk.
+            let mut seen = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            loop {
+                let page = walk_query(&endpoint, "walk-target", "10", cursor.as_deref());
+                pages += 1;
+                assert!(pages <= 20, "the walk did not reach the present");
+                seen.extend(walk_ids(&page));
+                match page["page"]["next_cursor"].as_str() {
+                    Some(next) => {
+                        assert_eq!(page["receipt"]["execution"].as_str(), Some("limited"));
+                        cursor = Some(next.to_owned());
+                    }
+                    None => {
+                        assert_eq!(page["receipt"]["execution"].as_str(), Some("complete"));
+                        break;
+                    }
+                }
+            }
+            assert!(
+                pages > 1,
+                "budget 10 must not cover 34 candidates in one page"
+            );
+            seen.sort();
+            assert_eq!(seen, expected, "no target lost or repeated across pages");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_without_loss() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            let expected = walk_fixture(directory.path(), &endpoint);
+            let first = walk_query(&endpoint, "walk-target", "10", None);
+            assert_eq!(first["receipt"]["execution"].as_str(), Some("limited"));
+            assert_eq!(first["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert_eq!(
+                first["receipt_window"]["possibly_missed"].as_bool(),
+                Some(true)
+            );
+            let cursor = first["page"]["next_cursor"]
+                .as_str()
+                .expect("an exhausted walk carries a continuation")
+                .to_owned();
+            // The cursor is bound to its query: another source is refused with a typed error.
+            let mismatch = cli_failure(
+                &endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-bg",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(mismatch.contains("CONFLICT"), "{mismatch}");
+            // Resuming the same query reads each target once and nothing is lost.
+            let mut seen = walk_ids(&first);
+            let mut next = Some(cursor);
+            while let Some(cursor) = next {
+                let page = walk_query(&endpoint, "walk-target", "10", Some(&cursor));
+                seen.extend(walk_ids(&page));
+                next = page["page"]["next_cursor"].as_str().map(str::to_owned);
+            }
+            seen.sort();
+            assert_eq!(seen, expected);
+        })
+        .await;
+}
+
+/// One record whose event time is `start + 10 s`, ingested now, so its receipt precedes an
+/// event window that starts at `start`.
+fn early_fixture(endpoint: &str, directory: &std::path::Path, source: &str, start: u64) {
+    walk_define(endpoint, directory, source);
+    let line = format!(
+        "{} {source}-target",
+        sparrow_core::format_instant(start + 10_000).unwrap()
+    );
+    walk_ingest(
+        endpoint,
+        directory,
+        source,
+        &format!("{source}-input"),
+        &[line],
+    );
+}
+
+fn early_query(endpoint: &str, source: &str, start: u64) -> purrdf_lex::json::Value {
+    let from = sparrow_core::format_instant(start).unwrap();
+    let before = sparrow_core::format_instant(start + 60_000).unwrap();
+    cli(
+        endpoint,
+        &[
+            "records",
+            "--source",
+            source,
+            "--event-from",
+            &from,
+            "--event-before",
+            &before,
+            "--page-size",
+            "100",
+            "--scan-budget",
+            "1000",
+        ],
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_reads_a_receipt_inside_the_allowance_before_its_start() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            // The window starts 10 minutes after the receipt, inside the 30-minute allowance.
+            let start = wall_millis() + 10 * 60 * 1000;
+            early_fixture(&endpoint, directory.path(), "early-in", start);
+            let answer = early_query(&endpoint, "early-in", start);
+            assert_eq!(
+                walk_ids(&answer).len(),
+                1,
+                "the early receipt inside the allowance is read"
+            );
+            assert_eq!(
+                answer["receipt_window"]["received_from_ms"].as_str(),
+                Some((start - 30 * 60 * 1000).to_string().as_str())
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_does_not_read_a_receipt_before_the_allowance_and_says_so() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            // The window starts 2 hours after the receipt, so the receipt is before its bound.
+            let start = wall_millis() + 2 * 60 * 60 * 1000;
+            early_fixture(&endpoint, directory.path(), "early-out", start);
+            let answer = early_query(&endpoint, "early-out", start);
+            assert!(
+                walk_ids(&answer).is_empty(),
+                "a receipt before the bound is not read"
+            );
+            assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            let window = &answer["receipt_window"];
+            assert_eq!(
+                window["received_from_ms"].as_str(),
+                Some((start - 30 * 60 * 1000).to_string().as_str())
+            );
+            assert!(
+                window["not_covered"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("received_from_ms")),
+                "the reply must say which receipts it did not read"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_cursor_names_another_store_or_a_restarted_daemon() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            walk_fixture(directory.path(), &endpoint);
+            let first = walk_query(&endpoint, "walk-target", "10", None);
+            let cursor = first["page"]["next_cursor"].as_str().unwrap().to_owned();
+            // A restarted daemon does not know the handle it issued.
+            drop(daemon);
+            std::fs::remove_file(&socket).unwrap();
+            let _restarted = start(&config, &socket).await;
+            let restarted = cli_failure(
+                &endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-target",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(restarted.contains("RESULT_EXPIRED"), "{restarted}");
+            assert!(restarted.contains("restarted"), "{restarted}");
+            // Another store's daemon never issued the handle.
+            let other = directory.path().join("other");
+            let other_data = other.join("store");
+            let other_socket = other_data.join("rpc.sock");
+            std::fs::create_dir_all(&other_data).unwrap();
+            let other_config = write_server_config(&other, &other_data, &other_socket);
+            let (other_address, other_reservation, _other_lease) =
+                configure_tcp_listener(&other_config);
+            drop(other_reservation);
+            let _other_daemon = start(&other_config, &other_socket).await;
+            let other_endpoint = format!("tcp://{other_address}");
+            let foreign = cli_failure(
+                &other_endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-target",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(foreign.contains("RESULT_EXPIRED"), "{foreign}");
+            assert!(foreign.contains("another store"), "{foreign}");
+        })
+        .await;
+}
+
+/// Run the CLI expecting failure and return its standard error.
+fn cli_failure(socket: &str, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+        .args(endpoint_args(socket))
+        .args(args)
+        .admitted_output()
+        .unwrap();
+    assert!(!output.status.success(), "CLI unexpectedly succeeded");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn cli(socket: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> purrdf_lex::json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
         .args(endpoint_args(socket))
@@ -15666,13 +16093,15 @@ async fn record_pages_enforce_agent_byte_ceilings_and_scan_refusal() {
                 purrdf_lex::json::write_compact(&continuation).len()
                     <= sparrow_core::PIN_READ_PAGE_BYTES
             );
-            let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
-                .arg(&socket)
-                .args(["records", "--source", "page-source", "--scan-budget", "1"])
-                .admitted_output()
-                .unwrap();
-            assert!(!output.status.success() && output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("RESOURCE_LIMIT"));
+            // A budget of one candidate exhausts the walk: the reply is a partial page that
+            // names the limit and carries a cursor, not a refusal.
+            let page = cli(
+                &socket,
+                &["records", "--source", "page-source", "--scan-budget", "1"],
+            );
+            assert_eq!(page["receipt"]["execution"].as_str(), Some("limited"));
+            assert_eq!(page["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert!(page["page"]["next_cursor"].as_str().is_some());
         })
         .await;
 }

@@ -2661,9 +2661,44 @@ fact matcher, with independent bounded record and value visits; exhausting eithe
 scan budget refuses before publishing a page.
 The daemon uses the complete-capture mode of the
 existing record matcher and native ranker, rather than paging a truncated prefix.
-Candidate scan exhaustion, more than 10,000 matches, and result capacity exhaustion
-refuse with `RESOURCE_LIMIT` before a page or handle is published. Diagnostic and
-applicable index uncertainty remains explicit in the original query receipt.
+Record captures without a text query that exhaust their candidate scan budget before
+the receipt walk ends publish the matches found so far, with `execution` `limited` and
+`certainty` `incomplete`. Their `next_cursor` continues the walk strictly after the last
+visited receipt, so no record is read twice or skipped. A walk that reaches the present
+reports `execution` `complete`. The continuation rules are stated below.
+
+Text queries refuse candidate scan exhaustion with `RESOURCE_LIMIT` and publish no page.
+Their BM25 scores use corpus statistics over the walked set (the document count and the
+total token count), so a partial walk would score differently from the complete answer.
+
+More than 10,000 matches and result capacity exhaustion refuse with `RESOURCE_LIMIT`
+before a page or handle is published. Diagnostic and applicable index uncertainty remains
+explicit in the original query receipt.
+
+An event-window record query reads receipts from the later of the caller's receipt lower
+bound and the event window start less 1,800,000 ms, up to the caller's receipt upper
+bound. That 30-minute allowance covers the settle of the enrolled shipper's buckets and
+the measured write lateness. It sets the lower bound and orders the walk's fast part; it
+is not a cutoff for later receipts. A record received before the lower bound is not read,
+even when its event time is inside the window, so an event-window answer does not cover
+it.
+
+The CLI and the MCP tool report the bounds in `receipt_window`: `event_from_ms`,
+`event_before_ms`, `received_from_ms`, `received_before_ms`,
+`fast_part_received_before_ms`, `receipt_allowance_ms`, `possibly_missed` (true when the
+walk stopped on the scan budget) and `not_covered`, which states that receipts before
+`received_from_ms` were not read. A raw client on the Cap'n Proto RPC interface receives
+the wire receipt (`execution`, `certainty`, the page and its next cursor) but not
+`receipt_window` or `not_covered`. Such a client derives the lower bound from the event
+window it sent, and reads `execution` `limited` as a partial walk. No production reader in
+this repository is a raw client; the access layer is the only client of this operation
+here.
+
+A continuation handle is held in the issuing daemon's memory under a lease. It is gone when
+the daemon restarts or the lease expires. A cursor whose handle the daemon no longer holds
+is refused with `RESULT_EXPIRED`; the message names the three causes: another store, a
+restart, and an expired lease. A live handle presented with another query, page size or
+scan budget is refused with `CONFLICT`.
 
 `Keys.page`, `Values.page`, `RecordsResults.page` and `TextSearchPage.page` use the shared typed catalog
 capture receipt; `TextSearchPage.result` carries the original typed text results.

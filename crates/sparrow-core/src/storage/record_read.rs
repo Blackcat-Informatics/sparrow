@@ -162,6 +162,34 @@ impl catalog_lease::Selector for Selector {
 pub struct RecordPageBody {
     metadata: Vec<u8>,
     rows: RowStorage,
+    /// Set when the capture's scan budget ended its receipt walk; the walk resumes strictly
+    /// after this position.
+    resume: Option<WalkPosition>,
+}
+
+/// The last receipt a staged record walk visited: `(received_at, id)` in the total order of the
+/// temporal index. A continuation reads only receipts strictly after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WalkPosition {
+    pub(super) received_at: u64,
+    pub(super) id: String,
+}
+
+/// The walk position recorded in a capture's metadata, if its walk ended on the scan budget.
+fn walk_resume(value: &Value) -> Result<Option<WalkPosition>, Error> {
+    let marker = &value["walk_resume"];
+    if marker.is_null() {
+        return Ok(None);
+    }
+    let received_at = marker["received_at"]
+        .as_str()
+        .and_then(|text| text.parse::<u64>().ok())
+        .ok_or_else(|| Error::new("STORAGE_FAILURE", "walk resume position lost its receipt"))?;
+    let id = marker["id"]
+        .as_str()
+        .ok_or_else(|| Error::new("STORAGE_FAILURE", "walk resume position lost its record"))?
+        .to_owned();
+    Ok(Some(WalkPosition { received_at, id }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,9 +402,13 @@ impl catalog_lease::PageBody for RecordPageBody {
     fn capacity(&self) -> usize {
         self.metadata.capacity() + self.rows.capacity()
     }
+    fn continues(&self) -> bool {
+        self.resume.is_some()
+    }
     fn page(&self, start: usize, end: usize) -> Result<Self, Error> {
         Ok(Self {
             metadata: self.metadata.clone(),
+            resume: self.resume.clone(),
             rows: RowStorage::Memory(self.rows.page(start, end)?),
         })
     }
@@ -486,8 +518,21 @@ impl Store {
             .map_err(|_| Error::new("STORAGE_FAILURE", "query read registry poisoned"))?;
         reads.purge(now);
         cancellation.checkpoint()?;
+        // A cursor at the end of a walk-incomplete snapshot continues its receipt walk strictly
+        // after the position that snapshot recorded. Any other cursor replays a stored page.
+        let mut resume_after = None;
         if let Some(cursor) = &cursor {
-            return reads.resume(&selector, cursor, scope.limit, scope.scan_budget, now);
+            let parsed = catalog_lease::Cursor::parse(cursor)?;
+            let Some(snapshot) = reads.continuation(&parsed, now)? else {
+                return reads.resume(&selector, cursor, scope.limit, scope.scan_budget, now);
+            };
+            snapshot.bind(&selector, scope.limit, scope.scan_budget)?;
+            resume_after = Some(snapshot.body.resume.clone().ok_or_else(|| {
+                Error::new(
+                    "RESULT_EXPIRED",
+                    "catalog read handle is not a walk continuation",
+                )
+            })?);
         }
         let started = Instant::now();
         let expires_at = now
@@ -504,7 +549,19 @@ impl Store {
         staged.checkpoint()?;
         let mut value = match &selector {
             Selector::Records(q) => {
-                self.records_query_stage(&q.scope, &q.query, now, true, Some(&mut staged))?
+                // Receipts before the resume position were visited by an earlier segment.
+                let mut walk = q.scope.clone();
+                if let Some(position) = &resume_after {
+                    walk.received_from = walk.received_from.max(position.received_at);
+                }
+                self.records_query_stage(
+                    &walk,
+                    &q.query,
+                    now,
+                    true,
+                    Some(&mut staged),
+                    resume_after.as_ref(),
+                )?
             }
             Selector::Json(q) => {
                 self.json_query_stage(&q.scope, &q.query, now, Some(&mut staged))?
@@ -545,11 +602,13 @@ impl Store {
                 .ok_or_else(|| {
                     Error::new("STORAGE_FAILURE", "staged record rows marker missing")
                 })?;
+            let resume = walk_resume(&value)?;
             let metadata = RecordPageBody::encode_metadata(&value)?;
             let rows = rows.configure_pages(metadata.len(), scope.limit, cancellation)?;
             RecordPageBody {
                 metadata,
                 rows: RowStorage::Spool(rows),
+                resume,
             }
         };
         cancellation.checkpoint()?;

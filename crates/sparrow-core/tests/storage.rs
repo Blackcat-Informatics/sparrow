@@ -6,6 +6,7 @@
 use sparrow_core::{
     Config, ImportStart, PartReceiptState, PinPageBody, PinRead, PinSelector, QueryScope, Store,
 };
+use sparrow_test_support::clock::wall_millis;
 use sparrow_test_support::{catalog_db, remove_artifact_rdf_upgrade, remove_tail_range_index};
 
 #[path = "storage/reverse_migration.rs"]
@@ -19594,7 +19595,7 @@ fn disk_indexed_record_capture_crosses_ten_thousand_with_bounded_replay() {
     let artifact = store.import_publish(&manifest.id, 1).unwrap();
     let mut scope = record_page_scope("oversized", 1000);
     scope.scan_budget = 100000;
-    let mut query = RecordRead {
+    let query = RecordRead {
         operation: RecordOperation::Records,
         scope,
         query: RecordQuery::default(),
@@ -19671,10 +19672,73 @@ fn disk_indexed_record_capture_crosses_ten_thousand_with_bounded_replay() {
         store.status(4).unwrap()["record_read_bytes"].as_str(),
         Some("0")
     );
-    query.scope.scan_budget = 10000;
+    // Walk every page of the current store state under `budget`: each page is bounded by the
+    // budget, an exhausted page carries a cursor, and following the cursors returns each record
+    // once. Returns the record ids and the number of pages whose walk exhausted the budget.
+    let walk = |budget: usize| {
+        let mut read = query.clone();
+        read.scope.scan_budget = budget;
+        let mut page = store.records_read(&read, 4).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut partial_pages = 0_u64;
+        loop {
+            let result = page.body.result().unwrap();
+            let visited = result["coverage"]["visited"]
+                .as_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            assert!(
+                visited <= budget,
+                "a page visited {visited} candidates, above the budget"
+            );
+            if result["execution"].as_str() == Some("limited") {
+                assert_eq!(result["certainty"].as_str(), Some("incomplete"));
+                assert_eq!(
+                    visited, budget,
+                    "an exhausted walk spends exactly its budget"
+                );
+                partial_pages += 1;
+            }
+            for row in result["rows"].as_array().unwrap() {
+                assert!(
+                    seen.insert(row["record_id"].as_str().unwrap().to_owned()),
+                    "a record was returned twice"
+                );
+            }
+            let Some(cursor) = page.next_cursor.clone() else {
+                store
+                    .result_release(&page.store_id, &page.snapshot_id, 4)
+                    .unwrap();
+                break;
+            };
+            let resumed = RecordRead {
+                operation: RecordOperation::Records,
+                scope: read.scope.clone(),
+                query: read.query.clone(),
+                cursor: Some(cursor),
+            };
+            let next = store.records_read(&resumed, 4).unwrap();
+            // Pages of one capture share its snapshot, which the next page still needs; a
+            // walk continuation opens a new snapshot, and the one it replaces is released.
+            if next.snapshot_id != page.snapshot_id {
+                store
+                    .result_release(&page.store_id, &page.snapshot_id, 4)
+                    .unwrap();
+            }
+            page = next;
+        }
+        (seen, partial_pages)
+    };
+    let (unbudgeted, _) = walk(100000);
+    let (seen, partial_pages) = walk(10000);
+    assert!(
+        partial_pages > 0,
+        "the budget must exhaust the walk at least once"
+    );
     assert_eq!(
-        store.records_read(&query, 4).unwrap_err().code,
-        "RESOURCE_LIMIT"
+        seen, unbudgeted,
+        "the budgeted walk must return the same records as an unbudgeted walk"
     );
     assert_eq!(
         store.status(4).unwrap()["record_read_handles"].as_str(),
@@ -22855,13 +22919,6 @@ fn rewritten_tables(dir: &std::path::Path) -> std::collections::BTreeMap<String,
         .filter(|file| file.column_family_name != "rdf_reverse")
         .map(|file| (file.name, file.level))
         .collect()
-}
-
-fn wall_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 /// Each rewritten family's periodic window in the newest native OPTIONS file.
