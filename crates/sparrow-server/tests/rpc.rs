@@ -14397,6 +14397,245 @@ async fn mcp_pin_pages(socket: &Path, store: &str, artifact: &str, record: &str)
     cursor
 }
 
+/// Define a receipt-independent log time profile for `source`: the first token of each line is its
+/// RFC 3339 event time.
+fn walk_define(endpoint: &str, directory: &std::path::Path, source: &str) {
+    use purrdf_lex::json::{self, Object};
+    let definition = Object::new()
+        .with("source", source)
+        .with("representation", "rfc3339")
+        .with(
+            "log_capture",
+            Object::new()
+                .with("pattern", "([^ ]+) .*")
+                .with("group", 1_u32)
+                .with("flags", "s"),
+        );
+    let file = directory.join(format!("{source}-time-profile.json"));
+    std::fs::write(&file, json::write_compact(&definition.clone().into())).unwrap();
+    cli(endpoint, &["source-time-define", file.to_str().unwrap()]);
+}
+
+/// Ingest log lines for `source` as one artifact, so their receipts follow earlier ingests.
+fn walk_ingest(
+    endpoint: &str,
+    directory: &std::path::Path,
+    source: &str,
+    name: &str,
+    lines: &[String],
+) {
+    let input = directory.join(format!("{name}.log"));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&input, text).unwrap();
+    cli(
+        endpoint,
+        &["ingest", name, source, "log", input.to_str().unwrap()],
+    );
+}
+
+/// Records of `source` whose event time is inside the walk window, in one page with a scan budget.
+fn walk_query(
+    endpoint: &str,
+    source: &str,
+    budget: &str,
+    cursor: Option<&str>,
+) -> purrdf_lex::json::Value {
+    let mut args = vec![
+        "records",
+        "--source",
+        source,
+        "--event-from",
+        "2026-10-07T03:00:00Z",
+        "--event-before",
+        "2026-10-07T03:01:00Z",
+        "--page-size",
+        "100",
+        "--scan-budget",
+        budget,
+    ];
+    if let Some(cursor) = cursor {
+        args.extend(["--cursor", cursor]);
+    }
+    cli(endpoint, &args)
+}
+
+fn walk_ids(value: &purrdf_lex::json::Value) -> Vec<String> {
+    value["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["record_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Two sources in one store: 30 background records received first, then 4 target records whose
+/// event times are inside the walk window. The walk from the window start visits the background
+/// records first, so a small scan budget must end the walk before the targets.
+fn walk_fixture(directory: &std::path::Path, endpoint: &str) -> Vec<String> {
+    walk_define(endpoint, directory, "walk-bg");
+    walk_define(endpoint, directory, "walk-target");
+    let background: Vec<String> = (0..30)
+        .map(|i| format!("2026-10-06T01:00:{i:02}Z bg-{i}"))
+        .collect();
+    walk_ingest(endpoint, directory, "walk-bg", "walk-bg-input", &background);
+    let target: Vec<String> = (0..4)
+        .map(|i| format!("2026-10-07T03:00:{i:02}Z target-{i}"))
+        .collect();
+    walk_ingest(
+        endpoint,
+        directory,
+        "walk-target",
+        "walk-target-input",
+        &target,
+    );
+    let answer = walk_query(endpoint, "walk-target", "1000", None);
+    let mut ids = walk_ids(&answer);
+    ids.sort();
+    assert_eq!(ids.len(), 4, "the unbudgeted walk must find every target");
+    ids
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_late_in_a_store_answers_complete_within_budget() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            walk_fixture(directory.path(), &endpoint);
+            // The walk visits 34 candidates; a budget covering them answers complete, once.
+            let answer = walk_query(&endpoint, "walk-target", "40", None);
+            assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"));
+            assert_eq!(
+                answer["receipt_window"]["possibly_missed"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(walk_ids(&answer).len(), 4);
+            assert!(answer["page"]["next_cursor"].is_null());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_whose_source_predicate_rejects_most_candidates_pages_to_completion() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            let expected = walk_fixture(directory.path(), &endpoint);
+            // Budget 10 over 34 candidates, of which 30 fail the source predicate: each page
+            // stops on the budget and the next cursor resumes the walk.
+            let mut seen = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            loop {
+                let page = walk_query(&endpoint, "walk-target", "10", cursor.as_deref());
+                pages += 1;
+                assert!(pages <= 20, "the walk did not reach the present");
+                seen.extend(walk_ids(&page));
+                match page["page"]["next_cursor"].as_str() {
+                    Some(next) => {
+                        assert_eq!(page["receipt"]["execution"].as_str(), Some("limited"));
+                        cursor = Some(next.to_owned());
+                    }
+                    None => {
+                        assert_eq!(page["receipt"]["execution"].as_str(), Some("complete"));
+                        break;
+                    }
+                }
+            }
+            assert!(
+                pages > 1,
+                "budget 10 must not cover 34 candidates in one page"
+            );
+            seen.sort();
+            assert_eq!(seen, expected, "no target lost or repeated across pages");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_without_loss() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            let expected = walk_fixture(directory.path(), &endpoint);
+            let first = walk_query(&endpoint, "walk-target", "10", None);
+            assert_eq!(first["receipt"]["execution"].as_str(), Some("limited"));
+            assert_eq!(first["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert_eq!(
+                first["receipt_window"]["possibly_missed"].as_bool(),
+                Some(true)
+            );
+            let cursor = first["page"]["next_cursor"]
+                .as_str()
+                .expect("an exhausted walk carries a continuation")
+                .to_owned();
+            // The cursor is bound to its query: another source is refused with a typed error.
+            let mismatch = cli_failure(
+                &endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-bg",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(mismatch.contains("CONFLICT"), "{mismatch}");
+            // Resuming the same query reads each target once and nothing is lost.
+            let mut seen = walk_ids(&first);
+            let mut next = Some(cursor);
+            while let Some(cursor) = next {
+                let page = walk_query(&endpoint, "walk-target", "10", Some(&cursor));
+                seen.extend(walk_ids(&page));
+                next = page["page"]["next_cursor"].as_str().map(str::to_owned);
+            }
+            seen.sort();
+            assert_eq!(seen, expected);
+        })
+        .await;
+}
+
+/// Run the CLI expecting failure and return its standard error.
+fn cli_failure(socket: &str, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+        .args(endpoint_args(socket))
+        .args(args)
+        .admitted_output()
+        .unwrap();
+    assert!(!output.status.success(), "CLI unexpectedly succeeded");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn cli(socket: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> purrdf_lex::json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
         .args(endpoint_args(socket))

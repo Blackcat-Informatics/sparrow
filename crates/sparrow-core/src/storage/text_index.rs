@@ -450,9 +450,13 @@ impl Store {
         now: u64,
         capture: bool,
     ) -> Result<Value, Error> {
-        self.records_query_stage(scope, query, now, capture, None)
+        self.records_query_stage(scope, query, now, capture, None, None)
     }
 
+    /// Qualify the receipt walk of one record query. A staged capture that exhausts its scan
+    /// budget before the walk ends returns the matches found so far with `walk_incomplete` true
+    /// and `walk_resume` naming the last visited receipt; `resume_after` continues that walk
+    /// strictly after such a position, so no receipt is read twice or skipped.
     pub(super) fn records_query_stage(
         &self,
         scope: &crate::QueryScope,
@@ -460,6 +464,7 @@ impl Store {
         now: u64,
         capture: bool,
         mut stage: Option<&mut super::record_spool::Builder>,
+        resume_after: Option<&super::record_read::WalkPosition>,
     ) -> Result<Value, Error> {
         scope.validate()?;
         query.validate()?;
@@ -528,6 +533,10 @@ impl Store {
         if let Some(stage) = stage.as_deref_mut() {
             stage.scope = Some(captured.scope);
         }
+        // The last receipt this walk visited; a staged walk that exhausts its budget resumes
+        // strictly after it. Only a staged walk can publish a continuation.
+        let mut last_visited: Option<(u64, String)> = None;
+        let mut walk_resume: Option<(u64, String)> = None;
         for record in captured.records {
             if let Some(stage) = stage.as_deref() {
                 stage.checkpoint()?;
@@ -537,17 +546,27 @@ impl Store {
             if record.received_at >= scope.received_before {
                 break;
             }
+            if let Some(after) = resume_after
+                && (record.received_at, id.as_str()) <= (after.received_at, after.id.as_str())
+            {
+                continue;
+            }
             if visited == scope.scan_budget {
-                if capture {
+                let continuable = stage.is_some() && query.text.is_none();
+                if capture && !continuable {
                     return Err(Error::new(
                         "RESOURCE_LIMIT",
                         "record capture exhausted candidate scan_budget; narrow scope or raise the budget; no page published",
                     ));
                 }
                 limited = true;
+                if continuable {
+                    walk_resume = last_visited.clone();
+                }
                 break;
             }
             visited += 1;
+            last_visited = Some((record.received_at, id.clone()));
             if !writer.live_record(&record, now, &protected)
                 || !scope.matches_source(&record.source)
                 || !writer.matches_diagnostic_scope(scope, &record, &mut diagnostics, strict)?
@@ -702,11 +721,24 @@ impl Store {
                 .with("membership_at", crate::format_instant(now)?)
                 .with("time_basis", time_basis)
                 .with("execution", if limited { "limited" } else { "complete" })
+                .with("walk_incomplete", walk_resume.is_some())
+                .with(
+                    "walk_resume",
+                    match &walk_resume {
+                        Some((received_at, id)) => Value::from(
+                            Object::new()
+                                .with("received_at", received_at.to_string())
+                                .with("id", id.clone()),
+                        ),
+                        None => Value::Null,
+                    },
+                )
                 .with(
                     "certainty",
                     if !diagnostics.complete(limited)
                         || field_coverage.failed > 0
                         || field_coverage.decoding_failures > 0
+                        || walk_resume.is_some()
                     {
                         "incomplete"
                     } else {

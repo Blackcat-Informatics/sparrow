@@ -190,6 +190,9 @@ impl Input {
         let mut reply = render(found)?;
         if let Some(interval) = self.event_interval {
             let (from, before) = self.receipt_window()?;
+            // A limited execution is a partial answer: the scan budget ended the receipt walk
+            // (or a row ceiling cut it). The page's next cursor resumes it.
+            let possibly_missed = reply["receipt"]["execution"].as_str() == Some("limited");
             let reply = reply
                 .as_object_mut()
                 .ok_or_else(|| invalid("records reply is not an object"))?;
@@ -208,7 +211,8 @@ impl Input {
                                 .saturating_add(RECEIPT_ALLOWANCE_MS)
                                 .to_string(),
                         )
-                        .with("receipt_allowance_ms", RECEIPT_ALLOWANCE_MS.to_string()),
+                        .with("receipt_allowance_ms", RECEIPT_ALLOWANCE_MS.to_string())
+                        .with("possibly_missed", possibly_missed),
                 ),
             );
         }
