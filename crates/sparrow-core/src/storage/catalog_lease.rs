@@ -389,7 +389,7 @@ impl<S: Selector, B: PageBody> Reads<S, B> {
         self.snapshots.get(cursor.id).ok_or_else(|| {
             Error::new(
                 "RESULT_EXPIRED",
-                "catalog read handle is expired, unknown, or from a previous store owner",
+                "catalog read handle is not known to this daemon: it was issued by another store, or before this daemon restarted; repeat the query for a new handle",
             )
         })
     }

@@ -115,15 +115,20 @@ pub(super) const RECEIPT_ALLOWANCE_MS: u64 = 30 * 60 * 1000;
 
 impl Input {
     /// The receipt window the walk reads. A plain query reads the caller's receipt window.
-    /// An event window starts at its own start, narrowed by the caller's receipt lower bound, and
-    /// ends at the caller's receipt upper bound: the walk is ordered by receipt, so the fast part
-    /// (receipts up to the event end plus `RECEIPT_ALLOWANCE_MS`) is read first and later receipts
-    /// follow while the scan budget lasts. The allowance orders the walk and is not a cutoff.
+    /// An event window reads from `RECEIPT_ALLOWANCE_MS` before its start, narrowed by the
+    /// caller's receipt lower bound, to the caller's receipt upper bound. The walk is ordered by
+    /// receipt, so the fast part (receipts up to the event end plus the allowance) is read first
+    /// and later receipts follow while the scan budget lasts. Receipts before the lower bound are
+    /// not read; the reply states that bound, so a record received earlier is never reported as
+    /// absent from a complete answer.
     fn receipt_window(&self) -> Result<(u64, u64)> {
         let Some(interval) = self.event_interval else {
             return Ok((self.options.from, self.options.before));
         };
-        let from = self.options.from.max(interval.from);
+        let from = self
+            .options
+            .from
+            .max(interval.from.saturating_sub(RECEIPT_ALLOWANCE_MS));
         let before = self.options.before;
         if from >= before {
             return Err(invalid(
@@ -212,7 +217,13 @@ impl Input {
                                 .to_string(),
                         )
                         .with("receipt_allowance_ms", RECEIPT_ALLOWANCE_MS.to_string())
-                        .with("possibly_missed", possibly_missed),
+                        .with("possibly_missed", possibly_missed)
+                        .with(
+                            "not_covered",
+                            format!(
+                                "records received before received_from_ms ({from}) are not read by this window, even when their event time is inside it"
+                            ),
+                        ),
                 ),
             );
         }

@@ -14625,6 +14625,192 @@ async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_withou
         .await;
 }
 
+/// The wall clock in Unix milliseconds, for event times placed relative to the receipts a test
+/// ingests now.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// One record whose event time is `start + 10 s`, ingested now, so its receipt precedes an
+/// event window that starts at `start`.
+fn early_fixture(endpoint: &str, directory: &std::path::Path, source: &str, start: u64) {
+    walk_define(endpoint, directory, source);
+    let line = format!(
+        "{} {source}-target",
+        sparrow_core::format_instant(start + 10_000).unwrap()
+    );
+    walk_ingest(
+        endpoint,
+        directory,
+        source,
+        &format!("{source}-input"),
+        &[line],
+    );
+}
+
+fn early_query(endpoint: &str, source: &str, start: u64) -> purrdf_lex::json::Value {
+    let from = sparrow_core::format_instant(start).unwrap();
+    let before = sparrow_core::format_instant(start + 60_000).unwrap();
+    cli(
+        endpoint,
+        &[
+            "records",
+            "--source",
+            source,
+            "--event-from",
+            &from,
+            "--event-before",
+            &before,
+            "--page-size",
+            "100",
+            "--scan-budget",
+            "1000",
+        ],
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_reads_a_receipt_inside_the_allowance_before_its_start() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            // The window starts 10 minutes after the receipt, inside the 30-minute allowance.
+            let start = now_millis() + 10 * 60 * 1000;
+            early_fixture(&endpoint, directory.path(), "early-in", start);
+            let answer = early_query(&endpoint, "early-in", start);
+            assert_eq!(
+                walk_ids(&answer).len(),
+                1,
+                "the early receipt inside the allowance is read"
+            );
+            assert_eq!(
+                answer["receipt_window"]["received_from_ms"].as_str(),
+                Some((start - 30 * 60 * 1000).to_string().as_str())
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_does_not_read_a_receipt_before_the_allowance_and_says_so() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            // The window starts 2 hours after the receipt, so the receipt is before its bound.
+            let start = now_millis() + 2 * 60 * 60 * 1000;
+            early_fixture(&endpoint, directory.path(), "early-out", start);
+            let answer = early_query(&endpoint, "early-out", start);
+            assert!(
+                walk_ids(&answer).is_empty(),
+                "a receipt before the bound is not read"
+            );
+            assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            let window = &answer["receipt_window"];
+            assert_eq!(
+                window["received_from_ms"].as_str(),
+                Some((start - 30 * 60 * 1000).to_string().as_str())
+            );
+            assert!(
+                window["not_covered"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("received_from_ms")),
+                "the reply must say which receipts it did not read"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_cursor_names_another_store_or_a_restarted_daemon() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            walk_fixture(directory.path(), &endpoint);
+            let first = walk_query(&endpoint, "walk-target", "10", None);
+            let cursor = first["page"]["next_cursor"].as_str().unwrap().to_owned();
+            // A restarted daemon does not know the handle it issued.
+            drop(daemon);
+            std::fs::remove_file(&socket).unwrap();
+            let _restarted = start(&config, &socket).await;
+            let restarted = cli_failure(
+                &endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-target",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(restarted.contains("RESULT_EXPIRED"), "{restarted}");
+            assert!(restarted.contains("restarted"), "{restarted}");
+            // Another store's daemon never issued the handle.
+            let other = directory.path().join("other");
+            let other_data = other.join("store");
+            let other_socket = other_data.join("rpc.sock");
+            std::fs::create_dir_all(&other_data).unwrap();
+            let other_config = write_server_config(&other, &other_data, &other_socket);
+            let (other_address, other_reservation, _other_lease) =
+                configure_tcp_listener(&other_config);
+            drop(other_reservation);
+            let _other_daemon = start(&other_config, &other_socket).await;
+            let other_endpoint = format!("tcp://{other_address}");
+            let foreign = cli_failure(
+                &other_endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-target",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(foreign.contains("RESULT_EXPIRED"), "{foreign}");
+            assert!(foreign.contains("another store"), "{foreign}");
+        })
+        .await;
+}
+
 /// Run the CLI expecting failure and return its standard error.
 fn cli_failure(socket: &str, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
