@@ -2661,9 +2661,28 @@ fact matcher, with independent bounded record and value visits; exhausting eithe
 scan budget refuses before publishing a page.
 The daemon uses the complete-capture mode of the
 existing record matcher and native ranker, rather than paging a truncated prefix.
-Candidate scan exhaustion, more than 10,000 matches, and result capacity exhaustion
-refuse with `RESOURCE_LIMIT` before a page or handle is published. Diagnostic and
-applicable index uncertainty remains explicit in the original query receipt.
+Record captures without a text query that exhaust their candidate scan budget before
+the receipt walk ends publish the matches found so far, with `execution` `limited` and
+`certainty` `incomplete`. Their `next_cursor` continues the walk strictly after the last
+visited receipt, so no record is read twice or skipped. The continuation handle
+belongs to the daemon that issued it: a cursor presented to another store, or after that
+daemon has restarted, is refused as unknown with `RESULT_EXPIRED`. The same handle
+presented with another query, page size or scan budget is refused with `CONFLICT`. A walk that reaches the present reports `execution` `complete`.
+
+Text queries refuse candidate scan exhaustion with `RESOURCE_LIMIT` and publish no page.
+Their BM25 scores use corpus statistics over the walked set (the document count and the
+total token count), so a partial walk would score differently from the complete answer.
+
+More than 10,000 matches and result capacity exhaustion refuse with `RESOURCE_LIMIT`
+before a page or handle is published. Diagnostic and applicable index uncertainty remains
+explicit in the original query receipt.
+
+An event-window record query walks receipts from the window start, narrowed by the
+caller's receipt lower bound, to the caller's receipt upper bound. Receipts before the
+window start are not read, so a record whose event time is inside the window but whose
+receipt precedes the window start is not returned by an event-window query. The reply's
+`receipt_window` states the receipt bounds read and `possibly_missed` when the walk is
+partial.
 
 `Keys.page`, `Values.page`, `RecordsResults.page` and `TextSearchPage.page` use the shared typed catalog
 capture receipt; `TextSearchPage.result` carries the original typed text results.
