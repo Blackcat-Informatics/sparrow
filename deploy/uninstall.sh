@@ -75,7 +75,7 @@ else
     # Only an explicit inactive or failed answer passes; an empty answer means the manager was not
     # reached, and that refuses too.
     for unit in katamari-journal-spool.service sparrow-ship.timer sparrow.service; do
-        answer=$(systemctl --user --machine="$account@.host" is-active "$unit" 2>/dev/null || true)
+        answer=$(user_unit_answer "$account" "$unit")
         unit_answer_is_down "$answer" \
             || problems+=("cannot confirm that $account's user unit $unit is stopped (answer: '${answer:-none}'); stop it and make the account's user manager reachable")
     done

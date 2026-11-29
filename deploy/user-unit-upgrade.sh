@@ -26,6 +26,9 @@ Switch the user unit sparrow.service (systemctl --user) from the kept daemon ima
 sparrowd-schema69-3a64e08. Each CLI image is the daemon's name with sparrowd- replaced by
 sparrow-; the schema numbers come from the names. Run as the account that owns the unit, never as root.
 
+SPARROW_TEST_LIMITS_EARLIER_SHA256 (test only) replaces the earlier drop-in digest the script accepts;
+production hosts leave it unset.
+
 What the upgrade relies on: no backup exists to restore from (Sparrow backs up nothing but the
 archive age-out to GTS files). The undo is the kept previous image and the link swap. A
 format-changing upgrade has no undo of that kind: once TO opens the store and upgrades its
@@ -192,7 +195,7 @@ LIMIT_NOFILE=65536
 [[ -r $LIMITS_SOURCE ]] || die "cannot read $LIMITS_SOURCE"
 # The one earlier copy this script accepts, by sha256: the drop-in the a50820e image installed. The
 # stopped window replaces it with LIMITS_SOURCE, so a host converges and this digest can be retired.
-# SPARROW_TEST_LIMITS_EARLIER_SHA256 replaces the digest for the timers check only.
+# SPARROW_TEST_LIMITS_EARLIER_SHA256 is a test-only override of that digest; production leaves it unset.
 EARLIER_LIMITS_SHA256=a6153c21e948a4e22209a19b352f5843ee4f6a48d45a1280d2114a40149637b3
 earlier_sha256=${SPARROW_TEST_LIMITS_EARLIER_SHA256:-$EARLIER_LIMITS_SHA256}
 for dropin in "$DROPIN_DIR"/*.conf; do
