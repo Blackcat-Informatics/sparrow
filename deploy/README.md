@@ -398,7 +398,7 @@ directory.
 Which spool serves `katamari.stored`: `katamari-journal-spool`, the program above. It has no quiet period. It appends
 an entry to the ten-minute file named by the entry's own timestamp, whenever the entry arrives, and it never closes a
 file. The shipper closes a file for shipping only by its settle rule, so `katamari.stored` requires
-`settle_seconds = 900` with `rule = "settled"`, as described in [Settling `katamari.stored`](#settling-katamarystored).
+`settle_seconds = 900` with `rule = "settled"`, as described in [Settling `katamari.stored`](#settling-katamaristored).
 Under a shorter settle, a file that still receives entries ships partial and ships again whole each time it grows.
 `sparrow-unit-spool` (closes a bucket after 600 seconds, writes `unit-spool-*.jsonl`) is a different program with
 different records. The two are not interchangeable, and no step in this document replaces `katamari-journal-spool`
@@ -419,12 +419,22 @@ This procedure sets the settle time of the `katamari.stored` source to 900 secon
 - Ledger: `~/.local/state/sparrow/ship/katamari.stored.ledger`. Each line is keyed by the file's inode, size and
   modification time, and the change alters no key.
 - Order:
+  0. Confirm the installed shipper and spool are the files this revision supplies. With `REPO` the checkout's root,
+     run:
+     `cmp ~/.local/libexec/sparrow/sparrow-ship REPO/deploy/libexec/sparrow-ship`,
+     `cmp ~/.local/libexec/sparrow/katamari-journal-spool REPO/deploy/libexec/katamari-journal-spool`, and
+     `cmp ~/.config/systemd/user/katamari-journal-spool.service REPO/deploy/systemd/user/katamari-journal-spool.service`.
+     Check: each `cmp` prints nothing. Record `sha256sum` of both files of each pair with the output. Any output from
+     `cmp` stops the procedure before step 1. The installed files are not changed to make the check pass.
   1. Save the live configuration and the ledger:
      `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-settle-katamari.stored` and
      `cp -p ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`.
      Check: `cmp` of each copy against its original prints nothing.
-  2. Write a candidate: `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate`, then change the one
-     `settle_seconds` line in the `katamari.stored` block to 900.
+  2. Write the candidate from the live file, changing only the `katamari.stored` block's `settle_seconds` line:
+
+     `python3 -I -B -c 'import re,sys; src=open(sys.argv[1]).read(); parts=src.split("[[source]]"); idx=[i for i,b in enumerate(parts) if re.search(r"^name\s*=\s*\"katamari\.stored\"\s*$", b, re.M)]; assert len(idx)==1, "katamari.stored source not found exactly once"; b=parts[idx[0]]; assert len(re.findall(r"^settle_seconds\s*=\s*120[ \t]*$", b, re.M))==1, "settle_seconds = 120 not found exactly once in the source"; parts[idx[0]]=re.sub(r"^settle_seconds\s*=\s*120[ \t]*$", "settle_seconds = 900", b, flags=re.M); open(sys.argv[2],"w").write("[[source]]".join(parts))' ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate`
+
+     The script writes the candidate only after both assertions pass. A non-zero exit writes nothing; stop there.
      Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate` shows exactly one changed line,
      `< settle_seconds = 120` and `> settle_seconds = 900`.
   3. Validate with the installed shipper's loader:
@@ -438,6 +448,19 @@ This procedure sets the settle time of the `katamari.stored` source to 900 secon
 - Undo: write a candidate from `ship.toml` with `settle_seconds = 900` changed back to 120, validate it with the loader of
   step 3, and rename it into place. The undo does not restore the saved ledger. Ledger lines written since step 1 stay
   valid, because their keys identify the files they describe.
+- Stopped run: a run stopped after step 2 or 3 leaves `ship.toml.candidate`. The shipper reads only `ship.toml`, so the
+  live file is unchanged. Keep the candidate as evidence:
+  `mv -n ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml.candidate.stopped-$(date -u +%Y%m%dT%H%M%SZ)`.
+  A run stopped after step 4 has the new setting live; its ledger check is the one below.
+- Failed ledger check: take these steps in order, and make no other change.
+  1. Keep the evidence: copy the live ledger, the saved ledger copy, the saved configuration copy and the check's output
+     into a new directory `~/.local/state/sparrow/ship/evidence-katamari-settle-$(date -u +%Y%m%dT%H%M%SZ)/` with `cp -p`,
+     and record `sha256sum` of each copy.
+  2. Tell the operator and the coordinator the failed check, its output and the evidence directory.
+  3. Restore the configuration from its saved copy, by the undo's candidate, loader and rename: write a candidate from
+     `ship.toml.pre-settle-katamari.stored`, validate it with the loader of step 3, and rename it into place.
+  4. Do not restore the ledger from its saved copy. The saved copy lacks the entries recorded after step 1, and restoring
+     it would queue again the files those entries describe. The operator decides the ledger restore from the evidence.
 - Leaves: the saved configuration copy and the saved ledger copy. Remove them only after a shipper run has passed with
   the new setting in place.
 - Effect: a bucket ships about 900 seconds after its last write, plus one shipper run. The partial artifacts already
