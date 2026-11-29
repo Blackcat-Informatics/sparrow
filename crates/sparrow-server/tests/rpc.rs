@@ -8651,6 +8651,28 @@ impl wire::sparrow::Server for EventRelay {
         Ok(())
     }
 
+    async fn ingest_status(
+        self: std::rc::Rc<Self>,
+        params: wire::sparrow::IngestStatusParams,
+        mut results: wire::sparrow::IngestStatusResults,
+    ) -> capnp::Result<()> {
+        let mut request = self.0.backend.borrow().ingest_status_request();
+        request.get().set_query(params.get()?.get_query()?)?;
+        let response = request.send().promise.await?;
+        results.get().set_result(response.get()?.get_result()?)
+    }
+
+    async fn ingest_part_receipt(
+        self: std::rc::Rc<Self>,
+        params: wire::sparrow::IngestPartReceiptParams,
+        mut results: wire::sparrow::IngestPartReceiptResults,
+    ) -> capnp::Result<()> {
+        let mut request = self.0.backend.borrow().ingest_part_receipt_request();
+        request.get().set_query(params.get()?.get_query()?)?;
+        let response = request.send().promise.await?;
+        results.get().set_result(response.get()?.get_result()?)
+    }
+
     async fn import_append(
         self: std::rc::Rc<Self>,
         params: wire::sparrow::ImportAppendParams,
@@ -18049,6 +18071,66 @@ async fn a_restarted_attempt_under_grown_limits_skips_its_recorded_parts() {
                 harness.parts(&manifest, "jsonl", &input).len(),
                 uploaded.len()
             );
+        })
+        .await;
+}
+
+/// INVARIANT: a publication whose acknowledgement outlasts the attempt's deadline commits
+/// once. The daemon committed the artifact before the reply was withheld; the attempt is
+/// dropped, as the watch's deadline drops it, and the retry sends the same request id on a new
+/// connection. The daemon answers it with the first artifact, so the store holds one artifact
+/// and one record, not two.
+#[tokio::test]
+async fn a_publication_acknowledged_after_its_deadline_is_not_published_twice() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use sparrow_server::consumption::Recovery;
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let relay_path = dir.path().join("deadline.sock");
+            let (relay_state, proxy) = relay(&relay_path, harness.client.capability().clone());
+            let input = chunk_lines(0, 1, b'd');
+            let mut claim = harness.claim("late.jsonl", "jsonl", &input).await;
+            let import_id = claim.journal().import_id.clone();
+
+            // The relay forwards `importPublish`, which commits, then withholds the reply. The
+            // attempt is dropped once the commit has reached the relay: the deadline's effect,
+            // with no clock.
+            relay_state.withhold_publication.set(Some(0));
+            let slow = sparrow_client::Client::connect(&relay_path).await.unwrap();
+            let attempt = Default::default();
+            tokio::select! {
+                () = relay_state.first_accepted.notified() => {}
+                result = harness.root.publish(&slow, &mut claim, &attempt) => {
+                    panic!("the acknowledgement was not withheld: {result:?}");
+                }
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no publication reached the relay"),
+            }
+            drop(slow);
+            let first = relay_state.accepted.borrow().as_ref().unwrap().id.clone();
+            let committed = harness.store.consumption_get(&import_id).unwrap();
+            assert_eq!(
+                committed.published_artifact.as_deref(),
+                Some(first.as_str())
+            );
+
+            // The retry: the claim is recovered and sent again under the same request id.
+            let Recovery::Claimed(mut retry) = harness
+                .root
+                .recover(&import_id, sparrow_server::now().unwrap())
+                .await
+                .unwrap()
+            else {
+                panic!("a published claim whose source is not removed stays claimed");
+            };
+            let again = harness.reconnect().await;
+            let second = harness.publish_claim(&again, &mut retry).await.unwrap();
+            assert_eq!(second, first, "the retry returns the first outcome");
+            let now = sparrow_server::now().unwrap();
+            assert_eq!(harness.store.artifacts(now).unwrap().len(), 1);
+            assert_eq!(harness.store.records(now).unwrap().len(), 1);
+            assert_eq!(harness.read(&first, input.len() as u64), input);
+            proxy.abort();
         })
         .await;
 }
