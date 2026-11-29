@@ -18200,6 +18200,53 @@ async fn a_publication_dropped_before_the_commit_is_published_once_by_the_retry(
         .await;
 }
 
+/// INVARIANT (#596): a set whose second part is committed but whose acknowledgement is lost
+/// is published exactly once per line. The retry recovers the claim under the same request ids,
+/// and the parts the daemon already holds are not stored again.
+#[tokio::test]
+async fn a_set_part_committed_without_its_acknowledgement_is_not_stored_twice() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use sparrow_server::consumption::Recovery;
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let relay_path = dir.path().join("withheld-part.sock");
+            let (relay_state, proxy) = relay(&relay_path, harness.client.capability().clone());
+            let lines = 50;
+            let input = chunk_lines(0, lines, b'w');
+            let mut claim = harness.claim("withheld.jsonl", "jsonl", &input).await;
+            let import_id = claim.journal().import_id.clone();
+
+            // The first part publication passes; the second is committed by the daemon and its
+            // acknowledgement is withheld, as a lost reply would be.
+            relay_state.withhold_publication.set(Some(1));
+            let slow = sparrow_client::Client::connect(&relay_path).await.unwrap();
+            let attempt = Default::default();
+            tokio::select! {
+                () = relay_state.first_accepted.notified() => {}
+                result = harness.root.publish(&slow, &mut claim, &attempt) => {
+                    panic!("the second part was not withheld: {result:?}");
+                }
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no second part reached the relay"),
+            }
+            drop(slow);
+            proxy.abort();
+
+            // The retry: the claim is recovered and the set is published under the same request ids.
+            let now = sparrow_server::now().unwrap();
+            let Recovery::Claimed(mut retry) = harness.root.recover(&import_id, now).await.unwrap()
+            else {
+                panic!("an unpublished set claim whose source is not removed stays claimed");
+            };
+            let again = harness.reconnect().await;
+            let published = harness.publish_claim(&again, &mut retry).await.unwrap();
+            let parts = harness.parts(&published, "jsonl", &input);
+            assert!(parts.len() >= 2, "the input is published as a set of parts");
+            harness.assert_lines_read_once(&published, lines);
+        })
+        .await;
+}
+
 /// The part request id of set part `index` of `claim`.
 fn set_part_request(claim: &sparrow_server::consumption::ClaimedFile, index: u32) -> String {
     let set = sparrow_client::parts::set_request(&claim.journal().request_id).unwrap();
