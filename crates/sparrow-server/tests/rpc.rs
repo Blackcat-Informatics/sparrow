@@ -8454,6 +8454,9 @@ struct EventRelayState {
     corrupt_receipt: std::cell::Cell<bool>,
     corrupt_publication: std::cell::Cell<bool>,
     withhold_publication: std::cell::Cell<Option<usize>>,
+    /// Hold `importPublish` without forwarding it, and signal `publish_received`.
+    hold_publication_unforwarded: std::cell::Cell<bool>,
+    publish_received: tokio::sync::Notify,
     /// Answer `importPublish` with this daemon-style refusal `(code, retryable)` instead of forwarding it.
     refuse_publish: std::cell::Cell<Option<(&'static str, bool)>>,
     /// Pass this many publications before imposing the configured refusal.
@@ -8752,6 +8755,10 @@ impl wire::sparrow::Server for EventRelay {
                 *self.0.backend.borrow_mut() = next;
             }
             return Ok(());
+        }
+        if self.0.hold_publication_unforwarded.get() {
+            self.0.publish_received.notify_one();
+            return std::future::pending().await;
         }
         let mut request = self.0.backend.borrow().import_publish_request();
         request.get().set_import(params.get()?.get_import()?)?;
@@ -9388,6 +9395,8 @@ fn relay(
         corrupt_receipt: std::cell::Cell::new(false),
         corrupt_publication: std::cell::Cell::new(false),
         withhold_publication: std::cell::Cell::new(None),
+        hold_publication_unforwarded: std::cell::Cell::new(false),
+        publish_received: tokio::sync::Notify::new(),
         refuse_publish: std::cell::Cell::new(None),
         publish_refusal_skip: std::cell::Cell::new(0),
         refused_import: std::cell::RefCell::new(None),
@@ -18130,6 +18139,62 @@ async fn a_publication_acknowledged_after_its_deadline_is_not_published_twice() 
             assert_eq!(harness.store.artifacts(now).unwrap().len(), 1);
             assert_eq!(harness.store.records(now).unwrap().len(), 1);
             assert_eq!(harness.read(&first, input.len() as u64), input);
+            proxy.abort();
+        })
+        .await;
+}
+
+/// INVARIANT: an attempt dropped before the daemon receives its publication leaves no artifact
+/// or record, and the retry under the same request id publishes the claim exactly once.
+#[tokio::test]
+async fn a_publication_dropped_before_the_commit_is_published_once_by_the_retry() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use sparrow_server::consumption::Recovery;
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let relay_path = dir.path().join("undelivered.sock");
+            let (relay_state, proxy) = relay(&relay_path, harness.client.capability().clone());
+            let input = chunk_lines(0, 1, b'u');
+            let mut claim = harness.claim("early.jsonl", "jsonl", &input).await;
+            let import_id = claim.journal().import_id.clone();
+
+            // The relay holds `importPublish` before forwarding it: the attempt is dropped with
+            // nothing committed.
+            relay_state.hold_publication_unforwarded.set(true);
+            let slow = sparrow_client::Client::connect(&relay_path).await.unwrap();
+            let attempt = Default::default();
+            tokio::select! {
+                () = relay_state.publish_received.notified() => {}
+                result = harness.root.publish(&slow, &mut claim, &attempt) => {
+                    panic!("the publication was not held: {result:?}");
+                }
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no publication reached the relay"),
+            }
+            drop(slow);
+            let now = sparrow_server::now().unwrap();
+            assert!(harness.store.artifacts(now).unwrap().is_empty());
+            assert!(harness.store.records(now).unwrap().is_empty());
+            assert!(
+                harness
+                    .store
+                    .consumption_get(&import_id)
+                    .unwrap()
+                    .published_artifact
+                    .is_none()
+            );
+
+            // The retry: the claim is recovered and sent again under the same request id.
+            relay_state.hold_publication_unforwarded.set(false);
+            let Recovery::Claimed(mut retry) = harness.root.recover(&import_id, now).await.unwrap()
+            else {
+                panic!("an unpublished claim whose source is not removed stays claimed");
+            };
+            let again = harness.reconnect().await;
+            let published = harness.publish_claim(&again, &mut retry).await.unwrap();
+            assert_eq!(harness.store.artifacts(now).unwrap().len(), 1);
+            assert_eq!(harness.store.records(now).unwrap().len(), 1);
+            assert_eq!(harness.read(&published, input.len() as u64), input);
             proxy.abort();
         })
         .await;
