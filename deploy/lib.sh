@@ -53,6 +53,12 @@ unit_answer_is_down() {
     esac
 }
 
+# user_unit_answer ACCOUNT UNIT: the user manager's is-active answer for UNIT under ACCOUNT. Empty when
+# the manager cannot be reached. The answer goes to unit_answer_is_down.
+user_unit_answer() {
+    systemctl --user --machine="$1@.host" is-active "$2" 2>/dev/null || true
+}
+
 # Host changes made so far, for the final report and for report_partial: CHANGED lists files and
 # links written, RAN the host commands run (their effects are not itemized).
 CHANGED=() RAN=()
