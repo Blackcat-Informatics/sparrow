@@ -16101,13 +16101,15 @@ async fn record_pages_enforce_agent_byte_ceilings_and_scan_refusal() {
                 purrdf_lex::json::write_compact(&continuation).len()
                     <= sparrow_core::PIN_READ_PAGE_BYTES
             );
-            let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
-                .arg(&socket)
-                .args(["records", "--source", "page-source", "--scan-budget", "1"])
-                .admitted_output()
-                .unwrap();
-            assert!(!output.status.success() && output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("RESOURCE_LIMIT"));
+            // A budget of one candidate exhausts the walk: the reply is a partial page that
+            // names the limit and carries a cursor, not a refusal.
+            let page = cli(
+                &socket,
+                &["records", "--source", "page-source", "--scan-budget", "1"],
+            );
+            assert_eq!(page["receipt"]["execution"].as_str(), Some("limited"));
+            assert_eq!(page["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert!(page["page"]["next_cursor"].as_str().is_some());
         })
         .await;
 }
