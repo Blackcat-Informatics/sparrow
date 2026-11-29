@@ -395,16 +395,59 @@ separate decision that depends on the shipper's settle rule. The program needs `
 access to that journal namespace. A shipper source in the account's `ship.toml` reads the
 directory.
 
-Which spool serves `katamari.stored` after an install from this repository: `katamari-journal-spool`,
-the program above. It has no quiet period. It appends an entry to the ten-minute file named by the
-entry's own timestamp, whenever the entry arrives, and it never closes a file. The shipper's
-`settle_seconds = 120` for that source therefore ships partial files, and each partial file ships
-again whole when it grows. This gap is known and is carried unchanged by this change; its evidence
-is on the tracker. `sparrow-unit-spool` (closes a bucket after 600 seconds, writes
-`unit-spool-*.jsonl`) is a different program with different records, and the two are not
-interchangeable. This change does not replace `katamari-journal-spool` with it, and no step here
-does.
+Which spool serves `katamari.stored`: `katamari-journal-spool`, the program above. It has no quiet period. It appends
+an entry to the ten-minute file named by the entry's own timestamp, whenever the entry arrives, and it never closes a
+file. The shipper closes a file for shipping only by its settle rule, so `katamari.stored` requires
+`settle_seconds = 900` with `rule = "settled"`, as described in [Settling `katamari.stored`](#settling-katamarystored).
+Under a shorter settle, a file that still receives entries ships partial and ships again whole each time it grows.
+`sparrow-unit-spool` (closes a bucket after 600 seconds, writes `unit-spool-*.jsonl`) is a different program with
+different records. The two are not interchangeable, and no step in this document replaces `katamari-journal-spool`
+with it.
 `deploy/tests/katamari-journal-spool.sh` checks the program and its unit against a recorded fixture.
+`deploy/tests/spool-settle.sh` checks only `unit-spool` sources, so the settle check for `katamari.stored` is the
+procedure below.
+
+### Settling `katamari.stored`
+
+This procedure sets the settle time of the `katamari.stored` source to 900 seconds. It changes only that setting.
+
+- Change: `settle_seconds = 120` becomes `settle_seconds = 900` in the `[[source]]` block named `katamari.stored`. No
+  other line changes. The block's `name`, `dir`, `pattern` and `rule` stay as they are, so the shipper's ledger for the
+  source carries over.
+- Runs as: the account that runs the shipper. Live: yes, through the config file only. The shipper reads its
+  configuration on each run; no unit is stopped or restarted.
+- Ledger: `~/.local/state/sparrow/ship/katamari.stored.ledger`. Each line is keyed by the file's inode, size and
+  modification time, and the change alters no key.
+- Order:
+  1. Save the live configuration and the ledger:
+     `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-settle-katamari.stored` and
+     `cp -p ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`.
+     Check: `cmp` of each copy against its original prints nothing.
+  2. Write a candidate: `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate`, then change the one
+     `settle_seconds` line in the `katamari.stored` block to 900.
+     Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate` shows exactly one changed line,
+     `< settle_seconds = 120` and `> settle_seconds = 900`.
+  3. Validate with the installed shipper's loader:
+     `python3 -I -B -c 'import importlib.machinery,importlib.util,sys; l=importlib.machinery.SourceFileLoader("ship",sys.argv[1]); s=importlib.util.spec_from_loader("ship",l); m=importlib.util.module_from_spec(s); l.exec_module(m); m.load_config(sys.argv[2]); print("valid")' ~/.local/libexec/sparrow/sparrow-ship ~/.config/sparrow/ship.toml.candidate`
+     Check: it prints `valid`.
+  4. Rename the candidate into place: `mv -f ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml`.
+     Check: the loader of step 3, run on `ship.toml`, prints `valid`.
+- Ledger check, after the next shipper run that queues a file: the bytes of the ledger saved in step 1 are a prefix of
+  the live ledger. Check: `cmp -n "$(wc -c < ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle)" ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`
+  prints nothing. A mismatch means the ledger was rewritten; stop and keep the saved copies.
+- Undo: write a candidate from `ship.toml` with `settle_seconds = 900` changed back to 120, validate it with the loader of
+  step 3, and rename it into place. The undo does not restore the saved ledger. Ledger lines written since step 1 stay
+  valid, because their keys identify the files they describe.
+- Leaves: the saved configuration copy and the saved ledger copy. Remove them only after a shipper run has passed with
+  the new setting in place.
+- Effect: a bucket ships about 900 seconds after its last write, plus one shipper run. The partial artifacts already
+  accepted into the store are not removed by this procedure.
+
+#### Retention of `katamari-journal` spool files
+
+No step in this procedure or in the installed unit removes a spool file. A file is removed only after the shipper has
+taken it and an archive copy has been verified, as the repository's deletion rule requires. Until a separate change adds a
+prune that depends on that verification, spool files are retained without a limit.
 
 `sudo deploy/uninstall.sh --account ACCOUNT` removes what `install.sh` installed (the system
 units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-reload` and gives
