@@ -448,9 +448,14 @@ This procedure sets the settle time of the `katamari.stored` source to 900 secon
 - Ledger check, after the next shipper run that queues a file: the bytes of the ledger saved in step 1 are a prefix of
   the live ledger. Check: `cmp -n "$(wc -c < ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle)" ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`
   prints nothing. A mismatch means the ledger was rewritten; stop and keep the saved copies.
-- Undo: write a candidate from `ship.toml` with `settle_seconds = 900` changed back to 120, validate it with the loader of
-  step 3, and rename it into place. The undo does not restore the saved ledger. Ledger lines written since step 1 stay
-  valid, because their keys identify the files they describe.
+- Undo: write the reverse candidate, which changes only the `katamari.stored` block's `settle_seconds` line back to 120:
+
+  `python3 -I -B -c 'import re,sys; src=open(sys.argv[1]).read(); parts=src.split("[[source]]"); idx=[i for i,b in enumerate(parts) if re.search(r"^name\s*=\s*\"katamari\.stored\"\s*$", b, re.M)]; assert len(idx)==1, "katamari.stored source not found exactly once"; b=parts[idx[0]]; assert len(re.findall(r"^settle_seconds\s*=\s*900[ \t]*$", b, re.M))==1, "settle_seconds = 900 not found exactly once in the source"; parts[idx[0]]=re.sub(r"^settle_seconds\s*=\s*900[ \t]*$", "settle_seconds = 120", b, flags=re.M); open(sys.argv[2],"w").write("[[source]]".join(parts))' ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.reverse`
+
+  Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.reverse` shows exactly one changed line,
+  `< settle_seconds = 900` and `> settle_seconds = 120`. Validate `ship.toml.reverse` with the loader of step 3, then
+  `mv -f ~/.config/sparrow/ship.toml.reverse ~/.config/sparrow/ship.toml`. The undo does not restore the saved ledger.
+  Ledger lines written since step 1 stay valid, because their keys identify the files they describe.
 - Stopped run: a run stopped after step 2 or 3 leaves `ship.toml.candidate`. The shipper reads only `ship.toml`, so the
   live file is unchanged. Keep the candidate as evidence:
   `mv -n ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml.candidate.stopped-$(date -u +%Y%m%dT%H%M%SZ)`.
