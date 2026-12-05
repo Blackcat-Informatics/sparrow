@@ -16550,7 +16550,7 @@ fn free_space_floor_refuses_writes_without_latching_durability() {
     );
 }
 
-/// INVARIANT (#282): a direct staged syslog import above one packet is refused at begin,
+/// INVARIANT: a direct staged syslog import above one packet is refused at begin,
 /// before any byte is staged, as a non-retryable input bound that names the packet limit
 /// and the consume-root remedy. An import of exactly one packet is still admitted.
 #[test]
