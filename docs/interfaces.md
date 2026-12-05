@@ -3691,9 +3691,10 @@ The daemon states the deadline that closed a connection as the reason of the
 RPC abort it sends before closing: `connection lease closed: cause=idle
 limit_seconds=N` or `cause=max_age limit_seconds=N`. This is Cap'n Proto's
 abort reason; the schema is unchanged. The Rust client reports it as
-`Error::lease_close()` (`LeaseClose`), and the CLI and MCP report the failure
-with the code `LEASE_EXPIRED` and `retryable` true, instead of the generic
-`RPC_FAILURE`. Retrying sends the request over a new connection with a fresh
+`Error::lease_close()` (`LeaseClose`), and the CLI reports the failure with
+the code `LEASE_EXPIRED` and `retryable` true, instead of the generic
+`RPC_FAILURE`. An MCP tool call runs under its own 30-second deadline, shorter
+than the idle lease, so a slow call there ends in `RPC_TIMEOUT` first. Retrying sends the request over a new connection with a fresh
 lease. An operation whose reply takes longer than the idle deadline closes
 again on every attempt, so narrow it: a smaller `--scan-budget` or a narrower
 window for `records`. A peer that cannot read the abort, or an older daemon,
