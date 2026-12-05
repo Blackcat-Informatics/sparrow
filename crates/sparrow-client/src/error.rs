@@ -79,6 +79,18 @@ impl Error {
         )
     }
 
+    /// The lease close the daemon reported, when this failure is a connection the daemon closed
+    /// under its lease rather than a generic loss of the peer. It is retryable on a new
+    /// connection.
+    pub fn lease_close(&self) -> Option<crate::LeaseClose> {
+        match self {
+            Self::Transport(error) if error.kind == capnp::ErrorKind::Disconnected => {
+                crate::LeaseClose::parse(error.extra())
+            }
+            _ => None,
+        }
+    }
+
     /// Whether retrying the same immutable request identity may succeed.
     pub fn retryable(&self) -> bool {
         match self {
@@ -95,7 +107,10 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(error) => write!(f, "RPC transport: {error}"),
+            Self::Transport(error) => match self.lease_close() {
+                Some(close) => write!(f, "RPC transport: connection lease closed: {close}"),
+                None => write!(f, "RPC transport: {error}"),
+            },
             Self::Domain {
                 code,
                 message,

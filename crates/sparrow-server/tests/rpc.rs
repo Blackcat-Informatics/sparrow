@@ -14612,6 +14612,20 @@ async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_withou
                 ],
             );
             assert!(mismatch.contains("CONFLICT"), "{mismatch}");
+            // `records` bounds its budget like its siblings: 1 to 100000.
+            for budget in ["0", "100001"] {
+                let refused = cli_failure(
+                    &endpoint,
+                    &[
+                        "records",
+                        "--source",
+                        "walk-target",
+                        "--scan-budget",
+                        budget,
+                    ],
+                );
+                assert!(refused.contains("scan-budget 1..100000"), "{refused}");
+            }
             // Resuming the same query reads each target once and nothing is lost.
             let mut seen = walk_ids(&first);
             let mut next = Some(cursor);

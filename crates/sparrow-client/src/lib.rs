@@ -54,6 +54,8 @@ mod tcp_secret;
 pub use tcp_secret::{CHAP_BYTES, TcpSecret};
 mod error;
 pub use error::{Error, FailureClass};
+mod lease;
+pub use lease::{LeaseCause, LeaseClose};
 mod bytes;
 mod result_release;
 pub use result_release::{ResultReleaseReceipt, release_result};

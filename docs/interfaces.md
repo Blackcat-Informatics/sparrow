@@ -2670,6 +2670,11 @@ the receipt walk ends publish the matches found so far, with `execution` `limite
 visited receipt, so no record is read twice or skipped. A walk that reaches the present
 reports `execution` `complete`. The continuation rules are stated below.
 
+`records` takes the same candidate budget option as its siblings: CLI `--scan-budget N`,
+MCP `scan_budget`, 1 to 100,000 and 10,000 by default. A value outside the range is
+refused with `INVALID_ARGUMENT` before any request is sent. A smaller budget makes each
+page return sooner, which keeps a page within the connection's idle lease.
+
 Text queries refuse candidate scan exhaustion with `RESOURCE_LIMIT` and publish no page.
 Their BM25 scores use corpus statistics over the walked set (the document count and the
 total token count), so a partial walk would score differently from the complete answer.
@@ -3677,9 +3682,22 @@ admission and process resources, including file descriptors.
 A public TCP connection has 10 seconds to send its first bytes. Unix
 connections have 60 seconds. Each positive read renews the 60-second idle
 lease. Every connection closes by 10 minutes after admission, even while
-traffic continues. An RPC with no further input can reach the idle deadline
-while a reply is pending. The transport closes the connection, and the
-operation keeps its normal durable retry contract.
+traffic continues. Only bytes from the peer renew the idle deadline, so an RPC
+whose reply takes longer than the deadline reaches it while the reply is
+pending. The transport closes the connection, and the operation keeps its
+normal durable retry contract.
+
+The daemon states the deadline that closed a connection as the reason of the
+RPC abort it sends before closing: `connection lease closed: cause=idle
+limit_seconds=N` or `cause=max_age limit_seconds=N`. This is Cap'n Proto's
+abort reason; the schema is unchanged. The Rust client reports it as
+`Error::lease_close()` (`LeaseClose`), and the CLI and MCP report the failure
+with the code `LEASE_EXPIRED` and `retryable` true, instead of the generic
+`RPC_FAILURE`. Retrying sends the request over a new connection with a fresh
+lease. An operation whose reply takes longer than the idle deadline closes
+again on every attempt, so narrow it: a smaller `--scan-budget` or a narrower
+window for `records`. A peer that cannot read the abort, or an older daemon,
+sees the generic disconnect.
 
 Discovery and status advertise the deadlines in `connectionLease`.
 Status reports the Unix ceiling under `admission.rpcConnections` and active

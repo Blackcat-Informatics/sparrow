@@ -132,7 +132,21 @@ daemon takes a Unix connection slot before accepting a peer, so excess peers
 wait in the kernel backlog until a slot frees. Public TCP uses an independent
 acceptance path. It closes silent peers after 10 seconds. Positive reads renew
 the 60-second idle lease, and every connection closes by 10 minutes after
-admission. An intake operation (ingest, events, imports,
+admission. The daemon names the deadline that closed a connection to the peer
+([RPC connection admission and leases](interfaces.md#rpc-connection-admission-and-leases)).
+Images built before the idle and maximum-age split (revision `a50820e` and
+earlier) close every connection 60 seconds after admission, however much
+traffic it carries, and log `lease expired; the connection was closed`. A query
+that runs longer than that, such as a `records` walk, ends in a disconnect
+the client cannot attribute.
+
+Identify the installed daemon without touching it. Resolve the `sparrowd`
+link, compare `sha256sum` of the link target with the digest recorded for that
+image's revision, and test the revision against main with
+`git merge-base --is-ancestor REV main`. A revision that is not an ancestor, or
+whose lease wording differs from `transport.rs`, is not main's behavior. An
+image does not change until an operator installs a later one.
+An intake operation (ingest, events, imports,
 flush, pins, discovery) that finds every storage permit taken waits for one, in
 arrival order, for at most 3 seconds, then receives the retryable
 `RESOURCE_LIMIT`. About a quarter of the permits (rounded up, none when there is

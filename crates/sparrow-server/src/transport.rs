@@ -3,6 +3,7 @@
 
 use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
 use futures::{AsyncRead, AsyncReadExt};
+use sparrow_client::{LeaseCause, LeaseClose};
 use std::{
     cell::Cell,
     future::Future,
@@ -44,14 +45,14 @@ where
 async fn drive_connection<S>(
     stream: S,
     client: crate::sparrow_capnp::sparrow::Client,
-    last_read: Option<Rc<Cell<Option<Instant>>>>,
+    lease: Option<Rc<LeaseState>>,
 ) -> capnp::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
 {
     let (reader, writer) = stream.compat().split();
     let network = twoparty::VatNetwork::new(
-        ProgressReader { reader, last_read },
+        ProgressReader { reader, lease },
         writer,
         rpc_twoparty_capnp::Side::Server,
         capnp::message::ReaderOptions {
@@ -64,9 +65,28 @@ where
     (&mut system).await
 }
 
+/// What the lease timer and the connection's reader share. The reader records progress for
+/// the timer; the timer ends the connection through the reader, so the peer receives the cause
+/// as the reason of the RPC abort instead of a bare end of stream.
+#[derive(Default)]
+struct LeaseState {
+    last_read: Cell<Option<Instant>>,
+    closed: Cell<Option<LeaseClose>>,
+    waker: Cell<Option<Waker>>,
+}
+
+impl LeaseState {
+    fn close(&self, close: LeaseClose) {
+        self.closed.set(Some(close));
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
 struct ProgressReader<R> {
     reader: R,
-    last_read: Option<Rc<Cell<Option<Instant>>>>,
+    lease: Option<Rc<LeaseState>>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
@@ -75,11 +95,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
+        if let Some(lease) = &self.lease {
+            if let Some(close) = lease.closed.get() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    close.reason(),
+                )));
+            }
+            lease.waker.set(Some(cx.waker().clone()));
+        }
         let result = Pin::new(&mut self.reader).poll_read(cx, buf);
         if matches!(result, Poll::Ready(Ok(bytes)) if bytes != 0)
-            && let Some(last_read) = &self.last_read
+            && let Some(lease) = &self.lease
         {
-            last_read.set(Some(Instant::now()));
+            lease.last_read.set(Some(Instant::now()));
         }
         result
     }
@@ -102,6 +131,8 @@ pub enum Access {
 pub(crate) const CONNECTION_IDLE: Duration = Duration::from_secs(60);
 /// A public peer must send its first bytes within this much time.
 pub(crate) const TCP_FIRST_INPUT: Duration = Duration::from_secs(10);
+/// How long a closing connection may take to deliver its lease close to the peer.
+const LEASE_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Continuous reads cannot extend a connection past this age.
 pub(crate) const CONNECTION_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
@@ -264,18 +295,33 @@ where
                 ))
             }
         };
-        let last_read = Rc::new(Cell::new(None));
+        let lease = Rc::new(LeaseState::default());
+        let drive = drive_connection(stream, client, Some(lease.clone()));
+        tokio::pin!(drive);
         let expiry = tokio::select! {
             biased;
-            expiry = lease_expiry(opened, first_input, &last_read) => expiry,
-            result = drive_connection(stream, client, Some(last_read.clone())) => {
+            expiry = lease_expiry(opened, first_input, &lease.last_read) => expiry,
+            result = &mut drive => {
                 if let Err(error) = result {
                     eprintln!("sparrowd: RPC connection failed: {error}");
                 }
                 return;
             }
         };
+        let (cause, limit) = match expiry {
+            LeaseExpiry::Idle if lease.last_read.get().is_none() => (LeaseCause::Idle, first_input),
+            LeaseExpiry::Idle => (LeaseCause::Idle, CONNECTION_IDLE),
+            LeaseExpiry::MaxAge => (LeaseCause::MaxAge, CONNECTION_MAX_AGE),
+        };
         connection.expired(expiry);
+        lease.close(LeaseClose {
+            cause,
+            limit_seconds: limit.as_secs(),
+        });
+        // The reader now fails, so the RPC system aborts the peer with the cause and drains
+        // that message. A peer that does not read it holds the connection slot no longer
+        // than the grace.
+        let _ = tokio::time::timeout(LEASE_CLOSE_GRACE, &mut drive).await;
     });
 }
 
@@ -403,14 +449,25 @@ mod tests {
                     .unwrap();
                 assert_eq!(receipt.payload_id, payload);
                 assert_eq!(receipt.byte_length, input.len() as u64);
-                assert!(
-                    idle.capability()
-                        .discover_request()
-                        .send()
-                        .promise
-                        .await
-                        .is_err()
+                // The peer learns the deadline that closed it, not a generic disconnect, and
+                // the close stays retryable.
+                let closed = idle
+                    .capability()
+                    .discover_request()
+                    .send()
+                    .promise
+                    .await
+                    .err()
+                    .map(sparrow_client::Error::from)
+                    .unwrap();
+                assert_eq!(
+                    closed.lease_close(),
+                    Some(LeaseClose {
+                        cause: LeaseCause::Idle,
+                        limit_seconds: CONNECTION_IDLE.as_secs(),
+                    })
                 );
+                assert!(closed.retryable());
                 assert_eq!(connections.idle_expiries.load(Ordering::Relaxed), 1);
 
                 let interval = Duration::from_secs(40);
@@ -433,15 +490,23 @@ mod tests {
                         + Duration::from_millis(1),
                 )
                 .await;
-                assert!(
-                    client
-                        .capability()
-                        .discover_request()
-                        .send()
-                        .promise
-                        .await
-                        .is_err()
+                let closed = client
+                    .capability()
+                    .discover_request()
+                    .send()
+                    .promise
+                    .await
+                    .err()
+                    .map(sparrow_client::Error::from)
+                    .unwrap();
+                assert_eq!(
+                    closed.lease_close(),
+                    Some(LeaseClose {
+                        cause: LeaseCause::MaxAge,
+                        limit_seconds: CONNECTION_MAX_AGE.as_secs(),
+                    })
                 );
+                assert!(closed.retryable());
                 assert_eq!(connections.active.load(Ordering::Relaxed), 0);
                 assert_eq!(connections.idle_expiries.load(Ordering::Relaxed), 1);
                 assert_eq!(connections.max_age_expiries.load(Ordering::Relaxed), 1);

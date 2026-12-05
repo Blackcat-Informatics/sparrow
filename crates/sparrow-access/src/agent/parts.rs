@@ -301,7 +301,10 @@ impl<'a> CatalogLink<'a> {
         match read(self.replacement.as_ref().unwrap_or(self.original)).await {
             Err(error)
                 if error.retryable
-                    && matches!(error.code.as_str(), "RPC_FAILURE" | "SHUTTING_DOWN") =>
+                    && matches!(
+                        error.code.as_str(),
+                        "RPC_FAILURE" | "LEASE_EXPIRED" | "SHUTTING_DOWN"
+                    ) =>
             {
                 let client = Client::connect_endpoint_expecting(
                     self.original.endpoint(),
