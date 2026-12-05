@@ -134,18 +134,12 @@ acceptance path. It closes silent peers after 10 seconds. Positive reads renew
 the 60-second idle lease, and every connection closes by 10 minutes after
 admission. The daemon names the deadline that closed a connection to the peer
 ([RPC connection admission and leases](interfaces.md#rpc-connection-admission-and-leases)).
-Images built before the idle and maximum-age split (revision `a50820e` and
-earlier) close every connection 60 seconds after admission, however much
-traffic it carries, and log `lease expired; the connection was closed`. A query
-that runs longer than that, such as a `records` walk, ends in a disconnect
-the client cannot attribute.
+The idle deadline runs from the last byte the peer sent, so a query whose reply takes
+longer than 60 seconds, such as a `records` walk with a large `--scan-budget`, ends in
+that named close; a smaller budget or a narrower window keeps it within the lease.
+Images built before the idle and maximum-age split close every connection 60 seconds
+after admission and log `lease expired; the connection was closed`.
 
-Identify the installed daemon without touching it. Resolve the `sparrowd`
-link, compare `sha256sum` of the link target with the digest recorded for that
-image's revision, and test the revision against main with
-`git merge-base --is-ancestor REV main`. A revision that is not an ancestor, or
-whose lease wording differs from `transport.rs`, is not main's behavior. An
-image does not change until an operator installs a later one.
 An intake operation (ingest, events, imports,
 flush, pins, discovery) that finds every storage permit taken waits for one, in
 arrival order, for at most 3 seconds, then receives the retryable
@@ -153,6 +147,13 @@ arrival order, for at most 3 seconds, then receives the retryable
 only one) are reserved: queries and status reads may hold the rest, so a query
 storm cannot starve ingest, and a read beyond its share is refused at once. These
 are separate finite resource budgets; `status` reports each wait.
+
+Identify the installed daemon without touching it. Resolve the `sparrowd` link,
+compare `sha256sum` of the link target with the digest recorded for that image's
+revision, and test the revision against main with
+`git merge-base --is-ancestor REV main`. A revision that is not an ancestor of
+main, or whose lease wording differs from `transport.rs`, does not have main's
+behavior. An image changes only when an operator installs a later one.
 
 `max_import_journals` defaults to 16. Set it to 20 to make four additional
 slots available to private Unix, group ingest, CHAP and consume. Anonymous

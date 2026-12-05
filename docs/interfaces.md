@@ -3697,7 +3697,8 @@ with the code `LEASE_EXPIRED` and `retryable` true, instead of the generic
 lease. An operation whose reply takes longer than the idle deadline closes
 again on every attempt, so narrow it: a smaller `--scan-budget` or a narrower
 window for `records`. A peer that cannot read the abort, or an older daemon,
-sees the generic disconnect.
+sees the generic disconnect. The connection's slot frees within 2 seconds of the close,
+which bounds how long the daemon waits for a peer to read the abort.
 
 Discovery and status advertise the deadlines in `connectionLease`.
 Status reports the Unix ceiling under `admission.rpcConnections` and active
