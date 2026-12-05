@@ -16550,6 +16550,31 @@ fn free_space_floor_refuses_writes_without_latching_durability() {
     );
 }
 
+/// INVARIANT: a direct staged syslog import above one packet is refused at begin,
+/// before any byte is staged, as a non-retryable input bound that names the packet limit
+/// and the consume-root remedy. An import of exactly one packet is still admitted.
+#[test]
+fn direct_syslog_import_above_one_packet_is_refused_at_begin() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    let digest = format!(
+        "blake3:{}",
+        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"syslog").as_bytes())
+    );
+
+    let refused = store
+        .import_begin("syslog-over", "host", "syslog", 65_537, &digest, DAY)
+        .unwrap_err();
+    assert_eq!(refused.code, "RESOURCE_LIMIT");
+    assert!(!refused.is_retryable(), "{refused}");
+    assert!(refused.to_string().contains("65536-byte"), "{refused}");
+    assert!(refused.to_string().contains("consume root"), "{refused}");
+
+    store
+        .import_begin("syslog-exact", "host", "syslog", 65_536, &digest, DAY)
+        .expect("an input of exactly one packet is admitted at begin");
+}
+
 fn config() -> Config {
     sparrow_test_support::storage_config!(Config)
 }
