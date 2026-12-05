@@ -156,8 +156,9 @@ release from the changelog section.
 
 The workflow authenticates to crates.io with trusted publishing and holds no
 registry token. Each published crate needs a trusted publisher on crates.io for
-this repository, the workflow file `release.yaml` and the environment
-`crates-io`. Add required reviewers to that environment to gate publication.
+this repository and the workflow file `release.yaml`. Its environment may be
+blank or `crates-io`, the environment the publish job runs in. Add required
+reviewers to that GitHub environment to gate publication.
 
 ## Conduct and security
 

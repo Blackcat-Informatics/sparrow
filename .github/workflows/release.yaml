@@ -8,7 +8,8 @@ name: Release
 #
 # Publishing uses crates.io trusted publishing, so the repository holds no
 # registry token. Enable trusted publishing on each published crate with this
-# repository, the workflow file `release.yaml` and the environment `crates-io`.
+# repository and the workflow file `release.yaml`. The publisher's environment
+# may be left blank or set to `crates-io`, the environment the publish job uses.
 
 on:
   push:
