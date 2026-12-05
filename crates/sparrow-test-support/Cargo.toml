@@ -3,7 +3,7 @@
 
 [package]
 name = "sparrow-test-support"
-version = "0.1.0"
+version = "0.3.0"
 description = "Internal fixtures and process harnesses for Sparrow tests"
 repository.workspace = true
 edition.workspace = true

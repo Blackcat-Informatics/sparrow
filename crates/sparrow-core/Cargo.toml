@@ -3,7 +3,7 @@
 
 [package]
 name = "sparrow-core"
-version = "0.1.0"
+version = "0.3.0"
 description = "RocksDB storage, retention and query execution for Sparrow"
 repository.workspace = true
 edition.workspace = true

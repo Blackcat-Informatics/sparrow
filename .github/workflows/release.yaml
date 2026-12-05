@@ -1,0 +1,120 @@
+# SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+# SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+name: Release
+
+# A tag named vMAJOR.MINOR.PATCH publishes the crates that publish to crates.io
+# and creates the GitHub release. The tag must name the version every workspace
+# crate declares and the version of a changelog section.
+#
+# Publishing uses crates.io trusted publishing, so the repository holds no
+# registry token. Enable trusted publishing on each published crate with this
+# repository, the workflow file `release.yaml` and the environment `crates-io`.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    if: github.server_url == 'https://github.com'
+    uses: ./.github/workflows/ci-lane.yaml
+    with:
+      lane: compile
+
+  test:
+    if: github.server_url == 'https://github.com'
+    uses: ./.github/workflows/ci-lane.yaml
+    with:
+      lane: test
+
+  publish:
+    name: Publish to crates.io
+    needs: [compile, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The environment lets the repository require an approval before publishing.
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout Sparrow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require the tag to name the declared version and a changelog section
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          declared="$(cargo metadata --no-deps --format-version 1 --locked |
+            python3 -c 'import json, sys; print("\n".join(sorted({p["version"] for p in json.load(sys.stdin)["packages"]})))')"
+          if [ "$declared" != "$version" ]; then
+            printf 'error: tag %s does not match the workspace versions:\n%s\n' "$TAG" "$declared" >&2
+            exit 1
+          fi
+          if ! grep -q "^## $version - " CHANGELOG.md; then
+            printf 'error: CHANGELOG.md has no section "## %s - DATE"\n' "$version" >&2
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends capnproto libclang-dev clang
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
+        with:
+          toolchain: stable
+
+      - name: Request a short-lived crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # sparrow-client requires sparrow-limits, so the library publishes first.
+      # Each publish waits until the crate is available in the registry index.
+      - name: Publish sparrow-limits
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p sparrow-limits
+
+      - name: Publish sparrow-client
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p sparrow-client
+
+  release:
+    name: Create the GitHub release
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Sparrow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create the release from the changelog section
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v heading="## $version - " '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            printf 'error: the changelog section for %s is empty\n' "$version" >&2
+            exit 1
+          fi
+          gh release create "$TAG" --title "Sparrow $version" --notes-file release-notes.md --verify-tag
