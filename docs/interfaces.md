@@ -217,7 +217,10 @@ it holds and asks.
   which writes the artifact's verified bytes to stdout. The reader hashes the
   output and compares it with the payload id, since `extract` checks each record
   and the total length, not the whole-file hash. `sparrow-archive verify DIR`
-  checks every segment. All three are offline and read-only. An artifact of
+  checks every segment. `list` and `verify` accept `--store`, `--from` and
+  `--until` to select segments by store directory and receipt range; damaged
+  segments are reported whatever the selection (see the archive format document).
+  All three are offline and read-only. An artifact of
   several records still lists the payload id of its whole bytes. A segment that
   lacks it is refused by `list`, `verify` and `extract`.
 - **Not held.** Live: a first page (no cursor) that is empty with `complete = true`.
