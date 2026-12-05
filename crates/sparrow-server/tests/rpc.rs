@@ -4,6 +4,7 @@
 //! Typed wire acceptance through a real daemon and private Unix socket.
 
 use sparrow_server::{connect, sparrow_capnp as wire};
+use sparrow_test_support::clock::wall_millis;
 use sparrow_test_support::write_server_config;
 use std::{
     path::Path,
@@ -383,7 +384,7 @@ async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture
             assert_eq!(artifact["record_ids"].as_array().unwrap().len(), 3);
             assert_eq!(
                 cli(&endpoint, &["status"])["store_format"].as_str(),
-                Some("sparrow.store/475")
+                Some("sparrow.store/585")
             );
             let first = cli(
                 &endpoint,
@@ -402,6 +403,16 @@ async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture
             assert_eq!(first["time_basis"].as_str(), Some("event_time"));
             assert_eq!(first["rows"][0]["record_id"], artifact["record_ids"][1]);
             assert_eq!(first["event_coverage"]["unknown"].as_str(), Some("1"));
+            // The fast part (receipts to the event end plus the allowance) orders the walk; the
+            // reply names it and does not cut the walk at it.
+            let window = &first["receipt_window"];
+            let event_before: u64 = window["event_before_ms"].as_str().unwrap().parse().unwrap();
+            assert_eq!(window["receipt_allowance_ms"].as_str(), Some("1800000"));
+            assert_eq!(
+                window["fast_part_received_before_ms"].as_str(),
+                Some((event_before + 1_800_000).to_string().as_str())
+            );
+            assert!(window["received_before_ms"].as_str().is_some());
             let mirrored = mcp
                 .tool(
                     4,
@@ -809,7 +820,7 @@ async fn typed_tail_handoff_retires_original_checkpoint_over_tcp_and_replays_thr
         assert_eq!(client.bytes(&generation, 0, 10).await.unwrap(), b"first\nlast");
         assert_eq!(std::fs::read(&input).unwrap(), b"replacement stays independent");
         let status = cli(&socket, &["status"]);
-        assert_eq!(status["store_format"].as_str(), Some("sparrow.store/466"));
+        assert_eq!(status["store_format"].as_str(), Some("sparrow.store/576"));
         assert_eq!(status["live_records"].as_str(), Some("2"));
         assert_eq!(cli(&socket, &["records", "--source", "consume-acceptance"])["rows"], original_records);
     }).await;
@@ -1152,7 +1163,7 @@ async fn pending_tail_completion_recovers_bounded_drains_and_reports_changed_or_
             std::fs::remove_file(root.join("missing.log")).unwrap();
             let daemon = start(&config_path, &socket).await;
             let client = sparrow_client::Client::connect(&socket).await.unwrap();
-            let receipts = tokio::time::timeout(Duration::from_secs(5), async {
+            let receipts = tokio::time::timeout(HANG_GUARD, async {
                 loop {
                     let mut receipts = Vec::new();
                     for intent in &intents {
@@ -1168,7 +1179,7 @@ async fn pending_tail_completion_recovers_bounded_drains_and_reports_changed_or_
                 }
             })
             .await
-            .unwrap();
+            .expect("the pending tail completion was not observed before the hang guard");
             assert!(receipts[0].finished_at.is_some());
             assert_eq!(receipts[0].offset, intents[0].observed.length);
             assert_eq!(receipts[0].records, 301);
@@ -2253,9 +2264,9 @@ async fn ingest_socket_records_peer_credentials_in_provenance() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            // The non-archiving intake family with retained source byte totals.
+            // The non-archiving intake family with the per-owner payload summary.
             assert!(
-                (495..=505).contains(&format_number),
+                (605..=615).contains(&format_number),
                 "first ingest-socket write left the store at {writer_format}"
             );
             let mut event = delivery_event("from a peer");
@@ -4782,7 +4793,7 @@ async fn watch_until(
     client: &wire::sparrow::Client,
     condition: impl Fn(wire::consume_watch_status::Reader<'_>) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         let response = client.status_request().send().promise.await.unwrap();
         let status = rpc_ok(response.get().unwrap().get_result().unwrap());
@@ -4937,7 +4948,7 @@ async fn explicit_handoff_consumes_exact_generations_and_replays_after_removal_a
         assert_eq!(std::fs::read(&input).unwrap(), b"replacement must remain\n");
         let response = client.capability().status_request().send().promise.await.unwrap();
         let status = rpc_ok(response.get().unwrap().get_result().unwrap());
-        assert_eq!(status.get_store_format().unwrap().to_str().unwrap(), "sparrow.store/465");
+        assert_eq!(status.get_store_format().unwrap().to_str().unwrap(), "sparrow.store/575");
         assert_eq!(status.get_live_records(), 2);
         assert!(status.get_consume_watches().unwrap().is_empty());
         drop(client); drop(daemon);
@@ -5199,7 +5210,7 @@ async fn typed_watch_administration_is_durable_revisioned_and_does_not_resurrect
             );
             assert_eq!(
                 cli(&socket, &["status"])["store_format"].as_str(),
-                Some("sparrow.store/464")
+                Some("sparrow.store/574")
             );
         })
         .await;
@@ -5240,9 +5251,11 @@ async fn another_claims_publication_leaves_a_stuck_claims_failure_in_status() {
                         "consume-acceptance",
                         "jsonl",
                     )
+                    .await
                     .unwrap();
                 owner
                     .recover(&journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .unwrap();
                 std::fs::remove_file(root.join(".sparrow-inflight").join(&journal.import_id))
                     .unwrap();
@@ -5305,19 +5318,23 @@ async fn retire_claim_clears_only_an_unrecoverable_claim_and_lets_the_drain_reac
             let [lost, replaced] = {
                 let store = ServerConfig::read(&config).unwrap().open_store().unwrap();
                 let owner = ClaimRoot::open(store, "completed", &root).unwrap();
-                ["lost.jsonl", "replaced.jsonl"].map(|name| {
+                let mut ids = Vec::new();
+                for name in ["lost.jsonl", "replaced.jsonl"] {
                     let path = root.join(name);
                     std::fs::write(&path, format!("{{\"name\":\"{name}\"}}\n")).unwrap();
                     let identity =
                         sparrow_client::CompletedFileIdentity::capture(&path.metadata().unwrap());
                     let journal = owner
                         .reserve(Path::new(name), identity, "consume-acceptance", "jsonl")
+                        .await
                         .unwrap();
                     owner
                         .recover(&journal.import_id, sparrow_server::now().unwrap())
+                        .await
                         .unwrap();
-                    journal.import_id
-                })
+                    ids.push(journal.import_id);
+                }
+                <[String; 2]>::try_from(ids).unwrap()
             };
             let inflight = root.join(".sparrow-inflight");
             // One private source is gone; the other is a different file, so neither recovers.
@@ -5343,11 +5360,16 @@ async fn retire_claim_clears_only_an_unrecoverable_claim_and_lets_the_drain_reac
             // `watch claims` names each stuck claim as pending, with the reason its latest
             // attempt stayed pending and how long since it was first seen (issue 160).
             let mut claims = cli(&socket, &["watch", "claims"]);
-            for _ in 0..100 {
+            let claims_deadline = Instant::now() + HANG_GUARD;
+            loop {
                 let rows = claims["claims"].as_array().unwrap();
                 if rows.len() == 2 && rows.iter().all(|row| row["attempts"].as_u64() >= Some(1)) {
                     break;
                 }
+                assert!(
+                    Instant::now() < claims_deadline,
+                    "the stuck claims never recorded an attempt: {claims:?}"
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 claims = cli(&socket, &["watch", "claims"]);
             }
@@ -5535,9 +5557,11 @@ async fn removed_watch_keeps_durable_claim_recovery_and_refuses_root_rebinding()
                         "consume-acceptance",
                         "jsonl",
                     )
+                    .await
                     .unwrap();
                 owner
                     .recover(&journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .unwrap();
                 journal.import_id
             };
@@ -5800,7 +5824,7 @@ async fn copy_daemons_claim_nothing_query_only_refuses_writes_and_no_intake_migr
             assert_eq!(status["counts"].as_str(), Some("pending"));
             assert_eq!(status["live_records"].as_str(), Some("0"));
             let migrations = status["migrations"].as_array().unwrap();
-            assert_eq!(migrations.len(), 5, "{migrations:?}");
+            assert_eq!(migrations.len(), 6, "{migrations:?}");
             for migration in migrations {
                 assert_eq!(migration["done"].as_str(), Some("0"), "{migration:?}");
                 assert_eq!(
@@ -6224,7 +6248,7 @@ async fn configured_inotify_consumption_preserves_exact_bytes_and_defers_reopene
                 Some("5")
             );
             assert_eq!(status["live_records"].as_str(), Some("5"));
-            assert_eq!(status["store_format"].as_str(), Some("sparrow.store/464"));
+            assert_eq!(status["store_format"].as_str(), Some("sparrow.store/574"));
             rustix::process::kill_process(
                 rustix::process::Pid::from_raw(daemon.0.id() as i32).unwrap(),
                 rustix::process::Signal::INT,
@@ -7237,10 +7261,12 @@ async fn configured_consumer_recovers_confirmed_journal_and_reports_late_write_w
                         sparrow_client::CompletedFileIdentity::capture(&path.metadata().unwrap());
                     let journal = owner
                         .reserve(Path::new(name), identity, "consume-acceptance", "jsonl")
+                        .await
                         .unwrap();
                     assert!(matches!(
                         owner
                             .recover(&journal.import_id, sparrow_server::now().unwrap())
+                            .await
                             .unwrap(),
                         Recovery::Claimed(_)
                     ));
@@ -7318,20 +7344,7 @@ async fn consume_coverage_limit_and_root_replacement_park_the_watch_without_sour
             if replace_root { 16 } else { 1 },
             16,
         );
-        let mut daemon = Daemon(
-            Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
-                .arg("--config")
-                .arg(&config)
-                .stdout(Stdio::null())
-                .admitted_spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !socket.exists() {
-            assert!(daemon.0.try_wait().unwrap().is_none());
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let mut daemon = start(&config, &socket).await;
         let preserved = if replace_root {
             let old = dir.path().join("old-root");
             std::fs::rename(&root, &old).unwrap();
@@ -7341,7 +7354,7 @@ async fn consume_coverage_limit_and_root_replacement_park_the_watch_without_sour
         } else {
             root.clone()
         };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             assert!(
                 daemon.0.try_wait().unwrap().is_none(),
@@ -7400,8 +7413,13 @@ fn anchored_claim_open_refuses_fifos_and_replaced_coordination_locks() {
     let expected = CompletedFileIdentity::capture(&fifo.metadata().unwrap());
     let (sent, received) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         assert!(
-            root.reserve(Path::new("pipe"), expected, "source", "log")
+            runtime
+                .block_on(root.reserve(Path::new("pipe"), expected, "source", "log"))
                 .is_err()
         );
         let file = producer.join("file");
@@ -7410,13 +7428,14 @@ fn anchored_claim_open_refuses_fifos_and_replaced_coordination_locks() {
         std::fs::rename(&lock, producer.join(".sparrow-inflight/old-lock")).unwrap();
         std::fs::write(&lock, b"replacement lock").unwrap();
         assert!(
-            root.reserve(
-                Path::new("file"),
-                CompletedFileIdentity::capture(&file.metadata().unwrap()),
-                "source",
-                "log"
-            )
-            .is_err()
+            runtime
+                .block_on(root.reserve(
+                    Path::new("file"),
+                    CompletedFileIdentity::capture(&file.metadata().unwrap()),
+                    "source",
+                    "log"
+                ))
+                .is_err()
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"keep source");
         sent.send(()).unwrap();
@@ -7545,6 +7564,7 @@ async fn completed_tail_claim_worker_recovers_without_upload_and_preserves_repla
         if phase != "reserved" {
             let Recovery::Claimed(mut claim) = owner
                 .recover(&reserved.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             else {
                 panic!("unpublished source must be claimed")
@@ -7552,6 +7572,7 @@ async fn completed_tail_claim_worker_recovers_without_upload_and_preserves_repla
             assert!(
                 owner
                     .remove(&claim, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             std::fs::write(&path, b"replacement stays independent").unwrap();
@@ -7689,11 +7710,13 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let expected = CompletedFileIdentity::capture(&outside.metadata().unwrap());
             assert!(
                 root.reserve(Path::new("link"), expected, "source", "log")
+                    .await
                     .is_err()
             );
             symlink(dir.path(), producer.join("escape")).unwrap();
             assert!(
                 root.reserve(Path::new("escape/outside"), expected, "source", "log")
+                    .await
                     .is_err()
             );
 
@@ -7707,11 +7730,13 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "claim-source",
                     "jsonl",
                 )
+                .await
                 .unwrap();
             drop(root); // Interrupted after durable reservation, before rename.
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             let mut claim = match root
                 .recover(&reservation.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7722,7 +7747,11 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 .join(&reservation.import_id);
             assert!(!original.exists());
             assert_eq!(std::fs::read(&private).unwrap(), input);
-            assert!(root.remove(&claim, sparrow_server::now().unwrap()).is_err());
+            assert!(
+                root.remove(&claim, sparrow_server::now().unwrap())
+                    .await
+                    .is_err()
+            );
             assert!(private.exists());
             std::fs::write(&original, b"replacement generation\n").unwrap();
             std::fs::rename(producer.join("nested"), producer.join("old-nested")).unwrap();
@@ -7743,6 +7772,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             let mut claim = match root
                 .recover(&reservation.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7754,7 +7784,10 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     .unwrap(),
                 receipt
             );
-            let removed = root.remove(&claim, sparrow_server::now().unwrap()).unwrap();
+            let removed = root
+                .remove(&claim, sparrow_server::now().unwrap())
+                .await
+                .unwrap();
             assert!(removed.removed_at.is_some());
             assert!(!private.exists());
             assert_eq!(
@@ -7766,7 +7799,9 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 b"replacement generation\n"
             );
             assert_eq!(
-                root.remove(&claim, sparrow_server::now().unwrap()).unwrap(),
+                root.remove(&claim, sparrow_server::now().unwrap())
+                    .await
+                    .unwrap(),
                 removed
             );
             drop(claim);
@@ -7781,6 +7816,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "renamed-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let renamed_private = producer.join(".sparrow-inflight").join(&renamed.import_id);
             std::fs::rename(&before, &renamed_private).unwrap();
@@ -7788,6 +7824,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             let mut claim = match root
                 .recover(&renamed.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7805,6 +7842,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             let root = ClaimRoot::open(store.clone(), "watch", &producer).unwrap();
             match root
                 .recover(&renamed.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Removed(saved) => {
@@ -7831,9 +7869,11 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "changing-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let mut claim = match root
                 .recover(&journal.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7844,7 +7884,11 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                 .unwrap();
             let path = producer.join(".sparrow-inflight").join(&journal.import_id);
             std::fs::write(&path, b"changed\n").unwrap();
-            assert!(root.remove(&claim, sparrow_server::now().unwrap()).is_err());
+            assert!(
+                root.remove(&claim, sparrow_server::now().unwrap())
+                    .await
+                    .is_err()
+            );
             assert_eq!(std::fs::read(&path).unwrap(), b"changed\n");
             assert!(
                 store
@@ -7865,6 +7909,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "collision-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let collision_private = producer
                 .join(".sparrow-inflight")
@@ -7872,6 +7917,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             std::fs::write(&collision_private, b"never overwrite these bytes\n").unwrap();
             assert!(
                 root.recover(&collision_journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             assert_eq!(
@@ -7900,9 +7946,11 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "missing-source",
                     "log",
                 )
+                .await
                 .unwrap();
             let claim = match root
                 .recover(&missing_journal.import_id, sparrow_server::now().unwrap())
+                .await
                 .unwrap()
             {
                 Recovery::Claimed(value) => value,
@@ -7917,6 +7965,7 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
             std::fs::write(&missing, b"unaccepted replacement\n").unwrap();
             assert!(
                 root.recover(&missing_journal.import_id, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             assert_eq!(
@@ -7940,12 +7989,14 @@ async fn anchored_claim_recovery_publishes_exact_generation_and_never_deletes_re
                     "parent-source",
                     "log",
                 )
+                .await
                 .unwrap();
             std::fs::rename(producer.join("parent"), producer.join("old-parent")).unwrap();
             std::fs::create_dir(producer.join("parent")).unwrap();
             std::fs::write(&file, b"new parent\n").unwrap();
             assert!(
                 root.recover(&parent_claim.import_id, sparrow_server::now().unwrap())
+                    .await
                     .is_err()
             );
             assert_eq!(std::fs::read(&file).unwrap(), b"new parent\n");
@@ -8328,7 +8379,7 @@ async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
     );
     let _daemon = start(&daemon_config, &socket).await;
     let producer = Delivery::start_async(config).await.unwrap();
-    let timeout = Duration::from_secs(20);
+    let timeout = HANG_GUARD;
     let fence = producer.flush_async(timeout).await.unwrap();
     assert_eq!(fence.durable_sequence, accepted);
     assert_eq!(producer.stats().unwrap().spool.unwrap().bytes, 0);
@@ -8414,6 +8465,9 @@ struct EventRelayState {
     corrupt_receipt: std::cell::Cell<bool>,
     corrupt_publication: std::cell::Cell<bool>,
     withhold_publication: std::cell::Cell<Option<usize>>,
+    /// Hold `importPublish` without forwarding it, and signal `publish_received`.
+    hold_publication_unforwarded: std::cell::Cell<bool>,
+    publish_received: tokio::sync::Notify,
     /// Answer `importPublish` with this daemon-style refusal `(code, retryable)` instead of forwarding it.
     refuse_publish: std::cell::Cell<Option<(&'static str, bool)>>,
     /// Pass this many publications before imposing the configured refusal.
@@ -8611,6 +8665,28 @@ impl wire::sparrow::Server for EventRelay {
         Ok(())
     }
 
+    async fn ingest_status(
+        self: std::rc::Rc<Self>,
+        params: wire::sparrow::IngestStatusParams,
+        mut results: wire::sparrow::IngestStatusResults,
+    ) -> capnp::Result<()> {
+        let mut request = self.0.backend.borrow().ingest_status_request();
+        request.get().set_query(params.get()?.get_query()?)?;
+        let response = request.send().promise.await?;
+        results.get().set_result(response.get()?.get_result()?)
+    }
+
+    async fn ingest_part_receipt(
+        self: std::rc::Rc<Self>,
+        params: wire::sparrow::IngestPartReceiptParams,
+        mut results: wire::sparrow::IngestPartReceiptResults,
+    ) -> capnp::Result<()> {
+        let mut request = self.0.backend.borrow().ingest_part_receipt_request();
+        request.get().set_query(params.get()?.get_query()?)?;
+        let response = request.send().promise.await?;
+        results.get().set_result(response.get()?.get_result()?)
+    }
+
     async fn import_append(
         self: std::rc::Rc<Self>,
         params: wire::sparrow::ImportAppendParams,
@@ -8690,6 +8766,10 @@ impl wire::sparrow::Server for EventRelay {
                 *self.0.backend.borrow_mut() = next;
             }
             return Ok(());
+        }
+        if self.0.hold_publication_unforwarded.get() {
+            self.0.publish_received.notify_one();
+            return std::future::pending().await;
         }
         let mut request = self.0.backend.borrow().import_publish_request();
         request.get().set_import(params.get()?.get_import()?)?;
@@ -9326,6 +9406,8 @@ fn relay(
         corrupt_receipt: std::cell::Cell::new(false),
         corrupt_publication: std::cell::Cell::new(false),
         withhold_publication: std::cell::Cell::new(None),
+        hold_publication_unforwarded: std::cell::Cell::new(false),
+        publish_received: tokio::sync::Notify::new(),
         refuse_publish: std::cell::Cell::new(None),
         publish_refusal_skip: std::cell::Cell::new(0),
         refused_import: std::cell::RefCell::new(None),
@@ -9451,7 +9533,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             Duration::from_millis(30),
             Duration::from_millis(30),
         );
-        let deadline = Duration::from_secs(10);
+        let deadline = HANG_GUARD;
         let delivery = Delivery::start_async(config.clone()).await.unwrap();
         delivery
             .send_with_token(delivery_event("lost reply"), b"one")
@@ -9459,7 +9541,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             .unwrap();
         tokio::time::timeout(deadline, state.first_accepted.notified())
             .await
-            .unwrap();
+            .expect("the first batch was not accepted before the hang guard");
         delivery.close_local(deadline).await.unwrap();
         drop(backend);
         drop(daemon);
@@ -9475,20 +9557,21 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
-        let stats = delivery.stats().unwrap();
-        assert!(stats.held.is_none());
-        assert!(
+        let stats = stats_where(&delivery, "the immutable batch refusal recorded", |stats| {
             matches!(stats.last_transient_failure.as_deref(), Some(Error::Unsupported(message)) if message.contains("immutable batch"))
-        );
+        })
+        .await;
+        assert!(stats.held.is_none());
         assert_eq!(state.calls.borrow().len(), 1);
         state.artifact_limits.set(None);
         assert!(matches!(
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
-        assert!(
-            matches!(delivery.stats().unwrap().held.as_deref(),Some(Error::Domain{code,..}) if code=="CONFLICT")
-        );
+        stats_where(&delivery, "the CONFLICT hold recorded", |stats| {
+            matches!(stats.held.as_deref(), Some(Error::Domain { code, .. }) if code == "CONFLICT")
+        })
+        .await;
         delivery
             .send_with_token(delivery_event("held intake"), b"two")
             .await
@@ -9503,16 +9586,16 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
         delivery.retry_held();
         tokio::time::timeout(deadline, state.first_accepted.notified())
             .await
-            .unwrap();
+            .expect("the retried batch was not accepted before the hang guard");
         state.refuse_discovery.set(true);
         assert!(matches!(
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
-        assert!(matches!(
-            delivery.stats().unwrap().last_transient_failure.as_deref(),
-            Some(Error::Io(_))
-        ));
+        stats_where(&delivery, "the obstructed checkpoint recorded", |stats| {
+            matches!(stats.last_transient_failure.as_deref(), Some(Error::Io(_)))
+        })
+        .await;
         std::fs::remove_dir(checkpoint).unwrap();
         // Only the second batch still needs the daemon. The first checkpoints offline
         // using its already certified receipt, even when a new discovery is refused.
@@ -9520,6 +9603,13 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             delivery.flush_async(short).await,
             Err(FlushError::TimedOut(_))
         ));
+        stats_where(&delivery, "the first batch checkpointed offline", |stats| {
+            stats
+                .spool
+                .as_ref()
+                .is_some_and(|spool| spool.confirmed_token == b"one")
+        })
+        .await;
         assert_eq!(delivery.confirmed_token().unwrap(), b"one");
         assert_eq!(state.calls.borrow().len(), 3);
         state.refuse_discovery.set(false);
@@ -9588,25 +9678,33 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         for _ in 0..5 {
             admit(&delivery, delivery_event("queued across upgrade"));
         }
-        let deadline = Duration::from_secs(5);
+        let deadline = HANG_GUARD;
         tokio::time::timeout(deadline, state.discovered.notified())
             .await
-            .unwrap();
+            .expect("the producer did not discover the profile before the hang guard");
         let held = delivery.flush_async(Duration::from_millis(250)).await;
         assert!(matches!(held, Err(FlushError::TimedOut(_))));
-        let stats = delivery.stats().unwrap();
-        assert!(matches!(stats.last_transient_failure.as_deref(),
-            Some(Error::Domain { code, .. }) if code == "INVALID_ARGUMENT"));
+        let stats = stats_where(&delivery, "the refused discovery recorded", |stats| {
+            matches!(stats.last_transient_failure.as_deref(),
+                Some(Error::Domain { code, .. }) if code == "INVALID_ARGUMENT")
+        })
+        .await;
         assert_eq!(stats.quarantined_events, 0);
         assert!(state.calls.borrow().is_empty());
         state.refuse_discovery.set(false);
         let timeout = delivery.flush_async(Duration::from_millis(250)).await;
         assert!(matches!(timeout, Err(FlushError::TimedOut(_))));
-        let stats = delivery.stats().unwrap();
-        assert!(matches!(
-            stats.last_transient_failure.as_deref(),
-            Some(Error::Unsupported(PRODUCER_PROFILE))
-        ));
+        let stats = stats_where(
+            &delivery,
+            "the missing producer profile recorded",
+            |stats| {
+                matches!(
+                    stats.last_transient_failure.as_deref(),
+                    Some(Error::Unsupported(PRODUCER_PROFILE))
+                )
+            },
+        )
+        .await;
         assert!(stats.terminal_failure.is_none());
         assert!(state.calls.borrow().is_empty());
 
@@ -9649,18 +9747,26 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         }
         tokio::time::timeout(deadline, state.first_accepted.notified())
             .await
-            .unwrap();
+            .expect("the first batch was not accepted before the hang guard");
         // The record cap lowers the effective count while the event cap remains two.
         state.artifact_limits.set(Some((1, u64::MAX)));
         let held = delivery.flush_async(Duration::from_secs(1)).await;
         assert!(matches!(held, Err(FlushError::TimedOut(_))));
-        let stats = delivery.stats().unwrap();
-        assert!(matches!(
-            stats.last_transient_failure.as_deref(),
-            Some(Error::Unsupported(message)) if message.contains("immutable batch")
-        ));
+        let stats = stats_where(&delivery, "the immutable batch refusal recorded", |stats| {
+            matches!(stats.last_transient_failure.as_deref(),
+                Some(Error::Unsupported(message)) if message.contains("immutable batch"))
+        })
+        .await;
         assert_eq!(stats.quarantined_events, 0);
-        assert_eq!(state.calls.borrow().len(), initial_attempts + 1);
+        // The relay does not enforce the lowered ceiling, so the call count at the refusal is the
+        // baseline: a loaded host can let the producer retry the identical batch before the ceiling
+        // is set, but once the refusal is recorded the producer sends nothing more until the ceiling
+        // is lifted. Every attempt is checked to be the same batch below.
+        let calls_at_refusal = state.calls.borrow().len();
+        assert!(calls_at_refusal > initial_attempts);
+        let held = delivery.flush_async(Duration::from_secs(1)).await;
+        assert!(matches!(held, Err(FlushError::TimedOut(_))));
+        assert_eq!(state.calls.borrow().len(), calls_at_refusal);
         state.artifact_limits.set(None);
         let watermark = delivery.shutdown_async(deadline).await.unwrap();
         assert_eq!(watermark.durable_events, 7);
@@ -11407,27 +11513,83 @@ async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdio) -> Daemo
     start_with(config, socket, stderr, &[]).await
 }
 
+/// The longest any test waits for an event it expects: a daemon's `READY=1`, a relay's
+/// notification, a flush fence, a status transition. The guard ends a hang; it never decides
+/// whether a healthy run passes, however loaded the host is.
+const HANG_GUARD: Duration = Duration::from_secs(900);
+
+/// The longest wait for a daemon's `READY=1`; see [`HANG_GUARD`].
+const READY_GUARD: Duration = HANG_GUARD;
+
+/// Poll `delivery.stats()` until `condition` holds, and return those stats. A flush that times out
+/// reports only that its fence did not arrive; the producer records the cause on its own thread, so
+/// a check made at that instant races it. The wait ends on the observed state, bounded only by
+/// [`HANG_GUARD`].
+async fn stats_where(
+    delivery: &sparrow_client::Delivery,
+    what: &str,
+    condition: impl Fn(&sparrow_client::DeliveryStats) -> bool,
+) -> sparrow_client::DeliveryStats {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        let stats = delivery.stats().unwrap();
+        if condition(&stats) {
+            return stats;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delivery never reached: {what}: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn start_with(config: &Path, socket: &Path, stderr: Stdio, args: &[&str]) -> Daemon {
+    // Each start binds its own notification socket: a bound socket file outlives its owner, so a
+    // second start beside the first in the same directory would find its name taken.
+    static NOTIFY_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let notify_path = config.with_file_name(format!(
+        "notify-{}.sock",
+        NOTIFY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
             .arg("--config")
             .arg(config)
             .args(args)
+            .env("NOTIFY_SOCKET", &notify_path)
             .stderr(stderr)
             .stdout(Stdio::null())
             .admitted_spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while tokio::net::UnixStream::connect(socket).await.is_err() {
+    // The daemon sends `READY=1` once its endpoints are bound and it serves (`session.rs`).
+    // Its start-up holds retry without end on a socket another owner holds, so the guard is
+    // what ends that case.
+    let deadline = Instant::now() + READY_GUARD;
+    let mut buffer = [0_u8; 1024];
+    loop {
+        if let Ok(received) =
+            tokio::time::timeout(Duration::from_millis(50), notify.recv(&mut buffer)).await
+        {
+            let length = received.unwrap();
+            if std::str::from_utf8(&buffer[..length])
+                .is_ok_and(|message| message.lines().any(|line| line == "READY=1"))
+            {
+                return daemon;
+            }
+        }
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited before readiness"
+            "daemon exited before READY=1"
         );
-        assert!(Instant::now() < deadline, "daemon startup timed out");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            Instant::now() < deadline,
+            "no readiness signal (READY=1) arrived within {READY_GUARD:?}; the daemon never reported ready; socket {}",
+            socket.display()
+        );
     }
-    daemon
 }
 
 fn rpc_error_code<T: capnp::traits::Owned + 'static>(
@@ -12614,13 +12776,10 @@ impl Mcp {
     async fn receive(&mut self) -> purrdf_lex::json::Value {
         use tokio::io::AsyncBufReadExt;
         let mut bytes = Vec::new();
-        let length = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.output.read_until(b'\n', &mut bytes),
-        )
-        .await
-        .expect("MCP response timeout")
-        .unwrap();
+        let length = tokio::time::timeout(HANG_GUARD, self.output.read_until(b'\n', &mut bytes))
+            .await
+            .expect("MCP response timeout")
+            .unwrap();
         assert!(length > 0, "MCP closed stdout before responding");
         purrdf_lex::json::read_slice(&bytes, purrdf_lex::json::Limits::default()).unwrap()
     }
@@ -14239,6 +14398,422 @@ async fn mcp_pin_pages(socket: &Path, store: &str, artifact: &str, record: &str)
     cursor
 }
 
+/// Define a receipt-independent log time profile for `source`: the first token of each line is its
+/// RFC 3339 event time.
+fn walk_define(endpoint: &str, directory: &std::path::Path, source: &str) {
+    use purrdf_lex::json::{self, Object};
+    let definition = Object::new()
+        .with("source", source)
+        .with("representation", "rfc3339")
+        .with(
+            "log_capture",
+            Object::new()
+                .with("pattern", "([^ ]+) .*")
+                .with("group", 1_u32)
+                .with("flags", "s"),
+        );
+    let file = directory.join(format!("{source}-time-profile.json"));
+    std::fs::write(&file, json::write_compact(&definition.clone().into())).unwrap();
+    cli(endpoint, &["source-time-define", file.to_str().unwrap()]);
+}
+
+/// Ingest log lines for `source` as one artifact, so their receipts follow earlier ingests.
+fn walk_ingest(
+    endpoint: &str,
+    directory: &std::path::Path,
+    source: &str,
+    name: &str,
+    lines: &[String],
+) {
+    let input = directory.join(format!("{name}.log"));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&input, text).unwrap();
+    cli(
+        endpoint,
+        &["ingest", name, source, "log", input.to_str().unwrap()],
+    );
+}
+
+/// Records of `source` whose event time is inside the walk window, in one page with a scan budget.
+fn walk_query(
+    endpoint: &str,
+    source: &str,
+    budget: &str,
+    cursor: Option<&str>,
+) -> purrdf_lex::json::Value {
+    let mut args = vec![
+        "records",
+        "--source",
+        source,
+        "--event-from",
+        "2026-10-07T03:00:00Z",
+        "--event-before",
+        "2026-10-07T03:01:00Z",
+        "--page-size",
+        "100",
+        "--scan-budget",
+        budget,
+    ];
+    if let Some(cursor) = cursor {
+        args.extend(["--cursor", cursor]);
+    }
+    cli(endpoint, &args)
+}
+
+fn walk_ids(value: &purrdf_lex::json::Value) -> Vec<String> {
+    value["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["record_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Two sources in one store: 30 background records received first, then 4 target records whose
+/// event times are inside the walk window. The walk from the window start visits the background
+/// records first, so a small scan budget must end the walk before the targets.
+fn walk_fixture(directory: &std::path::Path, endpoint: &str) -> Vec<String> {
+    walk_define(endpoint, directory, "walk-bg");
+    walk_define(endpoint, directory, "walk-target");
+    let background: Vec<String> = (0..30)
+        .map(|i| format!("2026-10-06T01:00:{i:02}Z bg-{i}"))
+        .collect();
+    walk_ingest(endpoint, directory, "walk-bg", "walk-bg-input", &background);
+    let target: Vec<String> = (0..4)
+        .map(|i| format!("2026-10-07T03:00:{i:02}Z target-{i}"))
+        .collect();
+    walk_ingest(
+        endpoint,
+        directory,
+        "walk-target",
+        "walk-target-input",
+        &target,
+    );
+    let answer = walk_query(endpoint, "walk-target", "1000", None);
+    let mut ids = walk_ids(&answer);
+    ids.sort();
+    assert_eq!(ids.len(), 4, "the unbudgeted walk must find every target");
+    ids
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_late_in_a_store_answers_complete_within_budget() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            walk_fixture(directory.path(), &endpoint);
+            // The walk visits 34 candidates; a budget covering them answers complete, once.
+            let answer = walk_query(&endpoint, "walk-target", "40", None);
+            assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"));
+            assert_eq!(
+                answer["receipt_window"]["possibly_missed"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(walk_ids(&answer).len(), 4);
+            assert!(answer["page"]["next_cursor"].is_null());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_whose_source_predicate_rejects_most_candidates_pages_to_completion() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            let expected = walk_fixture(directory.path(), &endpoint);
+            // Budget 10 over 34 candidates, of which 30 fail the source predicate: each page
+            // stops on the budget and the next cursor resumes the walk.
+            let mut seen = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            loop {
+                let page = walk_query(&endpoint, "walk-target", "10", cursor.as_deref());
+                pages += 1;
+                assert!(pages <= 20, "the walk did not reach the present");
+                seen.extend(walk_ids(&page));
+                match page["page"]["next_cursor"].as_str() {
+                    Some(next) => {
+                        assert_eq!(page["receipt"]["execution"].as_str(), Some("limited"));
+                        cursor = Some(next.to_owned());
+                    }
+                    None => {
+                        assert_eq!(page["receipt"]["execution"].as_str(), Some("complete"));
+                        break;
+                    }
+                }
+            }
+            assert!(
+                pages > 1,
+                "budget 10 must not cover 34 candidates in one page"
+            );
+            seen.sort();
+            assert_eq!(seen, expected, "no target lost or repeated across pages");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_without_loss() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            let expected = walk_fixture(directory.path(), &endpoint);
+            let first = walk_query(&endpoint, "walk-target", "10", None);
+            assert_eq!(first["receipt"]["execution"].as_str(), Some("limited"));
+            assert_eq!(first["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert_eq!(
+                first["receipt_window"]["possibly_missed"].as_bool(),
+                Some(true)
+            );
+            let cursor = first["page"]["next_cursor"]
+                .as_str()
+                .expect("an exhausted walk carries a continuation")
+                .to_owned();
+            // The cursor is bound to its query: another source is refused with a typed error.
+            let mismatch = cli_failure(
+                &endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-bg",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(mismatch.contains("CONFLICT"), "{mismatch}");
+            // Resuming the same query reads each target once and nothing is lost.
+            let mut seen = walk_ids(&first);
+            let mut next = Some(cursor);
+            while let Some(cursor) = next {
+                let page = walk_query(&endpoint, "walk-target", "10", Some(&cursor));
+                seen.extend(walk_ids(&page));
+                next = page["page"]["next_cursor"].as_str().map(str::to_owned);
+            }
+            seen.sort();
+            assert_eq!(seen, expected);
+        })
+        .await;
+}
+
+/// One record whose event time is `start + 10 s`, ingested now, so its receipt precedes an
+/// event window that starts at `start`.
+fn early_fixture(endpoint: &str, directory: &std::path::Path, source: &str, start: u64) {
+    walk_define(endpoint, directory, source);
+    let line = format!(
+        "{} {source}-target",
+        sparrow_core::format_instant(start + 10_000).unwrap()
+    );
+    walk_ingest(
+        endpoint,
+        directory,
+        source,
+        &format!("{source}-input"),
+        &[line],
+    );
+}
+
+fn early_query(endpoint: &str, source: &str, start: u64) -> purrdf_lex::json::Value {
+    let from = sparrow_core::format_instant(start).unwrap();
+    let before = sparrow_core::format_instant(start + 60_000).unwrap();
+    cli(
+        endpoint,
+        &[
+            "records",
+            "--source",
+            source,
+            "--event-from",
+            &from,
+            "--event-before",
+            &before,
+            "--page-size",
+            "100",
+            "--scan-budget",
+            "1000",
+        ],
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_reads_a_receipt_inside_the_allowance_before_its_start() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            // The window starts 10 minutes after the receipt, inside the 30-minute allowance.
+            let start = wall_millis() + 10 * 60 * 1000;
+            early_fixture(&endpoint, directory.path(), "early-in", start);
+            let answer = early_query(&endpoint, "early-in", start);
+            assert_eq!(
+                walk_ids(&answer).len(),
+                1,
+                "the early receipt inside the allowance is read"
+            );
+            assert_eq!(
+                answer["receipt_window"]["received_from_ms"].as_str(),
+                Some((start - 30 * 60 * 1000).to_string().as_str())
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_window_does_not_read_a_receipt_before_the_allowance_and_says_so() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let _daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            // The window starts 2 hours after the receipt, so the receipt is before its bound.
+            let start = wall_millis() + 2 * 60 * 60 * 1000;
+            early_fixture(&endpoint, directory.path(), "early-out", start);
+            let answer = early_query(&endpoint, "early-out", start);
+            assert!(
+                walk_ids(&answer).is_empty(),
+                "a receipt before the bound is not read"
+            );
+            assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            let window = &answer["receipt_window"];
+            assert_eq!(
+                window["received_from_ms"].as_str(),
+                Some((start - 30 * 60 * 1000).to_string().as_str())
+            );
+            assert!(
+                window["not_covered"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("received_from_ms")),
+                "the reply must say which receipts it did not read"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_cursor_names_another_store_or_a_restarted_daemon() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(directory.path(), &data, &socket);
+            let (address, reservation, _port_lease) = configure_tcp_listener(&config);
+            drop(reservation);
+            let daemon = start(&config, &socket).await;
+            let endpoint = format!("tcp://{address}");
+            walk_fixture(directory.path(), &endpoint);
+            let first = walk_query(&endpoint, "walk-target", "10", None);
+            let cursor = first["page"]["next_cursor"].as_str().unwrap().to_owned();
+            // A restarted daemon does not know the handle it issued.
+            drop(daemon);
+            std::fs::remove_file(&socket).unwrap();
+            let _restarted = start(&config, &socket).await;
+            let restarted = cli_failure(
+                &endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-target",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(restarted.contains("RESULT_EXPIRED"), "{restarted}");
+            assert!(restarted.contains("restarted"), "{restarted}");
+            // Another store's daemon never issued the handle.
+            let other = directory.path().join("other");
+            let other_data = other.join("store");
+            let other_socket = other_data.join("rpc.sock");
+            std::fs::create_dir_all(&other_data).unwrap();
+            let other_config = write_server_config(&other, &other_data, &other_socket);
+            let (other_address, other_reservation, _other_lease) =
+                configure_tcp_listener(&other_config);
+            drop(other_reservation);
+            let _other_daemon = start(&other_config, &other_socket).await;
+            let other_endpoint = format!("tcp://{other_address}");
+            let foreign = cli_failure(
+                &other_endpoint,
+                &[
+                    "records",
+                    "--source",
+                    "walk-target",
+                    "--event-from",
+                    "2026-10-07T03:00:00Z",
+                    "--event-before",
+                    "2026-10-07T03:01:00Z",
+                    "--page-size",
+                    "100",
+                    "--scan-budget",
+                    "10",
+                    "--cursor",
+                    cursor.as_str(),
+                ],
+            );
+            assert!(foreign.contains("RESULT_EXPIRED"), "{foreign}");
+            assert!(foreign.contains("another store"), "{foreign}");
+        })
+        .await;
+}
+
+/// Run the CLI expecting failure and return its standard error.
+fn cli_failure(socket: &str, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+        .args(endpoint_args(socket))
+        .args(args)
+        .admitted_output()
+        .unwrap();
+    assert!(!output.status.success(), "CLI unexpectedly succeeded");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn cli(socket: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> purrdf_lex::json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
         .args(endpoint_args(socket))
@@ -15518,13 +16093,15 @@ async fn record_pages_enforce_agent_byte_ceilings_and_scan_refusal() {
                 purrdf_lex::json::write_compact(&continuation).len()
                     <= sparrow_core::PIN_READ_PAGE_BYTES
             );
-            let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
-                .arg(&socket)
-                .args(["records", "--source", "page-source", "--scan-budget", "1"])
-                .admitted_output()
-                .unwrap();
-            assert!(!output.status.success() && output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("RESOURCE_LIMIT"));
+            // A budget of one candidate exhausts the walk: the reply is a partial page that
+            // names the limit and carries a cursor, not a refusal.
+            let page = cli(
+                &socket,
+                &["records", "--source", "page-source", "--scan-budget", "1"],
+            );
+            assert_eq!(page["receipt"]["execution"].as_str(), Some("limited"));
+            assert_eq!(page["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert!(page["page"]["next_cursor"].as_str().is_some());
         })
         .await;
 }
@@ -17426,7 +18003,7 @@ impl SetHarness {
         format: &str,
         input: &[u8],
     ) -> (String, sparrow_server::consumption::ClaimedFile) {
-        let mut claim = self.claim(name, format, input);
+        let mut claim = self.claim(name, format, input).await;
         let published = self
             .root
             .publish(&self.client, &mut claim, &Default::default())
@@ -17492,7 +18069,7 @@ fn chunk_lines(first: usize, count: usize, pad: u8) -> Vec<u8> {
 
 impl SetHarness {
     /// Reserve and claim `name` holding `input`, without publishing it.
-    fn claim(
+    async fn claim(
         &self,
         name: &str,
         format: &str,
@@ -17509,10 +18086,12 @@ impl SetHarness {
                 "set-source",
                 format,
             )
+            .await
             .unwrap();
         let Recovery::Claimed(claim) = self
             .root
             .recover(&journal.import_id, sparrow_server::now().unwrap())
+            .await
             .unwrap()
         else {
             panic!("a fresh claim is not removed");
@@ -17596,6 +18175,7 @@ impl SetHarness {
                     "set-source",
                     span.format,
                     &mut file,
+                    None,
                     None,
                 )
                 .await
@@ -17705,7 +18285,7 @@ async fn a_consume_file_above_the_metadata_record_ceiling_publishes_ordered_part
             }
 
             let now = sparrow_server::now().unwrap();
-            let removed = harness.root.remove(&claim, now).unwrap();
+            let removed = harness.root.remove(&claim, now).await.unwrap();
             assert_eq!(
                 removed.published_artifact.as_deref(),
                 Some(manifest.as_str())
@@ -17743,7 +18323,7 @@ async fn a_set_claims_source_stays_held_while_the_claim_is_pending() {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
                 let input = chunk_lines(0, 50, b'p');
-                let mut claim = harness.claim("held.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("held.jsonl", "jsonl", &input).await;
                 let uploaded = harness
                     .upload(
                         &harness.client,
@@ -17772,7 +18352,7 @@ async fn a_set_claims_source_stays_held_while_the_claim_is_pending() {
                     ));
                 }
                 let now = sparrow_server::now().unwrap();
-                harness.root.remove(&claim, now).unwrap_err();
+                harness.root.remove(&claim, now).await.unwrap_err();
                 assert_eq!(
                     std::fs::read(
                         harness
@@ -17792,7 +18372,7 @@ async fn a_set_claims_source_stays_held_while_the_claim_is_pending() {
                     .publish_claim(&harness.client, &mut claim)
                     .await
                     .unwrap();
-                harness.root.remove(&claim, now).unwrap();
+                harness.root.remove(&claim, now).await.unwrap();
             }
         })
         .await;
@@ -17809,7 +18389,7 @@ async fn a_set_part_without_an_archive_is_held_by_eviction_and_read_exactly_once
             let dir = tempfile::tempdir().unwrap();
             let harness = set_harness(dir.path()).await;
             let input = chunk_lines(0, 50, b'p');
-            let mut claim = harness.claim("held-parts.jsonl", "jsonl", &input);
+            let mut claim = harness.claim("held-parts.jsonl", "jsonl", &input).await;
             let first = harness
                 .upload(
                     &harness.client,
@@ -17841,7 +18421,7 @@ async fn a_set_part_without_an_archive_is_held_by_eviction_and_read_exactly_once
             }
             harness.assert_lines_read_once(&manifest, 50);
             let now = sparrow_server::now().unwrap();
-            harness.root.remove(&claim, now).unwrap();
+            harness.root.remove(&claim, now).await.unwrap();
         })
         .await;
 }
@@ -17866,7 +18446,7 @@ async fn a_restarted_attempt_under_grown_limits_skips_its_recorded_parts() {
             for grown in [40, 60] {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("grown.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("grown.jsonl", "jsonl", &input).await;
                 let first = parts::next_cut(
                     &input[..],
                     input.len() as u64,
@@ -17889,7 +18469,7 @@ async fn a_restarted_attempt_under_grown_limits_skips_its_recorded_parts() {
             // Every part recorded: the manifest needs no limit.
             let dir = tempfile::tempdir().unwrap();
             let harness = set_harness(dir.path()).await;
-            let mut claim = harness.claim("all.jsonl", "jsonl", &input);
+            let mut claim = harness.claim("all.jsonl", "jsonl", &input).await;
             let uploaded = harness
                 .upload(&harness.client, &claim, &parts::Resume::fresh())
                 .await;
@@ -17929,6 +18509,169 @@ async fn a_restarted_attempt_under_grown_limits_skips_its_recorded_parts() {
                 harness.parts(&manifest, "jsonl", &input).len(),
                 uploaded.len()
             );
+        })
+        .await;
+}
+
+/// INVARIANT: a publication whose acknowledgement outlasts the attempt's deadline commits
+/// once. The daemon committed the artifact before the reply was withheld; the attempt is
+/// dropped, as the watch's deadline drops it, and the retry sends the same request id on a new
+/// connection. The daemon answers it with the first artifact, so the store holds one artifact
+/// and one record, not two.
+#[tokio::test]
+async fn a_publication_acknowledged_after_its_deadline_is_not_published_twice() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use sparrow_server::consumption::Recovery;
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let relay_path = dir.path().join("deadline.sock");
+            let (relay_state, proxy) = relay(&relay_path, harness.client.capability().clone());
+            let input = chunk_lines(0, 1, b'd');
+            let mut claim = harness.claim("late.jsonl", "jsonl", &input).await;
+            let import_id = claim.journal().import_id.clone();
+
+            // The relay forwards `importPublish`, which commits, then withholds the reply. The
+            // attempt is dropped once the commit has reached the relay: the deadline's effect,
+            // with no clock.
+            relay_state.withhold_publication.set(Some(0));
+            let slow = sparrow_client::Client::connect(&relay_path).await.unwrap();
+            let attempt = Default::default();
+            tokio::select! {
+                () = relay_state.first_accepted.notified() => {}
+                result = harness.root.publish(&slow, &mut claim, &attempt) => {
+                    panic!("the acknowledgement was not withheld: {result:?}");
+                }
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no publication reached the relay"),
+            }
+            drop(slow);
+            let first = relay_state.accepted.borrow().as_ref().unwrap().id.clone();
+            let committed = harness.store.consumption_get(&import_id).unwrap();
+            assert_eq!(
+                committed.published_artifact.as_deref(),
+                Some(first.as_str())
+            );
+
+            // The retry: the claim is recovered and sent again under the same request id.
+            let Recovery::Claimed(mut retry) = harness
+                .root
+                .recover(&import_id, sparrow_server::now().unwrap())
+                .await
+                .unwrap()
+            else {
+                panic!("a published claim whose source is not removed stays claimed");
+            };
+            let again = harness.reconnect().await;
+            let second = harness.publish_claim(&again, &mut retry).await.unwrap();
+            assert_eq!(second, first, "the retry returns the first outcome");
+            let now = sparrow_server::now().unwrap();
+            assert_eq!(harness.store.artifacts(now).unwrap().len(), 1);
+            assert_eq!(harness.store.records(now).unwrap().len(), 1);
+            assert_eq!(harness.read(&first, input.len() as u64), input);
+            proxy.abort();
+        })
+        .await;
+}
+
+/// INVARIANT: an attempt dropped before the daemon receives its publication leaves no artifact
+/// or record, and the retry under the same request id publishes the claim exactly once.
+#[tokio::test]
+async fn a_publication_dropped_before_the_commit_is_published_once_by_the_retry() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use sparrow_server::consumption::Recovery;
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let relay_path = dir.path().join("undelivered.sock");
+            let (relay_state, proxy) = relay(&relay_path, harness.client.capability().clone());
+            let input = chunk_lines(0, 1, b'u');
+            let mut claim = harness.claim("early.jsonl", "jsonl", &input).await;
+            let import_id = claim.journal().import_id.clone();
+
+            // The relay holds `importPublish` before forwarding it: the attempt is dropped with
+            // nothing committed.
+            relay_state.hold_publication_unforwarded.set(true);
+            let slow = sparrow_client::Client::connect(&relay_path).await.unwrap();
+            let attempt = Default::default();
+            tokio::select! {
+                () = relay_state.publish_received.notified() => {}
+                result = harness.root.publish(&slow, &mut claim, &attempt) => {
+                    panic!("the publication was not held: {result:?}");
+                }
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no publication reached the relay"),
+            }
+            drop(slow);
+            let now = sparrow_server::now().unwrap();
+            assert!(harness.store.artifacts(now).unwrap().is_empty());
+            assert!(harness.store.records(now).unwrap().is_empty());
+            assert!(
+                harness
+                    .store
+                    .consumption_get(&import_id)
+                    .unwrap()
+                    .published_artifact
+                    .is_none()
+            );
+
+            // The retry: the claim is recovered and sent again under the same request id.
+            relay_state.hold_publication_unforwarded.set(false);
+            let Recovery::Claimed(mut retry) = harness.root.recover(&import_id, now).await.unwrap()
+            else {
+                panic!("an unpublished claim whose source is not removed stays claimed");
+            };
+            let again = harness.reconnect().await;
+            let published = harness.publish_claim(&again, &mut retry).await.unwrap();
+            assert_eq!(harness.store.artifacts(now).unwrap().len(), 1);
+            assert_eq!(harness.store.records(now).unwrap().len(), 1);
+            assert_eq!(harness.read(&published, input.len() as u64), input);
+            proxy.abort();
+        })
+        .await;
+}
+
+/// INVARIANT (#596): a set whose second part is committed but whose acknowledgement is lost
+/// is published exactly once per line. The retry recovers the claim under the same request ids,
+/// and the parts the daemon already holds are not stored again.
+#[tokio::test]
+async fn a_set_part_committed_without_its_acknowledgement_is_not_stored_twice() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use sparrow_server::consumption::Recovery;
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let relay_path = dir.path().join("withheld-part.sock");
+            let (relay_state, proxy) = relay(&relay_path, harness.client.capability().clone());
+            let lines = 50;
+            let input = chunk_lines(0, lines, b'w');
+            let mut claim = harness.claim("withheld.jsonl", "jsonl", &input).await;
+            let import_id = claim.journal().import_id.clone();
+
+            // The first part publication passes; the second is committed by the daemon and its
+            // acknowledgement is withheld, as a lost reply would be.
+            relay_state.withhold_publication.set(Some(1));
+            let slow = sparrow_client::Client::connect(&relay_path).await.unwrap();
+            let attempt = Default::default();
+            tokio::select! {
+                () = relay_state.first_accepted.notified() => {}
+                result = harness.root.publish(&slow, &mut claim, &attempt) => {
+                    panic!("the second part was not withheld: {result:?}");
+                }
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no second part reached the relay"),
+            }
+            drop(slow);
+            proxy.abort();
+
+            // The retry: the claim is recovered and the set is published under the same request ids.
+            let now = sparrow_server::now().unwrap();
+            let Recovery::Claimed(mut retry) = harness.root.recover(&import_id, now).await.unwrap()
+            else {
+                panic!("an unpublished set claim whose source is not removed stays claimed");
+            };
+            let again = harness.reconnect().await;
+            let published = harness.publish_claim(&again, &mut retry).await.unwrap();
+            let parts = harness.parts(&published, "jsonl", &input);
+            assert!(parts.len() >= 2, "the input is published as a set of parts");
+            harness.assert_lines_read_once(&published, lines);
         })
         .await;
 }
@@ -17984,7 +18727,7 @@ async fn a_frontier_draft_under_shrunk_limits_is_cancelled_and_recut_at_its_inde
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("shrunk.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("shrunk.jsonl", "jsonl", &input).await;
                 harness
                     .publish_prefix(
                         &claim,
@@ -18042,7 +18785,7 @@ async fn a_frontier_refused_by_shrunk_limits_waits_for_reclaim_then_completes() 
             let dir = tempfile::tempdir().unwrap();
             let harness = set_harness(dir.path()).await;
             let input = chunk_lines(0, 50, b'p');
-            let mut claim = harness.claim("lapsed.jsonl", "jsonl", &input);
+            let mut claim = harness.claim("lapsed.jsonl", "jsonl", &input).await;
             harness
                 .publish_prefix(
                     &claim,
@@ -18089,6 +18832,7 @@ async fn a_frontier_refused_by_shrunk_limits_waits_for_reclaim_then_completes() 
             harness
                 .root
                 .remove(&claim, sparrow_server::now().unwrap())
+                .await
                 .unwrap();
         })
         .await;
@@ -18105,7 +18849,7 @@ async fn a_draft_at_index_zero_never_takes_the_single_path() {
             for lapsed in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("zero.jsonl", "jsonl", &input);
+                let mut claim = harness.claim("zero.jsonl", "jsonl", &input).await;
                 let now = if lapsed {
                     1
                 } else {
@@ -18172,7 +18916,7 @@ async fn over_bound_consume_file_is_split_into_ordered_parts_and_removed() {
             assert!(parts.iter().all(|(format, _)| format == "jsonl"));
             let now = sparrow_server::now().unwrap();
             assert!(harness.store.records(now).unwrap().len() >= 50);
-            let removed = harness.root.remove(&claim, now).unwrap();
+            let removed = harness.root.remove(&claim, now).await.unwrap();
             assert!(removed.removed_at.is_some());
             assert!(
                 !harness
@@ -18356,11 +19100,15 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
                     .unwrap()
             };
             let receipt = async |child: tokio::process::Child| {
-                let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+                let output = tokio::time::timeout(CHILD_DEADLINE, child.wait_with_output())
                     .await
                     .unwrap()
                     .unwrap();
-                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 purrdf_lex::json::read_slice(&output.stdout, purrdf_lex::json::Limits::default())
                     .unwrap()
             };
@@ -18382,7 +19130,7 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
             tokio::select! {
                 () = relay_state.first_accepted.notified() => {}
                 result = interrupted.wait() => panic!("CLI ended before interruption: {result:?}"),
-                () = tokio::time::sleep(Duration::from_secs(30)) => panic!("no durable part reached the relay"),
+                () = tokio::time::sleep(HANG_GUARD) => panic!("no durable part reached the relay"),
             }
             interrupted.kill().await.unwrap();
             let second = relay_state.accepted.borrow().as_ref().unwrap().id.clone();
@@ -18398,7 +19146,10 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
             for (part, (_, artifact)) in accepted["parts"].as_array().unwrap().iter().zip(parts) {
                 assert_eq!(part["artifact_id"].as_str(), Some(artifact.as_str()));
             }
-            assert_eq!(receipt(run(&harness.socket, "large", "jsonl", &file)).await, accepted);
+            assert_eq!(
+                receipt(run(&harness.socket, "large", "jsonl", &file)).await,
+                accepted
+            );
             assert_eq!(std::fs::read(&file).unwrap(), input);
 
             let large_packet = vec![b's'; sparrow_core::SYSLOG_MESSAGE_BYTES + 1];
@@ -18627,6 +19378,7 @@ async fn over_bound_non_line_consume_file_is_taken_as_opaque_parts() {
                 harness
                     .root
                     .remove(&claim, sparrow_server::now().unwrap())
+                    .await
                     .unwrap();
             }
         })
@@ -18734,7 +19486,7 @@ async fn recorded_set_claim_with_a_missing_manifest_receipt_plans_uploads_and_be
             let harness = set_harness(dir.path()).await;
             let now = sparrow_server::now().unwrap();
             let sparrow_server::consumption::Recovery::Claimed(mut claim) =
-                harness.root.recover(&set.import_id, now).unwrap()
+                harness.root.recover(&set.import_id, now).await.unwrap()
             else {
                 panic!("a recorded set claim is not removed");
             };
@@ -18778,7 +19530,7 @@ async fn recorded_set_claim_with_a_missing_manifest_receipt_plans_uploads_and_be
                 sparrow_core::SetManifest::Absent
             ));
             let sparrow_server::consumption::Recovery::Claimed(mut claim) =
-                harness.root.recover(&single, now).unwrap()
+                harness.root.recover(&single, now).await.unwrap()
             else {
                 panic!("a recorded single claim is not removed");
             };

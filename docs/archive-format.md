@@ -39,7 +39,9 @@ evidence past its deadline. Ingestion can receive `STORAGE_PRESSURE`
 when the budget fills. A store that has adopted an archive policy requires
 compatible archive configuration at the next writable open.
 
-Status reports the worker phase, watermark and last failure. The offline
+Status reports the worker phase, watermark, last failure, the record a hold stands on, and the
+projection-absent marks: the count in the last committed segment, the count since the daemon
+started, and the last marked record. The offline
 `sparrow-archive` command lists, verifies and extracts from GTS files.
 [Write protocol](#write-protocol) · [Offline commands](#readers)
 
@@ -122,9 +124,9 @@ is therefore not written. Only records from layouts before 2026-11-02 can be tha
 large. Such a record is held: it is neither archived nor deleted. Selection
 stops before it, so the watermark never passes an unarchived record, and the
 writer reports it by identity and size in a structured warning.
-A record whose content projection failed at ingest is held the same way, because
-its evidence cannot be read whole. `Store::archive_held` reports the held record
-and the reason when it is the first unarchived entry. A segment that fails to
+A record whose content projection failed at ingest is not held: it is archived with its
+exact bytes and carries a projection-absent mark (section 4). `Store::archive_held` reports
+a held record and its reason when it is the first unarchived entry. A segment that fails to
 encode is halved until the failing entry stands alone, which is then named in
 the error; the worker journals that failed pass and the watermark does not move. The segment's read renews its lease while it makes
 progress, so a long segment is not a failure; only a read that stalls for the
@@ -194,6 +196,18 @@ Two link quads tie a record to its blob, one carrying the SHA-256 of the record'
 <urn:sparrow:record:HEX> <urn:sparrow:vocab:payloadBlake3> "blake3:64 hex digits" <urn:sparrow:graph:archive-links> .
 ```
 
+A record whose RDF projection could not be built is archived with its exact bytes and its two
+link quads, and its projection graph is absent. One mark quad in `urn:sparrow:graph:archive-links`
+records that absence:
+
+```text
+<urn:sparrow:record:HEX> <urn:sparrow:vocab:projectionAbsent> "REASON" <urn:sparrow:graph:archive-links> .
+```
+
+`REASON` is the projection failure's label, for example `projection_failed`. The mark is present
+only for such a record. Its bytes and both digests are exact, and a query over the projection
+cannot find the record.
+
 Artifact bytes are not copied separately. Every byte of an artifact with records
 belongs to one of its records, and a recordless artifact has no bytes. A reader
 rebuilds an artifact by joining its records' blobs in source order. `sparrow-archive`
@@ -238,11 +252,17 @@ Nothing is quarantined: the format has no quarantine files and no quarantine rec
 An entry that cannot be archived is held, so it does not leave the store unarchived and
 unreported:
 
-- A record whose bytes exceed 128 MiB (`TooLarge`), or whose content projection failed at
-  ingest (`ProjectionFailed`), is held at selection. Selection stops before it, so the
-  watermark never passes it and nothing after it is archived or deleted until it is
-  resolved. `Store::archive_held` reports the held record and the reason when it is the
-  first unarchived entry, and the worker journals it.
+- A record whose bytes exceed 128 MiB (`TooLarge`) is held at selection. Selection stops
+  before it, so the watermark never passes it and nothing after it is archived or deleted
+  until it is resolved. `Store::archive_held` reports the held record and the reason when it
+  is the first unarchived entry; the worker journals it and status names it. This is a known
+  hold: the record is neither archived nor deleted, and no space behind it is freed. No code
+  path releases it: expiry and pressure eviction stop at it. Ingest is refused with
+  `STORAGE_PRESSURE` once the budget is reached behind it.
+- A record whose content projection failed at ingest is not held. It is archived with its
+  exact bytes and both digests, and the segment marks it projection absent (section 4). A
+  marked record leaves the store only through the deletion gate of section 7, like any
+  archived record.
 - An entry the encoder refuses is found by halving the segment until it stands alone (a
   rebuild of an in-flight segment, and an `UNSUPPORTED` error, are not halved: the error
   then names the range's first entry). The prepare fails with the error naming that entry and its code, the worker journals
@@ -387,13 +407,24 @@ walks `DIR` for `*.gts` files (it also skips a directory named `.staging`, which
 format does not write), decodes each in memory through one decoder module, and
 prints one JSON line per segment with its record, artifact and blob counts. `verify`
 also fails any segment the decoder refuses, with `"ok":false` and exit 1. The tool never
-opens a live store and writes nothing.
+opens a live store. Only `index` writes, and only `DIR/payload.index`.
 
 To take one artifact out of the archive with only the NAS directory and the binary:
 `sparrow-archive list DIR` prints one JSON line per segment, whose `entries` array gives
 each artifact's `id`, `source`, `received_at` (Unix milliseconds), `byte_length` and
 `payload_id` (the BLAKE3 hash of the artifact's whole bytes, `blake3:` and 64 hex digits, read from the artifact's graph);
 `sparrow-archive verify DIR` checks every segment, refusing a segment that is not in the directory of the store its root's `STORE_ID` names (a root without `STORE_ID` is unbound and not refused on that ground), and reports an intact copy of a segment, one with the same bytes as an earlier one, as `duplicate_of` and under `duplicates` in its totals, which is not corruption; and
+`sparrow-archive find DIR PAYLOAD_ID` prints one JSON line with `payload_id`, `found` and a `matches` array naming each artifact (`artifact_id`) and the segment file (`path`) whose metadata holds that payload. A payload no segment holds prints `found:false` with an empty `matches` array and exits 0; a payload id that is not `blake3:` and 64 lower-case hex digits exits nonzero. An artifact appears once for each segment whose metadata names it, so an intact duplicate segment, or metadata repeated across segments, lists the same `artifact_id` again with its own `path`. The output adds `lookup`: `"index"` with `decoded`, the count of segments decoded in full, or `"scan"` with `reason`. Without a usable index it decodes every segment in memory, as `list` does, so a damaged segment fails it by name.
+
+`sparrow-archive index DIR` writes `DIR/payload.index`, the archive payload lookup index, and prints `{"index":"payload.index","segments":N,"entries":M}`. It decodes every segment first; a damaged segment refuses the build, names the file on stderr, exits nonzero and leaves any previous index as it was. The file is written to `payload.index.tmp` and renamed over the old one.
+
+The index is derived data. It is rebuilt from the segments alone, holds nothing a segment lacks, and is never read by expiry, archiving or retention. It is a binary file: the magic `SPAPIDX1`, a little-endian `u32` format version (1), the root's store identity (`store:<hex>`, or an empty string when the root has no `STORE_ID`), the covered segments (name relative to `DIR`, byte length, digest), the entries sorted by (payload id, artifact id, segment) with each string length-prefixed by a `u32`, and a trailing digest of everything before it. A binary that does not know it ignores the file, since discovery reads `*.gts` files only.
+
+A `find` reads, per call: the root's `STORE_ID`; the directory listing; the index file in full; and every covered segment file in full, hashing it and comparing its length and digest with the index. A segment that matches is answered from the index without decoding it. A segment that differs is decoded in full, and a decode failure fails the lookup naming that segment. The index therefore saves decoding, not reading: the whole-file read is what keeps damage in a record the index does not name from becoming invisible. The index may make a lookup faster; it never makes a damaged segment invisible. The lookup falls back to the full scan, and says why in `reason`, when there is no index, when the index is damaged, truncated or of another version, when the segments on disk are not exactly the covered set (a segment added or removed since the build), and when the root's `STORE_ID` differs from the one the index was built for.
+
+`sparrow-archive find` never writes or repairs the index; rerun `index` after segments are added. A root whose `STORE_ID` is not a store identity fails `find` by name, as it fails `verify`, and `index` refuses to build the same way.
+
+
 `sparrow-archive extract DIR ARTIFACT_ID > file` joins the artifact's records from every
 segment under `DIR` in byte order, wherever they were archived, and writes them to stdout
 only after every segment decoded with each record's bytes matching its link digest, the

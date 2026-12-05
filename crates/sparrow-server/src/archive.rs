@@ -12,7 +12,7 @@ mod decode;
 mod status;
 
 pub use status::ArchiveStatus;
-use status::Phase;
+use status::{Phase, RecordReason};
 
 use sparrow_core::{ArchiveHold, HoldReason, PreparedSegment, Store};
 use std::{
@@ -278,13 +278,17 @@ fn journal_stall(stall: &Stall) {
     );
 }
 
+/// The reason a held record carries in the journal and in status.
+fn hold_reason_name(reason: HoldReason) -> &'static str {
+    match reason {
+        HoldReason::TooLarge => "oversized",
+    }
+}
+
 /// One structured line for a held record, written on every pass that sees one. The count of
 /// held records and the bytes waiting behind the first are not known to the store.
 fn journal_held(held: &ArchiveHold) {
-    let reason = match held.reason {
-        HoldReason::TooLarge => "oversized",
-        HoldReason::ProjectionFailed => "projection_failed",
-    };
+    let reason = hold_reason_name(held.reason);
     eprintln!(
         "sparrowd: archive held record={} reason={reason} bytes={} position={} \
          count=unknown bytes_waiting=unknown; the watermark stays behind it",
@@ -1067,6 +1071,7 @@ impl Coordinator {
                 );
             }
             let (segment, dir) = self.archive(store, reservation, store_id, segment)?;
+            self.status.committed_marks(&segment.marked);
             failed_segment.clear();
             committed += 1;
             eprintln!(
@@ -1094,10 +1099,15 @@ impl Coordinator {
             return Ok(committed);
         }
         publish_position(&self.status, store)?;
-        if !self.stopped()
-            && let Some(held) = store.archive_held().map_err(ArchiveError::Store)?
-        {
-            journal_held(&held);
+        if !self.stopped() {
+            let held = store.archive_held().map_err(ArchiveError::Store)?;
+            self.status.held(held.as_ref().map(|held| RecordReason {
+                record_id: held.record_id.clone(),
+                reason: hold_reason_name(held.reason),
+            }));
+            if let Some(held) = &held {
+                journal_held(held);
+            }
         }
         Ok(committed)
     }
@@ -1197,8 +1207,19 @@ impl Worker {
 }
 
 impl Drop for Worker {
+    /// Stops the coordinator and waits for it to exit, so the coordinator thread cannot run
+    /// into process teardown. A worker that `shutdown` already joined has no handle left.
     fn drop(&mut self) {
         self.request_stop();
+        let Some(coordinator) = self.coordinator.take() else {
+            return;
+        };
+        if let Err(panic) = coordinator.join() {
+            tracing::error!(
+                cause = %panic_message(panic.as_ref()),
+                "archive coordinator panicked; drop joined it after the panic"
+            );
+        }
     }
 }
 
@@ -1437,11 +1458,15 @@ mod tests {
             status.clone(),
         )
         .unwrap();
+        // The watermark commits before the success path clears the reported failure, so the
+        // snapshot is read only once both have happened.
         assert!(
             wait_for(Duration::from_secs(30), || {
                 through(&store).as_deref() == Some(second.through.as_str())
+                    && status.snapshot().failure.is_none()
             }),
-            "the restarted coordinator did not commit the next segment"
+            "the restarted coordinator did not commit the next segment and clear its failure: {:?}",
+            status.snapshot().failure
         );
         let snapshot = status.snapshot();
         assert_eq!(snapshot.restarts, 1);

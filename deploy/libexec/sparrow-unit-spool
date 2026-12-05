@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+# SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+#
+# Follow one unit's journal lines and spool them as JSON Lines in ten-minute files for sparrow-ship. The
+# default journal is read unless SPARROW_UNIT_SPOOL_NAMESPACE names a journal namespace.
+#
+# Usage: sparrow-unit-spool UNIT SPOOL_DIR CURSOR_FILE
+#
+# By default the script keeps the lines the service manager writes about the unit ("Stopping ...",
+# "Main process exited", "The kernel OOM killer killed some processes in this unit", "Consumed ... memory
+# peak") and drops the unit's own process lines. A unit that logs to the default journal, as a system unit
+# does through stdout and stderr, needs SPARROW_UNIT_SPOOL_OWN_LINES=keep so that its failures are spooled
+# too. A namespace holds only the unit's own lines, so a namespace requires OWN_LINES=keep.
+#
+# Each unit has:
+#   * its own cursor file, given by the caller and shared with no other forwarder;
+#   * its own file names, SPOOL_DIR/unit-spool-YYYYMMDDTHHMM.jsonl, so a bucket another forwarder wrote
+#     is never appended to (sparrow-ship keys a file by device, inode, size and mtime and ships a
+#     changed file again whole);
+#   * for every record, a "source" of "systemd-manager" for a manager line and "systemd-unit" for a line
+#     from the unit's own process, so a reader can tell the two apart.
+# The bucket name is a transport grouping, not the time of the entry; each record keeps its own time. A bucket
+# comes from the entry's timestamp, except that a line never joins a bucket older than the newest bucket already
+# in SPOOL_DIR. While that newest file is open, a late line joins it. Once it has gone unwritten for
+# SPOOL_QUIET_SECONDS it is closed, and a line that is not newer than it starts a new bucket instead, so this
+# program never appends to a closed file. The shipper must settle a spool source at least
+# SPOOL_SETTLE_MARGIN_SECONDS later than SPOOL_QUIET_SECONDS (see docs/deployment.md). SPARROW_UNIT_SPOOL_NOW, when set, replaces the system clock
+# (seconds since the epoch) for the closing decision; the tests use it to set exact ages.
+#
+# The cursor file is written after each record is appended, so it never runs ahead of the spool. A
+# process crash between the append and the cursor write spools that record again on the next run: across
+# a process crash the spool is at-least-once, never lossy. Each record is fsynced, with its bucket's directory
+# entry when the record creates the bucket, before the cursor moves past it, so a host crash or power loss
+# cannot lose a record the cursor has passed. A crash during the backfill spools the whole backfill again.
+#
+# Environment:
+#   SPARROW_UNIT_SPOOL_SINCE  A journalctl --since time. Used only while CURSOR_FILE does not exist, to
+#                           backfill the first run; with a cursor, the run resumes after it.
+#   SPARROW_UNIT_SPOOL_SCOPE  "system" (default) selects with --unit; "user" follows the user journal
+#                           with --user-unit, for a user unit.
+#   SPARROW_UNIT_SPOOL_OWN_LINES  "drop" (default) omits the unit's own process lines; "keep" spools them
+#                           with "source": "systemd-unit".
+#   SPARROW_UNIT_SPOOL_NAMESPACE  A journal namespace to read, for a unit that logs to one (as a unit started
+#                           with LogNamespace= does). Unset (default) reads the default journal. Its value
+#                           must be a namespace name made of letters, digits, dots, underscores and hyphens,
+#                           and it requires SPARROW_UNIT_SPOOL_OWN_LINES=keep.
+set -euo pipefail
+unit=${1:?unit} dir=${2:?spool dir} cursor=${3:?cursor file}
+scope=${SPARROW_UNIT_SPOOL_SCOPE:-system}
+own_lines=${SPARROW_UNIT_SPOOL_OWN_LINES:-drop}
+case $scope in
+    system) select=(--unit="$unit") ;;
+    user) select=(--user-unit="$unit") ;;
+    *) printf 'sparrow-unit-spool: SPARROW_UNIT_SPOOL_SCOPE must be system or user, not %s\n' "$scope" >&2; exit 2 ;;
+esac
+case $own_lines in
+    drop) keep=false ;;
+    keep) keep=true ;;
+    *) printf 'sparrow-unit-spool: SPARROW_UNIT_SPOOL_OWN_LINES must be drop or keep, not %s\n' "$own_lines" >&2; exit 2 ;;
+esac
+namespace_args=()
+if [[ -n ${SPARROW_UNIT_SPOOL_NAMESPACE:-} ]]; then
+    [[ $SPARROW_UNIT_SPOOL_NAMESPACE =~ ^[A-Za-z0-9._-]+$ ]] || {
+        printf 'sparrow-unit-spool: SPARROW_UNIT_SPOOL_NAMESPACE must be a namespace name, not %s\n' "$SPARROW_UNIT_SPOOL_NAMESPACE" >&2
+        exit 2
+    }
+    [[ $keep == true ]] || {
+        printf 'sparrow-unit-spool: SPARROW_UNIT_SPOOL_NAMESPACE requires SPARROW_UNIT_SPOOL_OWN_LINES=keep, because a namespace holds only the unit'"'"'s own lines\n' >&2
+        exit 2
+    }
+    namespace_args=(--namespace="$SPARROW_UNIT_SPOOL_NAMESPACE")
+fi
+(umask 077 && mkdir -p -- "$dir" "$(dirname -- "$cursor")")
+# A start syncs the parent directories of the spool directory and the cursor file.
+sync -- "$(dirname -- "$dir")" "$(dirname -- "$cursor")"
+
+# A bucket is closed once its file has gone unwritten for this many seconds. A closed bucket is never
+# appended to again. Every shipper source fed by this spool must settle at least
+# SPOOL_SETTLE_MARGIN_SECONDS after this period (settle_seconds >= SPOOL_QUIET_SECONDS + margin), so a file is
+# shipped only after it has closed, with room for a spool stall between its check and its append.
+SPOOL_QUIET_SECONDS=600
+# Read by deploy/tests/spool-settle.sh, which checks shipper settle_seconds against this margin.
+# shellcheck disable=SC2034
+SPOOL_SETTLE_MARGIN_SECONDS=300
+readonly SPOOL_QUIET_SECONDS
+
+# The newest bucket already in the spool directory, printed as YYYYMMDDTHHMM, or nothing when there is none.
+newest_bucket() {
+    local LC_ALL=C files=("$1"/unit-spool-*.jsonl) newest
+    [[ -e ${files[0]} ]] || return 0
+    newest=${files[-1]##*/unit-spool-}
+    printf '%s\n' "${newest%.jsonl}"
+}
+
+# The start of bucket NAME (YYYYMMDDTHHMM, UTC) in seconds since the epoch.
+bucket_epoch() {
+    local n=$1
+    date -u -d "${n:0:4}-${n:4:2}-${n:6:2} ${n:9:2}:${n:11:2}:00" +%s
+}
+
+# The name of the ten-minute bucket that holds the UTC instant EPOCH.
+epoch_bucket() {
+    date -u -d "@$(( $1 - $1 % 600 ))" +%Y%m%dT%H%M
+}
+
+# The bucket a line goes into, given the bucket its timestamp names, the newest bucket so far and the
+# newest file's age. A late line joins the newest bucket while it is open. Once it is closed, a line that is
+# not newer than it starts the bucket of the current time, or the bucket after the newest one when the clock
+# has gone backwards, so the closed file is never appended to.
+route_bucket() {
+    local LC_ALL=C bucket=$1 newest=$2 age=$3 now=$4 target
+    if [[ -z $newest ]]; then
+        printf '%s\n' "$bucket"
+        return
+    fi
+    if (( age < SPOOL_QUIET_SECONDS )); then
+        [[ $bucket < $newest ]] && bucket=$newest
+        printf '%s\n' "$bucket"
+        return
+    fi
+    if [[ $bucket > $newest ]]; then
+        printf '%s\n' "$bucket"
+        return
+    fi
+    target=$(epoch_bucket "$now")
+    if [[ $target < $newest || $target == "$newest" ]]; then
+        target=$(epoch_bucket "$(( $(bucket_epoch "$newest") + 600 ))")
+    fi
+    printf '%s\n' "$target"
+}
+
+# JSON entries on stdin, spooled into SPOOL_DIR. $1 is the cursor file to advance after each record
+# is appended, or empty for the backfill pass, which writes its cursor once it has finished.
+spool() {
+    local LC_ALL=C cursor_out=$1 bucket cur line newest now age file synced_bucket=
+    newest=$(newest_bucket "$dir")
+    jq -r --unbuffered --arg unit "$unit" --argjson keep "$keep" '
+(._SYSTEMD_UNIT == $unit or ._SYSTEMD_USER_UNIT == $unit) as $own
+# Exact name match: a unit whose name is a prefix of this one does not match.
+| select($keep or ($own | not))
+| (.__CURSOR) as $cursor
+| (.MESSAGE | if type == "string" then . else tostring end) as $m
+| (.__REALTIME_TIMESTAMP | tonumber) as $us
+| {
+    source: (if $own then "systemd-unit" else "systemd-manager" end),
+    priority: (try ((.PRIORITY // "6") | tonumber) catch null),
+    realtime_usec: $us,
+    time: ($us / 1000000 | todate),
+    unit: $unit,
+    manager: (._COMM // null),
+    message: $m
+  }
+| with_entries(select(.value != null))
+| ((($us / 1000000 | floor) / 600 | floor) * 600 | strftime("%Y%m%dT%H%M")) as $bucket
+| "\($bucket)\t\($cursor)\t\(tojson)"' |
+        while IFS=$'\t' read -r bucket cur line; do
+            now=${SPARROW_UNIT_SPOOL_NOW:-$(date +%s)}
+            age=0
+            if [[ -n $newest ]]; then
+                age=$(( now - $(stat -c %Y -- "$dir/unit-spool-$newest.jsonl") ))
+            fi
+            bucket=$(route_bucket "$bucket" "$newest" "$age" "$now")
+            newest=$bucket
+            file=$dir/unit-spool-$bucket.jsonl
+            printf '%s\n' "$line" >> "$file"
+            # The record reaches disk before the cursor moves past it. The first record this process writes to a
+            # bucket also syncs the spool directory, so a bucket created by an earlier run that died before its
+            # directory sync is made durable too.
+            sync -- "$file"
+            if [[ $bucket != "$synced_bucket" ]]; then
+                sync -- "$dir"
+                synced_bucket=$bucket
+            fi
+            if [[ -n $cursor_out ]]; then
+                printf '%s\n' "$cur" > "$cursor_out.tmp"
+                mv -f -- "$cursor_out.tmp" "$cursor_out"
+            fi
+        done
+}
+
+# journalctl refuses --since together with a cursor, so the backfill is its own pass: spool everything
+# since the given time, then start the cursor at the last entry that pass saw (or at the journal's
+# newest entry, when it saw none) and follow from there.
+if [[ ! -e $cursor && -n ${SPARROW_UNIT_SPOOL_SINCE:-} ]]; then
+    seen=$(mktemp -- "$cursor.backfill.XXXXXX")
+    journalctl "${namespace_args[@]}" "${select[@]}" --since="$SPARROW_UNIT_SPOOL_SINCE" --output=json --no-pager > "$seen"
+    spool '' < "$seen"
+    last=$(tail -n 1 -- "$seen" | jq -r '.__CURSOR // empty')
+    if [[ -z $last ]]; then
+        last=$(journalctl "${namespace_args[@]}" --lines=1 --output=json --no-pager | jq -r '.__CURSOR // empty')
+    fi
+    [[ -n $last ]] || { printf 'sparrow-unit-spool: cannot find a journal cursor to start from\n' >&2; exit 1; }
+    printf '%s\n' "$last" > "$cursor.tmp"
+    mv -f -- "$cursor.tmp" "$cursor"
+    rm -f -- "${seen:?}"
+fi
+
+# With a cursor, resume after it; without one (and without a backfill), read the whole journal.
+if [[ -e $cursor ]]; then
+    start=(--after-cursor="$(<"$cursor")")
+else
+    start=(--lines=all)
+fi
+journalctl "${namespace_args[@]}" "${select[@]}" --output=json --follow --no-pager "${start[@]}" | spool "$cursor"

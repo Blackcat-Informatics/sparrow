@@ -135,7 +135,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(address) => match start_wait::until(
             &mut interrupt,
             &format!("bind the public TCP address {address}"),
-            async || tokio::net::TcpListener::bind(address).await,
+            async || {
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|error| {
+                        start_wait::held_unnamed(
+                            &format!("the public TCP address {address}"),
+                            error,
+                        )
+                    })
+            },
             start_wait::bind_hold,
         )
         .await
@@ -186,7 +195,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bound = start_wait::until(
         &mut interrupt,
         "bind the local endpoint",
-        async || local_endpoint::LocalEndpoint::bind(&config.socket_path, &session.store).await,
+        async || {
+            local_endpoint::LocalEndpoint::bind(&config.socket_path, &session.store)
+                .await
+                .map_err(|error| start_wait::held_path(&config.socket_path, error))
+        },
         start_wait::bind_hold,
     )
     .await;
@@ -209,7 +222,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let bound = start_wait::until(
                 &mut interrupt,
                 "bind the ingest socket",
-                async || local_endpoint::LocalEndpoint::bind_ingest(path, gid).await,
+                async || {
+                    local_endpoint::LocalEndpoint::bind_ingest(path, gid)
+                        .await
+                        .map_err(|error| start_wait::held_path(path, error))
+                },
                 start_wait::bind_hold,
             )
             .await;

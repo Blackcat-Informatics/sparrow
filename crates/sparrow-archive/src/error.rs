@@ -32,6 +32,18 @@ pub enum ArchiveError {
         /// The artifact identity asked for.
         artifact_id: String,
     },
+    /// The payload identity asked for is not `blake3:` followed by 64 lower-case hex digits.
+    InvalidPayloadId {
+        /// The value as given.
+        value: String,
+    },
+    /// The root's `STORE_ID` file names something other than a store identity.
+    InvalidStoreId {
+        /// The `STORE_ID` file.
+        path: PathBuf,
+        /// Its content, without the trailing newline.
+        value: String,
+    },
 }
 
 impl fmt::Display for ArchiveError {
@@ -45,6 +57,15 @@ impl fmt::Display for ArchiveError {
             Self::NotFound { artifact_id } => {
                 write!(f, "no segment under the directory holds {artifact_id}")
             }
+            Self::InvalidPayloadId { value } => write!(
+                f,
+                "{value:?} is not a payload id: expected blake3: and 64 lower-case hex digits"
+            ),
+            Self::InvalidStoreId { path, value } => write!(
+                f,
+                "{} is not a store identity: {value:?} (expected store: and hex digits)",
+                path.display()
+            ),
         }
     }
 }

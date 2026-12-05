@@ -139,23 +139,59 @@ fn extract_writes_the_ingested_bytes_of_one_artifact() {
     }
 }
 
-/// Value: an artifact with no bytes holds no records, so no segment carries it and
-/// extraction names the missing artifact rather than writing an empty file.
+/// INVARIANT: a reader meets a projection-absent mark on a record and extracts the record's
+/// exact bytes without failing. The mark is a fact about the record; the reader needs no
+/// projection graph for it.
 #[test]
-fn extract_refuses_an_empty_artifact_that_no_segment_carries() {
+fn a_reader_meets_the_projection_absent_mark_and_extracts_the_exact_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    fixture_segment(
+        root.path(),
+        "marked",
+        &sparrow_test_support::SegmentFixture {
+            projection_absent: Some("projection_failed"),
+            ..sparrow_test_support::SegmentFixture::new(b"alpha\n", b"alpha\n")
+        },
+    );
+    let output = extract(root.path(), "artifact:aa");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b"alpha\n");
+}
+
+/// INVARIANT: the reader exposes a record's projection-absent mark on the decoded record, so a
+/// consumer can count bytes-only records. A record without a mark reads as `None`.
+#[test]
+fn the_decoded_record_exposes_its_projection_absent_mark() {
+    let marked = sparrow_test_support::segment_with(&sparrow_test_support::SegmentFixture {
+        projection_absent: Some("projection_failed"),
+        ..sparrow_test_support::SegmentFixture::new(b"alpha\n", b"alpha\n")
+    });
+    let segment = sparrow_archive::Segment::from_bytes(Path::new("marked.gts"), &marked).unwrap();
+    assert_eq!(
+        segment.records()[0].projection_absent.as_deref(),
+        Some("projection_failed")
+    );
+    let plain = sparrow_test_support::segment_with(&sparrow_test_support::SegmentFixture::new(
+        b"alpha\n", b"alpha\n",
+    ));
+    let segment = sparrow_archive::Segment::from_bytes(Path::new("plain.gts"), &plain).unwrap();
+    assert_eq!(segment.records()[0].projection_absent, None);
+}
+
+/// INVARIANT: an empty JSON artifact's one empty record fails its projection, so it is archived
+/// bytes-only with the projection-absent mark rather than held. Its segment carries the record,
+/// and extraction of the artifact succeeds with no bytes.
+#[test]
+fn an_empty_json_artifact_is_archived_bytes_only() {
     let archive_dir = tempfile::tempdir().unwrap();
     let (ids, paths) = archive(
         archive_dir.path(),
         ArchivePolicy::default(),
         &[("req-empty", "host-e", "json", b"", T1)],
     );
-    assert!(
-        paths.is_empty(),
-        "an empty artifact has no records to archive"
-    );
-    std::fs::create_dir_all(archive_dir.path().join("segments")).unwrap();
+    assert_eq!(paths.len(), 1, "the empty record is archived, not held");
     let output = extract(archive_dir.path(), &ids[0]);
-    assert!(!output.status.success());
+    assert!(output.status.success(), "{:?}", output.stderr);
     assert!(output.stdout.is_empty());
 }
 
@@ -652,4 +688,292 @@ fn an_artifact_is_found_by_payload_id_live_and_in_the_archive() {
     let output = extract(archive_dir.path(), &sent.id);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(output.stdout, FIRST);
+}
+
+/// A person finds the artifact and segment file that hold one payload with only
+/// the directory and the binary. `find` names that artifact and no other, reports an absent
+/// payload as `found:false` with exit 0, and refuses a payload id that is not in canonical
+/// form with a nonzero exit and nothing on stdout.
+#[test]
+fn find_names_the_artifact_and_segment_of_a_payload_and_reports_absence() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let (ids, path) = archive_two(archive_dir.path());
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+
+    let found = run(&["find", root, &payload]);
+    let text = String::from_utf8(found.stdout).unwrap();
+    assert_eq!(found.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"found\":true"), "{text}");
+    assert!(
+        text.contains(&format!("\"artifact_id\":\"{}\"", ids[0])),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\"path\":\"{}\"", path.display())),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&ids[1]),
+        "the lookup names only the payload's artifact: {text}"
+    );
+
+    let absent = format!("blake3:{}", "0".repeat(64));
+    let missing = run(&["find", root, &absent]);
+    let text = String::from_utf8(missing.stdout).unwrap();
+    assert_eq!(missing.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"found\":false"), "{text}");
+    assert!(text.contains("\"matches\":[]"), "{text}");
+
+    let not_a_root = archive_dir.path().join("no-such-directory");
+    let malformed = run(&["find", not_a_root.to_str().unwrap(), "blake3:ABC"]);
+    let stderr = String::from_utf8(malformed.stderr).unwrap();
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(malformed.stdout.is_empty());
+    assert!(stderr.contains("is not a payload id"), "{stderr}");
+}
+
+/// A damaged segment never disappears from a lookup. `find` fails and names
+/// the damaged file even when the payload sits in an intact segment, because a skipped
+/// segment could report the payload absent when it is present. Nothing reaches stdout.
+#[test]
+fn find_fails_by_name_on_a_damaged_segment_even_when_another_holds_the_payload() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    archive_two(archive_dir.path());
+    let damaged = archive_dir.path().join("segments").join("zz-damaged.gts");
+    std::fs::write(&damaged, b"not a segment").unwrap();
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+
+    let output = run(&["find", root, &payload]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(output.stdout.is_empty());
+    assert!(error.contains(&damaged.display().to_string()), "{error}");
+}
+
+/// Two segments under `root`, one holding only FIRST (the payload the tests look up) and one
+/// holding only SECOND. Returns `(first, second)`. Each segment comes from its own archive run,
+/// so the record of each payload sits in its own file.
+fn two_segments(root: &Path) -> (PathBuf, PathBuf) {
+    let first_dir = tempfile::tempdir().unwrap();
+    let (_, first) = archive(
+        first_dir.path(),
+        ArchivePolicy::default(),
+        &[("req-a", "host-a", "log", FIRST, T1)],
+    );
+    let second_dir = tempfile::tempdir().unwrap();
+    let (_, second) = archive(
+        second_dir.path(),
+        ArchivePolicy::default(),
+        &[("req-b", "host-b", "jsonl", SECOND, T2)],
+    );
+    let segments = root.join("segments");
+    std::fs::create_dir_all(&segments).unwrap();
+    let first_copy = segments.join("a-first.gts");
+    let second_copy = segments.join("b-second.gts");
+    std::fs::copy(&first[0], &first_copy).unwrap();
+    std::fs::copy(&second[0], &second_copy).unwrap();
+    (first_copy, second_copy)
+}
+
+/// A lookup through the index answers exactly as the scan does, names the artifact and file, and
+/// reports absence the same way. The index is built by the binary and read back by `find`.
+#[test]
+fn an_index_built_by_the_binary_answers_like_the_scan() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let (ids, path) = archive_two(archive_dir.path());
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+
+    let built = run(&["index", root]);
+    let text = String::from_utf8(built.stdout).unwrap();
+    assert_eq!(built.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"segments\":1,\"entries\":2"), "{text}");
+    assert!(archive_dir.path().join("payload.index").is_file());
+
+    let found = run(&["find", root, &payload]);
+    let text = String::from_utf8(found.stdout).unwrap();
+    assert_eq!(found.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"index\""), "{text}");
+    assert!(text.contains("\"decoded\":0"), "{text}");
+    assert!(text.contains("\"found\":true"), "{text}");
+    assert!(
+        text.contains(&format!("\"artifact_id\":\"{}\"", ids[0])),
+        "{text}"
+    );
+    assert!(!text.contains(&ids[1]), "{text}");
+    assert!(
+        text.contains(&format!("\"path\":\"{}\"", path.display())),
+        "{text}"
+    );
+
+    let absent = format!("blake3:{}", "0".repeat(64));
+    let missing = run(&["find", root, &absent]);
+    let text = String::from_utf8(missing.stdout).unwrap();
+    assert_eq!(missing.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"index\""), "{text}");
+    assert!(text.contains("\"found\":false"), "{text}");
+}
+
+/// Without an index, or with one that does not cover every segment on disk, `find` decodes the
+/// archive and says why the index was not used.
+#[test]
+fn a_missing_or_stale_index_falls_back_to_the_scan_and_says_why() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let (_, path) = archive_two(archive_dir.path());
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+
+    let missing = run(&["find", root, &payload]);
+    let text = String::from_utf8(missing.stdout).unwrap();
+    assert_eq!(missing.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"scan\""), "{text}");
+    assert!(text.contains("no payload index exists"), "{text}");
+    assert!(text.contains("\"found\":true"), "{text}");
+
+    assert!(run(&["index", root]).status.success());
+    let copy = archive_dir.path().join("segments").join("zz-copy.gts");
+    std::fs::copy(&path, &copy).unwrap();
+    let stale = run(&["find", root, &payload]);
+    let text = String::from_utf8(stale.stdout).unwrap();
+    assert_eq!(stale.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"scan\""), "{text}");
+    assert!(text.contains("does not cover exactly"), "{text}");
+    assert!(text.contains("\"found\":true"), "{text}");
+}
+
+/// An index built for one store identity is not trusted under another: the lookup scans and
+/// names both identities.
+#[test]
+fn an_index_built_for_another_store_falls_back_to_the_scan() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let _ = archive_two(archive_dir.path());
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+    std::fs::write(archive_dir.path().join("STORE_ID"), "store:aa\n").unwrap();
+    assert!(run(&["index", root]).status.success());
+    std::fs::write(archive_dir.path().join("STORE_ID"), "store:bb\n").unwrap();
+
+    let found = run(&["find", root, &payload]);
+    let text = String::from_utf8(found.stdout).unwrap();
+    assert_eq!(found.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"scan\""), "{text}");
+    assert!(text.contains("built for store:aa"), "{text}");
+    assert!(text.contains("names store:bb"), "{text}");
+    assert!(text.contains("\"found\":true"), "{text}");
+}
+
+/// A `STORE_ID` that is not a store identity fails `find` by name, as it fails `verify`.
+#[test]
+fn a_malformed_store_id_fails_find_by_name() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let _ = archive_two(archive_dir.path());
+    std::fs::write(archive_dir.path().join("STORE_ID"), "store:zz\n").unwrap();
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+
+    let found = run(&["find", root, &payload]);
+    let stderr = String::from_utf8(found.stderr).unwrap();
+    assert_ne!(found.status.code(), Some(0));
+    assert!(stderr.contains("not a store identity"), "{stderr}");
+    assert!(stderr.contains("STORE_ID"), "{stderr}");
+    assert!(found.stdout.is_empty());
+}
+
+/// With two segments on disk, the index path reports the payload from the segment that names
+/// it and from no other segment.
+#[test]
+fn the_index_names_only_the_segment_that_holds_the_payload() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let _ = two_segments(archive_dir.path());
+    assert!(run(&["index", root]).status.success());
+
+    let found = run(&["find", root, &purrdf::gts::writer::digest_string(SECOND)]);
+    let text = String::from_utf8(found.stdout).unwrap();
+    assert_eq!(found.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"index\""), "{text}");
+    assert!(text.contains("b-second.gts"), "{text}");
+    assert!(!text.contains("a-first.gts"), "{text}");
+}
+
+/// A damaged index is never trusted: a flipped byte fails its checksum and the lookup scans.
+#[test]
+fn a_damaged_index_falls_back_to_the_scan() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    archive_two(archive_dir.path());
+    assert!(run(&["index", root]).status.success());
+    let index = archive_dir.path().join("payload.index");
+    let mut bytes = std::fs::read(&index).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    std::fs::write(&index, &bytes).unwrap();
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+
+    let output = run(&["find", root, &payload]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("\"lookup\":\"scan\""), "{text}");
+    assert!(text.contains("payload index is damaged"), "{text}");
+    assert!(text.contains("\"found\":true"), "{text}");
+}
+
+/// A covered segment damaged after indexing fails the lookup by name, both when the segment holds
+/// the payload's own record (the index names it) and when it holds only another record that the
+/// index does not name for this payload. The damage is a byte the decoder rejects, found with the
+/// decoder itself (`verify`), so the test does not rely on a guessed offset. The whole segment is
+/// compared with the index, so the second case is caught as well as the first.
+#[test]
+fn a_covered_segment_damaged_after_indexing_fails_the_lookup_in_a_named_or_unnamed_record() {
+    let payload = purrdf::gts::writer::digest_string(FIRST);
+    for (label, pick) in [("named", 0), ("unnamed", 1)] {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let root = archive_dir.path().to_str().unwrap();
+        let segments = two_segments(archive_dir.path());
+        let target = if pick == 0 { &segments.0 } else { &segments.1 };
+        assert!(run(&["index", root]).status.success());
+
+        let intact = std::fs::read(target).unwrap();
+        let broken_at = (0..intact.len())
+            .find(|&at| {
+                let mut bytes = intact.clone();
+                bytes[at] ^= 0x20;
+                sparrow_archive::verify(&bytes).is_err()
+            })
+            .unwrap_or_else(|| {
+                panic!("{label}: no byte of the segment is rejected by the decoder")
+            });
+        let mut bytes = intact.clone();
+        bytes[broken_at] ^= 0x20;
+        std::fs::write(target, &bytes).unwrap();
+
+        let output = run(&["find", root, &payload]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {error}");
+        assert!(output.stdout.is_empty(), "{label}");
+        assert!(
+            error.contains(&target.display().to_string()),
+            "{label}: {error}"
+        );
+    }
+}
+
+/// The index is written only when every segment decodes: a damaged segment refuses the build
+/// by name and leaves no index behind.
+#[test]
+fn building_the_index_refuses_a_damaged_segment_and_writes_nothing() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path().to_str().unwrap();
+    let (_, path) = archive_two(archive_dir.path());
+    std::fs::write(&path, b"not a segment").unwrap();
+
+    let output = run(&["index", root]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(output.stdout.is_empty());
+    assert!(error.contains(&path.display().to_string()), "{error}");
+    assert!(!archive_dir.path().join("payload.index").exists());
+    assert!(!archive_dir.path().join("payload.index.tmp").exists());
 }

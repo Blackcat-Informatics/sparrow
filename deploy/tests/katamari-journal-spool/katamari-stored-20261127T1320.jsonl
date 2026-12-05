@@ -1,0 +1,3 @@
+{"event":"stored","vault":"abcdefghijklmnopqrstuvw234","priority":6,"realtime_usec":1795785600000000,"time":"2026-11-27T13:20:00Z","unit":"katamari-stored.service","message":"stored vault=abcdefghijklmnopqrstuvw234 bytes=1"}
+{"event":"[104,105]","priority":3,"realtime_usec":1795785601000000,"time":"2026-11-27T13:20:01Z","unit":"katamari-stored.service","message":"[104,105]"}
+{"event":"no","priority":6,"realtime_usec":1795785602000000,"time":"2026-11-27T13:20:02Z","unit":"katamari-stored.service","message":"no priority field"}

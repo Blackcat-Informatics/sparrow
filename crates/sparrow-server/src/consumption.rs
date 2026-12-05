@@ -32,6 +32,8 @@ pub enum Error {
     Io(std::io::Error),
     /// Contradictory or unsupported source/namespace state.
     State(&'static str),
+    /// A publication attempt ran past its deadline; the text names the phases it reached.
+    Deadline(String),
     /// A discovered declared-finished generation is terminal; this does not defer other scan entries.
     FinishedGeneration(&'static str),
     /// `--private-intake` would rebind two configured roots with one final component to one
@@ -53,6 +55,7 @@ impl std::fmt::Display for Error {
             Self::Upload(e) => std::fmt::Display::fmt(e, f),
             Self::Io(e) => std::fmt::Display::fmt(e, f),
             Self::State(message) | Self::FinishedGeneration(message) => f.write_str(message),
+            Self::Deadline(message) => f.write_str(message),
             Self::PrivateRootShared {
                 private,
                 first,
@@ -272,6 +275,16 @@ mod crash_tests;
 #[cfg(test)]
 mod quarantine_tests;
 
+/// Drives one async claim operation to completion from a synchronous test.
+#[cfg(test)]
+pub(crate) fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
 /// Whether a stored directory inode names the directory held now. The device number is never
 /// compared: it changes across a reboot on btrfs subvolumes, network, overlay and re-enumerated
 /// mounts, and the held descriptor already fixes the directory within one run.
@@ -282,6 +295,17 @@ fn bound(stored_inode: u64, current_inode: u64) -> bool {
 
 fn observation(file: &File) -> Result<ConsumptionGeneration, Error> {
     generation(CompletedFileIdentity::capture(&file.metadata()?))
+}
+
+/// Flush `file` on the blocking pool. A durability wait can take as long as the disk takes, so it
+/// never runs on the consume thread, where the publication deadline and the RPC connection are
+/// polled. The flush covers the same descriptor as a direct `sync_all`.
+async fn sync_off_thread(file: &File) -> Result<(), Error> {
+    let file = file.try_clone()?;
+    tokio::task::spawn_blocking(move || file.sync_all())
+        .await
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?
+        .map_err(Error::Io)
 }
 
 pub(crate) fn generation(identity: CompletedFileIdentity) -> Result<ConsumptionGeneration, Error> {
@@ -553,14 +577,14 @@ impl ClaimRoot {
 
     /// Reserve a scheduler-admitted, stable completed generation before moving it.
     /// This is not a readiness detector; expected identity comes from quiet/handoff evidence.
-    pub fn reserve(
+    pub async fn reserve(
         &self,
         relative: &Path,
         expected: CompletedFileIdentity,
         source: &str,
         format: &str,
     ) -> Result<ConsumptionJournal, Error> {
-        let (_file, directories) = self.prepare_source(relative, expected)?;
+        let (_file, directories) = self.prepare_source(relative, expected).await?;
         Ok(self.store.consumption_reserve(
             &self.watch,
             relative.as_os_str().as_bytes(),
@@ -574,7 +598,7 @@ impl ClaimRoot {
         )?)
     }
 
-    pub(crate) fn handoff(
+    pub(crate) async fn handoff(
         &self,
         intent: &sparrow_core::ConsumptionHandoff,
         source: &str,
@@ -585,13 +609,15 @@ impl ClaimRoot {
             return Err(Error::State("handoff belongs to another claim root"));
         }
         let relative = Path::new(std::ffi::OsStr::from_bytes(&intent.relative_path));
-        let (_file, directories) = self.prepare_source(relative, identity(&intent.observed))?;
+        let (_file, directories) = self
+            .prepare_source(relative, identity(&intent.observed))
+            .await?;
         Ok(self
             .store
             .consumption_handoff_reserve(intent, source, format, directories, now)?)
     }
 
-    fn prepare_source(
+    async fn prepare_source(
         &self,
         relative: &Path,
         expected: CompletedFileIdentity,
@@ -614,15 +640,15 @@ impl ClaimRoot {
             ));
         }
         expected.require(&file)?;
-        file.sync_all()?;
-        parent.sync_all()?;
+        sync_off_thread(&file).await?;
+        sync_off_thread(&parent).await?;
         expected.require(&file)?;
         Ok((file, self.directories(&parent)?))
     }
 
     /// Reconcile a reserved/claimed source through the same atomic move path.
     /// A replacement at its old path is never uploaded or removed on old ownership.
-    pub fn recover(&self, id: &str, now: u64) -> Result<Recovery, Error> {
+    pub async fn recover(&self, id: &str, now: u64) -> Result<Recovery, Error> {
         let mut journal = self.store.consumption_get(id)?;
         self.scope(&journal)?;
         if journal.removed_at.is_some() {
@@ -636,7 +662,7 @@ impl ClaimRoot {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 if journal.published_id().is_some() {
                     let artifact = self.publication(&journal, now)?;
-                    self.inflight.sync_all()?;
+                    sync_off_thread(&self.inflight).await?;
                     return Ok(Recovery::Removed(
                         self.store.consumption_removed(
                             id,
@@ -695,18 +721,16 @@ impl ClaimRoot {
         } else {
             // Never synchronize the source-parent removal before the destination
             // and source contents are durable: every interrupted move has a copy.
-            file.sync_all()?;
+            sync_off_thread(&file).await?;
             #[cfg(test)]
             sparrow_test_support::crash::checkpoint("claim_contents_synced");
-            self.inflight.sync_all()?;
+            sync_off_thread(&self.inflight).await?;
             #[cfg(test)]
             sparrow_test_support::crash::checkpoint("claim_destination_synced");
-            parent
-                .as_ref()
-                .ok_or(Error::State(
-                    "unconfirmed claim has no original parent descriptor",
-                ))?
-                .sync_all()?;
+            let parent_dir = parent.as_ref().ok_or(Error::State(
+                "unconfirmed claim has no original parent descriptor",
+            ))?;
+            sync_off_thread(parent_dir).await?;
             #[cfg(test)]
             sparrow_test_support::crash::checkpoint("claim_parent_synced");
             require(&file, &observed)?;
@@ -777,7 +801,7 @@ impl ClaimRoot {
     /// consume root contains it (roots never overlap) and the scanner never reads it. It is
     /// created on first use. The root's own identity is checked first, so a replaced root is
     /// never given a directory.
-    fn quarantine_dir(
+    async fn quarantine_dir(
         &self,
         root_path: &Path,
         roots: &[std::path::PathBuf],
@@ -823,7 +847,7 @@ impl ClaimRoot {
             .to_owned();
         if create {
             match fs::mkdirat(&parent, dirname.as_os_str(), Mode::from_raw_mode(0o700)) {
-                Ok(()) => parent.sync_all()?,
+                Ok(()) => sync_off_thread(&parent).await?,
                 Err(error) if error == rustix::io::Errno::EXIST => {}
                 Err(error) => return Err(error.into()),
             }
@@ -871,7 +895,7 @@ impl ClaimRoot {
     /// has one name at every instant, and every step is idempotent. A claim whose source already
     /// sits in quarantine (an earlier run stopped before retiring it) skips the move. A claim
     /// with a recorded publication is refused here: its source is removed by recovery.
-    pub(crate) fn quarantine(
+    pub(crate) async fn quarantine(
         &self,
         root_path: &Path,
         roots: &[std::path::PathBuf],
@@ -897,7 +921,7 @@ impl ClaimRoot {
                 "the retired claim record is full (1024 rows): the refused source stays in its private claim directory and the claim stays pending, holding one of 16 journal slots; at 16 such claims no watch claims a new file",
             ));
         }
-        let (directory, dirname) = self.quarantine_dir(root_path, roots, true)?;
+        let (directory, dirname) = self.quarantine_dir(root_path, roots, true).await?;
         let moved = match open(&directory, Path::new(id), OFlags::RDONLY, BENEATH) {
             Ok(_) => {
                 // A source in both places is never retired: the claim stays pending and
@@ -925,10 +949,10 @@ impl ClaimRoot {
                 BENEATH,
             )?;
             std::io::Write::write_all(&mut note, refusal.sidecar(&journal).as_bytes())?;
-            note.sync_all()?;
+            sync_off_thread(&note).await?;
             fs::renameat_with(&self.inflight, id, &directory, id, RenameFlags::NOREPLACE)?;
-            directory.sync_all()?;
-            self.inflight.sync_all()?;
+            sync_off_thread(&directory).await?;
+            sync_off_thread(&self.inflight).await?;
         }
         let reason = refusal.reason(&dirname.to_string_lossy(), id);
         Ok(self
@@ -939,7 +963,7 @@ impl ClaimRoot {
     /// The refusal of claim `id` when an earlier run moved its source into quarantine and
     /// stopped before retiring the claim: the private source is gone and the quarantine holds
     /// it with its refusal. None when the private source exists or nothing was quarantined.
-    pub(crate) fn interrupted_quarantine(
+    pub(crate) async fn interrupted_quarantine(
         &self,
         root_path: &Path,
         roots: &[std::path::PathBuf],
@@ -950,7 +974,7 @@ impl ClaimRoot {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let (directory, _) = match self.quarantine_dir(root_path, roots, false) {
+        let (directory, _) = match self.quarantine_dir(root_path, roots, false).await {
             Ok(found) => found,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(None);
@@ -1083,6 +1107,12 @@ impl ClaimRoot {
         format: sparrow_client::Format,
         missing: Option<MissingLimits>,
     ) -> Result<String, Error> {
+        // Hashed once per claim; a retry reuses it, and `validate_claim` has already matched
+        // the file to its observation for this attempt.
+        let payload = attempt
+            .progress
+            .timed_digest(attempt.parts.whole_payload(&claim.file))
+            .await?;
         let receipt = client
             .import_open_file_with_progress(
                 &claim.journal.request_id,
@@ -1090,6 +1120,7 @@ impl ClaimRoot {
                 format,
                 &mut claim.file,
                 Some(Arc::clone(&attempt.progress)),
+                Some(payload.as_str()),
             )
             .await
             .map_err(|error| match missing {
@@ -1216,7 +1247,7 @@ impl ClaimRoot {
 
     /// Remove only the private exact claimed generation after verifying its
     /// original durable publication. Failed unlink/sync retains recovery ownership.
-    pub fn remove(&self, claim: &ClaimedFile, now: u64) -> Result<ConsumptionJournal, Error> {
+    pub async fn remove(&self, claim: &ClaimedFile, now: u64) -> Result<ConsumptionJournal, Error> {
         let journal = self.store.consumption_get(&claim.journal.import_id)?;
         self.scope(&journal)?;
         if journal.removed_at.is_some() {
@@ -1241,7 +1272,7 @@ impl ClaimRoot {
         fs::unlinkat(&self.inflight, journal.import_id.as_str(), AtFlags::empty())?;
         #[cfg(test)]
         sparrow_test_support::crash::checkpoint("remove_after_unlink");
-        self.inflight.sync_all()?;
+        sync_off_thread(&self.inflight).await?;
         #[cfg(test)]
         sparrow_test_support::crash::checkpoint("remove_directory_synced");
         let removed =
