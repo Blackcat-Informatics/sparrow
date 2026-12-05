@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/bcf4fe61e3c8845a32981e539f281ad7915844a82179fc50ae823ec6c0002cbb>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907f77624024539542940f2ec01b3d34094383313ec268b1f57c6>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
@@ -305,6 +305,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/bcf4fe61e3c884
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/tcp-daemon-test-binding> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/temporal-backend-candidates> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/test-child-socket-admission> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/test-wall-clock-millis> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/text-analysis> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/text-ranking> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/time-index-record-certification> .
@@ -3634,6 +3635,16 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/bcf4fe61e3c884
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: schema 38 active file capture qualification." .
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#summary> "Native process starts and TCP reservations share one harness lock so forked children cannot hold a released reservation before exec." .
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
+<#job/test-wall-clock-millis> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::clock::wall_millis" .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(test_wall_millis|test_now_millis)$" .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::clock::wall_millis" .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#jobId> "test-wall-clock-millis" .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#specRef> "crates/sparrow-test-support/src/clock.rs module documentation; AGENTS.md: shared dev-only fixtures." .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#summary> "Tests that place event times relative to ingested receipts share one dev-only wall-clock reader in Unix milliseconds; production code uses the checked acceptance clock." .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/storage.rs" .
+<#job/test-wall-clock-millis> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
 <#job/text-analysis> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/text-analysis> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/text-analysis> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "purrdf_text::Analyzer::resolve" .
