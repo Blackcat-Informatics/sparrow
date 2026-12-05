@@ -25,7 +25,10 @@
 //!
 //! Each wait journals what it waits for on its first observation, again when the reason
 //! changes and as a reminder every [`REMINDER`], re-checks on an interval chosen per condition,
-//! and ends at once on SIGINT. SIGTERM keeps its default action, which ends the process at
+//! and ends at once on SIGINT. Every line states how long the wait has run and how it ends. A
+//! held address or socket name ends the start after [`BIND_LIMIT`], with the holder's process
+//! ID and command in the failure where `/proc` names one ([`held_path`]) and an explicit
+//! statement where it does not; the other waits end when their condition clears. SIGTERM keeps its default action, which ends the process at
 //! once, as it does while serving: before the store opens there is nothing to drain, and
 //! after it SIGINT alone takes the orderly teardown.
 
@@ -42,6 +45,7 @@ use std::{
         },
     },
     path::Path,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -58,6 +62,13 @@ pub const OPEN_RETRY: Duration = Duration::from_secs(30);
 /// How often a held address is tried again: one bind, cheap. A departing owner leaves within the
 /// unit's 120 s stop timeout, so the wait is short and bounded by the owner, not by this.
 pub const BIND_RETRY: Duration = Duration::from_secs(1);
+/// How long a held address or socket name is waited for before the start fails. The unit gives
+/// a departing owner `TimeoutStopSec=120` to leave, so the wait covers that stop in full plus
+/// thirty seconds for the owner's socket teardown and for the supervisor's own restart delay
+/// to overlap it. An owner still there after that is not departing: another instance or a
+/// foreign process holds the name, and a person must act. The start then fails with the
+/// holder named, and the unit's restart delay spaces the next attempt.
+pub const BIND_LIMIT: Duration = Duration::from_secs(150);
 /// A wait whose reason has not changed is journaled again after this long, so a long wait stays
 /// visible in the journal without a line per check.
 const REMINDER: Duration = Duration::from_secs(60);
@@ -160,8 +171,8 @@ pub fn consume_start_failure(error: crate::consumption::Error) -> Box<dyn Error>
     use crate::consumption::Error as Start;
     let refused = match &error {
         Start::State(_) | Start::FinishedGeneration(_) | Start::PrivateRootShared { .. } => true,
-        // An I/O error is not named as deterministic.
-        Start::Io(_) => false,
+        // An I/O error is not named as deterministic, and a deadline is a timing outcome.
+        Start::Io(_) | Start::Deadline(_) => false,
         Start::Storage(error) => matches!(error.code, "UNSUPPORTED" | "INVALID_ARGUMENT"),
         Start::Upload(_) => false,
     };
@@ -226,6 +237,9 @@ pub struct Hold {
     pub key: &'static str,
     /// How soon another attempt can be useful.
     pub interval: Duration,
+    /// How long the condition is waited for before the start fails with the last error;
+    /// `None` waits for as long as the condition stands.
+    pub limit: Option<Duration>,
 }
 
 /// How a wait ended.
@@ -240,8 +254,12 @@ pub enum Wait<T> {
 /// Run `attempt` until it succeeds, waiting while `hold` says its failure will pass and
 /// returning any other failure at once.
 ///
+/// The journal states how long the wait has run and how it ends: at the hold's limit the
+/// start fails, and without one the wait ends when the condition clears or on SIGINT.
+///
 /// # Errors
-/// The first failure `hold` does not classify as passing.
+/// The first failure `hold` does not classify as passing, and the last failure of a hold
+/// that outlasts its [`Hold::limit`].
 pub async fn until<T, E: std::fmt::Display>(
     interrupt: &mut Signal,
     what: &str,
@@ -264,21 +282,45 @@ pub async fn until<T, E: std::fmt::Display>(
             }
             Err(error) => error,
         };
-        let Some(Hold { key, interval }) = hold(&error) else {
+        let Some(Hold {
+            key,
+            interval,
+            limit,
+        }) = hold(&error)
+        else {
             return Err(error);
         };
-        if last.is_none_or(|(prior, at)| prior != key || at.elapsed() >= REMINDER) {
+        let waited = started.elapsed();
+        if let Some(limit) = limit
+            && waited >= limit
+        {
             eprintln!(
-                "sparrowd: waiting to {what}: {error}; checking again every {} s",
-                interval.as_secs().max(1)
+                "sparrowd: {what}: still held after {} s, the limit of {} s; the start fails: {error}",
+                waited.as_secs(),
+                limit.as_secs()
             );
-            notify(&status(&format!("waiting to {what}: {error}")));
+            return Err(error);
+        }
+        if last.is_none_or(|(prior, at)| prior != key || at.elapsed() >= REMINDER) {
+            let ending = limit.map_or_else(
+                || "it ends when the condition clears".to_owned(),
+                |limit| format!("the start fails after {} s", limit.as_secs()),
+            );
+            let described = error.to_string();
+            eprintln!(
+                "sparrowd: waiting to {what}: {described}; checking again every {} s; waited {} s so far, {ending}",
+                interval.as_secs().max(1),
+                waited.as_secs()
+            );
+            notify(&status(&format!("waiting to {what}: {described}")));
             last = Some((key, Instant::now()));
         }
+        // The last check lands on the limit, not past it.
+        let pause = limit.map_or(interval, |limit| interval.min(limit - waited));
         tokio::select! {
             // `None` is a runtime already shutting down, which ends the wait the same way.
             _ = interrupt.recv() => return Ok(Wait::Interrupted),
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(pause) => {}
         }
     }
 }
@@ -292,12 +334,236 @@ pub fn bind_hold(error: &io::Error) -> Option<Hold> {
         io::ErrorKind::AddrInUse => Some(Hold {
             key: "address in use",
             interval: BIND_RETRY,
+            limit: Some(BIND_LIMIT),
         }),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Some(Hold {
             key: "owner not answering",
             interval: BIND_RETRY,
+            limit: Some(BIND_LIMIT),
         }),
         _ => None,
+    }
+}
+
+/// A process holding a socket.
+#[derive(Debug, PartialEq, Eq)]
+struct Process {
+    pid: u32,
+    command: String,
+}
+
+/// Who holds a name, as read from `/proc`.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    /// Every readable process with a descriptor on a socket bound to the name, and the count of
+    /// processes whose descriptors could not be read, so the line states what the scan missed.
+    Processes {
+        found: Vec<Process>,
+        unreadable: usize,
+    },
+    /// The lookup could not name an owner, and why. Never a guess.
+    Undetermined(String),
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Processes { found, unreadable } => {
+                formatter.write_str("held by ")?;
+                for (index, Process { pid, command }) in found.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "process {pid} ({command})")?;
+                }
+                write!(
+                    formatter,
+                    "; the descriptors of {unreadable} processes could not be read"
+                )
+            }
+            Self::Undetermined(reason) => {
+                write!(formatter, "the holder is not determined: {reason}")
+            }
+        }
+    }
+}
+
+/// Where a held name's owner is looked up.
+#[derive(Debug)]
+enum Holder {
+    /// A Unix socket path, matched against `/proc` when the error is formatted.
+    Socket(PathBuf),
+    /// A name the lookup cannot match, with the reason stated as the owner.
+    Unnamed(String),
+}
+
+/// A held name's bind failure together with where its owner is looked up. Keeps the I/O error's
+/// kind, so the hold and the start's classification read it as they read the bare error.
+///
+/// The owner is looked up when the error is formatted. The wait formats an error only on a step
+/// that writes a journal line, so a step that writes none reads no `/proc`.
+#[derive(Debug)]
+struct Held {
+    cause: io::Error,
+    holder: Holder,
+}
+
+impl Held {
+    fn owner(&self) -> Owner {
+        match &self.holder {
+            Holder::Socket(path) => socket_owner(path),
+            Holder::Unnamed(reason) => Owner::Undetermined(reason.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}; {}", self.cause, self.owner())
+    }
+}
+
+impl Error for Held {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Whether `error` is a bind failure [`bind_hold`] waits on, so the holder is worth naming.
+fn is_held(error: &io::Error) -> bool {
+    bind_hold(error).is_some()
+}
+
+/// Name the owner of the Unix socket `path` in a held bind failure: the process ID and command
+/// of every process with a descriptor on a socket bound to the path, matched through the
+/// socket inode in `/proc/net/unix` and `/proc/<pid>/fd`. Any other failure is returned as it
+/// is. A holder that cannot be found is stated as undetermined, with the reason.
+///
+/// The scan is blocking and runs only after a refused attempt, once per check interval.
+#[must_use]
+pub fn held_path(path: &Path, error: io::Error) -> io::Error {
+    if !is_held(&error) {
+        return error;
+    }
+    let kind = error.kind();
+    io::Error::new(
+        kind,
+        Held {
+            cause: error,
+            holder: Holder::Socket(path.to_owned()),
+        },
+    )
+}
+
+/// State in a held bind failure that the owner of `what` is not looked up: only Unix socket
+/// paths are matched against `/proc`. Any other failure is returned as it is.
+#[must_use]
+pub fn held_unnamed(what: &str, error: io::Error) -> io::Error {
+    if !is_held(&error) {
+        return error;
+    }
+    let holder = Holder::Unnamed(format!(
+        "the lookup reads Unix socket paths only, and {what} is not one"
+    ));
+    let kind = error.kind();
+    io::Error::new(
+        kind,
+        Held {
+            cause: error,
+            holder,
+        },
+    )
+}
+
+/// The inodes of the sockets `/proc/net/unix` lists as bound to `path`.
+fn bound_inodes(path: &Path) -> Result<Vec<String>, String> {
+    let table = std::fs::read_to_string("/proc/net/unix")
+        .map_err(|error| format!("/proc/net/unix cannot be read: {error}"))?;
+    let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut inodes = Vec::new();
+    // Columns: Num RefCount Protocol Flags Type St Inode Path.
+    for line in table.lines().skip(1) {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        if columns.len() > 7 {
+            let bound = columns[7..].join(" ");
+            if Path::new(&bound) == path || Path::new(&bound) == wanted {
+                inodes.push(columns[6].to_owned());
+            }
+        }
+    }
+    Ok(inodes)
+}
+
+/// The command line of `pid`, falling back to its short name; the reason when neither reads.
+fn command_of(pid: u32) -> String {
+    let proc = Path::new("/proc").join(pid.to_string());
+    if let Ok(bytes) = std::fs::read(proc.join("cmdline")) {
+        let line = String::from_utf8_lossy(&bytes).replace('\0', " ");
+        if !line.trim().is_empty() {
+            return line.trim().to_owned();
+        }
+    }
+    match std::fs::read_to_string(proc.join("comm")) {
+        Ok(name) => name.trim().to_owned(),
+        Err(error) => format!("command unreadable: {error}"),
+    }
+}
+
+fn socket_owner(path: &Path) -> Owner {
+    let inodes = match bound_inodes(path) {
+        Ok(inodes) if inodes.is_empty() => {
+            return Owner::Undetermined(format!(
+                "no socket is bound to {} in /proc/net/unix",
+                path.display()
+            ));
+        }
+        Ok(inodes) => inodes,
+        Err(reason) => return Owner::Undetermined(reason),
+    };
+    let targets: Vec<String> = inodes
+        .iter()
+        .map(|inode| format!("socket:[{inode}]"))
+        .collect();
+    let processes = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(error) => return Owner::Undetermined(format!("/proc cannot be read: {error}")),
+    };
+    let mut found = Vec::new();
+    let mut unreadable = 0_usize;
+    for entry in processes.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        match std::fs::read_dir(entry.path().join("fd")) {
+            Ok(descriptors) => {
+                let holds = descriptors.flatten().any(|descriptor| {
+                    std::fs::read_link(descriptor.path()).is_ok_and(|target| {
+                        targets.iter().any(|socket| target == Path::new(socket))
+                    })
+                });
+                if holds {
+                    found.push(Process {
+                        pid,
+                        command: command_of(pid),
+                    });
+                }
+            }
+            // The process ended between the listing and the read.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => unreadable += 1,
+        }
+    }
+    if found.is_empty() {
+        Owner::Undetermined(format!(
+            "no readable process holds the socket, and the descriptors of {unreadable} processes cannot be read"
+        ))
+    } else {
+        found.sort_by_key(|process| process.pid);
+        Owner::Processes { found, unreadable }
     }
 }
 
@@ -324,10 +590,12 @@ pub fn open_hold(error: &(dyn Error + 'static)) -> Option<Hold> {
         "STORAGE_PRESSURE" => Some(Hold {
             key: "storage pressure",
             interval: OPEN_RETRY,
+            limit: None,
         }),
         "STORAGE_FAILURE" if is_out_of_space(&error.message) => Some(Hold {
             key: "no space",
             interval: OPEN_RETRY,
+            limit: None,
         }),
         // Another process holds the store's lock: an offline command, or a daemon on its way
         // out (the old unit while this one starts). It passes when that process ends, and
@@ -335,6 +603,7 @@ pub fn open_hold(error: &(dyn Error + 'static)) -> Option<Hold> {
         "STORAGE_FAILURE" if is_lock_held(&error.message) => Some(Hold {
             key: "store lock held",
             interval: BIND_RETRY,
+            limit: None,
         }),
         _ => None,
     }
@@ -416,6 +685,7 @@ pub async fn open_store(
             Refusal::Space(_) => Some(Hold {
                 key: "free space",
                 interval: SPACE_RECHECK,
+                limit: None,
             }),
             Refusal::Open(error) => open_hold(error.as_ref()),
             Refusal::Fatal(_) => None,
@@ -688,6 +958,87 @@ mod tests {
             panic!("the wait was interrupted");
         };
         assert_eq!(listener.local_addr().unwrap(), address);
+    }
+
+    /// The attempt a local endpoint makes: a bind of `path`, with the holder named on refusal.
+    async fn bind_socket(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+        std::os::unix::net::UnixListener::bind(path).map_err(|error| held_path(path, error))
+    }
+
+    /// Value: a daemon whose socket another process holds retried for ever, and an operator
+    /// had to find the owner by hand. Protects: the start fails once the bound passes, not
+    /// before and not long after, and the failure names the holder's process ID and command.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_socket_ends_the_start_at_the_bound_and_names_the_holder() {
+        let mut interrupt = idle();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.sock");
+        let _holder = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let begun = Instant::now();
+        let error = until(
+            &mut interrupt,
+            "bind the local endpoint",
+            async || bind_socket(&path).await,
+            bind_hold,
+        )
+        .await
+        .unwrap_err();
+        let waited = begun.elapsed();
+        assert!(
+            waited >= BIND_LIMIT && waited < BIND_LIMIT + BIND_RETRY,
+            "{waited:?}"
+        );
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        let text = error.to_string();
+        let executable = std::env::current_exe().unwrap();
+        let name = executable.file_name().unwrap().to_str().unwrap();
+        assert!(
+            text.contains(&format!("held by process {}", std::process::id())),
+            "{text}"
+        );
+        assert!(text.contains(name), "{text}");
+        assert!(text.contains("could not be read"), "{text}");
+    }
+
+    /// Value: an owner that leaves in time must not cost the start. Protects: a socket released
+    /// inside the bound is bound, and the wait proceeds with the listener.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_released_inside_the_bound_is_bound() {
+        let mut interrupt = idle();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("released.sock");
+        let holder = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let waiting = until(
+            &mut interrupt,
+            "bind the local endpoint",
+            async || bind_socket(&path).await,
+            bind_hold,
+        );
+        let leaving = async {
+            tokio::time::sleep(BIND_LIMIT / 2).await;
+            drop(holder);
+            std::fs::remove_file(&path).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(waiting, leaving);
+        assert!(matches!(outcome.unwrap(), Wait::Ready(_)));
+    }
+
+    /// Value: a guessed holder would send an operator after the wrong process. Protects: a name
+    /// no socket is bound to, and a name that is not a Unix socket path, say the holder is not
+    /// determined, and a failure that is not a held name is left untouched.
+    #[test]
+    fn an_unfound_holder_is_stated_as_undetermined() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("regular");
+        std::fs::write(&file, b"").unwrap();
+        let busy = || io::Error::from(io::ErrorKind::AddrInUse);
+        let text = held_path(&file, busy()).to_string();
+        assert!(text.contains("the holder is not determined"), "{text}");
+        assert!(!text.contains("process"), "{text}");
+        let text = held_unnamed("the public TCP address 127.0.0.1:1", busy()).to_string();
+        assert!(text.contains("the holder is not determined"), "{text}");
+        let refused = held_path(&file, io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(refused.get_ref().is_none());
     }
 
     /// Value: the unit's StatusText and the upgrade gate read the wait through the service

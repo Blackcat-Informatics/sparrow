@@ -24,7 +24,9 @@ pub use storage::archive::{
     ARCHIVE_SEGMENT_QUADS, ARCHIVE_SEGMENT_RECORDS, ARCHIVE_START_FRACTION, ARCHIVE_WATERMARK,
     ArchiveIntent, ArchivePolicy, ArchiveState,
 };
-pub use storage::archive_segment::{ArchiveHold, HoldReason, PreparedSegment, Shortened};
+pub use storage::archive_segment::{
+    ArchiveHold, HoldReason, MARK_PROJECTION_FAILED, PreparedSegment, Shortened,
+};
 pub use storage::artifact_read::{
     ArtifactOrigin, ArtifactPageBody, ArtifactRead, ArtifactReadPage, ArtifactSelector,
     ArtifactSummary,
@@ -64,7 +66,7 @@ pub use storage::import::{
     DEFAULT_IMPORT_JOURNALS, IMPORT_CHUNK_BYTES, IMPORT_JOURNALS_OCCUPIED,
     IMPORT_LAYOUT_PAGE_RECORDS, ImportAdmission, ImportLayoutPage, ImportManifest, ImportOperation,
     ImportRecordSpan, ImportStart, MAX_IMPORT_BYTES, MAX_IMPORT_JOURNALS, RAW_RECORD_BYTES,
-    import_journals_occupied, validate_import_journal_limit,
+    import_journals_occupied, valid_payload_id, validate_import_journal_limit,
 };
 pub use storage::ingest_status::{
     IngestDeletion, IngestIndexCounts, IngestReadLimits, IngestSelector, IngestStatus, PartReceipt,
@@ -144,7 +146,8 @@ pub use storage::{
 };
 #[cfg(feature = "test-support")]
 pub use storage::{
-    SourceCountAudit, StoreCounterAudit, remove_payload_index_for_legacy_fixture,
-    remove_source_summary_for_legacy_fixture, remove_store_counters_for_legacy_fixture,
+    OwnerSummaryAudit, SourceCountAudit, StoreCounterAudit, lower_owner_summary_for_legacy_fixture,
+    remove_payload_index_for_legacy_fixture, remove_source_summary_for_legacy_fixture,
+    remove_store_counters_for_legacy_fixture,
 };
 pub use text::resolve_text_analyzer;

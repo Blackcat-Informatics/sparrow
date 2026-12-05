@@ -173,6 +173,7 @@ impl Session {
                 )
                 .await
                 .map(Some)
+                .map_err(|error| start_wait::held_unnamed("a syslog listener", error))
             },
             start_wait::bind_hold,
         )

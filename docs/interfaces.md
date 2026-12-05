@@ -211,12 +211,16 @@ it holds and asks.
 - **Archive.** `sparrow-archive list DIR` prints one JSON line per segment with an
   `entries` array; each entry gives the artifact `id`, `source`, `received_at`,
   `byte_length` and `payload_id` (`blake3:` form, the same string `payloadLookup`
-  takes). The reader matches the payload id, or the artifact id from the ingest
-  receipt as the second route, then runs `sparrow-archive extract DIR ARTIFACT_ID`,
+  takes). The reader runs `sparrow-archive find DIR PAYLOAD_ID`, which names the
+  artifact and the segment file holding the payload, or matches the artifact id from
+  the ingest receipt as the second route; then it runs `sparrow-archive extract DIR ARTIFACT_ID`,
   which writes the artifact's verified bytes to stdout. The reader hashes the
   output and compares it with the payload id, since `extract` checks each record
   and the total length, not the whole-file hash. `sparrow-archive verify DIR`
-  checks every segment. All three are offline and read-only. An artifact of
+  checks every segment. `list` and `verify` accept `--store`, `--from` and
+  `--until` to select segments by store directory and receipt range; damaged
+  segments are reported whatever the selection (see the archive format document).
+  All three are offline and read-only. An artifact of
   several records still lists the payload id of its whole bytes. A segment that
   lacks it is refused by `list`, `verify` and `extract`.
 - **Not held.** Live: a first page (no cursor) that is empty with `complete = true`.
@@ -595,7 +599,8 @@ Below `min_free_bytes` the daemon keeps working; only writes wait.
   without a restart), the store's `LOCK` file while another process holds it, and a TCP port, Unix socket name or syslog
   port a departing owner still holds. Each wait journals
   `sparrowd: waiting to ...` with its reason, checks again (one second for space, a held lock and addresses, 30 seconds
-  for an open refused for space or allowance), repeats the line each minute while its reason stands, ends at once on SIGINT and journals when it proceeds.
+  for an open refused for space or allowance), repeats the line each minute while its reason stands, states how long the wait has run and how it ends, ends at once on SIGINT and journals when it proceeds.
+  A TCP port, Unix socket name or syslog port still held after 150 seconds (the unit's 120 second stop timeout plus 30 seconds) ends the start with a failure that is not classified as permanent. For a Unix socket path the failure names the process ID and command of each holder, read from `/proc/net/unix` and `/proc/<pid>/fd`; where no holder can be read, or the address is not a Unix socket path, it says the holder is not determined and why.
   A start condition that cannot pass without a change of configuration, image or store (configuration,
   a format, identity, analyzer or archive mismatch, a missing `[archive]` table after the archive fence, a
   watch configuration that contradicts a pending claim) is not waited for: the daemon journals `sparrowd: refused to start: ...` and exits
@@ -770,10 +775,11 @@ accepts a matching file, never overwrites one, and refuses a directory that hold
 entries but no `STORE_ID`. A missing root, another store's id or a non-empty directory
 without `STORE_ID` is a
 failure, never a directory made on the local disk, and nothing in `dir` outside
-`<store_id>/` and `STORE_ID` is written. A record that cannot be archived (oversized, or its RDF
-projection failed at ingest) stops the watermark in front of it, is never deleted or
-skipped, and is journaled on every pass with its id, reason, bytes and position; the
-count held and the bytes waiting behind it are reported as unknown.
+`<store_id>/` and `STORE_ID` is written. A record whose stored bytes exceed the segment bound
+(oversized) stops the watermark in front of it, is never deleted or skipped, and is journaled on
+every pass with its id, reason, bytes and position; the count held and the bytes waiting behind it
+are reported as unknown. A record whose RDF projection failed at ingest is not held: it is archived
+with its bytes and carries a projection-absent mark.
 
 ```toml
 [archive]
@@ -1027,6 +1033,30 @@ panicking, because it is written while the store's writer lock is held, and a fa
 stderr write is dropped (the counter still holds the fact). Whether to stage an artifact's RDF in pieces or store it with
 its graph deferred is separate work.
 
+### Projection term limit
+
+Projection stores each scalar JSON value of a record as an RDF literal, and refuses a
+record whose encoded literal exceeds 65,536 bytes.
+
+- **Term.** Each JSON string, number, boolean and null value of a stored record becomes a
+  literal with datatype `xsd:string` and no language or direction. Its lexical form is the
+  value's source text exactly as written: for a string, the bytes between its quotes, with
+  escape sequences left undecoded.
+- **Unit.** The length in bytes of the term's canonical JSON, the compact encoding of its
+  kind, lexical form, datatype, language and direction. For a plain ASCII string this is
+  the source text's length plus 117 bytes. Each backslash in the source text is escaped
+  again in the canonical encoding, so an escape sequence costs more than its source length.
+- **Limit.** 65,536 bytes, inclusive. A term of exactly 65,536 bytes projects.
+- **Ingest.** Ingest does not check this limit. The record is stored with projection state
+  `failed` and zero primary rows. `rdf` and `rdf_inspect` report
+  `PROJECTION_FAILURE: projection resource-limit error: canonical term JSON exceeds the 65536-byte artifact limit`.
+- **Boundaries.** A plain ASCII value of 65,419 bytes projects and 65,420 does not. A value
+  of 65,415 characters followed by one double quote projects and 65,416 characters followed
+  by one quote does not. Two-byte UTF-8 values follow the plain boundary in bytes.
+- **What a sender must do.** Keep each value's source text, with escapes as written, so that
+  its canonical encoding stays within 65,536 bytes. Split a longer value across records.
+  Check `rdf_inspect` for `state` = `failed` to find a record that did not project.
+
 ### Archive worker status
 
 `Status.archiveWorker` (field 64, additive; a reader that does not know it sees no change) is
@@ -1041,6 +1071,15 @@ hung mount still reports where it stopped.
 | `intentInFlight` | 2 | A prepared segment is recorded and not yet committed. |
 | `failure` | 3 | `OptionalArchiveFailure`: absent, or the last failed pass. |
 | `restarts` | 4 | Passes that panicked since the daemon started. The worker journals each, records it as the `ARCHIVE_PANIC` failure with the panic message, and starts the next pass from the store's durable watermark. |
+| `heldRecordId` | 5 | The record a hold stands on, from the last pass that reached its hold check; empty when the head is free. |
+| `heldReason` | 6 | The hold's reason: `oversized` (the record's stored bytes exceed the segment bound). Empty when no record is held. |
+| `lastSegmentMarked` | 7 | Records the last committed segment marked as projection absent (their RDF projection failed). Zero before the first commit. |
+| `markedTotal` | 8 | Records marked across committed segments since the daemon started. |
+| `lastMarkedRecordId` | 9 | The last record marked in a committed segment since the daemon started; empty before the first mark. |
+| `lastMarkedReason` | 10 | The mark's reason, `projection_failed`; empty before the first mark. |
+
+The fields at ordinals 5 to 10 are read from the copy the worker publishes; they reset to empty or zero
+when the daemon restarts, like `restarts`.
 
 `ArchiveFailure` carries `code` (ordinal 0: `ARCHIVE_VERIFY`, `ARCHIVE_IO`, `ARCHIVE_ROOT`,
 `ARCHIVE_NOT_ON_MOUNT`, `ARCHIVE_OVERRAN`, `ARCHIVE_PANIC`, `INVALID_ARGUMENT`, or the store's own code such as
@@ -1051,8 +1090,10 @@ segment keep failing; absent while the clock could not be read, and filled in on
 that reads it). A pass that ends without error clears
 the failure and returns the phase to `idle`. CLI and MCP status render the field as
 `archive_worker` with `phase`, `through`, `intent_in_flight`, `failure` (`code`, `segment`,
-`reason`, `since` as an instant or null, or the whole failure null) and `restarts` as a decimal
-string.
+`reason`, `since` as an instant or null, or the whole failure null), `restarts` as a decimal
+string, `held` (`record_id` and `reason`, or null when no record is held) and `marked`
+(`last_segment` and `total` as decimal strings, and `last` as `record_id` and `reason`, or null
+before the first mark).
 
 ### Instance role
 
@@ -1342,6 +1383,62 @@ For larger imports, split the export on entry boundaries so each normalized
 file fits the daemon's staged import limits, and give each completed file its
 own request ID. Retry the same completed export with the original request ID.
 
+
+### Systemd journal forwarding
+
+`sparrow-journal --config FILE system|user` follows one systemd journal instance and
+sends each entry to Sparrow through lossless-confirmed delivery. The `system` instance
+writes source `journal.system`, and the `user` instance writes `journal.user`. The
+configuration file is strict TOML with three keys: `socket` and `state_dir`, both
+absolute, and `spool_max_bytes`, the spool budget, which defaults to 1 GiB. Each instance
+keeps its spool in `state_dir/<instance>/spool` and its cursor file in
+`state_dir/<instance>/cursor`.
+
+Each entry is one producer event named `journal_entry`, with the source as its target.
+Its time is `__REALTIME_TIMESTAMP` in milliseconds. Its level comes from `PRIORITY`:
+0 to 3 are `Error`, 4 is `Warn`, 5 and 6 are `Info`, and 7 is `Debug`. An entry without
+`PRIORITY` is `Info`. The fields follow this order:
+
+| Position | Field | Content |
+| --- | --- | --- |
+| 0 | `service` | `_SYSTEMD_USER_UNIT`, then `_SYSTEMD_UNIT`, then `SYSLOG_IDENTIFIER`, then `_COMM` |
+| 1 | `host` | `_HOSTNAME` |
+| 2 | `severity` | The `PRIORITY` name, from `emerg` to `debug` |
+| 3 | `message` | `MESSAGE`, as text or bytes |
+| 4 | `journal_cursor` | `__CURSOR` |
+
+The remaining fields follow in export order, without `MESSAGE` and `__CURSOR`, up to
+128 fields in total. Each field is text when journald exported it as text and holds
+valid UTF-8, and bytes otherwise.
+
+An event over the 64 KiB bound keeps its fixed fields. Its message is cut to the longest
+prefix that fits, at a UTF-8 boundary for text. The event then carries `message_truncated`
+(true), `message_bytes` (the full length) and `message_blake3` (the BLAKE3 digest of the
+full message). Fields that do not fit are left out and counted. Entries from a
+`sparrow-journal@` unit are not forwarded and are counted as skipped.
+
+The forwarder resumes after the spool's accepted cursor. With no spool, it resumes after
+the cursor file. With neither, it starts at the journal's tail, and it does not import
+earlier history. The cursor file holds the daemon's confirmed cursor and is replaced
+atomically at most once a second, so it never names an entry the daemon has not
+confirmed.
+
+On each start, the forwarder defines the source's diagnostic mapping with
+`service` at `/fields/0/value`, `host` at `/fields/1/value` and `severity` at
+`/fields/2/value`. The definition is idempotent. The forwarder retries until the daemon
+accepts it, and it reads no entries before then.
+
+When the spool has no room, the forwarder waits and offers the same event again, so it
+never drops an entry. It exits with a nonzero status on a malformed or oversized journal
+entry, an entry it cannot map, a refused spool, a held delivery, or the end of the
+`journalctl` output. Each failure names the step that failed, and a restart resumes from
+the cursor.
+
+Every minute the forwarder writes one JSON line to stderr with the counts since its start:
+`instance`, `read`, `spooled`, `confirmed`, `skipped_own`, `truncated`, `omitted_fields`,
+`spool_bytes` and `held`. `held` is `null` or the message of the failure holding the
+delivery.
+
 ### CLI ingestion and verification of ordered part sets
 
 `sparrow SOCKET ingest REQUEST_ID SOURCE FORMAT FILE` returns the ordinary
@@ -1585,7 +1682,7 @@ Opening a store that owes the schema 69 migrations applies the writer fences
 and seeds the checkpoints in one synchronized batch, then serves; the open does
 not wait for any job. The joined maintenance worker runs them as one duty,
 `store-counters` first (see "Store counters"), then `source-summary` (see
-"Per-source counters and artifact index"), `payload-index` (see "Payload id index"), `owner-graph-index`
+"Per-source counters and artifact index"), `payload-index` (see "Payload id index"), `owner-summary` (see "Per-owner payload summary"), `owner-graph-index`
 and `source-context` (see "Single context capture
 admission"), one page per admission. `source-summary` runs second because, until
 it completes, every `sources` and live `artifacts` listing first reads what the
@@ -1593,7 +1690,7 @@ migration still owes. The migrations are independent: each reads and
 checkpoints its own keys, so a store left part way through by an image that ran
 them in another order resumes each one from its own checkpoint. `status` lists
 them in a fixed order apart from the run order: `store-counters`,
-`owner-graph-index`, `source-summary`, `source-context`, `payload-index`.
+`owner-graph-index`, `source-summary`, `source-context`, `payload-index`, `owner-summary`.
 The migration duty is selected fairly with buffered synchronization, pressure
 maintenance, import reclamation, retention and the table rewrite. Below the
 free-space floor it is skipped, as import reclamation and retention are; buffered
@@ -1692,7 +1789,7 @@ big-endian 64-bit count, from one RocksDB snapshot:
 | `record-graphs` | `provenance-rdf:record:` markers, one per record metadata graph |
 | `payload-chunks`, `json-projections` | `ref:` and `projection-ref:` rows |
 | `payload-index` | `payload-id:` index keys, one per complete artifact (see "Payload id index") |
-| `done:owner-graph-index`, `done:source-summary`, `done:source-context`, `done:payload-index` | The migration's source entries at or before its checkpoint |
+| `done:owner-graph-index`, `done:source-summary`, `done:source-context`, `done:payload-index`, `done:owner-summary` | The migration's source entries at or before its checkpoint |
 
 Status `live_records` is `retained-records` and keeps its deadline meaning:
 records neither evicted nor retired by expiry. Expiry marks a record `retired`
@@ -1975,6 +2072,62 @@ exact whatever the checkpoint says; the migration puts the key of an entry it
 reaches again as a no-op. A restart resumes after the last committed page, and a
 failed page is retried, never skipped. `status` reports its done count and
 watermark with the other migrations.
+
+### Per-owner payload summary (store format)
+
+Retention metrics account each payload digest from a derived row per owner instead
+of one reference per chunk occurrence. The row `owner-summary:<owner id>` exists for
+every `artifact:` and `record:` entry. Its value holds the owner's receipt and
+deadline clocks, its evicted flag, the parent artifact of a record, and the
+remaining occurrences of each distinct chunk digest in ascending digest order.
+An artifact's chunks are those after its manifest retirement position, and its
+evicted flag comes from its entry or its retirement state; a record's chunks are
+its own. Whether the owner is live is not stored: it depends on the query instant
+and the pin set, so the query derives it per owner. An owner is live while it is
+not evicted and either unexpired or protected; a record is protected by its own pin
+or by its parent artifact's pin. A digest shared by several owners counts its
+bytes once in each category it belongs to, and owner identity is what makes
+that exact.
+
+One owner observes every write batch before it is written and adds the row changes
+to the same batch, so no writer can publish, ingest, import, expire, evict, retire,
+consume or delete an owner entry without its row, and a crash cannot leave one
+without the other. A batch that rewrites an entry gets its row computed from the
+written entry; a deleted entry loses its row; a retirement state that advances
+without rewriting its entry subtracts the chunks it passes from the stored row,
+and a subtraction below zero is a `STORAGE_FAILURE`. A retirement state for an
+artifact with no row is left to the migration while the migration has not reached
+the artifact, and is a `STORAGE_FAILURE` once it has.
+
+Retention metrics read the rows only while the summary is trusted: the
+`owner-summary` migration is complete and the store counters are seeded. The
+query visits one row per owner and one visit per distinct digest the owner holds,
+and refuses with `STORAGE_FAILURE` when the number of rows it reads disagrees
+with the `artifacts` and `records` store counters. Until the migration
+completes, the query reads the owner entries and returns the same totals, so no
+query ever reads an incomplete summary as complete. A complete summary is trusted as
+the entries wrote it: the query does not re-read the owner entries, so it does not
+re-validate a corrupt record entry that the summary row already summarises.
+
+Compatibility and rollback. The summary is a writer-format family: a store
+opened by this binary is lifted to `sparrow.store/572` through `626` (`627`
+through `681` once sealed producer replay is also active), which no earlier binary
+knows, so an older binary refuses the store at open and cannot write an owner
+entry without its row. A store whose format does not carry the family, whether
+it predates the summary or an older writer has opened and written it, is fenced
+at open: every `owner-summary:` row and the checkpoint are discarded and the
+`owner-summary` migration is seeded again. Rows an older writer left behind are
+therefore never trusted. The migration walks artifact entries, then record
+entries, in id order, 256 owners or 32 MiB of entries per page, writing each
+owner's row and advancing the `owner-summary-upgrade` checkpoint in one batch
+through the ordinary write path, after the same wait for waiting writers as every
+migration page. A write during the migration maintains the row of every owner it
+writes; the migration recomputes an owner it reaches again from the same entry.
+A restart resumes after the last committed page, and a failed page is retried,
+never skipped. `done:owner-summary` counts the owner entries the migration has
+passed. The authoritative entries are never altered by the summary, so returning
+to an older binary means restoring a store image written before the lift; opening
+the current binary on any store restores a complete summary.
 
 ## 1. Common types and defaults
 
@@ -2511,9 +2664,44 @@ fact matcher, with independent bounded record and value visits; exhausting eithe
 scan budget refuses before publishing a page.
 The daemon uses the complete-capture mode of the
 existing record matcher and native ranker, rather than paging a truncated prefix.
-Candidate scan exhaustion, more than 10,000 matches, and result capacity exhaustion
-refuse with `RESOURCE_LIMIT` before a page or handle is published. Diagnostic and
-applicable index uncertainty remains explicit in the original query receipt.
+Record captures without a text query that exhaust their candidate scan budget before
+the receipt walk ends publish the matches found so far, with `execution` `limited` and
+`certainty` `incomplete`. Their `next_cursor` continues the walk strictly after the last
+visited receipt, so no record is read twice or skipped. A walk that reaches the present
+reports `execution` `complete`. The continuation rules are stated below.
+
+Text queries refuse candidate scan exhaustion with `RESOURCE_LIMIT` and publish no page.
+Their BM25 scores use corpus statistics over the walked set (the document count and the
+total token count), so a partial walk would score differently from the complete answer.
+
+More than 10,000 matches and result capacity exhaustion refuse with `RESOURCE_LIMIT`
+before a page or handle is published. Diagnostic and applicable index uncertainty remains
+explicit in the original query receipt.
+
+An event-window record query reads receipts from the later of the caller's receipt lower
+bound and the event window start less 1,800,000 ms, up to the caller's receipt upper
+bound. That 30-minute allowance covers the settle of the enrolled shipper's buckets and
+the measured write lateness. It sets the lower bound and orders the walk's fast part; it
+is not a cutoff for later receipts. A record received before the lower bound is not read,
+even when its event time is inside the window, so an event-window answer does not cover
+it.
+
+The CLI and the MCP tool report the bounds in `receipt_window`: `event_from_ms`,
+`event_before_ms`, `received_from_ms`, `received_before_ms`,
+`fast_part_received_before_ms`, `receipt_allowance_ms`, `possibly_missed` (true when the
+walk stopped on the scan budget) and `not_covered`, which states that receipts before
+`received_from_ms` were not read. A raw client on the Cap'n Proto RPC interface receives
+the wire receipt (`execution`, `certainty`, the page and its next cursor) but not
+`receipt_window` or `not_covered`. Such a client derives the lower bound from the event
+window it sent, and reads `execution` `limited` as a partial walk. No production reader in
+this repository is a raw client; the access layer is the only client of this operation
+here.
+
+A continuation handle is held in the issuing daemon's memory under a lease. It is gone when
+the daemon restarts or the lease expires. A cursor whose handle the daemon no longer holds
+is refused with `RESULT_EXPIRED`; the message names the three causes: another store, a
+restart, and an expired lease. A live handle presented with another query, page size or
+scan budget is refused with `CONFLICT`.
 
 `Keys.page`, `Values.page`, `RecordsResults.page` and `TextSearchPage.page` use the shared typed catalog
 capture receipt; `TextSearchPage.result` carries the original typed text results.
@@ -5655,6 +5843,33 @@ produce `STORAGE_FAILURE`. Cancellation shares the connection/caller read lifeti
 and preserves worker admission through retirement. The SDK checks store identity,
 wire size, counts, ownership bounds and clock/window agreement before agents
 render the result. `UInt64` counters use decimal strings in CLI/MCP JSON.
+
+While the owner summary is incomplete, the account comes from the owner entries
+(the entry walk). Each artifact row is read twice: once for its identity, deadlines
+and retirement state, then again to fold its chunk identities after the retired
+position, so an artifact's retired chunks are never counted. The row is charged
+once while it is read, and each distinct digest in the ownership map is charged
+256 catalog bytes, a worst-case bound. A walk that answers is exact and counts
+every chunk its rows own. It never undercounts. Its visits are one per pin seek,
+one per artifact or record row, one per chunk occurrence in an artifact or record
+row, and one per `ref:` row. Each bound that does not fit makes the walk refuse
+with `RESOURCE_LIMIT` and publish no account, and the message names that bound:
+`retention metrics exceed max_visits` for `max_visits`,
+`retention ownership map exceeds catalog_bytes` and
+`manifest retirement exceeds catalog admission` for `catalog_bytes`, and
+`payload verification exceeds operation admission` for `payload_bytes`. The
+refusal is deterministic: the same store at the same limits refuses again until
+the store or the limits change.
+
+With R record rows, A chunk occurrences in artifact rows, B chunk occurrences in
+record rows, D `ref:` rows and P pin seeks, the visits are 1 + R + A + B + D + P
+(the 1 is the artifact row). An artifact of N distinct chunks with no record row
+needs 2N + 1 visits, so it answers only while 2N + 1 fits `max_visits`: up to
+49,999 chunks at the maximum of 100,000, and up to 4,999 at the default of 10,000.
+That 49,999 figure is the no-record case. An artifact whose records hold N chunk
+occurrences in total, as ingested evidence does, needs 3N + R + 1 visits and so
+reaches fewer chunks. The payload bytes bound applies as well: at full 64 KiB
+chunks the 1 GiB maximum `payload_bytes` cap refuses at 16,385 chunks.
 
 This read does not advance intake, synchronize buffered writes, retire evidence,
 renew pins or run compaction. Logical retirement eligibility never certifies

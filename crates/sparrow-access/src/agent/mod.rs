@@ -60,7 +60,7 @@ pub(super) const USAGE: &str = concat!(
     " | payload STORE_ID PAYLOAD_ID [--cursor CURSOR] [--page-size N]",
     " | artifacts STORE_ID [--scope-file FILE] [--source TEXT] [--received-from RFC3339] [--received-before RFC3339] [--require-complete-index] [--cursor CURSOR] [--page-size N] [--scan-budget N]",
     " | pin REQUEST_ID STORE_ID NAME DAYS EVIDENCE_ID... | pin-release REQUEST_ID STORE_ID PIN_ID | pin-get STORE_ID (--id PIN_ID | --name NAME) [--cursor CURSOR] [--page-size N] [--scan-budget N]",
-    " | source-time SOURCE POINTER REPRESENTATION | source-time-define REQUEST.json | source-time-get SOURCE | diagnostic-define SOURCE MAPPINGS.json | diagnostic-get SOURCE | records [--group-by-artifact true|false] [--cursor CURSOR] [--page-size N] [--event-from RFC3339 --event-before RFC3339] [--text TEXT] [--where-file FILE] | context STORE_ID RECORD_ID [--before N] [--after N] | text QUERY [--cursor CURSOR] [--page-size N] | keys | values | result-next STORE_ID CURSOR | result-release STORE_ID SNAPSHOT_ID",
+    " | source-time SOURCE POINTER REPRESENTATION | source-time-define REQUEST.json | source-time-get SOURCE | diagnostic-define SOURCE MAPPINGS.json | diagnostic-get SOURCE | records [--group-by-artifact true|false] [--cursor CURSOR] [--page-size N] [--event-from RFC3339 --event-before RFC3339] [--text TEXT] [--where-file FILE] [--scan-budget N] [--received-from RFC3339 --received-before RFC3339] | context STORE_ID RECORD_ID [--before N] [--after N] | text QUERY [--cursor CURSOR] [--page-size N] | keys | values | result-next STORE_ID CURSOR | result-release STORE_ID SNAPSHOT_ID",
     " [--scope-file FILE] [--source TEXT] [--received-from RFC3339] [--received-before RFC3339] [--limit N] [--scan-budget N] [--require-complete-index true|false];",
     " values also accepts --path POINTER --kind KIND --lexical TEXT --decoded TEXT",
     "; administration: watch list | watch put REQUEST_ID EXPECTED_REVISION DEFINITION.toml | watch remove REQUEST_ID WATCH_ID EXPECTED_REVISION | watch handoff-prepare REQUEST_ID WATCH_ID REVISION RELATIVE_PATH INTENT.capnp [TAIL_GENERATION_ID] | watch handoff INTENT.capnp | watch handoff-status INTENT.capnp | watch retire-claim WATCH_ID CLAIM_ID REASON | watch claims [--watch WATCH --path-hex HEX] [--since RFC3339] [--until RFC3339]"
@@ -732,17 +732,25 @@ impl Command {
     }
 }
 
-fn fill_scope(mut scope: wire::scope::Builder<'_>, options: &Options) -> Result<()> {
+fn fill_scope(scope: wire::scope::Builder<'_>, options: &Options) -> Result<()> {
+    fill_scope_received(scope, options, options.from, options.before)
+}
+
+/// Fill the scope with an explicit receipt window, for a query that derives its window from
+/// another time basis (see `records::Input::receipt_window`).
+fn fill_scope_received(
+    mut scope: wire::scope::Builder<'_>,
+    options: &Options,
+    from: u64,
+    before: u64,
+) -> Result<()> {
     scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
     optional(scope.reborrow().init_source(), &options.source);
-    scope
-        .reborrow()
-        .init_received_from()
-        .set_unix_millis(options.from);
+    scope.reborrow().init_received_from().set_unix_millis(from);
     scope
         .reborrow()
         .init_received_before()
-        .set_unix_millis(options.before);
+        .set_unix_millis(before);
     scope.set_limit(options.limit);
     scope.set_scan_budget(options.scan_budget);
     scope.set_require_complete_index(options.require_complete_index);

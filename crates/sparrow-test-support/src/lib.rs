@@ -9,6 +9,9 @@ pub mod deadline;
 /// Process-crash coordination for test-only production checkpoints.
 pub mod crash;
 
+/// Wall-clock reads for tests that place event times relative to ingested receipts.
+pub mod clock;
+
 /// Production flush default used by the shared storage fixture macro.
 pub use sparrow_core::DEFAULT_FLUSH_INTERVAL_MS as STORAGE_FLUSH_INTERVAL_MS;
 /// Production import journal default used by the shared storage fixture macro.
@@ -322,6 +325,9 @@ pub struct SegmentFixture<'a> {
     pub orphan_link: bool,
     /// Whether the artifact itself carries a `payloadBlake3` link naming `claimed`.
     pub artifact_digest_link: bool,
+    /// The reason of a projection-absent mark on the record, when the record's projection is
+    /// absent from the segment.
+    pub projection_absent: Option<&'a str>,
 }
 
 impl<'a> SegmentFixture<'a> {
@@ -338,6 +344,7 @@ impl<'a> SegmentFixture<'a> {
             unreferenced_blob: None,
             orphan_link: false,
             artifact_digest_link: false,
+            projection_absent: None,
         }
     }
 }
@@ -448,6 +455,17 @@ pub fn segment_with(fixture: &SegmentFixture<'_>) -> Vec<u8> {
             .expect("fixture literal");
         builder
             .push_quad(artifact, link, digest, None)
+            .expect("fixture quad");
+    }
+    if let Some(reason) = fixture.projection_absent {
+        let mark = builder
+            .intern_iri(&format!("{NS}projectionAbsent"))
+            .expect("fixture mark");
+        let reason = builder
+            .intern_literal(RdfLiteral::simple(reason))
+            .expect("fixture literal");
+        builder
+            .push_quad(record, mark, reason, None)
             .expect("fixture quad");
     }
     if fixture.orphan_link {

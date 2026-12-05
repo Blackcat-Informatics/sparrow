@@ -249,5 +249,5 @@ fi
 
 # The commands under "ran" re-assert state on every run, and their effects are not itemized: on a
 # first run sysusers creates the user and group and tmpfiles sets the owners, modes and ACLs that
-# README.md, "Layout", lists, re-owning /var/lib/sparrow and /var/lib/sparrow/store.
+# README.md, "Layout", lists, re-owning /var/lib/sparrow and /var/lib/sparrow/store. deploy/uninstall.sh undoes them.
 report_changes

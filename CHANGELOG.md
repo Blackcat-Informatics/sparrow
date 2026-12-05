@@ -18,3 +18,6 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - Rust producer SDK with console output, durable spool replay, explicit lossy
   delivery and bulk imports. The SDK is available separately on crates.io.
 - Systemd deployment examples and a local quickstart.
+- User-unit host deployment: the descriptor-limit drop-in, the image switch that
+  stops and restarts the shipper timer and can keep a copy of the closed store,
+  the katamari journal spool and its unit, and an uninstall script.

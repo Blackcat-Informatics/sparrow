@@ -104,7 +104,11 @@ for buffered occurrence IDs reported missing or still unverified.
   - `bind the public TCP address`, `bind the local endpoint`, `bind the ingest
     socket`, `bind the syslog listeners`: a departing owner still holds the
     address or socket name (tried each second). Find it with
-    `sudo ss -ltnp 'sport = :518'`.
+    `sudo ss -ltnp 'sport = :518'`. The wait ends after 150 s, and the start
+    fails with the holder named by process ID and command (Unix socket paths
+    only; a TCP or syslog holder is reported as not determined). The unit then
+    retries under its `RestartSec=10s`. The limit is longer than the unit's
+    `TimeoutStopSec=120`, so a departing owner releases inside it.
 - Recover: free the space, or raise `disk_budget` in `/etc/sparrow/server.toml`
   (the wait reads `disk_budget`, `maintenance_reserve` and `min_free_bytes` from
   the file again before each attempt that follows a refused open and journals

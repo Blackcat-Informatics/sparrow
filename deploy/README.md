@@ -22,13 +22,17 @@ lives.
 | `MANUAL.md` | Running the daemon by hand without systemd, with the unit's environment. |
 | `install.sh` | Idempotent install of everything below onto the host; prints what changed. |
 | `start.sh`, `stop.sh`, `restart.sh` | The lifecycle scripts; `restart.sh --rollback` swaps back. |
+| `uninstall.sh` | Removes what `install.sh` installed and gives `/var/lib/sparrow` to the account that runs a user unit. |
+| `user-unit-upgrade.sh` | The image switch of a host that runs Sparrow as user units ([User-unit hosts](#user-unit-hosts)). |
 | `check.sh` | Post-deploy verification. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
 | `lib.sh` | Code shared by the scripts above. |
 | `systemd/` | `sparrow.service`, `sparrow-ship.{service,timer}`. |
+| `systemd/user/` | User units: `sparrow-spool@.service`, `katamari-journal-spool.service`, and the `sparrow.service.d/limits.conf` drop-in. |
 | `apparmor/sparrow` | The daemon's AppArmor profile, enforce mode. |
 | `config/` | Templates: server, shipper, watch, sysusers and tmpfiles configuration. |
-| `libexec/` | `sparrow-ship`, the shipper. |
+| `libexec/` | `sparrow-ship`, the shipper; `sparrow-unit-spool` and `katamari-journal-spool`, the journal spools. |
+| `tests/` | Checks of the deploy scripts that need no host state; each prints PASS or names its failure. |
 
 The units are the source of truth. The scripts are thin wrappers over them
 and over the kept images in `./bin`.
@@ -345,6 +349,150 @@ changes the store without switching images; that copy is the way back from a for
 change. Before a restart that switches images, `SPARROW_CONFIG` must not set the removed
 `backup_root` or `backup_keep` keys: the image refuses a file that has them, so delete those
 two lines first.
+
+## User-unit hosts
+
+A host can run the daemon as the user unit `sparrow.service` of one account (`systemctl --user`)
+instead of the system unit. Its layout is the account's: images in `~/.local/libexec/sparrow`, the
+CLI link `~/.local/bin/sparrow`, the configuration `~/.config/sparrow/server.toml` with
+`ship.toml` beside it, and the store at the configuration's `data_dir`. The shipper runs as the
+user timer `sparrow-ship.timer`. The installed paths of the files this repository supplies for
+such a host:
+
+| Source | Installed path | Installed by |
+| --- | --- | --- |
+| `systemd/user/sparrow.service.d/limits.conf` | `~/.config/systemd/user/sparrow.service.d/limits.conf` | `user-unit-upgrade.sh`, in its stopped window |
+| `libexec/katamari-journal-spool` | `~/.local/libexec/sparrow/katamari-journal-spool` | the account, `install -D -m 0755` |
+| `systemd/user/katamari-journal-spool.service` | `~/.config/systemd/user/katamari-journal-spool.service` | the account, `install -D -m 0644` |
+| `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
+
+The drop-in sets `LimitNOFILE=65536`. A user manager's default soft limit is 1024, and the store
+refuses to open below 2048 ([Unit behavior](../docs/deployment.md#unit-behavior)), so the daemon
+does not start without it. `deploy/tests/user-unit-limits.sh` checks the drop-in against the
+store's floor.
+
+Switch images with `deploy/user-unit-upgrade.sh --from DAEMON_IMAGE --to DAEMON_IMAGE`, run as the
+account, after `make install-bin` and after the `--to` pair has been copied into
+`~/.local/libexec/sparrow` and given `cap_net_bind_service`. Every refusal comes before any
+change. It stops `sparrow-ship.timer` and waits for a running shipper, stops the unit, installs
+the drop-in and checks `LimitNOFILESoft` after `daemon-reload`, switches the links, starts the
+unit, checks the store identity and schema, and starts the timer again. For an image that
+changes the store's format, `--keep-copy DIR` copies the closed store to DIR after the stop and
+before the new image opens it. The way back after that image has opened the store is to put the
+copy in the store's place while the unit is stopped; without one the way out is forward.
+`--help` prints the preconditions and the recovery at each step.
+`tools/user-unit-upgrade-timers-check.sh SCRATCH_DIR` runs the script against stubs in a scratch
+directory on btrfs; run it after changing the script.
+
+`katamari-journal-spool.service` follows `katamari-stored.service` in the `katamari` journal
+namespace and writes JSON Lines to `~/.local/state/sparrow/katamari-journal/katamari-stored-STAMP.jsonl`,
+one file per ten minutes of entry time, with the fields `event`, `vault`, `vault_name`,
+`priority`, `realtime_usec`, `time`, `unit` and `message`. Its cursor is
+`~/.local/state/sparrow/katamari-journal-ns.cursor`. At each start the unit creates the spool
+directory (`ExecStartPre=mkdir -p`, the one directive the installed unit does not carry, since its
+directory exists) and removes nothing: this repository does not prune spool files. Retention is a
+separate decision that depends on the shipper's settle rule. The program needs `jq` and read
+access to that journal namespace. A shipper source in the account's `ship.toml` reads the
+directory.
+
+Which spool serves `katamari.stored`: `katamari-journal-spool`, the program above. It has no quiet period. It appends
+an entry to the ten-minute file named by the entry's own timestamp, whenever the entry arrives, and it never closes a
+file. The shipper closes a file for shipping only by its settle rule, so `katamari.stored` requires
+`settle_seconds = 900` with `rule = "settled"`, as described in [Settling `katamari.stored`](#settling-katamaristored).
+Under a shorter settle, a file that still receives entries ships partial and ships again whole each time it grows.
+`sparrow-unit-spool` (closes a bucket after 600 seconds, writes `unit-spool-*.jsonl`) is a different program with
+different records. The two are not interchangeable, and no step in this document replaces `katamari-journal-spool`
+with it.
+`deploy/tests/katamari-journal-spool.sh` checks the program and its unit against a recorded fixture.
+`deploy/tests/spool-settle.sh` checks only `unit-spool` sources, so the settle check for `katamari.stored` is the
+procedure below.
+
+### Settling `katamari.stored`
+
+This procedure sets the settle time of the `katamari.stored` source to 900 seconds. It changes only that setting.
+
+- Change: `settle_seconds = 120` becomes `settle_seconds = 900` in the `[[source]]` block named `katamari.stored`. No
+  other line changes. The block's `name`, `dir`, `pattern` and `rule` stay as they are, so the shipper's ledger for the
+  source carries over.
+- Runs as: the account that runs the shipper. Live: yes, through the config file only. The shipper reads its
+  configuration on each run; no unit is stopped or restarted.
+- Ledger: `~/.local/state/sparrow/ship/katamari.stored.ledger`. Each line is keyed by the file's inode, size and
+  modification time, and the change alters no key.
+- Order:
+  0. Confirm the installed files are the ones this procedure was checked against. Run:
+     `sha256sum ~/.local/libexec/sparrow/sparrow-ship ~/.local/libexec/sparrow/katamari-journal-spool ~/.config/systemd/user/katamari-journal-spool.service`
+     Check: each digest equals the one below. These digests were read on 2026-11-29 from the installed files this
+     procedure was checked against:
+     - `~/.local/libexec/sparrow/sparrow-ship`: `4f89d0b7f24c1e28c1de1983fcba1bff96910a15776a4916820edaf4be460d17`
+     - `~/.local/libexec/sparrow/katamari-journal-spool`: `eb9803df59e5d3f4dc9f1b11fcbf28a547cc03bc3fa2afcc0f204590237bee0c`
+     - `~/.config/systemd/user/katamari-journal-spool.service`: `8784709ff2d941a9bd8194514fbb4c3186b521603d952eb68e0c3b0b146de55d`
+     A different digest on any file stops the procedure before step 1. Do not change an installed file to make the
+     check pass. This step does not compare the installed files with the repository: they are not the repository's
+     files at this revision.
+  1. Save the live configuration and the ledger:
+     `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-settle-katamari.stored` and
+     `cp -p ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`.
+     Check: `cmp` of each copy against its original prints nothing.
+  2. Write the candidate from the live file, changing only the `katamari.stored` block's `settle_seconds` line:
+
+     `python3 -I -B -c 'import re,sys; src=open(sys.argv[1]).read(); parts=src.split("[[source]]"); idx=[i for i,b in enumerate(parts) if re.search(r"^name\s*=\s*\"katamari\.stored\"\s*$", b, re.M)]; assert len(idx)==1, "katamari.stored source not found exactly once"; b=parts[idx[0]]; assert len(re.findall(r"^settle_seconds\s*=\s*120[ \t]*$", b, re.M))==1, "settle_seconds = 120 not found exactly once in the source"; parts[idx[0]]=re.sub(r"^settle_seconds\s*=\s*120[ \t]*$", "settle_seconds = 900", b, flags=re.M); open(sys.argv[2],"w").write("[[source]]".join(parts))' ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate`
+
+     The script writes the candidate only after both assertions pass. A non-zero exit writes nothing; stop there.
+     Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate` shows exactly one changed line,
+     `< settle_seconds = 120` and `> settle_seconds = 900`.
+  3. Validate with the installed shipper's loader:
+     `python3 -I -B -c 'import importlib.machinery,importlib.util,sys; l=importlib.machinery.SourceFileLoader("ship",sys.argv[1]); s=importlib.util.spec_from_loader("ship",l); m=importlib.util.module_from_spec(s); l.exec_module(m); m.load_config(sys.argv[2]); print("valid")' ~/.local/libexec/sparrow/sparrow-ship ~/.config/sparrow/ship.toml.candidate`
+     Check: it prints `valid`.
+  4. Rename the candidate into place: `mv -f ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml`.
+     Check: the loader of step 3, run on `ship.toml`, prints `valid`.
+- Ledger check, after the next shipper run that queues a file: the bytes of the ledger saved in step 1 are a prefix of
+  the live ledger. Check: `cmp -n "$(wc -c < ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle)" ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`
+  prints nothing. A mismatch means the ledger was rewritten; stop and keep the saved copies.
+- Undo: write the reverse candidate, which changes only the `katamari.stored` block's `settle_seconds` line back to 120:
+
+  `python3 -I -B -c 'import re,sys; src=open(sys.argv[1]).read(); parts=src.split("[[source]]"); idx=[i for i,b in enumerate(parts) if re.search(r"^name\s*=\s*\"katamari\.stored\"\s*$", b, re.M)]; assert len(idx)==1, "katamari.stored source not found exactly once"; b=parts[idx[0]]; assert len(re.findall(r"^settle_seconds\s*=\s*900[ \t]*$", b, re.M))==1, "settle_seconds = 900 not found exactly once in the source"; parts[idx[0]]=re.sub(r"^settle_seconds\s*=\s*900[ \t]*$", "settle_seconds = 120", b, flags=re.M); open(sys.argv[2],"w").write("[[source]]".join(parts))' ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.reverse`
+
+  Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.reverse` shows exactly one changed line,
+  `< settle_seconds = 900` and `> settle_seconds = 120`. Validate `ship.toml.reverse` with the loader of step 3, then
+  `mv -f ~/.config/sparrow/ship.toml.reverse ~/.config/sparrow/ship.toml`. The undo does not restore the saved ledger.
+  Ledger lines written since step 1 stay valid, because their keys identify the files they describe.
+- Stopped run: a run stopped after step 2 or 3 leaves `ship.toml.candidate`. The shipper reads only `ship.toml`, so the
+  live file is unchanged. Keep the candidate as evidence:
+  `mv -n ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml.candidate.stopped-$(date -u +%Y%m%dT%H%M%SZ)`.
+  A run stopped after step 4 has the new setting live; its ledger check is the one below.
+- Failed ledger check: take these steps in order, and make no other change.
+  1. Keep the evidence: copy the live ledger, the saved ledger copy, the saved configuration copy and the check's output
+     into a new directory `~/.local/state/sparrow/ship/evidence-katamari-settle-$(date -u +%Y%m%dT%H%M%SZ)/` with `cp -p`,
+     and record `sha256sum` of each copy.
+  2. Tell the operator and the coordinator the failed check, its output and the evidence directory.
+  3. Restore the configuration from its saved copy, by the undo's candidate, loader and rename: write a candidate from
+     `ship.toml.pre-settle-katamari.stored`, validate it with the loader of step 3, and rename it into place.
+  4. Do not restore the ledger from its saved copy. The saved copy lacks the entries recorded after step 1, and restoring
+     it would queue again the files those entries describe. The operator decides the ledger restore from the evidence.
+- Leaves: the saved configuration copy and the saved ledger copy. Remove them only after a shipper run has passed with
+  the new setting in place.
+- Effect: a bucket ships about 900 seconds after its last write, plus one shipper run. The partial artifacts already
+  accepted into the store are not removed by this procedure.
+
+#### Retention of `katamari-journal` spool files
+
+No step in this procedure or in the installed unit removes a spool file. A file is removed only after the shipper has
+taken it and an archive copy has been verified, as the repository's deletion rule requires. Until a separate change adds a
+prune that depends on that verification, spool files are retained without a limit.
+
+`sudo deploy/uninstall.sh --account ACCOUNT` removes what `install.sh` installed (the system
+units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-reload` and gives
+`/var/lib/sparrow`, its store and its intake tree to ACCOUNT with mode 0700 and no ACLs, so
+that account's user unit can serve a store there. It refuses root as ACCOUNT, and it refuses while
+ACCOUNT's user units `katamari-journal-spool.service`, `sparrow-ship.timer` or `sparrow.service`
+are active. It keeps `/etc/sparrow`, the users and group, the images, helpers, lexicons and
+documents, and `/var/lib/sparrow/ship`. It starts and stops nothing: stop the units first.
+
+The hand-back changes owners, modes and ACLs only. It deletes no data. Undoing it means giving the
+store and intake back to `sparrow:sparrow` (`chown -R`), then reapplying the intake's ACLs. This
+repository does not document the ACL commands, so restoring them is a manual step. A rerun of
+`install.sh` re-owns the three directories through tmpfiles but not the files beneath them.
+`deploy/tests/uninstall.sh` checks it in staging mode.
 
 ## Moving a store
 
