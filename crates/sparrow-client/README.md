@@ -16,14 +16,14 @@ Build on Linux with Rust 1.98 or later and the Cap'n Proto compiler
 Sparrow's storage engine. Add the SDK from crates.io.
 
 ```sh
-cargo add sparrow-client@0.2.0
+cargo add sparrow-client@0.3.0
 ```
 
 The console example below uses these dependencies in your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-sparrow-client = "0.2.0"
+sparrow-client = "0.3.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 tracing = "0.1"
 ```
@@ -162,6 +162,6 @@ can run alongside application logging.
   count and range count. To stop locally and resume later, use `job.close().await?`.
 
 The package includes runnable examples for the
-[console](https://docs.rs/crate/sparrow-client/0.2.0/source/examples/console.rs),
-[configured delivery](https://docs.rs/crate/sparrow-client/0.2.0/source/examples/configured.rs)
-and [bulk files or stdin](https://docs.rs/crate/sparrow-client/0.2.0/source/examples/bulk.rs).
+[console](https://docs.rs/crate/sparrow-client/0.3.0/source/examples/console.rs),
+[configured delivery](https://docs.rs/crate/sparrow-client/0.3.0/source/examples/configured.rs)
+and [bulk files or stdin](https://docs.rs/crate/sparrow-client/0.3.0/source/examples/bulk.rs).

@@ -142,6 +142,24 @@ Run `cargo deny --locked check` against the workspace before preparing a
 release. The policy checks the locked dependencies for advisories, license
 compatibility, wildcard dependencies and unapproved sources.
 
+## Releases
+
+Every workspace crate declares the same version, and `CHANGELOG.md` has a
+section headed `## VERSION - DATE` for it. `sparrow-limits` and `sparrow-client`
+are the crates that publish to crates.io; the others set `publish = false`.
+
+To release, merge the version change and the changelog section, then push a tag
+named `vVERSION` on that merge. The `Release` workflow runs the compile and test
+lanes, checks that the tag names the declared version and a changelog section,
+publishes `sparrow-limits` and then `sparrow-client`, and creates the GitHub
+release from the changelog section.
+
+The workflow authenticates to crates.io with trusted publishing and holds no
+registry token. Each published crate needs a trusted publisher on crates.io for
+this repository and the workflow file `release.yaml`. Its environment may be
+blank or `crates-io`, the environment the publish job runs in. Add required
+reviewers to that GitHub environment to gate publication.
+
 ## Conduct and security
 
 Participation is governed by the [Code of Conduct](./CODE_OF_CONDUCT.md).

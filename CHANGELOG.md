@@ -7,6 +7,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-05
+
+All workspace crates move to 0.3.0. `sparrow-client` and `sparrow-limits` are the
+published crates.
+
 ### Added
 
 - Linux daemon, command-line client and stdio MCP adapter for ingesting and
@@ -21,3 +26,54 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - User-unit host deployment: the descriptor-limit drop-in, the image switch that
   stops and restarts the shipper timer and can keep a copy of the closed store,
   the katamari journal spool and its unit, and an uninstall script.
+
+### Changed
+
+- Event-window record queries read every record whose event time is in the
+  window within the scan budget. A walk that exhausts the budget returns the
+  matches found so far as an incomplete page with a continuation cursor, and the
+  next page resumes strictly after the last visited receipt.
+- A direct staged syslog import above the 64 KiB packet limit is refused at
+  begin, before any byte is staged, as a non-retryable input bound that names
+  the consume-root remedy.
+- `sparrow-archive list` and `verify` select segments by store and receipt range
+  with `--store`, `--from` and `--until`. Damaged segments and binding refusals
+  are reported whatever the selection, `verify` reports an intact duplicate
+  segment separately from corruption, and it rejects a segment outside the
+  directory of the store its root names.
+- The archive reader keeps a derived payload index and looks up an archived
+  artifact by its payload identity. Archive segments with inconsistent records
+  or conflicting duplicates are refused with a named reason.
+- Retention metrics walk owner manifests as a stream, so they answer on stores
+  holding many ceiling-sized artifacts. Pins are admitted against the joint
+  retirement capture budget.
+- Unix RPC admission is separate from public admission and renews the lease of a
+  progressing connection. The import journal registry admits up to 20 journals
+  by opt-in setting, with private admission reserved.
+- The daemon refuses a malformed record RDF manifest on store open and at
+  retirement, clears orphan mirrors at the owner-graph writer fence, and
+  validates store compatibility before it adds column families.
+- Store conversion to no-copy-on-write is atomic and pre-copies the store before
+  a restart. The daemon defers missing-tail reconciliation while free space is
+  low and refuses a restart while the unit is transitioning.
+- The system journal forwarder, the unit spool and the katamari journal spool
+  deliver journal lines with the manager spool. The install guide for a unit
+  spool verifies arrival by the store's exact source totals.
+- The confined system unit can bind the optional ingest socket, and the server
+  example documents its settings.
+
+### Fixed
+
+- A spooled record with a bad priority is kept, and each record is synced
+  before its cursor moves.
+- Consume claims flush on the blocking pool, completed files hash on the
+  blocking pool, and a deadline names the phase it reached.
+- The archive coordinator restarts after a worker exit and is joined when its
+  worker is dropped.
+- CHAP nonce randomness failures are reported, and daemon failures retry with
+  bounded backoff.
+
+### Dependencies
+
+- PurRDF 5.1.0, `toml` 1.2, `capnp` 0.28.4, `hyper` 1.13 and `tokio-util` 0.7.20.
+- The census gate uses `cargo-raf-census` 0.10.0.
