@@ -21,7 +21,7 @@ jobs:
       # The gate expects PurRDF beside the Sparrow checkout at ../purrdf: the
       # tests archive its text lexicons and the census archives its source.
       - name: Checkout Sparrow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: sparrow
           persist-credentials: false
@@ -38,7 +38,7 @@ jobs:
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
       - name: Checkout PurRDF at the pinned revision
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Blackcat-Informatics/purrdf
           ref: ${{ steps.purrdf.outputs.revision }}
@@ -57,7 +57,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo and target
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: sparrow
           shared-key: ${{ inputs.lane == 'compile' && 'check' || 'release-tests' }}
