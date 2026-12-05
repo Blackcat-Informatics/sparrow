@@ -34,7 +34,8 @@ service operations under the operator's explicit control.
   Preserve typed errors, their causes and their retry semantics.
 - Wire production callers through a single implementation. Share dev-only
   fixtures through the test support crate. Register shared helpers and their
-  owners in `helpers-ledger.ttl`. Resolve census findings at the source.
+  owners in `helpers-ledger.ttl` and re-seal it with `cargo-raf-census reseal`
+  (see [Contributing](CONTRIBUTING.md)). Resolve census findings at the source.
 - Add Cap'n Proto fields and methods after the last existing ordinal.
   Preserve all existing ordinals. Agree on any stored-format change before
   implementation and document compatibility, migration and rollback.

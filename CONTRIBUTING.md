@@ -94,10 +94,25 @@ instead of ignoring it.
 GitHub CI runs the compile and census checks alongside the release tests on
 separate runners. The `make check` status passes only when both jobs succeed.
 
-The helper ledger uses canonical RDF 1.2 Turtle. Use RAF's RDF builder to
-edit the graph and render it as Turtle. Verify the result with
-`cargo-raf-census dump-ledger --format turtle`.
-[RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.8.0/docs/capabilities/census-ledger.md)
+The helper ledger, `helpers-ledger.ttl`, uses canonical RDF 1.2 Turtle. Its
+`BASE` line is a digest of the ledger content, so editing a row by hand makes
+`make census-check` refuse the ledger until the digest is regenerated.
+
+To register a shared helper, add its job rows to the ledger (`jobId`,
+`homeSymbol` as the owner, `entryPoint`, `specRef`, `summary`, `enforced` and
+`vectorPath`), then re-seal the ledger in place from the repository root:
+
+```bash
+cargo-raf-census --workspace "$PWD" reseal --in-place
+make census-check
+```
+
+`reseal` verifies every row, writes the canonical text with a `BASE` that
+matches it, and refuses a row that does not verify. Without `--in-place` it
+writes to standard output, or to a new file with `--out`. Check the result
+with `cargo-raf-census dump-ledger --format turtle`. Commit the re-sealed
+ledger with the helper.
+[RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.10.0/docs/capabilities/census-ledger.md)
 
 ### Commit hooks
 
