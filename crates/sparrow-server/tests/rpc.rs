@@ -3281,16 +3281,21 @@ async fn unix_and_tcp_admission_isolate_each_other_and_expire_silent_peers() {
                     == 9
             })
             .await;
-            let mut byte = [0];
-            assert_eq!(
-                tokio::time::timeout(
-                    Duration::from_secs(lease.tcp_first_input_seconds + 5),
-                    tokio::io::AsyncReadExt::read(&mut silent, &mut byte),
-                )
-                .await
-                .expect("a silent TCP peer outlived the first-input deadline")
-                .unwrap(),
-                0,
+            // The daemon sends the close cause as the RPC abort reason, then ends the stream.
+            let mut closing = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(lease.tcp_first_input_seconds + 5),
+                tokio::io::AsyncReadExt::read_to_end(&mut silent, &mut closing),
+            )
+            .await
+            .expect("a silent TCP peer outlived the first-input deadline")
+            .unwrap();
+            let reason = format!("cause=idle limit_seconds={}", lease.tcp_first_input_seconds);
+            assert!(
+                closing
+                    .windows(reason.len())
+                    .any(|window| window == reason.as_bytes()),
+                "the silent peer was not told why it was closed"
             );
             status_until(observer.capability(), |admission| {
                 let tcp = admission.get_public_tcp_connections().unwrap();
@@ -14612,6 +14617,20 @@ async fn exhausted_event_walk_is_marked_incomplete_and_its_cursor_resumes_withou
                 ],
             );
             assert!(mismatch.contains("CONFLICT"), "{mismatch}");
+            // `records` bounds its budget like its siblings: 1 to 100000.
+            for budget in ["0", "100001"] {
+                let refused = cli_failure(
+                    &endpoint,
+                    &[
+                        "records",
+                        "--source",
+                        "walk-target",
+                        "--scan-budget",
+                        budget,
+                    ],
+                );
+                assert!(refused.contains("scan-budget 1..100000"), "{refused}");
+            }
             // Resuming the same query reads each target once and nothing is lost.
             let mut seen = walk_ids(&first);
             let mut next = Some(cursor);

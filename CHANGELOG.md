@@ -7,6 +7,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+### Changed
+
+- The daemon names the deadline that closed a connection under its lease, and the
+  client reports it as `LEASE_EXPIRED` (retryable) rather than a generic
+  `RPC_FAILURE` disconnect.
+
 ## 0.3.0 - 2026-12-05
 
 All workspace crates move to 0.3.0. `sparrow-client` and `sparrow-limits` are the

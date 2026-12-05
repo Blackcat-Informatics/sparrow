@@ -54,6 +54,13 @@ impl From<sparrow_client::Error> for AgentError {
     fn from(error: sparrow_client::Error) -> Self {
         use sparrow_client::Error;
         let retryable = error.retryable();
+        if let Some(close) = error.lease_close() {
+            return Self {
+                code: "LEASE_EXPIRED".into(),
+                message: close.to_string(),
+                retryable,
+            };
+        }
         let (code, message) = match error {
             Error::Transport(error) => ("RPC_FAILURE", error.to_string()),
             Error::Domain {
@@ -78,5 +85,29 @@ impl From<sparrow_client::Error> for AgentError {
             message,
             retryable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentError;
+
+    #[test]
+    fn a_lease_close_is_a_named_retryable_failure_not_a_generic_rpc_failure() {
+        let reason = sparrow_client::LeaseClose {
+            cause: sparrow_client::LeaseCause::Idle,
+            limit_seconds: 60,
+        }
+        .reason();
+        let closed = AgentError::from(capnp::Error::disconnected(format!(
+            "remote exception: {reason}"
+        )));
+        assert_eq!(closed.code, "LEASE_EXPIRED");
+        assert!(closed.retryable);
+        assert!(closed.message.contains("60 s"), "{}", closed.message);
+
+        let lost = AgentError::from(capnp::Error::disconnected("Peer disconnected.".into()));
+        assert_eq!(lost.code, "RPC_FAILURE");
+        assert!(lost.retryable);
     }
 }

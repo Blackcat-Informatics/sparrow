@@ -132,13 +132,27 @@ daemon takes a Unix connection slot before accepting a peer, so excess peers
 wait in the kernel backlog until a slot frees. Public TCP uses an independent
 acceptance path. It closes silent peers after 10 seconds. Positive reads renew
 the 60-second idle lease, and every connection closes by 10 minutes after
-admission. An intake operation (ingest, events, imports,
+admission. The daemon names the deadline that closed a connection to the peer
+([RPC connection admission and leases](interfaces.md#rpc-connection-admission-and-leases)).
+The idle deadline runs from the last byte the peer sent, so a query whose reply takes
+longer than 60 seconds, such as a `records` walk with a large `--scan-budget`, ends in
+that named close; a smaller budget or a narrower window keeps it within the lease.
+
+An intake operation (ingest, events, imports,
 flush, pins, discovery) that finds every storage permit taken waits for one, in
 arrival order, for at most 3 seconds, then receives the retryable
 `RESOURCE_LIMIT`. About a quarter of the permits (rounded up, none when there is
 only one) are reserved: queries and status reads may hold the rest, so a query
 storm cannot starve ingest, and a read beyond its share is refused at once. These
 are separate finite resource budgets; `status` reports each wait.
+
+Identify the installed daemon without touching it. Resolve the `sparrowd` link
+to its revision-qualified image name, compare `sha256sum` of that image with the
+kept build copy of the same name in the build checkout's `./bin` (`make
+install-bin` never overwrites a kept name with other bytes), and test the revision
+against main with `git merge-base --is-ancestor REV main`. A revision that is not an ancestor of
+main, or whose lease wording differs from `transport.rs`, does not have main's
+behavior. An image changes only when an operator installs a later one.
 
 `max_import_journals` defaults to 16. Set it to 20 to make four additional
 slots available to private Unix, group ingest, CHAP and consume. Anonymous

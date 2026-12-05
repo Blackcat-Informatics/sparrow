@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a30e637ea1240541cfc1d991fa63a3223cd2e9faca5baf9e70f29fc7660fbb8e>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907f77624024539542940f2ec01b3d34094383313ec268b1f57c6>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
@@ -68,6 +68,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a30e637ea12405
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/completed-source-validation> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/completed-tail-claim-publication> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/concrete-evidence-wire-reference> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/connection-lease-close-reason> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/consume-discovery-observation> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/consume-event-coverage> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/consume-readiness> .
@@ -1055,6 +1056,17 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a30e637ea12405
 <#job/concrete-evidence-wire-reference> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: store-scoped concrete evidence." .
 <#job/concrete-evidence-wire-reference> <https://blackcatinformatics.ca/raf/report/1#summary> "One generated artifact/record reference encoder serves byte requests and concrete investigation target adapters." .
 <#job/concrete-evidence-wire-reference> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
+<#job/connection-lease-close-reason> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_client::lease::LeaseClose::parse" .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::transport::admit_connection" .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(lease_close_reason|parse_lease_close|lease_cause_text)$" .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_client::lease::LeaseClose::reason" .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#jobId> "connection-lease-close-reason" .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: RPC connection admission and leases." .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#summary> "One encoder and decoder of the cause the daemon sends when its connection lease closes a connection. The daemon writes it as the RPC abort reason and the client decodes it into a typed lease close." .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-client/src/lease.rs" .
+<#job/connection-lease-close-reason> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/transport.rs" .
 <#job/consume-discovery-observation> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/consume-discovery-observation> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/consume-discovery-observation> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::consumption::ClaimRoot::directory" .
