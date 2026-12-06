@@ -7,8 +7,8 @@ manifest_version = 2
 recorded = "2026-11-21"
 
 [supplier.purrdf]
-version = "5.1.0"
-git_revision = "d599ba359acf38bcecfd4f2c4dfe9309804c9dfd"
+version = "5.1.1"
+git_revision = "44cacd6888648ad492735756d4ed30faf16fedb3"
 repository = "../purrdf"
 role = "Reference tree for structural helper discovery and PurRDF-owned ledger jobs."
 
@@ -65,3 +65,9 @@ date = "2026-12-05"
 supplier = "purrdf"
 revision = "d599ba359acf38bcecfd4f2c4dfe9309804c9dfd"
 reason = "Align the runtime lock, text lexicon bundle and helper census with the released PurRDF 5.1.0 source at tag rust-v5.1.0. Cargo.lock resolves 5.1.0 from crates.io with no git, path or patch source."
+
+[[event]]
+date = "2026-12-05"
+supplier = "purrdf"
+revision = "44cacd6888648ad492735756d4ed30faf16fedb3"
+reason = "Align the runtime lock, text lexicon bundle and helper census with the released PurRDF 5.1.1 source at tag rust-v5.1.1. It fixes a trait-solver overflow in downstream purrdf-sparql-eval consumers with deeply nested dataset views. Cargo.lock resolves 5.1.1 from crates.io with no git, path or patch source."
