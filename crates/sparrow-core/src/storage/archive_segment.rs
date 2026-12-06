@@ -89,6 +89,17 @@ impl PreparedSegment {
     }
 }
 
+/// The entry cap a halved prepare found. Later prepares start from it while the watermark is
+/// before `through`, the last position of the largest range that failed to encode. Held in
+/// memory only: a restarted process finds the cap again by halving.
+#[derive(Debug)]
+pub(crate) struct ArchiveCap {
+    /// Records and artifacts in the segment that encoded after the halving.
+    entries: u64,
+    /// Last position of the largest range that failed to encode.
+    through: String,
+}
+
 /// The covered range, chosen from the catalog alone.
 struct Selection {
     first: String,
@@ -523,34 +534,51 @@ impl Store {
     /// horizon `now - max(10 minutes, buffered flush interval)`. The intent is recorded here;
     /// calling again while one is in flight rebuilds that same segment. A record above the
     /// carry bound is held, named in a warning, and stops selection before it.
+    ///
+    /// A prepare that halved its range remembers the entry count that then encoded, and later
+    /// prepares start from it until the watermark passes the end of the range that failed, so
+    /// the halving is not repeated from the full selection on every pass.
     pub fn archive_prepare(&self, now: u64) -> Result<Option<PreparedSegment>, Error> {
         let store_id = self.store_id()?;
         let mut cap = None;
         let mut shortened: Option<(u64, &'static str)> = None;
+        // End of the largest range that failed to encode in this prepare.
+        let mut failed_through: Option<String> = None;
+        let mut first_pass = true;
         loop {
             // The guard ends with this block: `select` takes the writer itself, one batch at
             // a time, and the mutex is not re-entrant.
-            let inflight = self
-                .lock()?
-                .archive
-                .as_ref()
-                .ok_or_else(|| {
-                    Error::new("UNSUPPORTED", "archiving is not configured for this store")
-                })?
-                .borrow()
-                .intent
-                .clone();
+            let (inflight, through) = {
+                let writer = self.lock()?;
+                let state = writer
+                    .archive
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Error::new("UNSUPPORTED", "archiving is not configured for this store")
+                    })?
+                    .borrow();
+                (state.intent.clone(), state.through.clone())
+            };
+            if first_pass {
+                cap = self.remembered_cap(through.as_deref())?;
+                first_pass = false;
+            }
             let selection = select(self, now, inflight.as_ref(), cap)?;
             let Some(selection) = selection else {
                 return Ok(None);
             };
             let entries = selection.records + selection.artifacts;
+            let last = selection.last.clone();
             let attempt = std::time::Instant::now();
             match self.encode_selection(&store_id, selection) {
                 Ok(mut prepared) => {
+                    let kept = prepared.records + prepared.artifacts;
+                    if let Some(through) = failed_through {
+                        self.remember_cap(kept, through)?;
+                    }
                     prepared.shortened = shortened.map(|(selected, first_code)| Shortened {
                         selected,
-                        kept: prepared.records + prepared.artifacts,
+                        kept,
                         first_code,
                     });
                     return Ok(Some(prepared));
@@ -572,6 +600,7 @@ impl Store {
                         "archive segment encoding failed; the range is halved and retried"
                     );
                     shortened.get_or_insert((entries, error.code));
+                    failed_through.get_or_insert(last);
                     cap = Some(halved);
                 }
                 Err((error, first)) => {
@@ -587,6 +616,37 @@ impl Store {
                 }
             }
         }
+    }
+
+    fn archive_cap(&self) -> Result<std::sync::MutexGuard<'_, Option<ArchiveCap>>, Error> {
+        self.archive_cap
+            .lock()
+            .map_err(|_| Error::new("STORAGE_FAILURE", "archive cap state poisoned"))
+    }
+
+    /// The remembered cap while the watermark `through` is before the end of the range that
+    /// failed; past it the cap is forgotten and the full selection is tried again.
+    fn remembered_cap(&self, through: Option<&str>) -> Result<Option<u64>, Error> {
+        let mut slot = self.archive_cap()?;
+        if slot
+            .as_ref()
+            .is_some_and(|cap| through.is_some_and(|through| through >= cap.through.as_str()))
+        {
+            *slot = None;
+        }
+        Ok(slot.as_ref().map(|cap| cap.entries))
+    }
+
+    /// Remember that `entries` encoded after a halving over a range ending at `through`. A
+    /// remembered range that reaches further keeps its end.
+    fn remember_cap(&self, entries: u64, through: String) -> Result<(), Error> {
+        let mut slot = self.archive_cap()?;
+        let through = match slot.take() {
+            Some(cap) if cap.through > through => cap.through,
+            _ => through,
+        };
+        *slot = Some(ArchiveCap { entries, through });
+        Ok(())
     }
 
     fn note_archive_halving(&self) {

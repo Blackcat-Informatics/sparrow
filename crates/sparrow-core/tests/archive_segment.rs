@@ -473,15 +473,22 @@ impl<F: Fn() + Send + Sync + 'static> tracing::Subscriber for OnWarning<F> {
 /// caused it, and the store counts the halving. Before, the error was dropped and a caller saw
 /// only a short segment. The failure is real: another archive read holds the archive's RDF
 /// read slot during the first attempt, so the read is refused with `RESOURCE_LIMIT`; the slot is freed
-/// when the halving's warning is emitted, so the retry over half the range succeeds. The
-/// hand-offs are channels, and time is the store's `now` argument.
+/// when the halving's warning is emitted, so the retry over half the range succeeds. The cap
+/// the halving found is kept until the watermark passes the range that failed: the next
+/// prepare starts from it instead of failing over the full range again, and the one after
+/// that range selects in full. The hand-offs are channels, and time is the store's `now`
+/// argument.
 #[test]
 fn a_prepare_halved_by_an_encode_failure_reports_the_shortening_and_counts_it() {
     use std::sync::{Mutex, mpsc};
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), archiving(ArchivePolicy::default())).unwrap();
-    let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    let policy = ArchivePolicy {
+        max_segment_records: 10,
+        ..ArchivePolicy::default()
+    };
+    let store = Store::open(dir.path(), archiving(policy)).unwrap();
+    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
     store
         .ingest("seg-halved", "source", "log", body.as_bytes(), 1)
         .unwrap();
@@ -521,11 +528,16 @@ fn a_prepare_halved_by_an_encode_failure_reports_the_shortening_and_counts_it() 
     assert_eq!(segment.records + segment.artifacts, short.kept);
     assert_eq!(store.archive_halvings(), 1);
     assert_eq!(store.properties().unwrap()["archive_halvings"], "1");
-    // The rest is not lost: it is prepared after this segment commits, unshortened.
+    // The rest of the failed range is prepared at the cap the halving found, not halved again.
     store.archive_commit(&segment.segment_id).unwrap();
     let rest = store.archive_prepare(now).unwrap().expect("remainder due");
     assert!(rest.shortened.is_none());
     assert_eq!(rest.records, 5);
+    assert_eq!(store.archive_halvings(), 1);
+    // Past the failed range, selection is full again.
+    store.archive_commit(&rest.segment_id).unwrap();
+    let next = store.archive_prepare(now).unwrap().expect("next range due");
+    assert_eq!(next.records, 10);
 }
 
 /// INVARIANT: archiving does not perturb queries, and queries still exclude each other. While
@@ -684,4 +696,50 @@ fn a_segment_closes_on_its_quads_and_an_oversized_record_goes_alone() {
         }
         assert_eq!(records, expected, "{name}");
     }
+}
+
+/// REGRESSION: the archive read charges each dictionary term by the bytes it holds, not by the
+/// store's largest term. Five hundred records received at one instant, each with 100 distinct
+/// values, share a store whose largest term is a 60,000-byte value. Charged at that bound,
+/// every term read cost about 60 KB of the read's 8 GiB byte ceiling, so a segment of these
+/// records exhausted it and was halved until a few dozen fit. The whole range now prepares as
+/// one segment: unshortened, with no halving counted. The records are ingested as several
+/// artifacts only because one ingest stages at most 64 MiB of RDF.
+#[test]
+fn records_received_at_one_instant_prepare_a_full_segment_without_halving() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        disk_budget: 1024 * 1024 * 1024,
+        ..archiving(ArchivePolicy::default())
+    };
+    let store = Store::open(dir.path(), config).unwrap();
+    let wide = format!("{{\"wide\":\"{}\"}}\n", "w".repeat(60_000));
+    store
+        .ingest("wide", "source", "jsonl", wide.as_bytes(), 1)
+        .unwrap();
+    for part in 0..13 {
+        let body: String = (0..40)
+            .map(|n| {
+                let fields: Vec<String> = (0..100)
+                    .map(|k| format!("\"k{k}\":\"p{part}r{n}v{k}\""))
+                    .collect();
+                format!("{{{}}}\n", fields.join(","))
+            })
+            .collect();
+        store
+            .ingest(
+                &format!("part-{part}"),
+                "source",
+                "jsonl",
+                body.as_bytes(),
+                1,
+            )
+            .unwrap();
+    }
+
+    let segment = store.archive_prepare(1 + 30 * DAY).unwrap().expect("due");
+
+    assert!(segment.shortened.is_none(), "{:?}", segment.shortened);
+    assert_eq!(segment.records, 521);
+    assert_eq!(store.archive_halvings(), 0);
 }

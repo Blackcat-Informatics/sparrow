@@ -130,7 +130,11 @@ A record whose content projection failed at ingest is not held: it is archived w
 exact bytes and carries a projection-absent mark (section 4). `Store::archive_held` reports
 a held record and its reason when it is the first unarchived entry. A segment that fails to
 encode is halved until the failing entry stands alone, which is then named in
-the error; the worker journals that failed pass and the watermark does not move. The segment's read renews its lease while it makes
+the error; the worker journals that failed pass and the watermark does not move.
+A prepare that halved its range remembers, in memory, the entry count that then
+encoded, and later prepares start from it until the watermark passes the end of the
+range that failed. The segment's read charges each dictionary term by its own bytes,
+so its byte ceiling follows the terms the segment holds. The segment's read renews its lease while it makes
 progress, so a long segment is not a failure; only a read that stalls for the
 lease's 60 seconds ends with `RESULT_EXPIRED` and is halved. Every live record a segment covers has its graph in the file (its parent
 artifact graph included), and every artifact the segment covers has its graph unless it was retired

@@ -37,8 +37,9 @@ pub use text_relations::{
     SparqlTextCoverage, SparqlTextRelations, TEXT_RELATION_IRI_BYTES,
 };
 
-/// Host source law: bounded borrowed index entries and admitted encoded catalog bodies.
-pub const RDF_SOURCE_ADMISSION_PROFILE: &str = "sparrow-rdf-source-v4";
+/// Host source law: bounded borrowed index entries, admitted encoded catalog bodies, and
+/// point reads charged by their key and the value they return.
+pub const RDF_SOURCE_ADMISSION_PROFILE: &str = "sparrow-rdf-source-v5";
 
 /// Sticky operational root cause shared by native readers and their guards.
 pub type ReadError = Arc<Error>;
@@ -71,7 +72,8 @@ pub struct RdfReadLimits {
     pub live_bytes: u64,
     /// Cumulative point/iterator read admissions.
     pub requests: u64,
-    /// Cumulative admitted maximum value/key bytes, before engine reads.
+    /// Cumulative admitted bytes: each point read's key before it reads and the value it
+    /// returns, each catalog body read, and a fixed bound for each index row or scan.
     pub io_bytes: u64,
     /// Maximum index-row admissions, including outside-owner and boundary probes.
     pub row_visits: u64,
@@ -96,7 +98,8 @@ impl Default for RdfReadLimits {
 pub struct RdfReadEvidence {
     /// Admitted point/iterator reads.
     pub requests: u64,
-    /// Sum of read admission bounds, not measured native engine I/O.
+    /// Sum of admitted bytes as `RdfReadLimits::io_bytes` counts them, not measured native
+    /// engine I/O.
     pub admitted_bytes: u64,
     /// Index-row admissions, including end/boundary probes.
     pub row_visits: u64,
@@ -595,9 +598,12 @@ impl<'a> StoredRdfView<'a> {
         self.point_in(Some(self.reverse), key, 8, charged)
     }
 
-    /// One bounded point read. `charged` reads spend the request budget; the reads that
-    /// serve what a pending migration owes do not, so a scope near its budget answers
-    /// during the migration as it does after it (#158).
+    /// One bounded point read. `charged` reads spend the request budget: the request and its
+    /// key are admitted before the read, and the value is charged by its own length once
+    /// read, so a dictionary term costs its bytes rather than the store's largest term. The
+    /// value is pinned, never copied, and refused when it exceeds `maximum`. The reads that
+    /// serve what a pending migration owes are not charged, so a scope near its budget
+    /// answers during the migration as it does after it.
     fn point_in(
         &self,
         family: Option<&rocksdb::ColumnFamily>,
@@ -606,21 +612,22 @@ impl<'a> StoredRdfView<'a> {
         charged: bool,
     ) -> Result<Option<rocksdb::DBPinnableSlice<'_>>, ReadError> {
         if charged {
-            self.budget.request(key.len() as u64 + maximum, false)?;
+            self.budget.request(key.len() as u64, false)?;
         }
         let bytes = match family {
             Some(family) => self.snapshot.get_pinned_cf(family, key),
             None => self.snapshot.get_pinned(key),
         }
         .map_err(|error| self.budget.fail(error.into()))?;
-        if bytes
-            .as_ref()
-            .is_some_and(|bytes| bytes.len() as u64 > maximum)
-        {
+        let length = bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        if length > maximum {
             return Err(self.budget.fail(Error::new(
                 "STORAGE_FAILURE",
                 "RDF value exceeds persisted admission bound",
             )));
+        }
+        if charged {
+            self.budget.admit_bytes(length)?;
         }
         Ok(bytes)
     }

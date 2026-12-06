@@ -315,7 +315,10 @@ Graph text, bindings and layers, and the context anchor, implicit source-local
 restriction and neighbor counts are operation inputs outside this scope identity.
 The scope counts still describe resolved selection membership before those operations.
 
-Source admission profile `sparrow-rdf-source-v4` reserves 64 KiB for the bounded
+Source admission profile `sparrow-rdf-source-v5` charges each point read, such as a
+dictionary term, by its key before the read and by the value it returns, so a term
+costs its own bytes rather than the store's largest term. The profile also
+reserves 64 KiB for the bounded
 scope value and hashing work before capture, and another 64 KiB through the
 existing owned native workspace seam before cloning that value into a result.
 The result owns that second reservation, including for native query errors, after
