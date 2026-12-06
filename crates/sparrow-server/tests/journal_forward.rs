@@ -98,6 +98,7 @@ impl Drop for Daemon {
 }
 
 async fn start_daemon(config: &Path, socket: &Path) -> Daemon {
+    sparrow_test_support::ensure_archive_destination(config);
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
             .arg("--config")

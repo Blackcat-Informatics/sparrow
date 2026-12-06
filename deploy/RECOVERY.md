@@ -128,10 +128,9 @@ for buffered occurrence IDs reported missing or still unverified.
 - Not a wait: a condition named as deterministic, which cannot pass without a
   change of configuration, image or store: a bad argument,
   configuration key or secret file; a store format (`UNSUPPORTED`) or
-  identity, analyzer, lexicon, profile or archive-fence refusal
-  (`INVALID_ARGUMENT`, including a missing `[archive]` table after the store's
-  archive fence); a watch configuration that contradicts a pending claim; a socket
-  name that is not a socket, an ingest socket
+  identity, analyzer, lexicon, profile or archive policy refusal
+  (`INVALID_ARGUMENT`); a normal daemon without an `[archive]` table; a watch
+  configuration that contradicts a pending claim; a socket name that is not a socket, an ingest socket
   directory or socket with the wrong owner or mode. The daemon journals
   `sparrowd: refused to start: <reason>` and exits with status 78, which the
   unit lists in `RestartPreventExitStatus=`. The unit remains `failed` with
@@ -217,8 +216,8 @@ operator diagnoses it and resets the unit.
   --rollback`) until those records retire. The newer image advances the
  profile itself once none remains. The plain profile refusal on an
   image built before that revision means a newer image has already advanced the
-  profile: see "Rollback". A store fenced for
-  archiving needs its `[archive]` table restored. Never delete or rebuild the
+  profile: see "Rollback". A normal daemon needs its `[archive]` table
+  restored. Never delete or rebuild the
   store to get past a refusal.
 - Reversible: yes; a refused open changes nothing.
 

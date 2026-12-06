@@ -129,8 +129,9 @@ An unpinned item is due at `received_at + 30 days` (server acceptance) and is
 retired then once the archive holds it. Source timestamps remain queryable but
 do not determine expiry. Disk pressure can retire archived, unpinned items
 earlier. A pin keeps an item until the pin ends. The deletion gate keeps every
-unarchived item past its deadline, so with no archive running nothing retires and ingest is refused with `STORAGE_PRESSURE` at the
-budget less the reserve or below the free-space floor. When protected data or unreclaimed storage prevents another write,
+unarchived item past its deadline, so while the archive is not running nothing retires and ingest is refused with `STORAGE_PRESSURE` at the
+budget less the reserve or below the free-space floor. A writable daemon refuses to start without an
+`[archive]` table naming its archive destination. When protected data or unreclaimed storage prevents another write,
 ingestion applies backpressure.
 
 Agents can retain selected evidence in named, expiring collections. For example:

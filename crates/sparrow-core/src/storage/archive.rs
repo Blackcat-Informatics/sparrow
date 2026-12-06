@@ -291,7 +291,11 @@ impl OpenArchive {
 }
 
 /// Validate the archive policy and persisted state before startup upgrades.
-/// An archive-fenced store requires its policy to protect unarchived evidence.
+///
+/// An archive-fenced store keeps its watermark whether or not a policy is configured. Opened
+/// without one, archiving is held: no segment is prepared, and the deletion gate and the
+/// publication guard still apply the persisted watermark, so evidence it does not cover is
+/// never retired.
 pub(super) fn prepare_open(db: &DB, policy: Option<&ArchivePolicy>) -> Result<OpenArchive, Error> {
     let format = db
         .get("store_format")?
@@ -306,12 +310,8 @@ pub(super) fn prepare_open(db: &DB, policy: Option<&ArchivePolicy>) -> Result<Op
     }
     match (policy, fenced) {
         (None, false) => Ok(OpenArchive::Disabled),
-        (None, true) => Err(Error::new(
-            "INVALID_ARGUMENT",
-            "this store archives evidence before deleting it; configure the [archive] table to open it",
-        )),
         (Some(_), false) => Ok(OpenArchive::Enable),
-        (Some(_), true) => Ok(OpenArchive::Existing(ArchiveState {
+        (_, true) => Ok(OpenArchive::Existing(ArchiveState {
             through: through
                 .as_deref()
                 .map(decode_through)

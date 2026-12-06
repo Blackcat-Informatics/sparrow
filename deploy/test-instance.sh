@@ -21,8 +21,8 @@
 # senders, readable by one group (SPARROW_TEST_INGEST_GROUP, default the invoking user's primary
 # group), and a disk budget (SPARROW_TEST_DISK_BUDGET) and free-space floor
 # (SPARROW_TEST_MIN_FREE) sized for a load. It is a separate store with its own store_id and
-# instance_role = "scratch", never the live store. SPARROW_TEST_ARCHIVE_DIR turns the archive worker
-# on, writing to a directory that must be on its own mount (a tmpfs such as /dev/shm).
+# instance_role = "scratch", never the live store. SPARROW_TEST_ARCHIVE_DIR, which setup requires,
+# names the archive directory, which must be on its own mount (a tmpfs such as /dev/shm).
 set -euo pipefail
 umask 077
 
@@ -40,9 +40,10 @@ stops the test unit and removes it (the scratch directory, with its store, is ke
 removes the scratch store, intake, ingest socket directory and staged files, and only when the
 unit is stopped and SCRATCH holds a configuration written by this script. SPARROW_TEST_INGEST_GROUP,
 SPARROW_TEST_DISK_BUDGET (bytes, default 16 GiB) and SPARROW_TEST_MIN_FREE (bytes, default
-4 GiB) shape setup. SPARROW_TEST_ARCHIVE_DIR, an existing directory the invoking user can write
-and on a different device than SCRATCH (a tmpfs such as /dev/shm/NAME), adds the [archive] table
-and its ReadWritePaths entry; unset, the instance has no archive. setup records the directory in
+4 GiB) shape setup. setup requires SPARROW_TEST_ARCHIVE_DIR, an existing directory the invoking
+user can write and on a different device than SCRATCH (a tmpfs such as /dev/shm/NAME), and adds
+the [archive] table and its ReadWritePaths entry, because a writable daemon refuses to start
+without an archive. setup records the directory in
 SCRATCH/archive-dir, and purge then removes that directory's STORE_ID file and <store_id>/
 subtree, never the directory itself or anything else in it.
 The directory must also be empty and satisfy the daemon's own-mount rule. purge removes the
@@ -126,32 +127,32 @@ case $ACTION in
         disk_budget=${SPARROW_TEST_DISK_BUDGET:-17179869184}
         min_free=${SPARROW_TEST_MIN_FREE:-4294967296}
         archive_dir=${SPARROW_TEST_ARCHIVE_DIR:-}
-        if [[ -n $archive_dir ]]; then
-            [[ $archive_dir =~ ^/[A-Za-z0-9._/+@:=,-]+$ ]] \
-                || die "SPARROW_TEST_ARCHIVE_DIR must be an absolute path of letters, digits and . _ / + @ : = , - only (the path goes into a unit file and a sed command): $archive_dir"
-            [[ /$archive_dir/ != */../* ]] || die "SPARROW_TEST_ARCHIVE_DIR must not contain '..': $archive_dir"
-            [[ -d $archive_dir ]] \
-                || die "the archive directory $archive_dir does not exist; the daemon never creates it, so create it on its own mount first (for example mkdir -m 0700 /dev/shm/NAME)"
-            [[ -w $archive_dir && -x $archive_dir ]] || die "the archive directory $archive_dir is not writable by $(id -un), the daemon's user"
-            archive_dir=$(cd -- "$archive_dir" && pwd -P)
-            # SCRATCH may not exist yet; its nearest existing parent is on the device it will be on.
-            probe=$SCRATCH
-            while [[ ! -e $probe ]]; do probe=$(dirname -- "$probe"); done
-            if [[ $(stat -c %d -- "$archive_dir") == "$(stat -c %d -- "$probe")" ]]; then
-                die "the archive directory $archive_dir is on the same device as the scratch tree ($SCRATCH): the daemon refuses an archive that is not on its own mount, and an archive beside the store is no separate copy. Use a directory on its own mount, such as one under /dev/shm"
-            fi
-            case $archive_dir/ in
-                "$SCRATCH"/*) die "the archive directory $archive_dir lies inside the scratch tree $SCRATCH" ;;
-            esac
-            require_own_mount "$archive_dir"
-            # The daemon adopts only an empty directory, and purge removes what is recorded here, so a
-            # directory that holds anything may be another store's archive. Only this instance's own
-            # directory, already recorded with its own store id, may be set up again.
-            if [[ -n $(find "$archive_dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-                own=$(own_store_id)
-                if [[ ! -f $ARCHIVE_RECORD || $(<"$ARCHIVE_RECORD") != "$archive_dir" || -z $own || ! -f $archive_dir/STORE_ID || $(<"$archive_dir/STORE_ID") != "$own" ]]; then
-                    die "the archive directory $archive_dir is not empty, so it may hold another store's archive, which the daemon refuses and which purge must never remove; use an empty directory (it holds: $(find "$archive_dir" -mindepth 1 -maxdepth 1 -printf '%f ' | head -c 200))"
-                fi
+        [[ -n $archive_dir ]] \
+            || die "SPARROW_TEST_ARCHIVE_DIR is required: a writable daemon refuses to start without an [archive] table; name an empty directory on its own mount (for example mkdir -m 0700 /dev/shm/NAME)"
+        [[ $archive_dir =~ ^/[A-Za-z0-9._/+@:=,-]+$ ]] \
+            || die "SPARROW_TEST_ARCHIVE_DIR must be an absolute path of letters, digits and . _ / + @ : = , - only (the path goes into a unit file and a sed command): $archive_dir"
+        [[ /$archive_dir/ != */../* ]] || die "SPARROW_TEST_ARCHIVE_DIR must not contain '..': $archive_dir"
+        [[ -d $archive_dir ]] \
+            || die "the archive directory $archive_dir does not exist; the daemon never creates it, so create it on its own mount first (for example mkdir -m 0700 /dev/shm/NAME)"
+        [[ -w $archive_dir && -x $archive_dir ]] || die "the archive directory $archive_dir is not writable by $(id -un), the daemon's user"
+        archive_dir=$(cd -- "$archive_dir" && pwd -P)
+        # SCRATCH may not exist yet; its nearest existing parent is on the device it will be on.
+        probe=$SCRATCH
+        while [[ ! -e $probe ]]; do probe=$(dirname -- "$probe"); done
+        if [[ $(stat -c %d -- "$archive_dir") == "$(stat -c %d -- "$probe")" ]]; then
+            die "the archive directory $archive_dir is on the same device as the scratch tree ($SCRATCH): the daemon refuses an archive that is not on its own mount, and an archive beside the store is no separate copy. Use a directory on its own mount, such as one under /dev/shm"
+        fi
+        case $archive_dir/ in
+            "$SCRATCH"/*) die "the archive directory $archive_dir lies inside the scratch tree $SCRATCH" ;;
+        esac
+        require_own_mount "$archive_dir"
+        # The daemon adopts only an empty directory, and purge removes what is recorded here, so a
+        # directory that holds anything may be another store's archive. Only this instance's own
+        # directory, already recorded with its own store id, may be set up again.
+        if [[ -n $(find "$archive_dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+            own=$(own_store_id)
+            if [[ ! -f $ARCHIVE_RECORD || $(<"$ARCHIVE_RECORD") != "$archive_dir" || -z $own || ! -f $archive_dir/STORE_ID || $(<"$archive_dir/STORE_ID") != "$own" ]]; then
+                die "the archive directory $archive_dir is not empty, so it may hold another store's archive, which the daemon refuses and which purge must never remove; use an empty directory (it holds: $(find "$archive_dir" -mindepth 1 -maxdepth 1 -printf '%f ' | head -c 200))"
             fi
         fi
         install -d -m 0700 -- "$SCRATCH" "$DATA" "$DATA/intake" "$DATA/intake/deploytest"
@@ -196,15 +197,9 @@ max_directories = 1
 max_candidates = 64
 CONFIG
         read_write_paths="$DATA $INGEST"
-        if [[ -z $archive_dir && -f $ARCHIVE_RECORD ]]; then
-            echo "test-instance.sh: dropping the archive directory recorded by an earlier setup ($(<"$ARCHIVE_RECORD")); it and what the daemon wrote there are left in place"
-            rm -f -- "$ARCHIVE_RECORD"
-        fi
-        if [[ -n $archive_dir ]]; then
-            printf '\n[archive]\ndir = "%s"\n' "$archive_dir" >>"$CONFIG"
-            printf '%s\n' "$archive_dir" >"$ARCHIVE_RECORD"
-            read_write_paths="$read_write_paths $archive_dir"
-        fi
+        printf '\n[archive]\ndir = "%s"\n' "$archive_dir" >>"$CONFIG"
+        printf '%s\n' "$archive_dir" >"$ARCHIVE_RECORD"
+        read_write_paths="$read_write_paths $archive_dir"
         # The scratch layout this setup wrote: install.sh checks the staged server.toml against
         # it instead of the production example, so the production store-move guard stays as it is.
         expect=$SCRATCH/expected-layout.toml
