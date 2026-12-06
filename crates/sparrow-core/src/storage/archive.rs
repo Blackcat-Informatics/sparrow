@@ -31,7 +31,7 @@ pub const ARCHIVE_SEGMENT_RECORDS: u64 = 10_000;
 /// Most entries one archive segment selects when the worker prepares it. A full selection on a
 /// large backlog takes tens of minutes to encode and holds the writer throughout, so the worker
 /// commits a series of bounded segments instead; each prepare reads what remains due.
-pub const ARCHIVE_WORKER_ENTRY_LIMIT: u64 = 64;
+pub const ARCHIVE_WORKER_ENTRY_LIMIT: u64 = 128;
 /// Default closing size of one segment in quads. Encoding a segment costs at most 390 bytes
 /// per quad (measured, #336): 3,000,000 quads is 1.17 GB, and with the daemon's roughly 100 MB
 /// that is 1.27 GB, 59 per cent of the 2 GiB (2.15 GB) `MemoryHigh`, leaving 0.88 GB for the
