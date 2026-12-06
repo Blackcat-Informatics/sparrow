@@ -76,7 +76,7 @@ pub(crate) fn encode<T: Serialize + ?Sized>(record: &T) -> Result<Vec<u8>, Recor
     let root = emit(&value, &mut next, &mut triples)?;
     triples.push((
         node_term(root),
-        iri(&format!("{VOCAB}format")),
+        TermValue::iri(format!("{VOCAB}format")),
         TermValue::simple_literal(FORMAT),
     ));
     let mut builder = RdfDatasetBuilder::new();
@@ -203,7 +203,7 @@ fn emit(
             triples.push(kind_triple(&subject, "text"));
             triples.push((
                 subject,
-                iri(&format!("{VOCAB}value")),
+                TermValue::iri(format!("{VOCAB}value")),
                 TermValue::simple_literal(text.clone()),
             ));
         }
@@ -211,7 +211,7 @@ fn emit(
             triples.push(kind_triple(&subject, "integer"));
             triples.push((
                 subject,
-                iri(&format!("{VOCAB}value")),
+                TermValue::iri(format!("{VOCAB}value")),
                 TermValue::typed_literal(number.to_string(), XSD_INTEGER),
             ));
         }
@@ -219,7 +219,7 @@ fn emit(
             triples.push(kind_triple(&subject, "boolean"));
             triples.push((
                 subject,
-                iri(&format!("{VOCAB}value")),
+                TermValue::iri(format!("{VOCAB}value")),
                 TermValue::typed_literal(if *flag { "true" } else { "false" }, XSD_BOOLEAN),
             ));
         }
@@ -229,12 +229,12 @@ fn emit(
                 let child = emit(item, next, triples)?;
                 triples.push((
                     subject.clone(),
-                    iri(&format!("{VOCAB}item")),
+                    TermValue::iri(format!("{VOCAB}item")),
                     node_term(child),
                 ));
                 triples.push((
                     node_term(child),
-                    iri(&format!("{VOCAB}index")),
+                    TermValue::iri(format!("{VOCAB}index")),
                     TermValue::typed_literal(index.to_string(), XSD_INTEGER),
                 ));
             }
@@ -245,7 +245,7 @@ fn emit(
                 let child = emit(field, next, triples)?;
                 triples.push((
                     subject.clone(),
-                    iri(&format!("{VOCAB}field/{name}")),
+                    TermValue::iri(format!("{VOCAB}field/{name}")),
                     node_term(child),
                 ));
             }
@@ -257,7 +257,7 @@ fn emit(
 fn kind_triple(subject: &TermValue, kind: &str) -> (TermValue, TermValue, TermValue) {
     (
         subject.clone(),
-        iri(&format!("{VOCAB}kind")),
+        TermValue::iri(format!("{VOCAB}kind")),
         TermValue::simple_literal(kind),
     )
 }
@@ -362,11 +362,7 @@ fn node_iri(id: u64) -> String {
 }
 
 fn node_term(id: u64) -> TermValue {
-    iri(&node_iri(id))
-}
-
-fn iri(value: &str) -> TermValue {
-    TermValue::iri(value)
+    TermValue::iri(node_iri(id))
 }
 
 fn storage(error: impl Display) -> RecordError {
