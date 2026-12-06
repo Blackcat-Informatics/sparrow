@@ -22724,11 +22724,12 @@ fn archived_pinned_record_survives_until_its_pin_ends() {
     );
 }
 
-/// INVARIANT: a store fenced for archiving refuses to open without its policy, refuses
-/// a missing watermark, and carries an identity older binaries cannot open; stores
-/// without the fence open exactly as before.
+/// INVARIANT: a store fenced for archiving opened without its policy keeps its fence and its
+/// watermark (archiving is held and the deletion gate still applies it), refuses a missing
+/// watermark, and carries an identity older binaries cannot open; stores without the fence
+/// open exactly as before.
 #[test]
-fn archive_fence_refuses_unconfigured_open_and_older_writers() {
+fn archive_fence_holds_unconfigured_open_and_refuses_older_writers() {
     let dir = tempfile::tempdir().unwrap();
     let plain = Store::open(dir.path(), config()).unwrap();
     let unfenced = plain.properties().unwrap()["store_format"]
@@ -22763,19 +22764,16 @@ fn archive_fence_refuses_unconfigured_open_and_older_writers() {
         .to_owned();
     assert!((594..=604).contains(&number(&watched)), "{watched}");
     drop(store);
-    let mut db = catalog_db(dir.path()).unwrap();
-    db.drop_cf("rdf_reverse").unwrap();
-    drop(db);
-    let options = rocksdb::Options::default();
-    let mut before = rocksdb::DB::list_cf(&options, dir.path()).unwrap();
-    before.sort_unstable();
-    assert_eq!(before, ["default", "payload"]);
-    let refused = Store::open(dir.path(), config()).err().unwrap();
-    assert_eq!(refused.code, "INVALID_ARGUMENT");
-    assert!(refused.message.contains("[archive]"));
-    let mut after = rocksdb::DB::list_cf(&options, dir.path()).unwrap();
-    after.sort_unstable();
-    assert_eq!(after, before);
+    let held = Store::open(dir.path(), config()).unwrap();
+    assert_eq!(
+        held.properties().unwrap()["store_format"].as_str(),
+        Some(watched.as_str())
+    );
+    assert_eq!(
+        held.archive_state().unwrap(),
+        Some(sparrow_core::ArchiveState::default())
+    );
+    drop(held);
     let invalid = Config {
         archive: Some(sparrow_core::ArchivePolicy {
             start_fraction: 0.2,

@@ -40,5 +40,9 @@ text_lexicon_dir = "/usr/local/share/sparrow/lexicons-REV/artifacts"
 # Consume watches live in the store's catalog; an entry here only seeds a missing catalog. Add
 # roots with `sparrow /var/lib/sparrow/store/rpc.sock watch put ...` (deploy/config/watch.toml.example).
 
-# The archive table is absent: the daemon runs no archive worker, and the unit and profile do
-# not grant its path. See docs/archive-format.md, "Archive status".
+# Required: the daemon refuses to start without an archive destination, because evidence is
+# deleted only after a verified archive copy exists. Set dir to a directory inside the mounted
+# network share, and grant it in a unit drop-in (ReadWritePaths=-DIR) and the AppArmor profile
+# (docs/deployment.md, "Archive and backups"). See docs/archive-format.md, "Archive status".
+[archive]
+dir = "/mnt/archive/sparrow-archive"

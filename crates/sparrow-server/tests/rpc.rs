@@ -384,7 +384,7 @@ async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture
             assert_eq!(artifact["record_ids"].as_array().unwrap().len(), 3);
             assert_eq!(
                 cli(&endpoint, &["status"])["store_format"].as_str(),
-                Some("sparrow.store/585")
+                Some("sparrow.store/596")
             );
             let first = cli(
                 &endpoint,
@@ -575,6 +575,7 @@ struct Watched {
 
 impl Watched {
     fn spawn(config: &Path, notify: Option<&Path>) -> Self {
+        sparrow_test_support::ensure_archive_destination(config);
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"));
         command
             .arg("--config")
@@ -820,7 +821,7 @@ async fn typed_tail_handoff_retires_original_checkpoint_over_tcp_and_replays_thr
         assert_eq!(client.bytes(&generation, 0, 10).await.unwrap(), b"first\nlast");
         assert_eq!(std::fs::read(&input).unwrap(), b"replacement stays independent");
         let status = cli(&socket, &["status"]);
-        assert_eq!(status["store_format"].as_str(), Some("sparrow.store/576"));
+        assert_eq!(status["store_format"].as_str(), Some("sparrow.store/598"));
         assert_eq!(status["live_records"].as_str(), Some("2"));
         assert_eq!(cli(&socket, &["records", "--source", "consume-acceptance"])["rows"], original_records);
     }).await;
@@ -2264,9 +2265,9 @@ async fn ingest_socket_records_peer_credentials_in_provenance() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            // The non-archiving intake family with the per-owner payload summary.
+            // The archiving intake family with the per-owner payload summary.
             assert!(
-                (605..=615).contains(&format_number),
+                (616..=626).contains(&format_number),
                 "first ingest-socket write left the store at {writer_format}"
             );
             let mut event = delivery_event("from a peer");
@@ -4385,7 +4386,8 @@ async fn source_arrays_are_shared_by_generated_cli_and_mcp_queries() {
         .await;
 }
 
-/// Behaviour protected: with no archive policy the daemon's expiry holds at the archive gate.
+/// Behaviour protected: with nothing archived (the configured destination does not exist) the
+/// daemon's expiry holds at the archive gate.
 /// An artifact whose records are all due is never retired: the daemon journals the held pass
 /// (`archive_waiting=1`), every record stays readable by id and by bytes, and a reopened store
 /// still holds every record and the pin that protected the first.
@@ -4492,7 +4494,8 @@ fn await_journal(lines: &std::sync::mpsc::Receiver<String>, needles: &[&str]) {
     }
 }
 
-/// Behaviour protected: with no archive policy, pressure never retires evidence. The worker
+/// Behaviour protected: with nothing archived (the configured destination does not exist),
+/// pressure never retires evidence. The worker
 /// waits on the archive (`awaiting_archive`, frontier `archive_lag`, no evicted records), a
 /// write over the reserve is refused with a retryable `STORAGE_PRESSURE` and refused again
 /// while the ballast stays, every record stays readable, and CLI and MCP share the typed
@@ -4550,8 +4553,9 @@ async fn daemon_pressure_worker_holds_unarchived_evidence_and_shares_typed_cli_m
         assert_eq!(cli_status["pressure"]["phase"].as_str(), Some("awaiting_archive"));
         assert_eq!(cli_status["pressure"]["evicted_records"].as_str(), Some("0"));
         assert_eq!(cli_status["pressure"]["evicted_recordless_artifacts"].as_str(), Some("0"));
-        // The status says retirement is held for want of an archive, and where the reserve line is.
-        assert_eq!(cli_status["pressure"]["archive_configured"].as_bool(), Some(false));
+        // The status says retirement is held for want of an archived copy, and where the reserve
+        // line is.
+        assert_eq!(cli_status["pressure"]["archive_configured"].as_bool(), Some(true));
         assert_eq!(cli_status["pressure"]["archive_held"].as_bool(), Some(true));
         assert_eq!(cli_status["pressure"]["disk_budget"].as_str(), Some("16777216"));
         assert_eq!(cli_status["pressure"]["maintenance_reserve"].as_str(), Some("4194304"));
@@ -4953,7 +4957,7 @@ async fn explicit_handoff_consumes_exact_generations_and_replays_after_removal_a
         assert_eq!(std::fs::read(&input).unwrap(), b"replacement must remain\n");
         let response = client.capability().status_request().send().promise.await.unwrap();
         let status = rpc_ok(response.get().unwrap().get_result().unwrap());
-        assert_eq!(status.get_store_format().unwrap().to_str().unwrap(), "sparrow.store/575");
+        assert_eq!(status.get_store_format().unwrap().to_str().unwrap(), "sparrow.store/597");
         assert_eq!(status.get_live_records(), 2);
         assert!(status.get_consume_watches().unwrap().is_empty());
         drop(client); drop(daemon);
@@ -5215,7 +5219,7 @@ async fn typed_watch_administration_is_durable_revisioned_and_does_not_resurrect
             );
             assert_eq!(
                 cli(&socket, &["status"])["store_format"].as_str(),
-                Some("sparrow.store/574")
+                Some("sparrow.store/596")
             );
         })
         .await;
@@ -5922,7 +5926,8 @@ async fn copy_daemons_claim_nothing_query_only_refuses_writes_and_no_intake_migr
 /// INVARIANT: query-only, no-intake and private-intake modes start no configured consume root,
 /// public listener or archive (the first two no ingest socket either), so a configuration that
 /// names one refuses startup with the conflicting key, whether a flag or the `query_only` key
-/// selects the mode, before any store or socket is created.
+/// selects the mode, before any store or socket is created. A normal daemon instead requires the
+/// archive and refuses a configuration without `[archive]` at the same point.
 #[test]
 fn query_only_and_no_intake_refuse_conflicting_configuration() {
     let dir = tempfile::tempdir().unwrap();
@@ -5983,6 +5988,20 @@ fn query_only_and_no_intake_refuse_conflicting_configuration() {
         "consume",
     );
     refused(&tcp, &["--private-intake", private], "rpc_tcp_address");
+    // A normal daemon writes and deletes, so it refuses to start without an archive destination.
+    std::fs::write(&config, &base).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
+        .arg("--config")
+        .arg(&config)
+        .admitted_output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(REFUSED), "{stderr}");
+    assert!(
+        stderr.contains("a writable daemon requires an `[archive]` table"),
+        "{stderr}"
+    );
+    assert!(!data.exists(), "refused before opening the store");
 }
 
 /// INVARIANT (issue #148): a daemon whose soft open-file limit leaves no room for the table
@@ -5995,6 +6014,7 @@ fn daemon_refuses_a_soft_open_file_limit_without_room_for_the_table_cache() {
     let data = dir.path().join("store");
     let socket = data.join("rpc.sock");
     let config = write_server_config(dir.path(), &data, &socket);
+    sparrow_test_support::ensure_archive_destination(&config);
     let result = Command::new("prlimit")
         .arg("--nofile=1024:1024")
         .arg(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
@@ -6027,6 +6047,7 @@ fn corrupt_durable_watch_catalog_is_a_hard_startup_failure() {
         .watch_registry_replace(None, b"invalid durable authority")
         .unwrap();
     drop(store);
+    sparrow_test_support::ensure_archive_destination(&config);
     let result = Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
         .arg("--config")
         .arg(&config)
@@ -6253,7 +6274,7 @@ async fn configured_inotify_consumption_preserves_exact_bytes_and_defers_reopene
                 Some("5")
             );
             assert_eq!(status["live_records"].as_str(), Some("5"));
-            assert_eq!(status["store_format"].as_str(), Some("sparrow.store/574"));
+            assert_eq!(status["store_format"].as_str(), Some("sparrow.store/596"));
             rustix::process::kill_process(
                 rustix::process::Pid::from_raw(daemon.0.id() as i32).unwrap(),
                 rustix::process::Signal::INT,
@@ -6581,6 +6602,7 @@ async fn startup_waits_for_the_space_to_replay_a_left_write_ahead_log() {
         ),
     )
     .unwrap();
+    sparrow_test_support::ensure_archive_destination(&config);
     let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
         .arg("--config")
         .arg(&config)
@@ -11261,6 +11283,7 @@ async fn endpoint_startup_preserves_files_symlinks_and_foreign_live_listeners() 
             );
             format!("{waiting}{rest}")
         } else {
+            sparrow_test_support::ensure_archive_destination(&config);
             let result = Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
                 .arg("--config")
                 .arg(&config)
@@ -11325,6 +11348,7 @@ async fn startup_below_the_maintenance_reserve_waits_without_opening_the_store()
     receiver
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
+    sparrow_test_support::ensure_archive_destination(&config);
     let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
         .arg("--config")
         .arg(&config)
@@ -11377,6 +11401,7 @@ async fn interrupt_during_startup_is_retained_until_owned_teardown() {
     let (address, (reserved, guard), _port_lease) = configure_tcp_listener(&config);
     drop(reserved);
     drop(guard);
+    sparrow_test_support::ensure_archive_destination(&config);
     let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
         .arg("--config")
         .arg(&config)
@@ -11558,6 +11583,9 @@ async fn start_with(config: &Path, socket: &Path, stderr: Stdio, args: &[&str]) 
         NOTIFY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
+    if args.is_empty() {
+        sparrow_test_support::ensure_archive_destination(config);
+    }
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
             .arg("--config")

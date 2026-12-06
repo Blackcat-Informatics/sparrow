@@ -112,7 +112,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(start_wait::consume_start_failure)?,
             )
         }
-        Mode::Normal => None,
+        Mode::Normal => {
+            config
+                .check_archive_destination()
+                .map_err(start_wait::permanent)?;
+            None
+        }
     };
     let intake_label = match (&private, intake && !config.query_only) {
         (Some(_), _) => "private",

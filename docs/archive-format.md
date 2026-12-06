@@ -32,10 +32,12 @@ These requirements bind this design:
 
 ## Archive status
 
-Configure `[archive]` to start the archive worker on a writable daemon.
-The worker encodes and verifies GTS segments before advancing the store's
-archive watermark. A new store without archiving retains unarchived
-evidence past its deadline. Ingestion can receive `STORAGE_PRESSURE`
+A writable daemon requires `[archive]`: a normal `sparrowd` whose configuration has no
+`[archive]` table refuses to start, before it opens the store, with a permanent refusal that
+names the missing table. Query-only, `--no-intake` and `--private-intake` daemons refuse the
+table instead, because they must not write the live archive. The worker encodes and verifies GTS
+segments before advancing the store's archive watermark. A store that has archived nothing
+retains unarchived evidence past its deadline, and ingestion can receive `STORAGE_PRESSURE`
 when the budget fills. A store that has adopted an archive policy requires
 compatible archive configuration at the next writable open.
 

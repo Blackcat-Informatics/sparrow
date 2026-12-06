@@ -605,7 +605,7 @@ Below `min_free_bytes` the daemon keeps working; only writes wait.
   for an open refused for space or allowance), repeats the line each minute while its reason stands, states how long the wait has run and how it ends, ends at once on SIGINT and journals when it proceeds.
   A TCP port, Unix socket name or syslog port still held after 150 seconds (the unit's 120 second stop timeout plus 30 seconds) ends the start with a failure that is not classified as permanent. For a Unix socket path the failure names the process ID and command of each holder, read from `/proc/net/unix` and `/proc/<pid>/fd`; where no holder can be read, or the address is not a Unix socket path, it says the holder is not determined and why.
   A start condition that cannot pass without a change of configuration, image or store (configuration,
-  a format, identity, analyzer or archive mismatch, a missing `[archive]` table after the archive fence, a
+  a format, identity, analyzer or archive mismatch, a normal daemon without an `[archive]` table, a
   watch configuration that contradicts a pending claim) is not waited for: the daemon journals `sparrowd: refused to start: ...` and exits
   with status 78, which the unit's `RestartPreventExitStatus=` does not restart. Only conditions named as deterministic
   take that status; any other failure before the daemon serves (corruption or I/O at the open, a descriptor limit) exits 1
@@ -755,9 +755,10 @@ and the floor counters in automation.
 
 ### Archive-before-delete gate (schema 63)
 
-An optional `[archive]` server table makes the store archive evidence before it
-deletes it. The format, schedule and write protocol are in
-[the archive format](archive-format.md). Phase P1 implements the store side:
+The `[archive]` server table makes the store archive evidence before it deletes
+it. A normal `sparrowd` requires it and refuses to start without it, before the
+store opens; query-only, `--no-intake` and `--private-intake` daemons refuse it.
+The format, schedule and write protocol are in [the archive format](archive-format.md). Phase P1 implements the store side:
 the deletion gate, the watermark and the writer fence. The daemon's process-wide
 filesystem worker (`sparrow-archive-io`) takes each prepared segment, writes its files
 under `<dir>/<store_id>/` as `<from>-<through>.gts`, never anywhere else in `dir` except
@@ -823,10 +824,12 @@ destination and timers stay in the daemon.
 The first open with a policy fences the store at formats 99 to 109. These keep
 the underlying authority family and include the log time law. Older binaries
 refuse them. The fence records `archive:through` with nothing archived, so an
-existing backlog is archived before anything is deleted. Reopening a fenced
-store without `[archive]` fails with `INVALID_ARGUMENT`. A fence without its
+existing backlog is archived before anything is deleted. A fenced store opened
+without a policy, as a query-only, `--no-intake` or `--private-intake` daemon
+opens it, keeps its fence and watermark with archiving held: no segment is
+prepared, and only evidence the watermark covers can be retired. A fence without its
 watermark, or a watermark without its fence, fails with `STORAGE_FAILURE`.
-A store with no archive policy has archived nothing, so it deletes nothing:
+A store that was never fenced has archived nothing, so it deletes nothing:
 expiry and pressure eviction hold at `ArchiveLag`, and disk use grows toward
 `disk_budget` until an archive is configured and has committed segments. Each
 expiry pass that retired or held evidence, and each eviction pass, writes one
@@ -1513,8 +1516,8 @@ listener or maintenance worker. No periodic buffered flush, expiry, pressure
 eviction, import reclamation or table rewrite runs, so retention and eviction
 never change the store. The shutdown flush still runs. A configuration that also sets `consume`, `syslog`,
 `rpc_tcp_address` or `archive` refuses to start before the store is opened, and
-the error names the conflicting key. A store fenced for archiving requires the
-`[archive]` table to open, so it cannot be opened query-only.
+the error names the conflicting key. A store fenced for archiving opens with
+archiving held: no segment is written, and its archive watermark stays in force.
 
 The daemon serves the Unix socket. Every read answers exactly as a normal
 daemon's does. `watchList` and `Status.consumeWatches` report the stored watch
@@ -5732,8 +5735,7 @@ watermark. It is not retryable as sent. The UDP syslog publisher restamps a
 datagram it refuses, as described with the UDP hold; a TCP syslog frame it refuses is held
 and offered again, as a `STORAGE_FAILURE` is. The watch worker records either code against the
 claim or watch it hit and retries; neither ends the worker. `STORAGE_FAILURE` also covers retirement reaching unarchived evidence.
-`INVALID_ARGUMENT` covers opening an archiving store without its `[archive]`
-table.
+`INVALID_ARGUMENT` covers an invalid `[archive]` table.
 
 Expose API, store-format, codec/profile, and governor identities in discovery.
 Changes to filtering, certainty, retention, identity, or pin semantics require

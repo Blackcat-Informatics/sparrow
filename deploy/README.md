@@ -55,10 +55,10 @@ and over the kept images in `./bin`.
 - Sparrow backs up nothing except the age-out to GTS files on a network share: the archive worker
   writes aged-out segments under `[archive] dir` (for example `/mnt/archive/sparrow-archive`) and
   never to a local disk; no Sparrow backup is ever written to a local disk. Sparrow takes no online
-  store backup. The archive
-  worker is implemented, and these files do not enable it: the shipped configuration has no
-  `[archive]` table, so the daemon runs no worker (see
-  [Archive status](../docs/archive-format.md#archive-status)). Once enabled, it refuses a directory that
+  store backup. The daemon refuses to start without an `[archive]` table, and the shipped
+  configuration names `/mnt/archive/sparrow-archive`: set `dir` to a directory inside the mounted
+  share and grant it in the unit and profile before the first start (see
+  [Archive status](../docs/archive-format.md#archive-status)). The worker refuses a directory that
   is on the root filesystem's device, or on a local filesystem of the root's type (an unmounted
   share), and one whose `STORE_ID` names another store or which holds content but no `STORE_ID`.
   It writes `STORE_ID` itself into an empty directory on its first pass. A file naming another
