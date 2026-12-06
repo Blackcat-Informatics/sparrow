@@ -48,16 +48,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Require the tag to name the declared version and a changelog section
+      - name: Require the tag to name the published versions and a changelog section
+        id: versions
         env:
           TAG: ${{ github.ref_name }}
         run: |
           version="${TAG#v}"
-          declared="$(cargo metadata --no-deps --format-version 1 --locked |
-            python3 -c 'import json, sys; print("\n".join(sorted({p["version"] for p in json.load(sys.stdin)["packages"]})))')"
-          if [ "$declared" != "$version" ]; then
-            printf 'error: tag %s does not match the workspace versions:\n%s\n' "$TAG" "$declared" >&2
+          client="$(cargo pkgid -p sparrow-client --locked | sed 's/.*[#@]//')"
+          limits="$(cargo pkgid -p sparrow-limits --locked | sed 's/.*[#@]//')"
+          if [ "$client" != "$version" ]; then
+            printf 'error: tag %s does not match sparrow-client %s\n' "$TAG" "$client" >&2
             exit 1
+          fi
+          # sparrow-limits is published only when this tag moves it; an unchanged library is
+          # already on crates.io at its declared version.
+          if [ "$limits" = "$version" ]; then
+            echo "publish_limits=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish_limits=false" >> "$GITHUB_OUTPUT"
           fi
           if ! grep -q "^## $version - " CHANGELOG.md; then
             printf 'error: CHANGELOG.md has no section "## %s - DATE"\n' "$version" >&2
@@ -78,9 +86,10 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # sparrow-client requires sparrow-limits, so the library publishes first.
-      # Each publish waits until the crate is available in the registry index.
+      # sparrow-client requires sparrow-limits, so the library publishes first when this tag
+      # moves it. Each publish waits until the crate is available in the registry index.
       - name: Publish sparrow-limits
+        if: steps.versions.outputs.publish_limits == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked -p sparrow-limits

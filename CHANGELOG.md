@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
-## sparrow-client 0.4.0 - 2026-12-06
+## 0.4.0 - 2026-12-06
 
 Only `sparrow-client` moves to 0.4.0; the other workspace crates stay at 0.3.0.
 
