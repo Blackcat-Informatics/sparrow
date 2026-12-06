@@ -743,3 +743,25 @@ fn records_received_at_one_instant_prepare_a_full_segment_without_halving() {
     assert_eq!(segment.records, 521);
     assert_eq!(store.archive_halvings(), 0);
 }
+
+/// Behaviour protected: the bounded prepare the archive worker uses selects at most its limit per
+/// segment, and a series of prepares covers the whole due backlog, each record in exactly one.
+#[test]
+fn a_bounded_prepare_commits_the_backlog_as_a_series_of_limited_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), archiving(ArchivePolicy::default())).unwrap();
+    let body: String = (0..200).map(|i| format!("line number {i:06}\n")).collect();
+    store
+        .ingest("seg-bounded", "source", "log", body.as_bytes(), 1)
+        .unwrap();
+    let now = 1 + 30 * DAY;
+    let mut sizes = Vec::new();
+    while let Some(segment) = store.archive_prepare_bounded(now, 64).unwrap() {
+        assert!(segment.shortened.is_none());
+        sizes.push(segment.records + segment.artifacts);
+        store.archive_commit(&segment.segment_id).unwrap();
+    }
+    assert_eq!(sizes.iter().sum::<u64>(), 200, "{sizes:?}");
+    assert!(sizes.iter().all(|&n| n <= 64), "{sizes:?}");
+    assert_eq!(sizes.len(), 4, "{sizes:?}");
+}

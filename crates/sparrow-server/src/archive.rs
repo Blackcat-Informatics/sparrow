@@ -1048,7 +1048,10 @@ impl Coordinator {
         while !self.stopped() {
             let reservation = self.filesystem.reserve(&self.timing, &self.root)?;
             self.status.phase(Phase::Preparing);
-            let Some(segment) = store.archive_prepare(now).map_err(ArchiveError::Store)? else {
+            let Some(segment) = store
+                .archive_prepare_bounded(now, sparrow_core::ARCHIVE_WORKER_ENTRY_LIMIT)
+                .map_err(ArchiveError::Store)?
+            else {
                 break;
             };
             if self.stopped() {
