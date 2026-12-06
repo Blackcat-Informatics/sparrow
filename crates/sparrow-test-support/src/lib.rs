@@ -172,6 +172,27 @@ pub fn write_server_config(
     config
 }
 
+/// Give a daemon configuration the archive destination a writable `sparrowd` requires, unless it
+/// already names `[archive]` or selects query-only mode. The destination is a directory beside
+/// the configuration that does not exist, so the archive worker refuses every due segment and
+/// nothing is archived or deleted. It is written as a top-level inline table at the start of the
+/// file, so top-level keys a test appends afterwards stay top-level.
+pub fn ensure_archive_destination(config: &std::path::Path) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let named = text.lines().map(str::trim).any(|line| {
+        line == "[archive]" || line.starts_with("archive =") || line == "query_only = true"
+    });
+    if named {
+        return;
+    }
+    let destination = config.with_file_name("archive-destination");
+    std::fs::write(
+        config,
+        format!("archive = {{ dir = {destination:?} }}\n{text}"),
+    )
+    .unwrap();
+}
+
 /// Build wide JSONL through the native codec, returning its ordered unique leaf paths.
 /// Generated member names contain only ASCII letters/digits and need no pointer escapes.
 pub fn wide_jsonl_keys(

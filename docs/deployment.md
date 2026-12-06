@@ -117,8 +117,8 @@ a lifecycle act for the administrator; no procedure runs it unasked.
 
 `deploy/test-instance.sh` writes `instance_role = "scratch"` into the scratch
 configuration it generates, together with an ingest socket for senders, a disk
-budget and a free-space floor sized for a test load, and an `archive` table only
-when `SPARROW_TEST_ARCHIVE_DIR` names a directory.
+budget and a free-space floor sized for a test load, and the `archive` table for the
+directory `SPARROW_TEST_ARCHIVE_DIR` names, which setup requires.
 A scratch store created before roles existed has no role row, so the daemon
 refuses to start on it; `test-instance.sh setup` detects it and asks for
 `test-instance.sh purge` followed by a fresh `setup`. `deploy/README.md`,
@@ -966,8 +966,9 @@ failure after ten seconds, and it keeps spooling while the daemon is unreachable
 
 Sparrow backs up nothing except the age-out to GTS files on a network share: the archive worker
 (docs/interfaces.md, "Archive-before-delete gate") writes each aged-out segment under `[archive] dir`, for example
-`/mnt/archive/sparrow-archive`, before the store retires it. The worker is implemented
-and is off unless the configuration enables it; see [Archive status](archive-format.md#archive-status). Sparrow takes no online store
+`/mnt/archive/sparrow-archive`, before the store retires it. A writable daemon refuses to start
+without an `[archive]` table, because without one nothing is ever deleted and the store fills its
+budget; see [Archive status](archive-format.md#archive-status). Sparrow takes no online store
 backup, so the configuration keys `backup_root` and `backup_keep` do not exist. The server file refuses unknown keys, so a `server.toml` that still
 names either one fails to load with the parser's `unknown field` error: delete the lines.
 

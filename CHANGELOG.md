@@ -7,6 +7,15 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+### Changed
+
+- A writable daemon refuses to start without an `[archive]` table naming its archive
+  destination. Without one, retention and pressure eviction delete nothing and the
+  store fills its disk budget, after which every write is refused.
+- A store fenced for archiving opens without an `[archive]` table, as query-only,
+  `--no-intake` and `--private-intake` daemons open a copy, with archiving held:
+  its watermark stays in force and only evidence the archive holds can retire.
+
 ## 0.4.0 - 2026-12-06
 
 Only `sparrow-client` moves to 0.4.0; the other workspace crates stay at 0.3.0.

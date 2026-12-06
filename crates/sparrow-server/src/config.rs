@@ -408,6 +408,21 @@ impl ServerConfig {
         Ok(self)
     }
 
+    /// Check the configuration for a normal `sparrowd`: a writable daemon with live intake
+    /// must name its archive destination. Without `[archive]` nothing is ever deleted, so the
+    /// store fills `disk_budget` and then refuses every write; the start is refused instead.
+    /// A query-only configuration writes nothing and is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Names the missing `[archive]` table and the remedy.
+    pub fn check_archive_destination(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.query_only || self.archive.is_some() {
+            return Ok(());
+        }
+        Err("a writable daemon requires an `[archive]` table naming its archive destination: without one, retention and pressure eviction delete nothing and the store fills `disk_budget`; add `[archive]` with `dir` set to a directory inside a mounted network share (docs/archive-format.md, \"Archive status\")".into())
+    }
+
     fn check_query_only(&self) -> Result<(), Box<dyn std::error::Error>> {
         if !self.query_only {
             return Ok(());
@@ -933,8 +948,11 @@ mod tests {
             sparrow_core::ArchivePolicy::default()
         );
         drop(archiving.open_store().unwrap());
+        // Without the table the fenced store opens with archiving held: a query-only or
+        // disposable-copy daemon can open it, and its watermark stays in force.
         let unconfigured = with("").unwrap();
-        assert!(unconfigured.open_store().is_err());
+        let held = unconfigured.open_store().unwrap();
+        assert!(held.archive_state().unwrap().is_some());
     }
 
     #[test]
@@ -944,6 +962,8 @@ mod tests {
         let config = dir.path().join("server.toml");
         std::fs::write(&config, example).unwrap();
         let disabled = ServerConfig::read(&config).unwrap();
+        // The shipped configuration names the archive destination a writable daemon requires.
+        disabled.check_archive_destination().unwrap();
         assert!(disabled.ingest_socket_path.is_none());
         assert!(disabled.ingest_socket_gid.is_none());
 
