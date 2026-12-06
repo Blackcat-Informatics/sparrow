@@ -7,11 +7,20 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+## sparrow-client 0.4.0 - 2026-12-06
+
+Only `sparrow-client` moves to 0.4.0; the other workspace crates stay at 0.3.0.
+
 ### Changed
 
 - The daemon names the deadline that closed a connection under its lease, and the
   client reports it as `LEASE_EXPIRED` (retryable) rather than a generic
   `RPC_FAILURE` disconnect.
+- Bulk-import and file-part journal state is stored as PurRDF N-Quads. A journal
+  written in the previous TOML format is converted on its first read, and its TOML
+  file is removed.
+- The producer SDK reads its configuration and any previous-format journal state
+  through PurRDF's TOML model and no longer depends on the `toml` crate.
 
 ## 0.3.0 - 2026-12-05
 

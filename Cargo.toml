@@ -29,6 +29,8 @@ purrdf-hash = "=5"
 purrdf-lex = "=5"
 purrdf-ed25519 = "=5"
 purrdf-core = "=5"
+purrdf-rdf = "=5"
+purrdf-toml = "=5"
 getrandom = "0.3"
 tempfile = "3"
 rustix = { version = "1.1.6", features = ["fs"] }

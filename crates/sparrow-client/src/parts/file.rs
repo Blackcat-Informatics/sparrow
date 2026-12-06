@@ -101,7 +101,7 @@ pub async fn import_file_or_set(
     Ok(FileImport::Set(manifest, parts))
 }
 
-fn read<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>, Error> {
+fn read<T: DeserializeOwned + Serialize>(dir: &Path, name: &str) -> Result<Option<T>, Error> {
     match bulk::read_meta(&dir.join(name)) {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
