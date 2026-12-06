@@ -183,7 +183,7 @@ impl FileConfig {
         if text.len() as u64 > MAX_CONFIG_BYTES {
             return Err("producer configuration exceeds 64 KiB".into());
         }
-        let file: Self = toml::from_str(&text)?;
+        let file: Self = crate::record::from_toml(&text)?;
         let absolute = std::path::absolute(path)?;
         let dir = absolute
             .parent()

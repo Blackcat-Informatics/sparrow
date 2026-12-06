@@ -102,6 +102,7 @@ pub mod bulk;
 mod console;
 mod delivery;
 mod producer_config;
+mod record;
 pub use producer_config::ConfigError;
 mod logging;
 mod quarantine;

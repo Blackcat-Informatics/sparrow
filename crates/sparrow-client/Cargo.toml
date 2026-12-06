@@ -3,7 +3,7 @@
 
 [package]
 name = "sparrow-client"
-version = "0.3.0"
+version = "0.4.0"
 description = "Async Sparrow producer SDK for structured logs, terminal output and bulk imports"
 documentation = "https://docs.rs/crate/sparrow-client/latest"
 readme = "README.md"
@@ -26,9 +26,11 @@ tokio.workspace = true
 purrdf-hash.workspace = true
 purrdf-ed25519.workspace = true
 purrdf-lex.workspace = true
+purrdf-core.workspace = true
+purrdf-rdf.workspace = true
+purrdf-toml.workspace = true
 rustix.workspace = true
 serde.workspace = true
-toml.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
 tracing.workspace = true

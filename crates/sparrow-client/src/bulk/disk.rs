@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 use super::{RECEIPT_WINDOW, RangeReceipt};
-use crate::{Error, IMPORT_CHUNK_BYTES, parts::CutSource};
+use crate::{Error, IMPORT_CHUNK_BYTES, parts::CutSource, record};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -12,6 +12,23 @@ use std::{
 };
 
 const BLOCK: u64 = IMPORT_CHUNK_BYTES as u64;
+const STATE: &str = "state";
+/// The journal state name used before the RDF record format.
+const LEGACY_STATE: &str = "state.toml";
+
+/// Read the journal state. A journal from before the RDF format keeps its state in
+/// `state.toml`; the state moves to [`STATE`] on first read and the TOML file is removed.
+fn read_state(dir: &Path) -> io::Result<State> {
+    let legacy = dir.join(LEGACY_STATE);
+    if !dir.join(STATE).exists() && legacy.exists() {
+        let state: State = read_meta(&legacy)?;
+        write_meta(dir, STATE, &state)?;
+        fs::remove_file(&legacy)?;
+        File::open(dir)?.sync_all()?;
+        return Ok(state);
+    }
+    read_meta(&dir.join(STATE))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,23 +62,47 @@ pub(super) struct Pending {
     pub(super) import: Option<String>,
 }
 
-pub(crate) fn read_meta<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
-    let mut bytes = String::new();
+/// Read one record. A record written before the RDF format is TOML; it is converted here,
+/// and the converted RDF replaces it through the atomic write before the value is returned.
+pub(crate) fn read_meta<T: serde::de::DeserializeOwned + Serialize>(path: &Path) -> io::Result<T> {
+    let mut bytes = Vec::new();
     File::open(path)?
         .take(64 * 1024 + 1)
-        .read_to_string(&mut bytes)?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() > 64 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "journal entry exceeds 64 KiB",
         ));
     }
+    match record::decode::<T>(&bytes) {
+        Ok(value) => Ok(value),
+        Err(rdf) => {
+            let text = std::str::from_utf8(&bytes).map_err(|_| invalid_record(path, &rdf))?;
+            let value: T = record::from_toml(text).map_err(|_| invalid_record(path, &rdf))?;
+            let dir = path.parent().ok_or_else(|| invalid_record(path, &rdf))?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid_record(path, &rdf))?;
+            write_meta(dir, name, &value)?;
+            Ok(value)
+        }
+    }
+}
 
-    toml::from_str(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+fn invalid_record(path: &Path, rdf: &record::RecordError) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} is neither a stored record nor a TOML record: {rdf}",
+            path.display()
+        ),
+    )
 }
 
 pub(crate) fn write_meta<T: Serialize>(dir: &Path, name: &str, value: &T) -> io::Result<()> {
-    let bytes = toml::to_string(value).map_err(io::Error::other)?;
+    let bytes = record::encode(value).map_err(io::Error::other)?;
     let scratch = dir.join("transaction.tmp");
     let mut file = OpenOptions::new()
         .create(true)
@@ -69,7 +110,7 @@ pub(crate) fn write_meta<T: Serialize>(dir: &Path, name: &str, value: &T) -> io:
         .write(true)
         .mode(0o600)
         .open(&scratch)?;
-    file.write_all(bytes.as_bytes())?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(scratch, dir.join(name))?;
     File::open(dir)?.sync_all()
@@ -95,7 +136,7 @@ impl Journal {
             .mode(0o600)
             .open(dir.join("owner"))?;
         let owner = crate::ExclusiveFileLock::acquire(lock)?;
-        let state = match read_meta::<State>(&dir.join("state.toml")) {
+        let state = match read_state(&dir) {
             Ok(state) => {
                 if state.id != initial.id
                     || state.format != initial.format
@@ -131,7 +172,7 @@ impl Journal {
                         ));
                     }
                 }
-                write_meta(&dir, "state.toml", &initial)?;
+                write_meta(&dir, STATE, &initial)?;
                 initial
             }
             Err(e) => return Err(e),
@@ -202,7 +243,7 @@ impl Journal {
             state.completed = Some(range.artifact_id.clone());
         }
         let completed = self.state.completed.is_none() && state.completed.is_some();
-        if let Err(error) = write_meta(&self.dir, "state.toml", &state) {
+        if let Err(error) = write_meta(&self.dir, STATE, &state) {
             // A failed directory sync can follow a successful rename. Reopen to establish
             // which transaction is present before permitting another append or RPC.
             self.faulted = true;
@@ -337,6 +378,27 @@ impl CutSource for Blocks {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// INVARIANT: a journal state written in the TOML format is converted on its first read to
+    /// the RDF form under the state name, and the TOML file is removed.
+    #[test]
+    fn toml_journal_state_converts_on_first_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = "id = \"job\"\nsource = \"source\"\nformat = \"log\"\nstaged = 10\nboundary = 10\nconfirmed = 10\ncount = 1\npage_start = 0\npage_offset = 0\neof = false\nstore = \"store:1\"\n\n[[receipts]]\nindex = 0\nstart = 0\nend = 10\nformat = \"log\"\nstore_id = \"store:1\"\nartifact_id = \"artifact:1\"\npayload_id = \"payload:1\"\n";
+        fs::write(dir.path().join(LEGACY_STATE), legacy).unwrap();
+        let state = read_state(dir.path()).unwrap();
+        assert_eq!(
+            (state.id.as_str(), state.staged, state.count),
+            ("job", 10, 1)
+        );
+        assert!(!dir.path().join(LEGACY_STATE).exists());
+        let stored = fs::read(dir.path().join(STATE)).unwrap();
+        assert!(record::decode::<State>(&stored).is_ok());
+        let again = read_state(dir.path()).unwrap();
+        assert_eq!(again.receipts[0].artifact_id, "artifact:1");
+    }
+
     /// Closing an idle job permits immediate reacquisition even while a child retains a
     /// duplicate of the owner's file description between fork and exec.
     #[tokio::test]
