@@ -7,6 +7,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+### Fixed
+
+- An archive segment of many records no longer exhausts its read's byte ceiling and
+  halves. Each dictionary term read is charged by its own length rather than the
+  store's largest term, which had charged up to 64 KiB for every term. The source
+  admission profile is now `sparrow-rdf-source-v5`.
+- A prepare that halved its range starts later prepares from the cap it found until
+  the watermark passes the range that failed, instead of halving the full selection
+  again on every pass.
+
 ## 0.4.0 - 2026-12-06
 
 Only `sparrow-client` moves to 0.4.0; the other workspace crates stay at 0.3.0.

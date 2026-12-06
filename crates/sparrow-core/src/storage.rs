@@ -683,6 +683,8 @@ pub struct Store {
     open_phases: Arc<[OpenPhase]>,
     /// Archive prepares that halved their range after an encode error; clones share it.
     archive_halvings: Arc<std::sync::atomic::AtomicU64>,
+    /// The entry cap a halved archive prepare found, for the range that failed; clones share it.
+    archive_cap: Arc<Mutex<Option<archive_segment::ArchiveCap>>>,
 }
 
 /// Wall time of one phase of [`Store::open`], in the order the open ran them.
@@ -2045,6 +2047,7 @@ impl Store {
             owed_window: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             open_phases: Arc::new([]),
             archive_halvings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            archive_cap: Arc::new(Mutex::new(None)),
         };
         let writer = store.lock()?;
         producer_stream::registry(&writer)?;

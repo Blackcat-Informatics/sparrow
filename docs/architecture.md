@@ -319,7 +319,8 @@ ordinary query reads keep a fixed lease. Any encode error except `UNSUPPORTED` h
 range (so does a read refused because a query holds the RDF slot), and the prepare retries
 over the first half; a rebuild of a segment already in flight is not halved. Each halving
 is counted (`Status.archiveHalvings`) and warned with its code, and the segment returned
-says it is shortened, with the code of the first halving.
+says it is shortened, with the code of the first halving. Later prepares start from the
+cap a halving found until the watermark passes the range that failed.
 The worker writes nothing until the archive directory is on its own mount (a device
 other than `/`'s, and a network filesystem type or one unlike `/`'s) and holds this
 store's `STORE_ID`, which it writes itself into an empty directory on the first pass and
