@@ -539,6 +539,17 @@ impl Store {
     /// prepares start from it until the watermark passes the end of the range that failed, so
     /// the halving is not repeated from the full selection on every pass.
     pub fn archive_prepare(&self, now: u64) -> Result<Option<PreparedSegment>, Error> {
+        self.archive_prepare_bounded(now, u64::MAX)
+    }
+
+    /// [`Store::archive_prepare`] with the selection bounded to `entry_limit` entries, so that
+    /// one encode stays short on a large backlog and the worker commits it as a series of
+    /// segments. The bound applies to the first selection; a remembered cap can only lower it.
+    pub fn archive_prepare_bounded(
+        &self,
+        now: u64,
+        entry_limit: u64,
+    ) -> Result<Option<PreparedSegment>, Error> {
         let store_id = self.store_id()?;
         let mut cap = None;
         let mut shortened: Option<(u64, &'static str)> = None;
@@ -560,7 +571,10 @@ impl Store {
                 (state.intent.clone(), state.through.clone())
             };
             if first_pass {
-                cap = self.remembered_cap(through.as_deref())?;
+                cap = match self.remembered_cap(through.as_deref())? {
+                    Some(remembered) => Some(remembered.min(entry_limit)),
+                    None => (entry_limit < u64::MAX).then_some(entry_limit),
+                };
                 first_pass = false;
             }
             let selection = select(self, now, inflight.as_ref(), cap)?;
