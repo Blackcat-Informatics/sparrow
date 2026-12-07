@@ -80,11 +80,23 @@ impl Catalog {
             dirty: false,
         };
         let listed: BTreeSet<SegmentSequence> = present.iter().copied().collect();
-        let before = catalog.entries.len();
-        catalog
+        let missing: Vec<SegmentSequence> = catalog
             .entries
-            .retain(|sequence, _| listed.contains(sequence));
-        catalog.dirty |= catalog.entries.len() != before;
+            .keys()
+            .filter(|sequence| !listed.contains(sequence))
+            .copied()
+            .collect();
+        for sequence in &missing {
+            let entry = &catalog.entries[sequence];
+            tracing::warn!(
+                %sequence,
+                pinned = entry.pinned,
+                archived = entry.archive.is_some(),
+                "a catalogued segment file is gone; its catalogue entry is dropped"
+            );
+            catalog.entries.remove(sequence);
+        }
+        catalog.dirty |= !missing.is_empty();
         for sequence in present {
             if !catalog.entries.contains_key(sequence) {
                 catalog.add_from_file(*sequence)?;

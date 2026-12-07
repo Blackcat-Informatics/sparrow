@@ -27,10 +27,11 @@ retention (section 4). It enforces no disk budget: the catalogue reports the byt
 
 - A store owns one directory. The directory must exist. It holds segment files
   `<sequence>.gts`, the sequence as exactly 20 decimal digits, one lock file named
-  `lock`, and the state file `state` of section 4. `open` refuses a directory that holds
-  any other entry, naming the entry, before it creates anything in it. A directory, or a
-  file whose name is not exactly `<20 digits>.gts` and is not one of those three names,
-  is another entry.
+  `lock`, and the state file `state` of section 4. A save writes the temporary file
+  `state.tmp` and renames it over `state`; `open` removes a `state.tmp` a crash left.
+  `open` refuses a directory that holds any other entry, naming the entry, before it
+  creates anything in it. A directory, or a file whose name is not exactly
+  `<20 digits>.gts` and is not `lock`, `state` or `state.tmp`, is another entry.
 - `open` creates the lock file if it is missing and takes an exclusive, non-blocking
   lock on it. A second store on the same directory is refused with an error naming
   the directory. The store holds the lock until shutdown, which closes the segment

@@ -1072,12 +1072,49 @@ fn the_catalogue_survives_a_restart_with_its_marks_and_receipt_range() {
             },
         )
         .expect("marked");
+    store.pin(sequence).expect("pinned");
     store.shutdown().expect("the store shuts down");
 
     let store = SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0 + 60_000))
         .expect("reopens");
     assert_eq!(store.catalog_bytes(), bytes);
+    assert!(store.retain().expect("retains").is_empty());
+    store.unpin(sequence).expect("unpinned");
     assert_eq!(store.retain().expect("retains"), vec![sequence]);
+    store.shutdown().expect("the store shuts down");
+}
+
+/// INVARIANT: the open segment has no catalogue entry, so retention never deletes it
+/// and an archive mark or pin of its sequence is refused.
+#[test]
+fn retention_never_deletes_or_marks_the_open_segment() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    let closed = seq(&store.appender().append(request(&["a"])).expect("appended"));
+    store.tick();
+    store.shutdown().expect("the store shuts down");
+
+    let config = StoreConfig {
+        segment_records: 100,
+        ..retention_config()
+    };
+    let store =
+        SegmentStore::open(dir.path(), config, TestClock::at(T0 + 60_000)).expect("reopens");
+    let open = seq(&store.appender().append(request(&["b"])).expect("appended"));
+    let copy = ArchiveCopy {
+        bytes: store.catalog_bytes(),
+        digest: "sha256-test".to_owned(),
+    };
+    store.mark_archived(closed, copy.clone()).expect("marked");
+    assert_eq!(store.retain().expect("retains"), vec![closed]);
+    assert!(dir.path().join(open.file_name()).exists());
+    let error = store
+        .mark_archived(open, copy)
+        .expect_err("the open segment has no entry");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    let error = store.pin(open).expect_err("the open segment has no entry");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
     store.shutdown().expect("the store shuts down");
 }
 
