@@ -412,12 +412,6 @@ impl Predicate {
             Self::Records => "records",
         }
     }
-
-    fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|predicate| predicate.name() == name)
-    }
 }
 
 fn intern_iri(fold: &mut RdfFold, text: &str) -> Result<TermId, BoxError> {
@@ -860,7 +854,11 @@ fn read_rows<'g>(graph: &'g RdfGraph<'_>, label: &str) -> Result<Vec<Row<'g>>, B
         };
         let predicate = iri_text(graph, predicate)
             .and_then(|text| text.strip_prefix(VOCAB))
-            .and_then(Predicate::parse)
+            .and_then(|name| {
+                Predicate::ALL
+                    .into_iter()
+                    .find(|known| known.name() == name)
+            })
             .ok_or_else(|| format!("{label}: a row has a predicate outside the vocabulary"))?;
         rows.push(Row {
             subject,
