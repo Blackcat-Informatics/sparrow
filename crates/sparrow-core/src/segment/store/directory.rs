@@ -1,0 +1,140 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The directory a store owns: its entries, its lock and the segment it recovers.
+
+use std::{
+    ffi::OsStr,
+    fs::{self, File, OpenOptions, TryLockError},
+    io,
+    path::Path,
+};
+
+use crate::{
+    Error,
+    segment::{SegmentSequence, read},
+};
+
+/// The name of the lock file.
+const LOCK_NAME: &str = "lock";
+/// The digits of a segment file name.
+const SEQUENCE_DIGITS: usize = 20;
+/// The extension of a segment file name.
+const EXTENSION: &str = ".gts";
+
+/// The failure to list `dir`.
+fn unlistable(dir: &Path, error: &io::Error) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!(
+            "could not list the segment directory {}: {error}",
+            dir.display()
+        ),
+    )
+}
+
+/// The sequence a segment file name carries: exactly 20 decimal digits and
+/// `.gts`, a value that fits a `u64`.
+fn sequence_of(name: &OsStr) -> Option<SegmentSequence> {
+    let digits = name.to_str()?.strip_suffix(EXTENSION)?;
+    if digits.len() != SEQUENCE_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().map(SegmentSequence::new)
+}
+
+/// The highest segment sequence in `dir`, or `None` when it holds no segment.
+///
+/// # Errors
+/// Names the first entry that is neither the lock file nor a segment file, and
+/// the failure to list the directory.
+pub(super) fn highest_segment(dir: &Path) -> Result<Option<SegmentSequence>, Error> {
+    let entries = fs::read_dir(dir).map_err(|error| unlistable(dir, &error))?;
+    let mut highest = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| unlistable(dir, &error))?;
+        let name = entry.file_name();
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        let sequence = sequence_of(&name);
+        if !is_file || (sequence.is_none() && name != LOCK_NAME) {
+            return Err(Error::new(
+                "STORAGE_FAILURE",
+                format!(
+                    "the segment directory {} holds the unknown entry {}",
+                    dir.display(),
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+        highest = highest.max(sequence);
+    }
+    Ok(highest)
+}
+
+/// Create the lock file if it is missing and take an exclusive lock on it.
+///
+/// # Errors
+/// Fails when another store holds the lock, naming the directory.
+pub(super) fn lock(dir: &Path) -> Result<File, Error> {
+    let path = dir.join(LOCK_NAME);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("could not open {}: {error}", path.display()),
+            )
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::new(
+            "STORAGE_FAILURE",
+            format!(
+                "the segment directory {} is in use by another store",
+                dir.display()
+            ),
+        )),
+        Err(TryLockError::Error(error)) => Err(Error::new(
+            "STORAGE_FAILURE",
+            format!(
+                "could not lock the segment directory {}: {error}",
+                dir.display()
+            ),
+        )),
+    }
+}
+
+/// Read the segment `sequence` with the segment reader and leave it as written.
+///
+/// # Errors
+/// Returns the reader's error with the file's path. The file is neither removed
+/// nor rewritten.
+pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(), Error> {
+    let path = dir.join(sequence.file_name());
+    let bytes = fs::read(&path).map_err(|error| {
+        Error::new(
+            "STORAGE_FAILURE",
+            format!("could not read {}: {error}", path.display()),
+        )
+    })?;
+    match read(&bytes, sequence) {
+        Ok(segment) => {
+            tracing::info!(
+                sequence = %sequence,
+                pages = segment.pages.len(),
+                records = segment.records(),
+                trailing_bytes = segment.end.trailing_bytes,
+                "the highest segment is left as written"
+            );
+            Ok(())
+        }
+        Err(error) => Err(Error::from(error).with_context(&format!(
+            "the highest segment {} is refused and stays in place; move it out of the \
+             directory to open the store",
+            path.display()
+        ))),
+    }
+}

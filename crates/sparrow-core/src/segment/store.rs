@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The segment store: a directory of live segments written by one thread.
+//!
+//! [`SegmentStore`] owns a directory, appends the requests of every
+//! [`StoreAppender`] through a bounded queue to one open segment, rolls the
+//! segment on records, bytes or age, and syncs it on a timer from a second thread.
+//! The contract is in `docs/segment-store.md`.
+
+mod directory;
+mod flush;
+mod queue;
+mod stats;
+mod syncer;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    fs::File,
+    ops::Range,
+    path::Path,
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+pub use self::stats::{RollCounts, StoreStats};
+use self::{
+    flush::{CloseResult, Core, Create, Wiring},
+    queue::{Queue, Request},
+    stats::SharedStats,
+    syncer::SyncCommand,
+};
+use super::{
+    Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentSequence, SegmentSource,
+    SegmentWriter, layout::check_batch,
+};
+use crate::{Error, format::Format};
+
+/// The source of the instants a store reads: receipt times, segment sequences and
+/// segment age.
+///
+/// The store reads no other clock for those: it never reads system time itself.
+/// The caller supplies the implementation, so a test can set the time.
+pub trait Clock: Send + Sync + 'static {
+    /// The time now in Unix milliseconds.
+    fn now_ms(&self) -> u64;
+}
+
+/// The bounds of a store.
+///
+/// The defaults are provisional. Every bound must be positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreConfig {
+    /// A segment closes once it holds this many records.
+    pub segment_records: u64,
+    /// A segment closes once its file is this many bytes, header included.
+    pub segment_bytes: u64,
+    /// A segment closes once this long has passed since the receipt time of its
+    /// first flush, measured on the store's [`Clock`].
+    pub segment_age: Duration,
+    /// The time between syncs of the open segment.
+    pub sync_interval: Duration,
+    /// The most requests the queue holds.
+    pub queue_requests: usize,
+    /// The most bytes of records the queue holds. A request larger than this joins
+    /// an empty queue.
+    pub queue_bytes: usize,
+    /// The most records one flush takes from the queue, unless one request holds
+    /// more.
+    pub flush_records: usize,
+    /// The most bytes of records one flush takes from the queue, unless one request
+    /// holds more.
+    pub flush_bytes: usize,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            segment_records: 4 << 20,
+            segment_bytes: 256 << 20,
+            segment_age: Duration::from_secs(3600),
+            sync_interval: Duration::from_secs(2),
+            queue_requests: 256,
+            queue_bytes: 64 << 20,
+            flush_records: 64 << 10,
+            flush_bytes: 16 << 20,
+        }
+    }
+}
+
+impl StoreConfig {
+    fn validate(&self) -> Result<(), Error> {
+        let positive = [
+            ("segment_records", self.segment_records == 0),
+            ("segment_bytes", self.segment_bytes == 0),
+            ("segment_age", self.segment_age.is_zero()),
+            ("sync_interval", self.sync_interval.is_zero()),
+            ("queue_requests", self.queue_requests == 0),
+            ("queue_bytes", self.queue_bytes == 0),
+            ("flush_records", self.flush_records == 0),
+            ("flush_bytes", self.flush_bytes == 0),
+        ];
+        match positive.into_iter().find(|(_, zero)| *zero) {
+            Some((name, _)) => Err(Error::new(
+                "INVALID_ARGUMENT",
+                format!("the store bound {name} must be positive"),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Complete records of one source and one format, owned, for one request.
+///
+/// `bytes` holds the records back to back and `ends` the end offset of each record
+/// in `bytes`, as [`SegmentBatch`] does.
+#[derive(Clone, Debug)]
+pub struct StoreBatch {
+    source: SegmentSource,
+    format: Format,
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl StoreBatch {
+    /// A batch of records. The store checks the record ends when the request is
+    /// appended.
+    #[must_use]
+    pub const fn new(
+        source: SegmentSource,
+        format: Format,
+        bytes: Vec<u8>,
+        ends: Vec<usize>,
+    ) -> Self {
+        Self {
+            source,
+            format,
+            bytes,
+            ends,
+        }
+    }
+
+    /// The batch as the segment writer takes it, received at `received_at_ms`.
+    fn view(&self, received_at_ms: u64) -> SegmentBatch<'_> {
+        SegmentBatch::new(
+            &self.source,
+            self.format,
+            received_at_ms,
+            &self.bytes,
+            &self.ends,
+        )
+    }
+
+    fn records(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// Where a request's records were stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendReceipt {
+    /// The sequence of the segment that holds the records. `None` when the request
+    /// holds no record: such a request writes nothing and creates no segment.
+    pub sequence: Option<SegmentSequence>,
+    /// The receipt time of the records in Unix milliseconds, the store's clock
+    /// reading when the flush was taken.
+    pub received_at_ms: u64,
+    /// The ordinals each batch of the request received, in the request's order.
+    pub ranges: Vec<Range<Ordinal>>,
+}
+
+/// A cloneable handle that appends requests to a store.
+#[derive(Clone, Debug)]
+pub struct StoreAppender {
+    queue: Arc<Queue>,
+}
+
+impl StoreAppender {
+    /// Append `batches` as one request and wait until the flush that holds them is
+    /// written and handed to the kernel. Durability follows the next sync.
+    ///
+    /// The call waits while the queue is full, and requests are admitted in the
+    /// order they arrive.
+    ///
+    /// # Errors
+    /// Fails only this request, without writing any of its records, with
+    /// `INVALID_ARGUMENT` or `RESOURCE_LIMIT` when a batch's record ends are
+    /// inconsistent or a record is over the record bound, and with `SHUTTING_DOWN`
+    /// after shutdown. A flush that fails answers each of its requests with
+    /// `STORAGE_PRESSURE`, which is retryable, when a write, an encoding or a
+    /// segment create fails, and with `STORAGE_FAILURE` when the clock reads past
+    /// the format's last receipt time or the sequence space is exhausted.
+    pub fn append(&self, batches: Vec<StoreBatch>) -> Result<AppendReceipt, Error> {
+        for (index, batch) in batches.iter().enumerate() {
+            // The receipt time is stamped when the flush is taken, so the check runs
+            // with none.
+            check_batch(index, &batch.view(0))?;
+        }
+        let (reply, answer) = mpsc::channel();
+        self.queue.admit(Request::new(batches, reply))?;
+        answer.recv().unwrap_or_else(|_| {
+            Err(Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's writer thread stopped before it returned a result",
+            ))
+        })
+    }
+}
+
+/// The threads and the lock of an open store.
+#[derive(Debug)]
+struct Running {
+    writer: JoinHandle<Option<CloseResult>>,
+    syncer: JoinHandle<()>,
+    sync: mpsc::Sender<SyncCommand>,
+    lock: File,
+}
+
+/// What a store reports when it shuts down.
+#[derive(Debug)]
+pub struct StoreShutdown {
+    /// The final counters, the unknown-durability count included whether or not
+    /// the close succeeded.
+    pub stats: StoreStats,
+    /// The close of the segment that was open: its counts, `None` when no segment
+    /// was open, or the failure with what the file holds.
+    pub closed: Result<Option<SegmentClosed>, Box<SegmentCloseFailure>>,
+}
+
+/// A directory of live segments, written by one thread.
+#[derive(Debug)]
+pub struct SegmentStore {
+    appender: StoreAppender,
+    stats: Arc<SharedStats>,
+    running: Option<Running>,
+}
+
+impl SegmentStore {
+    /// Open the store in `dir`.
+    ///
+    /// The directory must exist and hold only segment files `<sequence>.gts` and
+    /// the lock file `lock`. The store takes an exclusive lock on the lock file and
+    /// reads the segment of the highest sequence, which is the one that was open
+    /// when the last store stopped, and leaves it as written. It creates no segment
+    /// file: the first flush does.
+    ///
+    /// # Errors
+    /// Fails when a bound is zero, when the directory holds another entry (the
+    /// error names it), when another store holds the lock (the error names the
+    /// directory), when the highest segment cannot be read (the error names the
+    /// file, which stays in place and blocks the store until it is moved away), and
+    /// when a thread cannot be started.
+    pub fn open(dir: &Path, config: StoreConfig, clock: Arc<dyn Clock>) -> Result<Self, Error> {
+        Self::open_with(dir, config, clock, Box::new(SegmentWriter::create))
+    }
+
+    /// [`SegmentStore::open`] with the function that creates each segment.
+    fn open_with(
+        dir: &Path,
+        config: StoreConfig,
+        clock: Arc<dyn Clock>,
+        create: Create,
+    ) -> Result<Self, Error> {
+        config.validate()?;
+        // Refuse a directory that is not a store's before the lock file is made in it.
+        directory::highest_segment(dir)?;
+        let lock = directory::lock(dir)?;
+        let highest = directory::highest_segment(dir)?;
+        if let Some(sequence) = highest {
+            directory::check_segment(dir, sequence)?;
+        }
+        let stats = Arc::new(SharedStats::default());
+        let queue = Arc::new(Queue::new(&config));
+        let (sync, commands) = mpsc::channel();
+        let syncer = {
+            let (queue, stats) = (Arc::clone(&queue), Arc::clone(&stats));
+            spawn("sparrow-segment-sync", move || {
+                syncer::run(&commands, config.sync_interval, queue, stats);
+            })?
+        };
+        let wiring = Wiring {
+            queue: Arc::clone(&queue),
+            sync: sync.clone(),
+            stats: Arc::clone(&stats),
+        };
+        let core = Core::new(dir.to_path_buf(), &config, highest, clock, create, wiring);
+        let writer = match spawn("sparrow-segment-writer", move || core.run()) {
+            Ok(writer) => writer,
+            Err(error) => {
+                // The sync thread has no segment yet; stop it.
+                drop(sync.send(SyncCommand::Stop));
+                drop(syncer.join());
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            appender: StoreAppender { queue },
+            stats,
+            running: Some(Running {
+                writer,
+                syncer,
+                sync,
+                lock,
+            }),
+        })
+    }
+
+    /// A handle that appends requests to this store.
+    #[must_use]
+    pub fn appender(&self) -> StoreAppender {
+        self.appender.clone()
+    }
+
+    /// The counters now.
+    #[must_use]
+    pub fn stats(&self) -> StoreStats {
+        self.stats.snapshot()
+    }
+
+    /// Stop the store: refuse new requests, append what is queued, close the open
+    /// segment, stop the threads and release the lock.
+    ///
+    /// A request that arrives after this call starts returns `SHUTTING_DOWN`.
+    ///
+    /// # Errors
+    /// Fails when the writer thread or the sync thread panicked. A segment that
+    /// fails to close is not an error here: the final counters and the failure are
+    /// returned in [`StoreShutdown`].
+    pub fn shutdown(mut self) -> Result<StoreShutdown, Error> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Result<StoreShutdown, Error> {
+        let Some(running) = self.running.take() else {
+            return Err(Error::new(
+                "STORAGE_FAILURE",
+                "the segment store is already shut down",
+            ));
+        };
+        self.appender.queue.stop_admission();
+        let closed = running.writer.join();
+        // The writer thread stops the sync thread itself unless it panicked.
+        drop(running.sync.send(SyncCommand::Stop));
+        let synced = running.syncer.join();
+        if let Err(error) = running.lock.unlock() {
+            // Closing the descriptor releases the lock all the same.
+            tracing::warn!(%error, "the segment directory lock could not be released explicitly");
+        }
+        let closed = closed.map_err(|_| {
+            Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's writer thread panicked",
+            )
+        })?;
+        synced.map_err(|_| {
+            Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's sync thread panicked",
+            )
+        })?;
+        Ok(StoreShutdown {
+            stats: self.stats.snapshot(),
+            closed: closed.transpose(),
+        })
+    }
+
+    /// Run the writer thread's wake path now and wait until it is done.
+    #[cfg(test)]
+    fn tick(&self) {
+        let (reply, done) = mpsc::channel();
+        self.appender.queue.send(queue::Control::Tick(reply));
+        done.recv().expect("the writer thread answers a tick");
+    }
+
+    /// Run the sync thread's timed sync now and wait until it is done.
+    #[cfg(test)]
+    fn sync_now(&self) {
+        let (reply, done) = mpsc::channel();
+        let running = self.running.as_ref().expect("the store is running");
+        running
+            .sync
+            .send(SyncCommand::Sync(reply))
+            .expect("the sync thread takes the command");
+        done.recv().expect("the sync thread answers");
+    }
+}
+
+impl Drop for SegmentStore {
+    fn drop(&mut self) {
+        if self.running.is_some()
+            && let Err(error) = self.stop()
+        {
+            tracing::warn!(%error, "the segment store did not stop cleanly");
+        }
+    }
+}
+
+/// Start a named thread.
+fn spawn<T: Send + 'static>(
+    name: &str,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> Result<JoinHandle<T>, Error> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(body)
+        .map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("could not start the {name} thread: {error}"),
+            )
+        })
+}

@@ -7,8 +7,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 A live segment is one file of accepted records written through PurRDF as GTS v2.
 `SegmentWriter` in `sparrow-core` appends flushes to one file and `read_segment`
-returns the pages of one file's bytes. This document is the contract of the stored
-format. The [glossary](glossary.md) defines the terms live segment, page, flush,
+returns the pages of one file's bytes. The [segment store](segment-store.md) is the
+writer of its segments: it allocates their sequences, queues the requests, rolls and
+syncs. This document is the contract of the stored format. The [glossary](glossary.md) defines the terms live segment, page, flush,
 ordinal and envelope by reference to it. The archive's files are a different
 format; see [Archive format](archive-format.md).
 
@@ -16,7 +17,7 @@ format; see [Archive format](archive-format.md).
 
 The format is provisional until agreed. The envelope per page is the part that is
 costly to change once data exists. No segment exists outside tests and the
-measurement example, and no daemon path reaches the writer or the reader. Nothing
+measurement examples, and no daemon path reaches the store, the writer or the reader. Nothing
 stored depends on the format. The only shared piece is the closed set of format
 labels in `sparrow_core::format`, which the ingestion path parses through.
 
@@ -202,7 +203,7 @@ Segment failures convert to the crate's error with their retry semantics.
 | Failure | Code |
 | --- | --- |
 | a failed write, sync or encoding, or an exhausted counter | `STORAGE_PRESSURE`, retryable: the store starts a new segment and the same request can succeed |
-| a failed create or descriptor duplication | `STORAGE_FAILURE` |
+| a failed create or descriptor duplication | `STORAGE_FAILURE` from a direct caller of the writer; `STORAGE_PRESSURE`, retryable, from the store, which does not use the segment and answers the next request with a new sequence |
 | a refused input | `INVALID_ARGUMENT` |
 | a record over the bound | `RESOURCE_LIMIT` as an input bound, not retryable |
 | a damaged or unreadable file | `EVIDENCE_UNAVAILABLE` |
