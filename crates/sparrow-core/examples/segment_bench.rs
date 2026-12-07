@@ -6,7 +6,8 @@
 //! ```text
 //! cargo build --locked --release -p sparrow-core --example segment_bench
 //! target/release/examples/segment_bench --input PATH \
-//!     [--records N] [--page-bytes 16384] [--source LABEL]
+//!     [--records N] [--page-bytes 16384] [--source LABEL] \
+//!     [--envelope record|lean|page]
 //! ```
 //!
 //! The input is a file of newline-delimited records (syslog lines or JSONL). A
@@ -26,11 +27,32 @@
 //! stored and is reported as `unterminated_tail_bytes`; the consumed prefix
 //! (`raw_bytes`) ends at the last `\n`. Input that has no complete record fails.
 //!
-//! Each page is one blob. One RDF fold in the default graph carries five rows per
-//! record (`receivedAt`, `source`, `page`, `offset`, `length` under
-//! `urn:sparrow:vocab:`) and one `digest` row per page naming the digest
-//! `add_blob` returned. All segments are `Vec<u8>`; nothing touches the disk after
-//! the input is read. Phases, each timed around only the measured call:
+//! Each page is one blob. One RDF fold in the default graph carries the envelope
+//! rows, with predicates under `urn:sparrow:vocab:`. `--envelope` selects them;
+//! every envelope writes one `digest` row per page naming the digest `add_blob`
+//! returned, and `rows` reports the rows written. R is the record count and P the
+//! page count.
+//!
+//! - `record` (default): five rows per record (`receivedAt`, `source`, `page`,
+//!   `offset`, `length`) and the digest row per page: `5R + P` rows. A record is
+//!   found by its stored offset and length in the page it names.
+//! - `lean`: two rows per record (`receivedAt`, `page`) and, per page, the digest
+//!   row and a `source` row: `2R + 2P` rows. No offset or length is stored. The
+//!   records naming a page, in ascending record ordinal, are the newline-delimited
+//!   records of that page in order.
+//! - `page`: no record subjects. Five rows per page: `digest`, `source`,
+//!   `receivedAt` (of the page's first record), `first` (the ordinal of the page's
+//!   first record, unsigned) and `records` (the number of records in the page,
+//!   unsigned): `5P` rows. A record is identified by its page and its index in the
+//!   page; its ordinal is `first` plus the index.
+//!
+//! `lean` and `page` rely on newline framing inside a page: every record is stored
+//! with its `\n` and the record text holds no other newline, so splitting a page
+//! blob after each `\n` yields its records. A page holding one record longer than
+//! the page size is still one page and its record still ends with `\n`.
+//!
+//! All segments are `Vec<u8>`; nothing touches the disk after the input is read.
+//! Phases, each timed around only the measured call:
 //!
 //! 0. `read_and_cut_input_seconds` covers reading the input file and cutting the
 //!    consumed prefix into records and pages. It is outside every phase.
@@ -50,13 +72,26 @@
 //!    `point_read_bytes` is the number of bytes the reader was asked for by one
 //!    read of the middle probe.
 //!
-//! The round trip is not timed. After each whole read, every record is resolved
-//! through its envelope: the record subject's receipt time, source, page, offset
-//! and length rows must equal what was written; its page resolves to a `digest`
-//! row, the digest to the read blob, and the bytes at the stored offset and length
-//! must equal the input record. Every input record must appear exactly once, no
-//! other record subject may exist, every page blob must equal its input page, and
-//! the graph must hold `5 * records + pages` rows. Any mismatch fails the program.
+//! The round trip is not timed. After each whole read, every input record is
+//! resolved through the rows its envelope stores and its bytes are compared with
+//! the input. Every stored value is compared with a value derived from the input;
+//! page digests are compared with the digests `add_blob` returned. Every page
+//! resolves through its `digest` row to the read blob, which must equal its input
+//! page. Every input record is resolved exactly once, no other subject may exist
+//! and the graph must hold exactly the rows the envelope writes. Any mismatch
+//! fails the program; messages carry counts and ordinals, never record contents.
+//!
+//! - `record`: the record subject's receipt time, source, page, offset and length
+//!   rows equal the input's, and the bytes at the stored offset and length in the
+//!   page blob equal the record.
+//! - `lean`: record subjects are grouped by the page they name and ordered by
+//!   ordinal. Each page's blob is split after each `\n`; the count must equal the
+//!   group size, and each record's bytes and receipt time must equal the input.
+//!   Every page has its `source` row.
+//! - `page`: every page subject's `source`, `receivedAt`, `first` and `records`
+//!   rows equal the input's. The blob must hold exactly `records` records, record
+//!   `first + index` must equal the input, and the pages must cover every record
+//!   ordinal exactly once.
 //!
 //! `plain_stored` and `canonical_stored` give the stored length of each frame type
 //! in the segment, envelope included, found with the public forward walk of
@@ -98,8 +133,8 @@ type BoxError = Box<dyn std::error::Error>;
 /// A unit digest, the identity `add_blob` returns and `RangeTarget::Unit` takes.
 type Digest = [u8; 32];
 
-const USAGE: &str =
-    "usage: segment_bench --input PATH [--records N] [--page-bytes 16384] [--source LABEL]";
+const USAGE: &str = "usage: segment_bench --input PATH [--records N] [--page-bytes 16384] [--source LABEL] \
+     [--envelope record|lean|page]";
 const VOCAB: &str = "urn:sparrow:vocab:";
 const RECORD_PREFIX: &str = "urn:sparrow:record:";
 const PAGE_PREFIX: &str = "urn:sparrow:page:";
@@ -143,6 +178,7 @@ struct Args {
     records: Option<usize>,
     page_bytes: usize,
     source: String,
+    envelope: Envelope,
 }
 
 impl Args {
@@ -151,6 +187,7 @@ impl Args {
         let mut records = None;
         let mut page_bytes = UNIT_BYTES;
         let mut source = String::from("bench");
+        let mut envelope = Envelope::Record;
         while let Some(flag) = args.next() {
             let mut value = || {
                 args.next()
@@ -161,6 +198,7 @@ impl Args {
                 "--records" => records = Some(number(&flag, &value()?)?),
                 "--page-bytes" => page_bytes = number(&flag, &value()?)?,
                 "--source" => source = value()?,
+                "--envelope" => envelope = Envelope::parse(&value()?)?,
                 _ => return Err(format!("unknown argument {flag}\n{USAGE}").into()),
             }
         }
@@ -188,6 +226,7 @@ impl Args {
             records,
             page_bytes,
             source,
+            envelope,
         })
     }
 }
@@ -207,6 +246,8 @@ struct Corpus {
     unterminated_tail_bytes: usize,
     records: Vec<Record>,
     pages: Vec<Range<usize>>,
+    /// The ordinals of the records of each page, ascending.
+    page_records: Vec<Range<usize>>,
 }
 
 impl Corpus {
@@ -243,7 +284,8 @@ impl Corpus {
     fn cut(mut data: Vec<u8>, limit: Option<usize>, page_bytes: usize) -> Result<Self, BoxError> {
         let input_bytes = data.len();
         let (mut records, mut pages) = (Vec::new(), Vec::new());
-        let (mut start, mut page_start, mut tail) = (0, 0, 0);
+        let mut page_records = Vec::new();
+        let (mut start, mut page_start, mut first_record, mut tail) = (0, 0, 0, 0);
         for line in data.split_inclusive(|b| *b == b'\n') {
             if limit == Some(records.len()) {
                 break;
@@ -255,7 +297,9 @@ impl Corpus {
             let end = start + line.len();
             if end - page_start > page_bytes && start > page_start {
                 pages.push(page_start..start);
+                page_records.push(first_record..records.len());
                 page_start = start;
+                first_record = records.len();
             }
             records.push(Record {
                 page: pages.len(),
@@ -268,6 +312,7 @@ impl Corpus {
             return Err("the input holds no complete record".into());
         }
         pages.push(page_start..start);
+        page_records.push(first_record..records.len());
         data.truncate(start);
         Ok(Self {
             data,
@@ -275,6 +320,7 @@ impl Corpus {
             unterminated_tail_bytes: tail,
             records,
             pages,
+            page_records,
         })
     }
 
@@ -288,14 +334,84 @@ impl Corpus {
     }
 }
 
-/// The predicate terms of the envelope vocabulary.
-struct Vocabulary {
-    received_at: TermId,
-    source: TermId,
-    page: TermId,
-    offset: TermId,
-    length: TermId,
-    digest: TermId,
+/// Which RDF rows the writer stores beside the record pages.
+#[derive(Clone, Copy)]
+enum Envelope {
+    /// Five rows per record and a digest row per page.
+    Record,
+    /// Two rows per record, a digest row and a source row per page.
+    Lean,
+    /// Five rows per page and none per record.
+    Page,
+}
+
+impl Envelope {
+    const NAMES: &'static str = "record, lean, page";
+
+    fn parse(text: &str) -> Result<Self, BoxError> {
+        match text {
+            "record" => Ok(Self::Record),
+            "lean" => Ok(Self::Lean),
+            "page" => Ok(Self::Page),
+            _ => Err(format!("--envelope {text} is not one of {}", Self::NAMES).into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Lean => "lean",
+            Self::Page => "page",
+        }
+    }
+
+    /// The number of rows the envelope writes for `records` records in `pages` pages.
+    fn row_count(self, records: usize, pages: usize) -> usize {
+        match self {
+            Self::Record => 5 * records + pages,
+            Self::Lean => 2 * records + 2 * pages,
+            Self::Page => 5 * pages,
+        }
+    }
+}
+
+/// The predicates of the envelope vocabulary, named under `VOCAB`.
+#[derive(Clone, Copy)]
+enum Predicate {
+    ReceivedAt,
+    Source,
+    Page,
+    Offset,
+    Length,
+    Digest,
+    First,
+    Records,
+}
+
+impl Predicate {
+    const ALL: [Self; 8] = [
+        Self::ReceivedAt,
+        Self::Source,
+        Self::Page,
+        Self::Offset,
+        Self::Length,
+        Self::Digest,
+        Self::First,
+        Self::Records,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ReceivedAt => "receivedAt",
+            Self::Source => "source",
+            Self::Page => "page",
+            Self::Offset => "offset",
+            Self::Length => "length",
+            Self::Digest => "digest",
+            Self::First => "first",
+            Self::Records => "records",
+        }
+    }
 }
 
 fn intern_iri(fold: &mut RdfFold, text: &str) -> Result<TermId, BoxError> {
@@ -307,17 +423,108 @@ fn intern_unsigned(fold: &mut RdfFold, value: usize) -> Result<TermId, BoxError>
     Ok(fold.intern_literal_value(value)?)
 }
 
+fn intern_time(fold: &mut RdfFold, ordinal: usize) -> Result<TermId, BoxError> {
+    let (seconds, nanoseconds) = received_time(ordinal)?;
+    Ok(fold.intern_literal_value(TypedValue::Time {
+        seconds,
+        nanoseconds,
+    })?)
+}
+
+fn add_row(
+    fold: &mut RdfFold,
+    subject: TermId,
+    predicate: TermId,
+    object: TermId,
+) -> Result<(), BoxError> {
+    Ok(fold.add_line(Line::Quad([subject, predicate, object], None))?)
+}
+
+/// The predicates of the `record` envelope.
+struct RecordVocabulary {
+    received_at: TermId,
+    source: TermId,
+    page: TermId,
+    offset: TermId,
+    length: TermId,
+    digest: TermId,
+}
+
+/// The predicates of the `lean` envelope.
+struct LeanVocabulary {
+    received_at: TermId,
+    source: TermId,
+    page: TermId,
+    digest: TermId,
+}
+
+/// The predicates of the `page` envelope.
+struct PageVocabulary {
+    digest: TermId,
+    source: TermId,
+    received_at: TermId,
+    first: TermId,
+    records: TermId,
+}
+
+/// The predicate terms of the selected envelope.
+enum Vocabulary {
+    Record(RecordVocabulary),
+    Lean(LeanVocabulary),
+    Page(PageVocabulary),
+}
+
 impl Vocabulary {
-    fn intern(fold: &mut RdfFold) -> Result<Self, BoxError> {
-        let mut term = |name: &str| intern_iri(fold, &format!("{VOCAB}{name}"));
-        Ok(Self {
-            received_at: term("receivedAt")?,
-            source: term("source")?,
-            page: term("page")?,
-            offset: term("offset")?,
-            length: term("length")?,
-            digest: term("digest")?,
+    fn intern(fold: &mut RdfFold, envelope: Envelope) -> Result<Self, BoxError> {
+        let mut term =
+            |predicate: Predicate| intern_iri(fold, &format!("{VOCAB}{}", predicate.name()));
+        Ok(match envelope {
+            Envelope::Record => Self::Record(RecordVocabulary {
+                received_at: term(Predicate::ReceivedAt)?,
+                source: term(Predicate::Source)?,
+                page: term(Predicate::Page)?,
+                offset: term(Predicate::Offset)?,
+                length: term(Predicate::Length)?,
+                digest: term(Predicate::Digest)?,
+            }),
+            Envelope::Lean => Self::Lean(LeanVocabulary {
+                received_at: term(Predicate::ReceivedAt)?,
+                source: term(Predicate::Source)?,
+                page: term(Predicate::Page)?,
+                digest: term(Predicate::Digest)?,
+            }),
+            Envelope::Page => Self::Page(PageVocabulary {
+                digest: term(Predicate::Digest)?,
+                source: term(Predicate::Source)?,
+                received_at: term(Predicate::ReceivedAt)?,
+                first: term(Predicate::First)?,
+                records: term(Predicate::Records)?,
+            }),
         })
+    }
+
+    /// The predicate of the digest row every envelope writes per page.
+    fn digest(&self) -> TermId {
+        match self {
+            Self::Record(vocab) => vocab.digest,
+            Self::Lean(vocab) => vocab.digest,
+            Self::Page(vocab) => vocab.digest,
+        }
+    }
+
+    /// Add every row of the envelope except the per-page digest rows.
+    fn add_rows(
+        &self,
+        fold: &mut RdfFold,
+        corpus: &Corpus,
+        pages: &[TermId],
+        source: TermId,
+    ) -> Result<(), BoxError> {
+        match self {
+            Self::Record(vocab) => add_record_rows(fold, vocab, corpus, pages, source),
+            Self::Lean(vocab) => add_lean_rows(fold, vocab, corpus, pages, source),
+            Self::Page(vocab) => add_page_rows(fold, vocab, corpus, pages, source),
+        }
     }
 }
 
@@ -331,23 +538,26 @@ fn received_time(ordinal: usize) -> Result<(i64, u32), BoxError> {
     ))
 }
 
-fn add_records(
+fn page_term(pages: &[TermId], index: usize) -> Result<TermId, BoxError> {
+    Ok(*pages.get(index).ok_or("record names a missing page")?)
+}
+
+fn record_subject(fold: &mut RdfFold, ordinal: usize) -> Result<TermId, BoxError> {
+    intern_iri(fold, &format!("{RECORD_PREFIX}{ordinal:020}"))
+}
+
+/// Five rows per record: receipt time, source, page, offset and length.
+fn add_record_rows(
     fold: &mut RdfFold,
-    vocab: &Vocabulary,
+    vocab: &RecordVocabulary,
     corpus: &Corpus,
     pages: &[TermId],
     source: TermId,
 ) -> Result<(), BoxError> {
     for (ordinal, record) in corpus.records.iter().enumerate() {
-        let subject = intern_iri(fold, &format!("{RECORD_PREFIX}{ordinal:020}"))?;
-        let (seconds, nanoseconds) = received_time(ordinal)?;
-        let at = fold.intern_literal_value(TypedValue::Time {
-            seconds,
-            nanoseconds,
-        })?;
-        let page = *pages
-            .get(record.page)
-            .ok_or("record names a missing page")?;
+        let subject = record_subject(fold, ordinal)?;
+        let at = intern_time(fold, ordinal)?;
+        let page = page_term(pages, record.page)?;
         let offset = intern_unsigned(fold, record.offset)?;
         let length = intern_unsigned(fold, record.length)?;
         for (predicate, object) in [
@@ -357,7 +567,53 @@ fn add_records(
             (vocab.offset, offset),
             (vocab.length, length),
         ] {
-            fold.add_line(Line::Quad([subject, predicate, object], None))?;
+            add_row(fold, subject, predicate, object)?;
+        }
+    }
+    Ok(())
+}
+
+/// Two rows per record (receipt time and page) and a source row per page.
+fn add_lean_rows(
+    fold: &mut RdfFold,
+    vocab: &LeanVocabulary,
+    corpus: &Corpus,
+    pages: &[TermId],
+    source: TermId,
+) -> Result<(), BoxError> {
+    for page in pages {
+        add_row(fold, *page, vocab.source, source)?;
+    }
+    for (ordinal, record) in corpus.records.iter().enumerate() {
+        let subject = record_subject(fold, ordinal)?;
+        let at = intern_time(fold, ordinal)?;
+        let page = page_term(pages, record.page)?;
+        add_row(fold, subject, vocab.received_at, at)?;
+        add_row(fold, subject, vocab.page, page)?;
+    }
+    Ok(())
+}
+
+/// Four rows per page: source, receipt time of its first record, the ordinal of
+/// its first record and its record count.
+fn add_page_rows(
+    fold: &mut RdfFold,
+    vocab: &PageVocabulary,
+    corpus: &Corpus,
+    pages: &[TermId],
+    source: TermId,
+) -> Result<(), BoxError> {
+    for (page, records) in pages.iter().zip(&corpus.page_records) {
+        let at = intern_time(fold, records.start)?;
+        let first = intern_unsigned(fold, records.start)?;
+        let count = intern_unsigned(fold, records.len())?;
+        for (predicate, object) in [
+            (vocab.source, source),
+            (vocab.received_at, at),
+            (vocab.first, first),
+            (vocab.records, count),
+        ] {
+            add_row(fold, *page, predicate, object)?;
         }
     }
     Ok(())
@@ -371,10 +627,10 @@ struct Written {
 }
 
 /// Everything a writer does for one segment once the pages exist.
-fn write_segment(corpus: &Corpus, label: &str) -> Result<Written, BoxError> {
+fn write_segment(corpus: &Corpus, label: &str, envelope: Envelope) -> Result<Written, BoxError> {
     let mut writer = SegmentWriter::new(Vec::new())?;
     let mut fold = RdfFold::default();
-    let vocab = Vocabulary::intern(&mut fold)?;
+    let vocab = Vocabulary::intern(&mut fold, envelope)?;
     let source = intern_iri(&mut fold, &format!("{SOURCE_PREFIX}{label}"))?;
     let mut pages = Vec::with_capacity(corpus.pages.len());
     let mut digests = Vec::with_capacity(corpus.pages.len());
@@ -382,11 +638,11 @@ fn write_segment(corpus: &Corpus, label: &str) -> Result<Written, BoxError> {
         let digest = writer.add_blob(corpus.page(index)?, Some("text/plain"))?;
         let page = intern_iri(&mut fold, &format!("{PAGE_PREFIX}{index:010}"))?;
         let octets = fold.intern_literal_value(TypedValue::Octets(&digest))?;
-        fold.add_line(Line::Quad([page, vocab.digest, octets], None))?;
+        add_row(&mut fold, page, vocab.digest(), octets)?;
         pages.push(page);
         digests.push(digest);
     }
-    add_records(&mut fold, &vocab, corpus, &pages, source)?;
+    vocab.add_rows(&mut fold, corpus, &pages, source)?;
     writer.add_rdf(&fold)?;
     writer.add_commit()?;
     Ok(Written {
@@ -525,7 +781,15 @@ fn compact_graph(
     Ok((outcome, phase))
 }
 
-/// The envelope values read for one record subject.
+/// One row of a read graph with its predicate resolved against the vocabulary.
+struct Row<'g> {
+    subject: TermId,
+    predicate: Predicate,
+    object: TermId,
+    value: Option<&'g LiteralValue>,
+}
+
+/// The values read for one record subject of the `record` envelope.
 #[derive(Default)]
 struct RecordRows {
     received_at: Option<(i64, u32)>,
@@ -535,11 +799,27 @@ struct RecordRows {
     length: Option<u64>,
 }
 
+/// The values read for one page subject of the `page` envelope.
+#[derive(Default)]
+struct PageRows {
+    source: Option<TermId>,
+    received_at: Option<(i64, u32)>,
+    first: Option<u64>,
+    records: Option<u64>,
+}
+
 fn set<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), BoxError> {
     match slot.replace(value) {
         None => Ok(()),
-        Some(_) => Err(format!("a record subject holds two {what} rows").into()),
+        Some(_) => Err(format!("a subject holds two {what} rows").into()),
     }
+}
+
+/// The slot of `index`, which the caller has already bounded.
+fn slot<T>(slots: &mut [T], index: usize) -> Result<&mut T, BoxError> {
+    slots
+        .get_mut(index)
+        .ok_or_else(|| format!("index {index} is outside the written range").into())
 }
 
 /// The number in `text` after `prefix` when it is exactly `digits` ASCII digits.
@@ -559,13 +839,155 @@ fn iri_text<'g>(graph: &'g RdfGraph<'_>, id: TermId) -> Option<&'g str> {
     }
 }
 
-/// Check that a read graph returns every page and, through its envelope rows,
-/// every record.
+/// The rows of a read graph; each must be a default graph quad under the vocabulary.
+fn read_rows<'g>(graph: &'g RdfGraph<'_>, label: &str) -> Result<Vec<Row<'g>>, BoxError> {
+    let values: HashMap<TermId, &LiteralValue> = graph
+        .rdf
+        .values()
+        .iter()
+        .map(|(id, value)| (*id, value))
+        .collect();
+    let mut rows = Vec::new();
+    for line in graph.rdf.lines() {
+        let Line::Quad([subject, predicate, object], None) = line else {
+            return Err(format!("{label}: a row is not a default graph quad").into());
+        };
+        let predicate = iri_text(graph, predicate)
+            .and_then(|text| text.strip_prefix(VOCAB))
+            .and_then(|name| {
+                Predicate::ALL
+                    .into_iter()
+                    .find(|known| known.name() == name)
+            })
+            .ok_or_else(|| format!("{label}: a row has a predicate outside the vocabulary"))?;
+        rows.push(Row {
+            subject,
+            predicate,
+            object,
+            value: values.get(&object).copied(),
+        });
+    }
+    Ok(rows)
+}
+
+/// The digest each page subject names.
+fn digest_rows(rows: &[Row<'_>], label: &str) -> Result<HashMap<TermId, Digest>, BoxError> {
+    let mut digests = HashMap::new();
+    for row in rows {
+        if !matches!(row.predicate, Predicate::Digest) {
+            continue;
+        }
+        let Some(LiteralValue::Octets(octets)) = row.value else {
+            return Err(format!("{label}: a digest row has an unexpected object").into());
+        };
+        let digest = Digest::try_from(octets.as_slice())
+            .map_err(|_| format!("{label}: a digest row is not 32 bytes"))?;
+        if digests.insert(row.subject, digest).is_some() {
+            return Err(format!("{label}: a page subject holds two digest rows").into());
+        }
+    }
+    Ok(digests)
+}
+
+/// The pages of a read graph: the page index each page subject names and the
+/// blob read for each page index.
+struct Pages<'g> {
+    indexes: HashMap<TermId, usize>,
+    blobs: Vec<&'g [u8]>,
+}
+
+/// What every envelope's check reads from: the input and the read pages.
+struct Check<'g, 'a> {
+    graph: &'g RdfGraph<'a>,
+    corpus: &'g Corpus,
+    source_iri: String,
+    label: &'g str,
+    pages: Pages<'g>,
+}
+
+impl Check<'_, '_> {
+    fn fail(&self, message: &str) -> BoxError {
+        format!("{}: {message}", self.label).into()
+    }
+
+    /// The index of the page a subject names, or an error naming the row kind.
+    fn page_index(&self, subject: TermId, row: Predicate) -> Result<usize, BoxError> {
+        self.pages.indexes.get(&subject).copied().ok_or_else(|| {
+            self.fail(&format!(
+                "a {} row names a subject that is not a page",
+                row.name()
+            ))
+        })
+    }
+
+    /// The ordinal of the record a subject names; it must be a written record.
+    fn record_ordinal(&self, subject: TermId) -> Result<usize, BoxError> {
+        let ordinal = iri_text(self.graph, subject)
+            .and_then(|text| ordinal(text, RECORD_PREFIX, RECORD_DIGITS))
+            .ok_or_else(|| self.fail("a subject is neither a record nor a page"))?;
+        if ordinal >= self.corpus.records.len() {
+            return Err(self.fail(&format!("record {ordinal} was never written")));
+        }
+        Ok(ordinal)
+    }
+
+    fn is_source(&self, term: TermId) -> bool {
+        iri_text(self.graph, term) == Some(self.source_iri.as_str())
+    }
+
+    fn expect_source(&self, term: Option<TermId>, what: &str) -> Result<(), BoxError> {
+        let term = term.ok_or_else(|| self.fail(&format!("{what} has no source row")))?;
+        if self.is_source(term) {
+            Ok(())
+        } else {
+            Err(self.fail(&format!("{what} has another source")))
+        }
+    }
+
+    fn expect_received(
+        &self,
+        stored: Option<(i64, u32)>,
+        ordinal: usize,
+        what: &str,
+    ) -> Result<(), BoxError> {
+        let stored = stored.ok_or_else(|| self.fail(&format!("{what} has no receivedAt row")))?;
+        if stored == received_time(ordinal)? {
+            Ok(())
+        } else {
+            Err(self.fail(&format!("{what} has another receipt time")))
+        }
+    }
+
+    /// Require a line of a page blob to be the input record `ordinal` and its newline.
+    fn expect_line(&self, line: &[u8], ordinal: usize) -> Result<(), BoxError> {
+        let record = self
+            .corpus
+            .records
+            .get(ordinal)
+            .ok_or_else(|| self.fail(&format!("record {ordinal} was never written")))?;
+        if line.strip_suffix(b"\n") == Some(self.corpus.record_bytes(record)?) {
+            Ok(())
+        } else {
+            Err(self.fail(&format!(
+                "the bytes stored for record {ordinal} differ from the input"
+            )))
+        }
+    }
+}
+
+/// The newline-terminated records of a page blob, in order.
+fn page_lines(blob: &[u8]) -> Vec<&[u8]> {
+    blob.split_inclusive(|b| *b == b'\n').collect()
+}
+
+/// Check that a read graph returns every page and, through the rows of its
+/// envelope, every record.
 fn verify_graph(
     graph: &RdfGraph<'_>,
     corpus: &Corpus,
     written: &[Digest],
     source: &str,
+    envelope: Envelope,
     label: &str,
 ) -> Result<(), BoxError> {
     if graph.left_out != 0 || !graph.frame_failures.is_empty() || !graph.opaque_items.is_empty() {
@@ -577,86 +999,51 @@ fn verify_graph(
         )
         .into());
     }
-    let values: HashMap<TermId, &LiteralValue> = graph
-        .rdf
-        .values()
-        .iter()
-        .map(|(id, value)| (*id, value))
-        .collect();
-    let (mut rows, mut subjects) = (0, HashMap::<TermId, RecordRows>::new());
-    let mut digest_rows = HashMap::<TermId, Digest>::new();
-    for line in graph.rdf.lines() {
-        rows += 1;
-        let Line::Quad([subject, predicate, object], None) = line else {
-            return Err(format!("{label}: a row is not a default graph quad").into());
-        };
-        let name = iri_text(graph, predicate)
-            .and_then(|text| text.strip_prefix(VOCAB))
-            .ok_or_else(|| format!("{label}: a row has a predicate outside the vocabulary"))?;
-        let value = values.get(&object).copied();
-        let row = subjects.entry(subject).or_default();
-        let found = match (name, value) {
-            ("digest", Some(LiteralValue::Octets(octets))) => {
-                let digest = Digest::try_from(octets.as_slice())
-                    .map_err(|_| format!("{label}: a digest row is not 32 bytes"))?;
-                subjects.remove(&subject);
-                match digest_rows.insert(subject, digest) {
-                    None => Ok(()),
-                    Some(_) => Err("a page subject holds two digest rows".into()),
-                }
-            }
-            ("receivedAt", Some(LiteralValue::Time(seconds, nanoseconds))) => {
-                set(&mut row.received_at, (*seconds, *nanoseconds), "receivedAt")
-            }
-            ("offset", Some(LiteralValue::Unsigned(offset))) => set(&mut row.offset, *offset, name),
-            ("length", Some(LiteralValue::Unsigned(length))) => set(&mut row.length, *length, name),
-            ("source", _) => set(&mut row.source, object, name),
-            ("page", _) => set(&mut row.page, object, name),
-            _ => Err(format!("a {name} row has an unexpected object").into()),
-        };
-        found.map_err(|error: BoxError| format!("{label}: {error}"))?;
+    let rows = read_rows(graph, label)?;
+    let expected_rows = envelope.row_count(corpus.records.len(), corpus.pages.len());
+    if rows.len() != expected_rows {
+        return Err(format!("{label}: {} rows read, {expected_rows} written", rows.len()).into());
     }
-    let expected_rows = 5 * corpus.records.len() + corpus.pages.len();
-    if rows != expected_rows {
-        return Err(format!("{label}: {rows} rows read, {expected_rows} written").into());
-    }
+    let digests = digest_rows(&rows, label)?;
     let blobs: HashMap<Digest, &[u8]> = graph
         .blobs
         .iter()
         .map(|blob| (blob.name.digest, &*blob.bytes))
         .collect();
-    let page_indexes = verify_pages(graph, corpus, written, &digest_rows, &blobs, label)?;
-    verify_records(
+    let pages = verify_pages(graph, corpus, written, &digests, &blobs, label)?;
+    let check = Check {
         graph,
         corpus,
-        &subjects,
-        &digest_rows,
-        &page_indexes,
-        &blobs,
-        source,
+        source_iri: format!("{SOURCE_PREFIX}{source}"),
         label,
-    )
+        pages,
+    };
+    match envelope {
+        Envelope::Record => verify_record_envelope(&check, &rows),
+        Envelope::Lean => verify_lean_envelope(&check, &rows),
+        Envelope::Page => verify_page_envelope(&check, &rows),
+    }
 }
 
-/// Check each page's digest row and blob; returns the page index of each page subject.
-fn verify_pages(
+/// Check each page's digest row and blob against the written digest and the input.
+fn verify_pages<'g>(
     graph: &RdfGraph<'_>,
     corpus: &Corpus,
     written: &[Digest],
-    digest_rows: &HashMap<TermId, Digest>,
-    blobs: &HashMap<Digest, &[u8]>,
+    digests: &HashMap<TermId, Digest>,
+    blobs: &HashMap<Digest, &'g [u8]>,
     label: &str,
-) -> Result<HashMap<TermId, usize>, BoxError> {
-    let mut seen = vec![false; corpus.pages.len()];
+) -> Result<Pages<'g>, BoxError> {
+    let mut by_index: Vec<Option<&'g [u8]>> = vec![None; corpus.pages.len()];
     let mut indexes = HashMap::new();
-    for (subject, digest) in digest_rows {
+    for (subject, digest) in digests {
         let index = iri_text(graph, *subject)
             .and_then(|text| ordinal(text, PAGE_PREFIX, PAGE_DIGITS))
             .ok_or_else(|| format!("{label}: a digest row names a subject that is not a page"))?;
-        let slot = seen.get_mut(index).ok_or_else(|| {
+        let entry = by_index.get_mut(index).ok_or_else(|| {
             format!("{label}: a digest row names page {index}, which is not a written page")
         })?;
-        if std::mem::replace(slot, true) {
+        if entry.is_some() {
             return Err(format!("{label}: page {index} appears under two subjects").into());
         }
         if written.get(index) != Some(digest) {
@@ -671,93 +1058,246 @@ fn verify_pages(
         if bytes != corpus.page(index)? {
             return Err(format!("{label}: page {index} differs from the input bytes").into());
         }
+        *entry = Some(bytes);
         indexes.insert(*subject, index);
     }
-    if let Some(index) = seen.iter().position(|seen| !seen) {
-        return Err(format!("{label}: the digest row of page {index} is missing").into());
+    let mut page_blobs = Vec::with_capacity(by_index.len());
+    for (index, blob) in by_index.into_iter().enumerate() {
+        page_blobs.push(
+            blob.ok_or_else(|| format!("{label}: the digest row of page {index} is missing"))?,
+        );
     }
-    Ok(indexes)
+    Ok(Pages {
+        indexes,
+        blobs: page_blobs,
+    })
 }
 
-/// Resolve every record through its envelope rows and compare it with the input.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent view of the read graph"
-)]
-fn verify_records(
-    graph: &RdfGraph<'_>,
-    corpus: &Corpus,
-    subjects: &HashMap<TermId, RecordRows>,
-    digest_rows: &HashMap<TermId, Digest>,
-    page_indexes: &HashMap<TermId, usize>,
-    blobs: &HashMap<Digest, &[u8]>,
-    source: &str,
-    label: &str,
-) -> Result<(), BoxError> {
-    let expected_source = format!("{SOURCE_PREFIX}{source}");
-    let mut seen = vec![false; corpus.records.len()];
-    for (subject, row) in subjects {
-        let ordinal = iri_text(graph, *subject)
-            .and_then(|text| ordinal(text, RECORD_PREFIX, RECORD_DIGITS))
-            .ok_or_else(|| format!("{label}: a subject is neither a record nor a page"))?;
-        let record = corpus
+/// Resolve every record through its five rows: the stored offset and length
+/// locate its bytes in the blob of the page it names.
+fn verify_record_envelope(check: &Check<'_, '_>, rows: &[Row<'_>]) -> Result<(), BoxError> {
+    let mut subjects = HashMap::<TermId, RecordRows>::new();
+    for row in rows {
+        if matches!(row.predicate, Predicate::Digest) {
+            continue;
+        }
+        let record = subjects.entry(row.subject).or_default();
+        let name = row.predicate.name();
+        let found = match (row.predicate, row.value) {
+            (Predicate::ReceivedAt, Some(LiteralValue::Time(seconds, nanoseconds))) => {
+                set(&mut record.received_at, (*seconds, *nanoseconds), name)
+            }
+            (Predicate::Offset, Some(LiteralValue::Unsigned(offset))) => {
+                set(&mut record.offset, *offset, name)
+            }
+            (Predicate::Length, Some(LiteralValue::Unsigned(length))) => {
+                set(&mut record.length, *length, name)
+            }
+            (Predicate::Source, _) => set(&mut record.source, row.object, name),
+            (Predicate::Page, _) => set(&mut record.page, row.object, name),
+            _ => Err(format!("a {name} row has an unexpected object").into()),
+        };
+        found.map_err(|error: BoxError| check.fail(&error.to_string()))?;
+    }
+    let mut seen = vec![false; check.corpus.records.len()];
+    for (subject, row) in &subjects {
+        let ordinal = check.record_ordinal(*subject)?;
+        let record = check
+            .corpus
             .records
             .get(ordinal)
-            .ok_or_else(|| format!("{label}: record {ordinal} was never written"))?;
-        if std::mem::replace(&mut seen[ordinal], true) {
-            return Err(format!("{label}: record {ordinal} appears under two subjects").into());
+            .ok_or_else(|| check.fail(&format!("record {ordinal} was never written")))?;
+        if std::mem::replace(slot(&mut seen, ordinal)?, true) {
+            return Err(check.fail(&format!("record {ordinal} appears under two subjects")));
         }
-        let missing = |what: &str| format!("{label}: record {ordinal} has no {what} row");
-        let received = row.received_at.ok_or_else(|| missing("receivedAt"))?;
-        if received != received_time(ordinal)? {
-            return Err(format!("{label}: record {ordinal} has another receipt time").into());
-        }
-        let stored_source = row.source.ok_or_else(|| missing("source"))?;
-        if iri_text(graph, stored_source) != Some(expected_source.as_str()) {
-            return Err(format!("{label}: record {ordinal} has another source").into());
-        }
+        let what = format!("record {ordinal}");
+        let missing = |kind: &str| check.fail(&format!("{what} has no {kind} row"));
+        check.expect_received(row.received_at, ordinal, &what)?;
+        check.expect_source(row.source, &what)?;
         let page = row.page.ok_or_else(|| missing("page"))?;
-        if page_indexes.get(&page) != Some(&record.page) {
-            return Err(format!(
-                "{label}: record {ordinal} names another page than {}",
+        let index = check
+            .pages
+            .indexes
+            .get(&page)
+            .copied()
+            .ok_or_else(|| check.fail(&format!("{what} names a subject that is not a page")))?;
+        if index != record.page {
+            return Err(check.fail(&format!(
+                "{what} names page {index}, written {}",
                 record.page
-            )
-            .into());
+            )));
         }
         let offset = row.offset.ok_or_else(|| missing("offset"))?;
         if offset != u64::try_from(record.offset)? {
-            return Err(format!(
-                "{label}: record {ordinal} has offset {offset}, written {}",
+            return Err(check.fail(&format!(
+                "{what} has offset {offset}, written {}",
                 record.offset
-            )
-            .into());
+            )));
         }
         let length = row.length.ok_or_else(|| missing("length"))?;
         if length != u64::try_from(record.length)? {
-            return Err(format!(
-                "{label}: record {ordinal} has length {length}, written {}",
+            return Err(check.fail(&format!(
+                "{what} has length {length}, written {}",
                 record.length
-            )
-            .into());
+            )));
         }
-        let digest = digest_rows
-            .get(&page)
-            .ok_or_else(|| format!("{label}: record {ordinal} names a page with no digest row"))?;
-        let blob = *blobs
-            .get(digest)
-            .ok_or_else(|| format!("{label}: the blob of record {ordinal}'s page was not read"))?;
+        let blob = check
+            .pages
+            .blobs
+            .get(index)
+            .ok_or_else(|| check.fail(&format!("the blob of {what}'s page was not read")))?;
         let start = usize::try_from(offset)?;
         let end = start.checked_add(usize::try_from(length)?);
         let stored = end.and_then(|end| blob.get(start..end));
-        if stored != Some(corpus.record_bytes(record)?) {
-            return Err(format!(
-                "{label}: the bytes stored for record {ordinal} differ from the input"
-            )
-            .into());
+        if stored != Some(check.corpus.record_bytes(record)?) {
+            return Err(check.fail(&format!(
+                "the bytes stored for {what} differ from the input"
+            )));
         }
     }
     if let Some(ordinal) = seen.iter().position(|seen| !seen) {
-        return Err(format!("{label}: record {ordinal} was not found").into());
+        return Err(check.fail(&format!("record {ordinal} was not found")));
+    }
+    Ok(())
+}
+
+/// Resolve every record by position: the records naming a page, in ascending
+/// ordinal, are the newline-terminated records of that page's blob in order.
+fn verify_lean_envelope(check: &Check<'_, '_>, rows: &[Row<'_>]) -> Result<(), BoxError> {
+    let records = check.corpus.records.len();
+    let mut received: Vec<Option<(i64, u32)>> = vec![None; records];
+    let mut named: Vec<Option<usize>> = vec![None; records];
+    let mut sources: Vec<Option<TermId>> = vec![None; check.corpus.pages.len()];
+    for row in rows {
+        let name = row.predicate.name();
+        let found = match (row.predicate, row.value) {
+            (Predicate::Digest, _) => continue,
+            (Predicate::ReceivedAt, Some(LiteralValue::Time(seconds, nanoseconds))) => {
+                let ordinal = check.record_ordinal(row.subject)?;
+                set(
+                    slot(&mut received, ordinal)?,
+                    (*seconds, *nanoseconds),
+                    name,
+                )
+            }
+            (Predicate::Page, _) => {
+                let ordinal = check.record_ordinal(row.subject)?;
+                let index = check.page_index(row.object, Predicate::Page)?;
+                set(slot(&mut named, ordinal)?, index, name)
+            }
+            (Predicate::Source, _) => {
+                let index = check.page_index(row.subject, Predicate::Source)?;
+                set(slot(&mut sources, index)?, row.object, name)
+            }
+            _ => Err(format!("a {name} row has an unexpected object").into()),
+        };
+        found.map_err(|error: BoxError| check.fail(&error.to_string()))?;
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); check.corpus.pages.len()];
+    for (ordinal, (received, page)) in received.iter().zip(&named).enumerate() {
+        let what = format!("record {ordinal}");
+        check.expect_received(*received, ordinal, &what)?;
+        let index = page.ok_or_else(|| check.fail(&format!("{what} has no page row")))?;
+        slot(&mut groups, index)?.push(ordinal);
+    }
+    for (index, (group, source)) in groups.iter().zip(&sources).enumerate() {
+        check.expect_source(*source, &format!("page {index}"))?;
+        let blob = check
+            .pages
+            .blobs
+            .get(index)
+            .ok_or_else(|| check.fail(&format!("the blob of page {index} was not read")))?;
+        let lines = page_lines(blob);
+        if lines.len() != group.len() {
+            return Err(check.fail(&format!(
+                "page {index} holds {} records, {} name it",
+                lines.len(),
+                group.len()
+            )));
+        }
+        for (line, ordinal) in lines.into_iter().zip(group) {
+            check.expect_line(line, *ordinal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve every record as its page's `first` ordinal plus its index in the
+/// page's blob, and require the pages to cover every ordinal exactly once.
+fn verify_page_envelope(check: &Check<'_, '_>, rows: &[Row<'_>]) -> Result<(), BoxError> {
+    let mut stored: Vec<PageRows> = std::iter::repeat_with(PageRows::default)
+        .take(check.corpus.pages.len())
+        .collect();
+    for row in rows {
+        let name = row.predicate.name();
+        if matches!(row.predicate, Predicate::Digest) {
+            continue;
+        }
+        let index = check.page_index(row.subject, row.predicate)?;
+        let page = slot(&mut stored, index)?;
+        let found = match (row.predicate, row.value) {
+            (Predicate::ReceivedAt, Some(LiteralValue::Time(seconds, nanoseconds))) => {
+                set(&mut page.received_at, (*seconds, *nanoseconds), name)
+            }
+            (Predicate::First, Some(LiteralValue::Unsigned(first))) => {
+                set(&mut page.first, *first, name)
+            }
+            (Predicate::Records, Some(LiteralValue::Unsigned(count))) => {
+                set(&mut page.records, *count, name)
+            }
+            (Predicate::Source, _) => set(&mut page.source, row.object, name),
+            _ => Err(format!("a {name} row has an unexpected object").into()),
+        };
+        found.map_err(|error: BoxError| check.fail(&error.to_string()))?;
+    }
+    let mut covered = vec![false; check.corpus.records.len()];
+    for (index, (page, expected)) in stored.iter().zip(&check.corpus.page_records).enumerate() {
+        let what = format!("page {index}");
+        check.expect_source(page.source, &what)?;
+        check.expect_received(page.received_at, expected.start, &what)?;
+        let first = page
+            .first
+            .ok_or_else(|| check.fail(&format!("{what} has no first row")))?;
+        if first != u64::try_from(expected.start)? {
+            return Err(check.fail(&format!(
+                "{what} has first {first}, written {}",
+                expected.start
+            )));
+        }
+        let count = page
+            .records
+            .ok_or_else(|| check.fail(&format!("{what} has no records row")))?;
+        if count != u64::try_from(expected.len())? {
+            return Err(check.fail(&format!(
+                "{what} has records {count}, written {}",
+                expected.len()
+            )));
+        }
+        let blob = check
+            .pages
+            .blobs
+            .get(index)
+            .ok_or_else(|| check.fail(&format!("the blob of {what} was not read")))?;
+        let lines = page_lines(blob);
+        if u64::try_from(lines.len())? != count {
+            return Err(check.fail(&format!(
+                "{what} holds {} records, its records row holds {count}",
+                lines.len()
+            )));
+        }
+        let first = usize::try_from(first)?;
+        for (position, line) in lines.into_iter().enumerate() {
+            let ordinal = first
+                .checked_add(position)
+                .ok_or_else(|| check.fail(&format!("{what} has an ordinal past the range")))?;
+            check.expect_line(line, ordinal)?;
+            if std::mem::replace(slot(&mut covered, ordinal)?, true) {
+                return Err(check.fail(&format!("record {ordinal} is covered twice")));
+            }
+        }
+    }
+    if let Some(ordinal) = covered.iter().position(|covered| !covered) {
+        return Err(check.fail(&format!("record {ordinal} is covered by no page")));
     }
     Ok(())
 }
@@ -952,6 +1492,7 @@ fn describe(args: &Args, corpus: &Corpus, load_seconds: f64) -> Result<Object, B
         .with("pages", corpus.pages.len())
         .with("oversize_pages", corpus.oversize_pages())
         .with("page_bytes", args.page_bytes)
+        .with("envelope", args.envelope.name())
         .with("read_and_cut_input_seconds", load_seconds))
 }
 
@@ -976,14 +1517,14 @@ fn run(args: &Args) -> Result<Report, BoxError> {
     let records = corpus.records.len();
     let mut object = describe(args, &corpus, load_seconds)?;
 
-    let (written, phase) = meter.measure(|| write_segment(&corpus, &args.source))?;
+    let (written, phase) = meter.measure(|| write_segment(&corpus, &args.source, args.envelope))?;
     let Written {
         segment,
         digests,
         fold,
     } = written?;
     let rows = fold.lines().count();
-    if rows != 5 * records + corpus.pages.len() {
+    if rows != args.envelope.row_count(records, corpus.pages.len()) {
         return Err("the fold merged rows that were meant to be distinct".into());
     }
     // The fold belongs to the writer; later phases run without it.
@@ -994,7 +1535,14 @@ fn run(args: &Args) -> Result<Report, BoxError> {
     object.insert("plain_bytes_per_record", per_record(plain.len(), records));
     let (graph, phase) = read_whole(&mut meter, plain)?;
     object.insert("read", phase_json(&phase, raw, records, plain.len()));
-    verify_graph(&graph, &corpus, &digests, &args.source, "plain segment")?;
+    verify_graph(
+        &graph,
+        &corpus,
+        &digests,
+        &args.source,
+        args.envelope,
+        "plain segment",
+    )?;
 
     let (outcome, phase) = compact_graph(&mut meter, &graph)?;
     drop(graph);
@@ -1015,7 +1563,14 @@ fn run(args: &Args) -> Result<Report, BoxError> {
         "canonical_read",
         phase_json(&phase, raw, records, canonical.len()),
     );
-    verify_graph(&graph, &corpus, &digests, &args.source, "canonical segment")?;
+    verify_graph(
+        &graph,
+        &corpus,
+        &digests,
+        &args.source,
+        args.envelope,
+        "canonical segment",
+    )?;
     drop(graph);
 
     let point = point_reads(&mut meter, &canonical, &corpus, &digests)?;
