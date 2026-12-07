@@ -6,9 +6,11 @@
 /// Namespace shared by occurrence RDF generation and agent vocabulary discovery.
 pub const RDF_VOCABULARY_NAMESPACE: &str = "urn:sparrow:vocab:";
 
+pub mod format;
 mod instant;
 mod projection;
 mod query;
+mod segment;
 mod storage;
 mod text;
 
@@ -18,6 +20,12 @@ pub use query::{
     EventInterval, FieldConstraint, JSON_QUERY_PATH_BYTES, JsonPredicate, JsonQuery,
     QueryAlternatives, QueryScope, QuerySelection, RECORD_QUERY_FIELDS_MAX,
     RECORD_QUERY_TEXT_BYTES, RecordQuery,
+};
+pub use segment::{
+    CutBack, EndsFault, FramingFault, Ordinal, PageFault, RowFault, SegmentBatch,
+    SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState, SegmentError,
+    SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentSequence, SegmentSource,
+    SegmentSyncHandle, SegmentWriter, SyncReport, read as read_segment,
 };
 pub use storage::archive::{
     ARCHIVE_MAX_SEGMENT_BYTES, ARCHIVE_MIN_SEGMENT_BYTES, ARCHIVE_SEGMENT_BYTES,
