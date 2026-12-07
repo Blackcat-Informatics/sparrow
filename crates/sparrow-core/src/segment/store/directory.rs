@@ -17,6 +17,10 @@ use crate::{
 
 /// The name of the lock file.
 const LOCK_NAME: &str = "lock";
+/// The name of the state file that holds the catalogue of closed segments.
+pub(super) const STATE_NAME: &str = "state";
+/// The name of the temporary file a state save writes before the rename.
+pub(super) const STATE_TEMP: &str = "state.tmp";
 /// The digits of a segment file name.
 const SEQUENCE_DIGITS: usize = 20;
 /// The extension of a segment file name.
@@ -43,32 +47,42 @@ fn sequence_of(name: &OsStr) -> Option<SegmentSequence> {
     digits.parse().ok().map(SegmentSequence::new)
 }
 
-/// The highest segment sequence in `dir`, or `None` when it holds no segment.
+/// The sequences of the segment files in `dir`, in ascending order.
 ///
 /// # Errors
-/// Names the first entry that is neither the lock file nor a segment file, and
-/// the failure to list the directory.
-pub(super) fn highest_segment(dir: &Path) -> Result<Option<SegmentSequence>, Error> {
+/// Names the first entry that is neither the lock file, the state files nor a
+/// segment file, and the failure to list the directory.
+pub(super) fn segment_sequences(dir: &Path) -> Result<Vec<SegmentSequence>, Error> {
     let entries = fs::read_dir(dir).map_err(|error| unlistable(dir, &error))?;
-    let mut highest = None;
+    let mut sequences = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| unlistable(dir, &error))?;
         let name = entry.file_name();
         let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-        let sequence = sequence_of(&name);
-        if !is_file || (sequence.is_none() && name != LOCK_NAME) {
-            return Err(Error::new(
-                "STORAGE_FAILURE",
-                format!(
-                    "the segment directory {} holds the unknown entry {}",
-                    dir.display(),
-                    name.to_string_lossy()
-                ),
-            ));
+        match sequence_of(&name) {
+            Some(sequence) if is_file => sequences.push(sequence),
+            _ if is_file && is_store_file(&name) => {}
+            _ => {
+                return Err(Error::new(
+                    "STORAGE_FAILURE",
+                    format!(
+                        "the segment directory {} holds the unknown entry {}",
+                        dir.display(),
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
         }
-        highest = highest.max(sequence);
     }
-    Ok(highest)
+    sequences.sort_unstable();
+    Ok(sequences)
+}
+
+/// Whether `name` is one of the store's own files that carry no segment.
+fn is_store_file(name: &OsStr) -> bool {
+    [LOCK_NAME, STATE_NAME, STATE_TEMP]
+        .into_iter()
+        .any(|known| name == known)
 }
 
 /// Create the lock file if it is missing and take an exclusive lock on it.

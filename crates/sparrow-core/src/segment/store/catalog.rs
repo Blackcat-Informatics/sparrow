@@ -1,0 +1,466 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The catalogue of a store's closed segments: each one's size, receipt range, pin
+//! and archive mark. It is held in memory and kept in the `state` file, so that
+//! opening the store reads no segment whose entry is recorded.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
+use crate::{
+    Error,
+    segment::{SegmentClosed, SegmentSequence, read},
+};
+
+/// The first line of the state file. It names the format version.
+const HEADER: &str = "sparrow-segment-state 1";
+/// The placeholder for an absent value in a state line.
+const ABSENT: &str = "-";
+
+/// What the catalogue knows of one closed segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Entry {
+    /// The file length in bytes.
+    pub(super) bytes: u64,
+    /// The records in the segment.
+    pub(super) records: u64,
+    /// The least receipt time of a record, or `None` for a segment with no record.
+    pub(super) least_received_ms: Option<u64>,
+    /// The greatest receipt time of a record, or `None` for a segment with no record.
+    pub(super) greatest_received_ms: Option<u64>,
+    /// Whether the segment is pinned: a pinned segment is never deleted.
+    pub(super) pinned: bool,
+    /// The archive copy the caller verified, if any.
+    pub(super) archive: Option<ArchiveCopy>,
+}
+
+/// The closed segments of one store directory, with their state file.
+#[derive(Debug)]
+pub(super) struct Catalog {
+    dir: PathBuf,
+    entries: BTreeMap<SegmentSequence, Entry>,
+    /// The entries differ from the state file, which the next save replaces.
+    dirty: bool,
+}
+
+impl Catalog {
+    /// Load the catalogue of `dir` from its state file, then reconcile it with
+    /// `present`, the sequences of the segment files in the directory. An entry whose
+    /// file is gone is dropped. A file with no entry is read once and recorded, so a
+    /// segment whose close was not recorded (a crash, or a failed close) is catalogued
+    /// at open.
+    ///
+    /// # Errors
+    /// Fails when the state file cannot be read or is malformed (the error names the
+    /// file and line), when a segment file the state file does not describe is
+    /// refused, and when the reconciled state cannot be saved.
+    pub(super) fn load(dir: &Path, present: &[SegmentSequence]) -> Result<Self, Error> {
+        discard_temporary(dir)?;
+        let path = dir.join(STATE_NAME);
+        let entries = match fs::read_to_string(&path) {
+            Ok(text) => parse(&text, &path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => {
+                return Err(Error::new(
+                    "STORAGE_FAILURE",
+                    format!("could not read the state file {}: {error}", path.display()),
+                ));
+            }
+        };
+        let mut catalog = Self {
+            dir: dir.to_path_buf(),
+            entries,
+            dirty: false,
+        };
+        let listed: BTreeSet<SegmentSequence> = present.iter().copied().collect();
+        let before = catalog.entries.len();
+        catalog
+            .entries
+            .retain(|sequence, _| listed.contains(sequence));
+        catalog.dirty |= catalog.entries.len() != before;
+        for sequence in present {
+            if !catalog.entries.contains_key(sequence) {
+                catalog.add_from_file(*sequence)?;
+            }
+        }
+        catalog.save()?;
+        Ok(catalog)
+    }
+
+    /// Record a segment that closed: its size and receipt range from the close report.
+    pub(super) fn record(&mut self, closed: &SegmentClosed) {
+        let pinned = self
+            .entries
+            .get(&closed.sequence)
+            .is_some_and(|entry| entry.pinned);
+        self.entries.insert(
+            closed.sequence,
+            Entry {
+                bytes: closed.bytes,
+                records: closed.records,
+                least_received_ms: closed.least_received_ms,
+                greatest_received_ms: closed.greatest_received_ms,
+                pinned,
+                archive: None,
+            },
+        );
+        self.dirty = true;
+    }
+
+    /// Record a closed segment from its file, for a close whose report is not
+    /// available or a segment the state file does not describe.
+    ///
+    /// # Errors
+    /// Fails when the file cannot be read or is refused, naming the file.
+    pub(super) fn add_from_file(&mut self, sequence: SegmentSequence) -> Result<(), Error> {
+        let path = self.dir.join(sequence.file_name());
+        let bytes = fs::read(&path).map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("could not read {}: {error}", path.display()),
+            )
+        })?;
+        let segment = read(&bytes, sequence).map_err(|error| {
+            Error::from(error).with_context(&format!(
+                "the segment {} is refused and stays in place",
+                path.display()
+            ))
+        })?;
+        let length = u64::try_from(bytes.len()).map_err(|_| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!(
+                    "the segment {} is longer than the catalogue can hold",
+                    path.display()
+                ),
+            )
+        })?;
+        self.entries.insert(
+            sequence,
+            Entry {
+                bytes: length,
+                records: segment.records(),
+                least_received_ms: segment.least_received_ms,
+                greatest_received_ms: segment.greatest_received_ms,
+                pinned: false,
+                archive: None,
+            },
+        );
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// The sum of the closed segments' file lengths.
+    pub(super) fn bytes(&self) -> u64 {
+        self.entries.values().map(|entry| entry.bytes).sum()
+    }
+
+    /// Set or clear the pin of a closed segment, and save the state.
+    ///
+    /// # Errors
+    /// Fails when no closed segment has `sequence`, and when the state cannot be saved.
+    pub(super) fn set_pinned(
+        &mut self,
+        sequence: SegmentSequence,
+        pinned: bool,
+    ) -> Result<(), Error> {
+        let entry = self.entry_mut(sequence)?;
+        if entry.pinned != pinned {
+            entry.pinned = pinned;
+            self.dirty = true;
+        }
+        self.save()
+    }
+
+    /// Record the archive copy of a closed segment, and save the state.
+    ///
+    /// # Errors
+    /// Fails when no closed segment has `sequence`, when the digest is empty or
+    /// holds whitespace, and when the state cannot be saved.
+    pub(super) fn mark_archived(
+        &mut self,
+        sequence: SegmentSequence,
+        copy: ArchiveCopy,
+    ) -> Result<(), Error> {
+        if copy.digest.is_empty() || copy.digest.chars().any(char::is_whitespace) {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "an archive digest is one non-empty token without whitespace",
+            ));
+        }
+        let entry = self.entry_mut(sequence)?;
+        entry.archive = Some(copy);
+        self.dirty = true;
+        self.save()
+    }
+
+    /// Delete each closed segment that is expired, unpinned and archived at its
+    /// current length, whole. The directory is synced after the deletions and the
+    /// state is saved last, so a crash leaves at most an entry whose file is gone,
+    /// which the next load drops.
+    ///
+    /// A segment is expired when its greatest receipt time plus `retention_ms` is not
+    /// after `now_ms`. A segment with no record has no receipt time and is expired.
+    ///
+    /// # Errors
+    /// Fails when a file cannot be deleted or the directory or state cannot be synced;
+    /// the deletions made before the failure stay made and the state is saved for them.
+    pub(super) fn retain(
+        &mut self,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<Vec<SegmentSequence>, Error> {
+        let candidates: Vec<SegmentSequence> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| expired(entry, now_ms, retention_ms) && !entry.pinned)
+            .filter(|(sequence, entry)| self.archived_at_length(**sequence, entry))
+            .map(|(sequence, _)| *sequence)
+            .collect();
+        let mut deleted = Vec::with_capacity(candidates.len());
+        let mut outcome = Ok(());
+        for sequence in candidates {
+            match self.delete(sequence) {
+                Ok(()) => deleted.push(sequence),
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        let synced = if deleted.is_empty() {
+            Ok(())
+        } else {
+            self.sync_dir()
+        };
+        let saved = self.save();
+        outcome.and(synced).and(saved)?;
+        Ok(deleted)
+    }
+
+    /// Whether the archive copy of `sequence` matches the file's current length.
+    fn archived_at_length(&self, sequence: SegmentSequence, entry: &Entry) -> bool {
+        let Some(copy) = &entry.archive else {
+            return false;
+        };
+        let path = self.dir.join(sequence.file_name());
+        fs::metadata(path).is_ok_and(|metadata| metadata.len() == copy.bytes)
+    }
+
+    /// Unlink one segment and drop its entry in memory; the caller saves the state.
+    fn delete(&mut self, sequence: SegmentSequence) -> Result<(), Error> {
+        let path = self.dir.join(sequence.file_name());
+        fs::remove_file(&path).map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("could not delete {}: {error}", path.display()),
+            )
+        })?;
+        self.entries.remove(&sequence);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn entry_mut(&mut self, sequence: SegmentSequence) -> Result<&mut Entry, Error> {
+        self.entries.get_mut(&sequence).ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                format!("no closed segment has the sequence {sequence}"),
+            )
+        })
+    }
+
+    /// Write the state file when its entries changed: a temporary file, synced, renamed
+    /// over the state file, then the directory synced.
+    ///
+    /// # Errors
+    /// Fails when any step of the replacement fails; the previous state file stays in
+    /// place and the entries stay dirty for the next save.
+    pub(super) fn save(&mut self) -> Result<(), Error> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let state = self.dir.join(STATE_NAME);
+        let temporary = self.dir.join(STATE_TEMP);
+        let text = render(&self.entries);
+        let written = (|| -> io::Result<()> {
+            let mut file = File::create(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temporary, &state)
+        })();
+        written.map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!(
+                    "could not replace the state file {}: {error}",
+                    state.display()
+                ),
+            )
+        })?;
+        self.sync_dir()?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn sync_dir(&self) -> Result<(), Error> {
+        File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!(
+                        "could not sync the segment directory {}: {error}",
+                        self.dir.display()
+                    ),
+                )
+            })
+    }
+}
+
+/// Whether an entry is expired at `now_ms` under `retention_ms`.
+fn expired(entry: &Entry, now_ms: u64, retention_ms: u64) -> bool {
+    entry
+        .greatest_received_ms
+        .is_none_or(|greatest| greatest.saturating_add(retention_ms) <= now_ms)
+}
+
+/// Remove a temporary state file a crash left; the state file it would replace is
+/// still the last one saved.
+fn discard_temporary(dir: &Path) -> Result<(), Error> {
+    match fs::remove_file(dir.join(STATE_TEMP)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::new(
+            "STORAGE_FAILURE",
+            format!(
+                "could not remove {}: {error}",
+                dir.join(STATE_TEMP).display()
+            ),
+        )),
+    }
+}
+
+/// The state file text for `entries`.
+fn render(entries: &BTreeMap<SegmentSequence, Entry>) -> String {
+    let mut text = String::from(HEADER);
+    text.push('\n');
+    for (sequence, entry) in entries {
+        let archive = entry.archive.as_ref();
+        let line = format!(
+            "segment {} {} {} {} {} {} {} {}\n",
+            sequence.get(),
+            entry.bytes,
+            entry.records,
+            optional(entry.least_received_ms),
+            optional(entry.greatest_received_ms),
+            u8::from(entry.pinned),
+            archive.map_or_else(|| ABSENT.to_owned(), |copy| copy.bytes.to_string()),
+            archive.map_or(ABSENT, |copy| copy.digest.as_str()),
+        );
+        text.push_str(&line);
+    }
+    text
+}
+
+fn optional(value: Option<u64>) -> String {
+    value.map_or_else(|| ABSENT.to_owned(), |value| value.to_string())
+}
+
+/// Parse the state file text. Every line is checked: an unknown header, a line of the
+/// wrong shape, or a duplicate sequence is refused, naming the file and line.
+fn parse(text: &str, path: &Path) -> Result<BTreeMap<SegmentSequence, Entry>, Error> {
+    let mut lines = text.lines();
+    if lines.next() != Some(HEADER) {
+        return Err(malformed(
+            path,
+            1,
+            "the header is not the one this version writes",
+        ));
+    }
+    let mut entries = BTreeMap::new();
+    for (index, line) in lines.enumerate() {
+        let number = index + 2;
+        let (sequence, entry) =
+            parse_line(line).map_err(|detail| malformed(path, number, detail))?;
+        if entries.insert(sequence, entry).is_some() {
+            return Err(malformed(path, number, "the sequence appears twice"));
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_line(line: &str) -> Result<(SegmentSequence, Entry), &'static str> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [
+        tag,
+        sequence,
+        bytes,
+        records,
+        least,
+        greatest,
+        pinned,
+        archive_bytes,
+        archive_digest,
+    ] = fields.as_slice()
+    else {
+        return Err("the line does not have nine fields");
+    };
+    if *tag != "segment" {
+        return Err("the line does not start with segment");
+    }
+    let archive = match (*archive_bytes, *archive_digest) {
+        (ABSENT, ABSENT) => None,
+        (length, digest) if digest != ABSENT && !digest.is_empty() => Some(ArchiveCopy {
+            bytes: number(length)?,
+            digest: digest.to_owned(),
+        }),
+        _ => return Err("the archive fields are neither both absent nor both present"),
+    };
+    let pinned = match *pinned {
+        "0" => false,
+        "1" => true,
+        _ => return Err("the pin field is not 0 or 1"),
+    };
+    Ok((
+        SegmentSequence::new(number(sequence)?),
+        Entry {
+            bytes: number(bytes)?,
+            records: number(records)?,
+            least_received_ms: optional_number(least)?,
+            greatest_received_ms: optional_number(greatest)?,
+            pinned,
+            archive,
+        },
+    ))
+}
+
+fn number<T: FromStr>(field: &str) -> Result<T, &'static str> {
+    field.parse().map_err(|_| "a numeric field is not a number")
+}
+
+fn optional_number(field: &str) -> Result<Option<u64>, &'static str> {
+    if field == ABSENT {
+        Ok(None)
+    } else {
+        number(field).map(Some)
+    }
+}
+
+fn malformed(path: &Path, line: usize, detail: &str) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!(
+            "the state file {} is malformed at line {line}: {detail}; move it out of the \
+             directory to rebuild the catalogue from the segment files",
+            path.display()
+        ),
+    )
+}

@@ -25,6 +25,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `sparrow-core` store catalogue: closed segments carry their size, receipt
+  range, pin and archive mark in a `state` file replaced atomically. Retention
+  deletes an expired, archived, unpinned segment whole. The
+  [segment store](docs/segment-store.md) describes the contract.
 - A writable daemon refuses to start without an `[archive]` table naming its archive
   destination. Without one, retention and pressure eviction delete nothing and the
   store fills its disk budget, after which every write is refused.

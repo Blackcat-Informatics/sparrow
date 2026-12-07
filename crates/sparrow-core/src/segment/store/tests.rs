@@ -21,7 +21,8 @@ use std::{
 use tempfile::TempDir;
 
 use super::{
-    AppendReceipt, Clock, SegmentStore, StoreBatch, StoreConfig,
+    AppendReceipt, ArchiveCopy, Clock, SegmentStore, StoreBatch, StoreConfig,
+    catalog::Catalog,
     flush::{Core, Create, Wiring},
     queue::{Queue, Request},
     seal::{self, Gate},
@@ -419,11 +420,14 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     let config = config();
     let queue = Arc::new(Queue::new(&config));
     let (sync, commands) = mpsc::channel();
+    let catalog = Arc::new(Mutex::new(
+        Catalog::load(dir.path(), &[]).expect("an empty catalogue loads"),
+    ));
     let (seals, sealed) = mpsc::channel();
     let gate = Arc::new(Gate::default());
     let sealer = {
-        let (stats, gate) = (Arc::clone(&stats), Arc::clone(&gate));
-        thread::spawn(move || seal::run(sealed, stats, gate))
+        let (stats, gate, catalog) = (Arc::clone(&stats), Arc::clone(&gate), Arc::clone(&catalog));
+        thread::spawn(move || seal::run(sealed, stats, gate, catalog))
     };
     let wiring = Wiring {
         queue,
@@ -431,6 +435,7 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
         stats: Arc::clone(&stats),
         seals,
         gate,
+        catalog: Arc::clone(&catalog),
     };
     let mut core = Core::new(
         dir.path().to_path_buf(),
@@ -958,4 +963,157 @@ fn the_writer_waits_at_the_pending_seal_bound_and_resumes_with_every_record() {
     assert_eq!(stored(fixture.dir.path(), seq(&second)), ["a", "b"]);
     assert_eq!(stored(fixture.dir.path(), seq(&third_roll)), ["e", "f"]);
     assert_eq!(stored(fixture.dir.path(), seq(&fourth)), ["g"]);
+}
+
+/// The store's bounds for retention tests: a segment closes after one record, and
+/// a closed segment is expired one minute after its receipt time.
+fn retention_config() -> StoreConfig {
+    StoreConfig {
+        segment_records: 1,
+        retention: Duration::from_secs(60),
+        ..config()
+    }
+}
+
+/// INVARIANT: retention deletes a closed segment whole once it is expired, unpinned
+/// and archived at its current length, and the catalogue's bytes are the file lengths.
+#[test]
+fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
+    let fixture = Fixture::new(retention_config());
+    let receipt = fixture.append(&["a"]).expect("appended");
+    fixture.store.tick();
+    let sequence = seq(&receipt);
+    let path = fixture.dir.path().join(sequence.file_name());
+    let bytes = fixture.store.catalog_bytes();
+    assert_eq!(bytes, fs::metadata(&path).expect("the segment").len());
+    fixture
+        .store
+        .mark_archived(
+            sequence,
+            ArchiveCopy {
+                bytes,
+                digest: "sha256-test".to_owned(),
+            },
+        )
+        .expect("marked");
+
+    fixture.clock.set(T0 + 59_999);
+    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(path.exists());
+
+    fixture.clock.set(T0 + 60_000);
+    assert_eq!(fixture.store.retain().expect("retains"), vec![sequence]);
+    assert!(!path.exists());
+    assert_eq!(fixture.store.catalog_bytes(), 0);
+}
+
+/// INVARIANT: retention keeps a closed segment that is pinned, unarchived, archived at
+/// another length or not yet expired, and a pin of a sequence with no closed segment
+/// is refused.
+#[test]
+fn retention_keeps_a_segment_that_is_pinned_unarchived_mismatched_or_unexpired() {
+    let fixture = Fixture::new(retention_config());
+    let receipt = fixture.append(&["a"]).expect("appended");
+    fixture.store.tick();
+    let sequence = seq(&receipt);
+    let path = fixture.dir.path().join(sequence.file_name());
+    let bytes = fixture.store.catalog_bytes();
+    fixture.clock.set(T0 + 60_000);
+
+    assert!(fixture.store.retain().expect("retains").is_empty());
+
+    let copy = |length| ArchiveCopy {
+        bytes: length,
+        digest: "sha256-test".to_owned(),
+    };
+    fixture
+        .store
+        .mark_archived(sequence, copy(bytes + 1))
+        .expect("marked");
+    assert!(fixture.store.retain().expect("retains").is_empty());
+
+    fixture
+        .store
+        .mark_archived(sequence, copy(bytes))
+        .expect("marked");
+    fixture.store.pin(sequence).expect("pinned");
+    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(path.exists());
+
+    fixture.store.unpin(sequence).expect("unpinned");
+    fixture.clock.set(T0 + 59_999);
+    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(path.exists());
+
+    let error = fixture
+        .store
+        .pin(SegmentSequence::new(T0 + 999))
+        .expect_err("no closed segment has that sequence");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+}
+
+/// INVARIANT: the archive mark, the pin and the receipt range survive a restart in the
+/// state file, so retention after a reopen deletes what it would have deleted before.
+#[test]
+fn the_catalogue_survives_a_restart_with_its_marks_and_receipt_range() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    let receipt = store.appender().append(request(&["a"])).expect("appended");
+    store.tick();
+    let sequence = seq(&receipt);
+    let bytes = store.catalog_bytes();
+    store
+        .mark_archived(
+            sequence,
+            ArchiveCopy {
+                bytes,
+                digest: "sha256-test".to_owned(),
+            },
+        )
+        .expect("marked");
+    store.shutdown().expect("the store shuts down");
+
+    let store = SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0 + 60_000))
+        .expect("reopens");
+    assert_eq!(store.catalog_bytes(), bytes);
+    assert_eq!(store.retain().expect("retains"), vec![sequence]);
+    store.shutdown().expect("the store shuts down");
+}
+
+/// INVARIANT: a closed segment the state file does not describe is read at open and
+/// catalogued, so a lost state file loses no segment from the catalogue.
+#[test]
+fn a_segment_the_state_file_does_not_describe_is_catalogued_at_open() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    store.appender().append(request(&["a"])).expect("appended");
+    store.tick();
+    let bytes = store.catalog_bytes();
+    store.shutdown().expect("the store shuts down");
+
+    fs::remove_file(dir.path().join("state")).expect("the state file is removed");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("reopens");
+    assert_eq!(store.catalog_bytes(), bytes);
+    store.shutdown().expect("the store shuts down");
+}
+
+/// INVARIANT: a state file the store cannot parse fails the open, and the error names
+/// the file and the line, so the store never starts from a guessed catalogue.
+#[test]
+fn a_malformed_state_file_fails_the_open_and_names_the_file() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fs::write(
+        dir.path().join("state"),
+        "sparrow-segment-state 1\nsegment nonsense\n",
+    )
+    .expect("the state file");
+
+    let error = SegmentStore::open(dir.path(), config(), TestClock::at(T0))
+        .expect_err("the state file is malformed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(error.message.contains("state"), "{}", error.message);
+    assert!(error.message.contains("line 2"), "{}", error.message);
 }

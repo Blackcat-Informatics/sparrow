@@ -20,15 +20,17 @@ allocation by reference to this document.
 The store is provisional until the stored format is agreed. It has no daemon
 caller: only its tests and the `store_bench` example write through it, and no daemon
 data is written in this format. The default bounds in section 10 are provisional.
-Retention, pins, the catalogue and the disk budget are not part of the store.
+The store keeps a catalogue of its closed segments, with pins, archive marks and
+retention (section 4). It enforces no disk budget: the catalogue reports the bytes.
 
 ## 2. Directory and lock
 
 - A store owns one directory. The directory must exist. It holds segment files
-  `<sequence>.gts`, the sequence as exactly 20 decimal digits, and one lock file
-  named `lock`. `open` refuses a directory that holds any other entry, naming the
-  entry, before it creates anything in it. A directory, or a file whose name is not
-  exactly `<20 digits>.gts`, is another entry.
+  `<sequence>.gts`, the sequence as exactly 20 decimal digits, one lock file named
+  `lock`, and the state file `state` of section 4. `open` refuses a directory that holds
+  any other entry, naming the entry, before it creates anything in it. A directory, or a
+  file whose name is not exactly `<20 digits>.gts` and is not one of those three names,
+  is another entry.
 - `open` creates the lock file if it is missing and takes an exclusive, non-blocking
   lock on it. A second store on the same directory is refused with an error naming
   the directory. The store holds the lock until shutdown, which closes the segment
@@ -48,16 +50,47 @@ sequence still yields a higher sequence.
 
 ## 4. Recovery at open
 
-- `open` reads only the segment of the highest sequence, with the segment reader. It
-  is the segment that was open when the last store stopped. It is left as written: a
-  header prefix or a torn tail stays in place and is never appended to. The next
-  flush creates a new segment of a higher sequence.
-- Older segments are checked by name and sequence only; `open` does not read them. The
-  store detects damage in them only when the archive verifies a segment, which the store
-  does not yet do.
-- A highest segment the reader refuses fails `open` with the reader's error and the
-  file's path. The store neither removes nor rewrites it. A damaged segment is
-  evidence, so it blocks intake until an operator moves it out of the directory.
+- `open` reads the segment of the highest sequence with the segment reader. It is the
+  segment that was open when the last store stopped. It is left as written: a header
+  prefix or a torn tail stays in place and is never appended to. The next flush creates
+  a new segment of a higher sequence.
+- `open` reads each other segment only when the state file does not describe it (section
+  4.1). A segment that the state file describes is not read at open.
+- A segment the reader refuses fails `open` with the reader's error and the file's path.
+  The store neither removes nor rewrites it. A damaged segment is evidence, so it blocks
+  intake until an operator moves it out of the directory.
+
+### 4.1 Catalogue and state file
+
+- The catalogue holds one entry for each closed segment: the file length, the record
+  count, the least and greatest receipt time of its records, whether it is pinned, and
+  its archive mark if any. The open segment has no entry.
+- The state file `state` holds a header line, `sparrow-segment-state 1`, and then one
+  line per entry of nine space-separated fields: `segment`, sequence, file length,
+  records, least and greatest receipt time (`-` when there is no record), pin (`0` or
+  `1`), archive length and archive digest (`-` for both when absent). The file is saved
+  at each close, pin, archive mark and deletion: the store writes `state.tmp`, syncs it,
+  renames it over `state` and syncs the directory. A `state.tmp` left by a crash is
+  removed at open.
+- `open` refuses a state file it cannot parse, naming the file and the line. It drops an
+  entry whose file is gone. It reads and records each closed segment that has no entry.
+- A close that fails is recorded from its segment file. A state save that fails is logged
+  and the catalogue stays dirty: the next save retries it, and the next open reads any
+  segment the state file misses. The writer keeps appending through a failed save.
+- `pin` and `unpin` take a sequence of a closed segment. `mark_archived` records the
+  length and digest of an archive copy that the caller has verified; the store does not
+  verify the archive itself. The digest is one token with no whitespace.
+
+### 4.2 Retention
+
+- `retain` deletes a closed segment whole when all of these hold: it is unpinned; it has
+  an archive mark whose length equals the file's current length; and it is expired. A
+  segment is expired when its greatest receipt time plus the retention (section 10) is
+  not after the clock's reading. A segment with no record is expired.
+- A deletion unlinks the file, syncs the directory, drops the entry and saves the state.
+  A failure stops `retain`; the deletions made before it stay made.
+- `catalog_bytes` is the sum of the file lengths of the closed segments. It measures disk
+  use; it does not limit it.
 
 ## 5. Queue and appender
 
@@ -193,6 +226,7 @@ of unknown durability.
 | records in a segment | 4,194,304 |
 | file length of a segment | 256 MiB |
 | age of a segment | 1 hour |
+| retention of a closed segment after its greatest receipt time | 30 days |
 | sync interval | 2 seconds |
 | rolled segments awaiting their seal | 2 |
 | requests in the queue | 256 |
@@ -205,14 +239,16 @@ of unknown durability.
 - It does not make a receipt wait for durability.
 - It does not gather records of quiet sources across flushes. A flush takes what is
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
-- It does not keep a catalogue, pins, retention or a disk budget, and it has no
-  daemon, intake or wire path.
+- It does not archive segments or verify an archive copy; the caller verifies a copy
+  before it marks one. It enforces no disk budget, and it has no daemon, intake or wire
+  path.
 
 ## 12. Compatibility, migration and rollback
 
 - Compatibility: the segments are the live segment format of
   [Segment format](segment-format.md), which is provisional. The store adds no stored
-  format: its files are `<sequence>.gts` and an empty lock file.
+  format to the segments: its directory holds `<sequence>.gts`, the lock file `lock` and
+  the state file `state`, which is a store file and not part of the segment format.
 - Migration: none. No daemon data exists in this format.
-- Rollback: remove the store module. No stored data depends on it, and the segment
-  writer and reader stay as they are.
+- Rollback: remove the store module and delete the state file. No stored data depends
+  on them, and the segment writer and reader stay as they are.

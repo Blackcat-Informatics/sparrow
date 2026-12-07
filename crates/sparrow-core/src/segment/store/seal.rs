@@ -17,6 +17,7 @@ use std::{
 };
 
 use super::{
+    catalog::Catalog,
     flush::CloseResult,
     stats::{RollCause, SharedStats},
 };
@@ -87,13 +88,24 @@ impl Gate {
 /// A panic while a segment closes is caught, so the thread goes on to the next
 /// segment and every admitted segment is settled. The panicking segment is counted
 /// by [`finish_panicked`].
-pub(super) fn run(seals: Receiver<Seal>, stats: Arc<SharedStats>, gate: Arc<Gate>) {
+pub(super) fn run(
+    seals: Receiver<Seal>,
+    stats: Arc<SharedStats>,
+    gate: Arc<Gate>,
+    catalog: Arc<Mutex<Catalog>>,
+) {
     for Seal { writer, cause } in seals {
         let began = Instant::now();
         let sequence = writer.sequence();
         let written = writer.records();
         let closed = panic::catch_unwind(AssertUnwindSafe(|| {
-            drop(finish(writer.close(), Some(cause), began.elapsed(), &stats));
+            drop(finish(
+                writer.close(),
+                Some(cause),
+                began.elapsed(),
+                &stats,
+                &catalog,
+            ));
         }));
         if let Err(panic) = closed {
             finish_panicked(
@@ -148,6 +160,7 @@ pub(super) fn finish(
     cause: Option<RollCause>,
     took: Duration,
     stats: &SharedStats,
+    catalog: &Mutex<Catalog>,
 ) -> CloseResult {
     let (written, covered) = match &result {
         Ok(closed) => (closed.records, closed.records),
@@ -184,5 +197,14 @@ pub(super) fn finish(
             stats.roll_time += took;
         }
     });
+    // Only a clean close is catalogued here. A failed or panicked close is catalogued
+    // by the next open, which reads any segment the state file does not describe.
+    if let Ok(closed) = &result {
+        let mut catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        catalog.record(closed);
+        if let Err(error) = catalog.save() {
+            tracing::error!(%error, "a closed segment could not be recorded in the state file");
+        }
+    }
     result
 }
