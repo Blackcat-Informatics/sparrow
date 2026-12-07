@@ -263,6 +263,21 @@ impl Core {
 
     /// Append one flush and answer its requests.
     pub(super) fn flush(&mut self, requests: Vec<Request>, now: u64) {
+        // The clock is checked first: a receipt time past the format's limit is
+        // never handed out, even by a request that holds no record.
+        if now > RECEIVED_AT_MS_MAX {
+            let error = Error::new(
+                "STORAGE_FAILURE",
+                format!(
+                    "the clock reads {now} ms, past the format's last receipt time of \
+                     {RECEIVED_AT_MS_MAX} ms"
+                ),
+            );
+            for request in requests {
+                let _ = request.reply.send(Err(error.clone()));
+            }
+            return;
+        }
         if requests.iter().all(|request| request.records == 0) {
             // Nothing to store: the requests are answered without a segment, and the
             // ranges are empty at the ordinal the next record would take.
@@ -282,17 +297,7 @@ impl Core {
             }
             return;
         }
-        let outcome = if now > RECEIVED_AT_MS_MAX {
-            Err(Error::new(
-                "STORAGE_FAILURE",
-                format!(
-                    "the clock reads {now} ms, past the format's last receipt time of \
-                     {RECEIVED_AT_MS_MAX} ms"
-                ),
-            ))
-        } else {
-            self.place(&requests, now)
-        };
+        let outcome = self.place(&requests, now);
         let appended = outcome.is_ok();
         match outcome {
             Ok(placed) => {

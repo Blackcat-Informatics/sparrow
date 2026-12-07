@@ -747,3 +747,22 @@ fn a_clock_past_the_receipt_time_limit_fails_only_that_flush() {
     assert_eq!(seq(&next), seq(&first));
     assert_eq!(fixture.stored(seq(&first)), ["a", "c"]);
 }
+
+/// INVARIANT: a clock past the format's last receipt time refuses a request that
+/// holds no record too, so no receipt carries an unrepresentable receipt time.
+#[test]
+fn a_clock_past_the_receipt_time_limit_refuses_a_request_with_no_record() {
+    let fixture = Fixture::new(config());
+    fixture.clock.set(RECEIVED_AT_MS_MAX + 1);
+
+    let error = fixture
+        .store
+        .appender()
+        .append(vec![batch(&[])])
+        .expect_err("the clock is past the limit");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    let dir = fixture.dir;
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(entries(dir.path()), ["lock"]);
+    assert!(matches!(shutdown.closed, Ok(None)));
+}
