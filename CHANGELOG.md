@@ -7,6 +7,14 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+### Added
+
+- `sparrow-core` writes and reads live segments: GTS v2 stream-profile files that
+  hold the exact bytes of accepted records in pages, with one envelope per page.
+  A file cut at any byte reads back every page whose rows are complete. The
+  [segment format](docs/segment-format.md) is provisional and no daemon path
+  writes it.
+
 ### Changed
 
 - A writable daemon refuses to start without an `[archive]` table naming its archive

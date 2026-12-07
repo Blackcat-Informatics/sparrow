@@ -1,0 +1,604 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The strict reader of one live segment file.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
+
+use purrdf::{
+    gts::v2::{
+        FileEnd, FramingDamage, Line, LiteralValue, RdfGraph, ReadCapacity, ReadGraph,
+        RebuildState, SegmentWriter as Encoder, Term, TermId, read as read_gts,
+    },
+    xsd::datatype::XSD_STRING,
+};
+
+use super::{
+    envelope::{Predicate, decode_lengths, parse_format_iri, parse_subject},
+    error::{FramingFault, PageFault, RowFault, SegmentDamage, SegmentError},
+    types::{Ordinal, SegmentSequence, SegmentSource},
+};
+use crate::format::Format;
+
+type Digest = [u8; 32];
+
+/// How a page's blob divides into records.
+#[derive(Clone, Debug)]
+enum Framing {
+    /// The whole blob is the one record.
+    Whole,
+    /// Each record ends at a line feed.
+    Lines,
+    /// The end offset of each record, from the page's `lengths` row.
+    Lengths(Vec<usize>),
+}
+
+/// One page of a segment: whole records of one source and one format received at
+/// one instant.
+#[derive(Clone, Debug)]
+pub struct SegmentPage<'a> {
+    /// The source of every record in the page.
+    pub source: SegmentSource,
+    /// The format of every record in the page.
+    pub format: Format,
+    /// The receipt time of every record in the page, in Unix milliseconds.
+    pub received_at_ms: u64,
+    /// The ordinal of the page's first record. The records have consecutive
+    /// ordinals from it.
+    pub first: Ordinal,
+    records: u64,
+    bytes: Cow<'a, [u8]>,
+    framing: Framing,
+}
+
+impl SegmentPage<'_> {
+    /// The number of records in the page, at least one.
+    #[must_use]
+    pub const fn record_count(&self) -> u64 {
+        self.records
+    }
+
+    /// The bytes of every record, back to back.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether the bytes are borrowed from the supplied file bytes. They are owned
+    /// where PurRDF rebuilt or decompressed them.
+    #[must_use]
+    pub const fn is_borrowed(&self) -> bool {
+        matches!(self.bytes, Cow::Borrowed(_))
+    }
+
+    /// The records in order, each exactly as it was appended.
+    #[must_use]
+    pub fn records(&self) -> SegmentRecords<'_> {
+        SegmentRecords {
+            bytes: &self.bytes,
+            framing: &self.framing,
+            index: 0,
+            offset: 0,
+        }
+    }
+}
+
+/// The records of a page, in order.
+#[derive(Clone, Debug)]
+pub struct SegmentRecords<'p> {
+    bytes: &'p [u8],
+    framing: &'p Framing,
+    index: usize,
+    offset: usize,
+}
+
+impl<'p> Iterator for SegmentRecords<'p> {
+    type Item = &'p [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let end = match self.framing {
+            Framing::Whole => (self.index == 0).then_some(self.bytes.len())?,
+            Framing::Lines => {
+                let rest = self.bytes.get(self.offset..)?;
+                if rest.is_empty() {
+                    return None;
+                }
+                self.offset + rest.iter().position(|byte| *byte == b'\n')? + 1
+            }
+            Framing::Lengths(ends) => *ends.get(self.index)?,
+        };
+        let record = self.bytes.get(self.offset..end)?;
+        self.index += 1;
+        self.offset = end;
+        Some(record)
+    }
+}
+
+/// How a segment file ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentEndState {
+    /// The file holds no valid commit: it is empty, or holds the header or frames
+    /// before the first commit.
+    NoCommit,
+    /// The file ends inside an item.
+    Torn,
+    /// Frames follow the last valid commit.
+    AfterCommit,
+    /// The file ends at a valid commit.
+    AtValidCommit,
+}
+
+/// The end of a segment file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentEnd {
+    /// How the file ends.
+    pub state: SegmentEndState,
+    /// The bytes after the last complete item. They are the whole file when
+    /// creation was cut inside the header.
+    pub trailing_bytes: usize,
+    /// The distinct blobs, by digest, that no returned page names: the blobs of a
+    /// row group whose rows were cut off.
+    pub unnamed_blobs: u64,
+}
+
+/// The pages of one segment file and how it ends.
+#[derive(Clone, Debug)]
+pub struct SegmentRead<'a> {
+    /// The pages in page-number order. Their records have consecutive ordinals
+    /// from zero.
+    pub pages: Vec<SegmentPage<'a>>,
+    /// The least receipt time of any page in Unix milliseconds, or `None` when
+    /// there is no page.
+    pub least_received_ms: Option<u64>,
+    /// The greatest receipt time of any page in Unix milliseconds, or `None` when
+    /// there is no page.
+    pub greatest_received_ms: Option<u64>,
+    /// How the file ends.
+    pub end: SegmentEnd,
+}
+
+impl SegmentRead<'_> {
+    /// The records in all pages.
+    #[must_use]
+    pub fn records(&self) -> u64 {
+        self.pages.iter().map(SegmentPage::record_count).sum()
+    }
+}
+
+/// The header the writer emits.
+fn live_header() -> Result<Vec<u8>, SegmentError> {
+    let mut header = Vec::new();
+    Encoder::new_live(&mut header).map_err(|source| SegmentError::Unreadable {
+        source: std::sync::Arc::new(source),
+    })?;
+    Ok(header)
+}
+
+fn damaged(damage: SegmentDamage) -> SegmentError {
+    SegmentError::Damaged(damage)
+}
+
+fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
+    damaged(SegmentDamage::Page { page, fact })
+}
+
+/// Read the bytes of one segment file.
+///
+/// The pages come back in page-number order, each with its records, and the least
+/// and greatest receipt time and the end of the file are reported. A page's bytes
+/// are found by the digest its envelope names and never by blob position, so a
+/// segment compacted by PurRDF reads to the same pages and records. The reader
+/// returns every row group whose `Quads` frame is complete, committed or not; a
+/// file cut inside a flush returns the leading row groups of that flush and not
+/// the rest. Every returned page is whole.
+///
+/// A file that is a proper prefix of the header the writer emits, the empty file
+/// included, is a segment whose creation was cut: it reads as no pages with all
+/// its bytes trailing.
+///
+/// # Errors
+/// Returns [`SegmentError::Damaged`], naming the page and the fact where there is
+/// one, when the file is not a segment of `sequence` that the writer could have
+/// written, then cut: a row outside the envelope, a page with a missing or
+/// repeated row, an object of the wrong kind, a zero record count, a digest with
+/// no blob, a framing rule that does not hold, page numbers or ordinals that are
+/// not contiguous from zero, a page of another sequence, or a PurRDF finding of
+/// damage, recovery, an unverified rebuild, a failed profile check or an invalid
+/// commit. Returns [`SegmentError::Unreadable`] when PurRDF cannot read the file.
+pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, SegmentError> {
+    let header = live_header()?;
+    if bytes.len() < header.len() {
+        if !header.starts_with(bytes) {
+            return Err(damaged(SegmentDamage::ShortFile {
+                length: bytes.len(),
+            }));
+        }
+        return Ok(SegmentRead {
+            pages: Vec::new(),
+            least_received_ms: None,
+            greatest_received_ms: None,
+            end: SegmentEnd {
+                state: if bytes.is_empty() {
+                    SegmentEndState::NoCommit
+                } else {
+                    SegmentEndState::Torn
+                },
+                trailing_bytes: bytes.len(),
+                unnamed_blobs: 0,
+            },
+        });
+    }
+    let graph = match read_gts(bytes, ReadCapacity::default()) {
+        Ok(ReadGraph::Second(graph)) => graph,
+        Ok(_) => return Err(damaged(SegmentDamage::NotGenerationTwo)),
+        Err(error) => {
+            return Err(SegmentError::Unreadable {
+                source: std::sync::Arc::new(ReadFailure(format!("{error:?}"))),
+            });
+        }
+    };
+    let (state, trailing_bytes) = check_graph(&graph)?;
+    let pages = pages_of(&graph, sequence)?;
+    let named: HashSet<Digest> = pages.iter().map(|(digest, _)| *digest).collect();
+    let unnamed: HashSet<Digest> = graph
+        .blobs
+        .iter()
+        .map(|blob| blob.name.digest)
+        .filter(|digest| !named.contains(digest))
+        .collect();
+    let pages: Vec<SegmentPage<'_>> = pages.into_iter().map(|(_, page)| page).collect();
+    Ok(SegmentRead {
+        least_received_ms: pages.iter().map(|page| page.received_at_ms).min(),
+        greatest_received_ms: pages.iter().map(|page| page.received_at_ms).max(),
+        end: SegmentEnd {
+            state,
+            trailing_bytes,
+            unnamed_blobs: u64::try_from(unnamed.len()).unwrap_or(u64::MAX),
+        },
+        pages,
+    })
+}
+
+/// A PurRDF read error, kept as text because the library's error is a plain
+/// debug value.
+#[derive(Debug)]
+struct ReadFailure(String);
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadFailure {}
+
+/// Require what PurRDF reports about the file to be what a cut or whole segment of
+/// this module's writer reports. Returns the end state and the trailing bytes.
+fn check_graph(graph: &RdfGraph<'_>) -> Result<(SegmentEndState, usize), SegmentError> {
+    if graph.item_refusal.is_some() {
+        return Err(damaged(SegmentDamage::ItemRefusal));
+    }
+    if graph.recovery_refusal.is_some() {
+        return Err(damaged(SegmentDamage::RecoveryRefusal));
+    }
+    if !graph.resynchronizations.is_empty() {
+        return Err(damaged(SegmentDamage::Resynchronized {
+            count: graph.resynchronizations.len(),
+        }));
+    }
+    if !graph.parity_recoveries.is_empty() {
+        return Err(damaged(SegmentDamage::ParityRecovered {
+            count: graph.parity_recoveries.len(),
+        }));
+    }
+    let state = match graph.end {
+        FileEnd::Torn => SegmentEndState::Torn,
+        FileEnd::NoCommit => SegmentEndState::NoCommit,
+        FileEnd::AfterCommit => SegmentEndState::AfterCommit,
+        FileEnd::AtValidCommit => SegmentEndState::AtValidCommit,
+        state => return Err(damaged(SegmentDamage::EndState { state })),
+    };
+    let (trailing, expected_left_out) = match graph.framing_tail {
+        None => (0, 0),
+        Some(FramingDamage::TornTail { length, .. }) => (length, 1),
+        Some(_) => {
+            return Err(damaged(SegmentDamage::EndState {
+                state: FileEnd::Undelimitable,
+            }));
+        }
+    };
+    if graph.left_out != expected_left_out {
+        return Err(damaged(SegmentDamage::LeftOut {
+            found: graph.left_out,
+            expected: expected_left_out,
+        }));
+    }
+    if graph.segment_durability.len() != 1 {
+        return Err(damaged(SegmentDamage::Segments {
+            count: graph.segment_durability.len(),
+        }));
+    }
+    if graph
+        .rebuilds
+        .iter()
+        .any(|rebuild| rebuild.state != RebuildState::Verified)
+    {
+        return Err(damaged(SegmentDamage::RebuildNotVerified));
+    }
+    if !graph.frame_failures.is_empty() {
+        return Err(damaged(SegmentDamage::FrameFailures {
+            count: graph.frame_failures.len(),
+        }));
+    }
+    if !graph.opaque_items.is_empty() {
+        return Err(damaged(SegmentDamage::OpaqueItems {
+            count: graph.opaque_items.len(),
+        }));
+    }
+    if !graph.profile_violations.is_empty() {
+        return Err(damaged(SegmentDamage::ProfileViolations {
+            count: graph.profile_violations.len(),
+        }));
+    }
+    if !graph.invalid_commits.is_empty() {
+        return Err(damaged(SegmentDamage::InvalidCommits {
+            count: graph.invalid_commits.len(),
+        }));
+    }
+    Ok((state, trailing))
+}
+
+/// The objects of one page's rows, by predicate.
+#[derive(Default)]
+struct PageRows {
+    objects: [Option<TermId>; Predicate::ALL.len()],
+}
+
+fn slot(predicate: Predicate) -> usize {
+    Predicate::ALL
+        .iter()
+        .position(|known| *known == predicate)
+        .unwrap_or(0)
+}
+
+/// The rows of the graph grouped by page number.
+fn collect_rows(
+    graph: &RdfGraph<'_>,
+    sequence: SegmentSequence,
+) -> Result<BTreeMap<u64, PageRows>, SegmentError> {
+    let mut pages = BTreeMap::<u64, PageRows>::new();
+    for line in graph.rdf.lines() {
+        let Line::Quad([subject, predicate, object], None) = line else {
+            return Err(damaged(SegmentDamage::Row(RowFault::NotDefaultGraphQuad)));
+        };
+        let Some(Term::Iri(predicate)) = graph.rdf.term(predicate) else {
+            return Err(damaged(SegmentDamage::Row(RowFault::UnknownPredicate)));
+        };
+        let predicate = Predicate::from_iri(predicate)
+            .ok_or_else(|| damaged(SegmentDamage::Row(RowFault::UnknownPredicate)))?;
+        let (found, page) = match graph.rdf.term(subject) {
+            Some(Term::Iri(text)) => parse_subject(text),
+            _ => None,
+        }
+        .ok_or_else(|| damaged(SegmentDamage::Row(RowFault::SubjectNotPage)))?;
+        if found != sequence.get() {
+            return Err(page_damaged(page, PageFault::OtherSequence { found }));
+        }
+        let entry = pages.entry(page).or_default();
+        let Some(place) = entry.objects.get_mut(slot(predicate)) else {
+            continue;
+        };
+        if place.replace(object).is_some() {
+            return Err(page_damaged(page, PageFault::RepeatedRow(predicate.name())));
+        }
+    }
+    Ok(pages)
+}
+
+/// The decoded rows of one page.
+struct Envelope<'g> {
+    digest: Digest,
+    source: SegmentSource,
+    format: Format,
+    received_at_ms: u64,
+    first: u64,
+    records: u64,
+    lengths: Option<&'g [u8]>,
+}
+
+/// What the graph says an object is.
+struct Objects<'g, 'a> {
+    graph: &'g RdfGraph<'a>,
+    values: HashMap<TermId, &'g LiteralValue>,
+}
+
+impl<'g> Objects<'g, '_> {
+    fn value(&self, object: Option<TermId>) -> Option<&'g LiteralValue> {
+        self.values.get(&object?).copied()
+    }
+
+    fn unsigned(&self, object: Option<TermId>) -> Option<u64> {
+        match self.value(object)? {
+            LiteralValue::Unsigned(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn octets(&self, object: Option<TermId>) -> Option<&'g [u8]> {
+        match self.value(object)? {
+            LiteralValue::Octets(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn source(&self, object: Option<TermId>) -> Option<SegmentSource> {
+        let Term::Typed { lexical, datatype } = self.graph.rdf.term(object?)? else {
+            return None;
+        };
+        match self.graph.rdf.term(*datatype)? {
+            Term::Iri(iri) if iri == XSD_STRING => SegmentSource::new(lexical).ok(),
+            _ => None,
+        }
+    }
+
+    fn format(&self, object: Option<TermId>) -> Option<Format> {
+        match self.graph.rdf.term(object?)? {
+            Term::Iri(iri) => parse_format_iri(iri),
+            _ => None,
+        }
+    }
+
+    fn received_at(&self, object: Option<TermId>) -> Option<u64> {
+        let LiteralValue::Time(seconds, nanoseconds) = self.value(object)? else {
+            return None;
+        };
+        if *nanoseconds % 1_000_000 != 0 {
+            return None;
+        }
+        u64::try_from(*seconds)
+            .ok()?
+            .checked_mul(1000)?
+            .checked_add(u64::from(*nanoseconds / 1_000_000))
+    }
+
+    /// The decoded rows of a page, naming the first fact that is false.
+    fn envelope(&self, rows: &PageRows) -> Result<Envelope<'g>, PageFault> {
+        let object = |predicate: Predicate| rows.objects.get(slot(predicate)).copied().flatten();
+        let required = |predicate: Predicate| {
+            object(predicate)
+                .map(Some)
+                .ok_or(PageFault::MissingRow(predicate.name()))
+        };
+        let wrong = |predicate: Predicate| PageFault::WrongObject(predicate.name());
+        let digest = self
+            .octets(required(Predicate::Digest)?)
+            .and_then(|octets| Digest::try_from(octets).ok())
+            .ok_or_else(|| wrong(Predicate::Digest))?;
+        let source = self
+            .source(required(Predicate::Source)?)
+            .ok_or_else(|| wrong(Predicate::Source))?;
+        let format = self
+            .format(required(Predicate::Format)?)
+            .ok_or_else(|| wrong(Predicate::Format))?;
+        let received_at_ms = self
+            .received_at(required(Predicate::ReceivedAt)?)
+            .ok_or_else(|| wrong(Predicate::ReceivedAt))?;
+        let first = self
+            .unsigned(required(Predicate::First)?)
+            .ok_or_else(|| wrong(Predicate::First))?;
+        let records = self
+            .unsigned(required(Predicate::Records)?)
+            .ok_or_else(|| wrong(Predicate::Records))?;
+        if records == 0 {
+            return Err(PageFault::NoRecords);
+        }
+        let lengths = match object(Predicate::Lengths) {
+            None => None,
+            Some(id) => Some(
+                self.octets(Some(id))
+                    .ok_or_else(|| wrong(Predicate::Lengths))?,
+            ),
+        };
+        Ok(Envelope {
+            digest,
+            source,
+            format,
+            received_at_ms,
+            first,
+            records,
+            lengths,
+        })
+    }
+}
+
+/// How a blob divides into `records` records, by the rules of the format in the
+/// order the format states them.
+fn frame(lengths: Option<&[u8]>, records: u64, blob: &[u8]) -> Result<Framing, FramingFault> {
+    if let Some(lengths) = lengths {
+        if records < 2 {
+            return Err(FramingFault::LengthsOnShortPage);
+        }
+        return decode_lengths(lengths, records, blob.len()).map(Framing::Lengths);
+    }
+    if records == 1 {
+        return Ok(Framing::Whole);
+    }
+    if blob.last() != Some(&b'\n') {
+        return Err(FramingFault::LinesUnterminated);
+    }
+    let found =
+        u64::try_from(blob.iter().filter(|byte| **byte == b'\n').count()).unwrap_or(u64::MAX);
+    if found != records {
+        return Err(FramingFault::LinesCount { found, records });
+    }
+    Ok(Framing::Lines)
+}
+
+/// The pages of the graph in page-number order, each with its blob's digest.
+fn pages_of<'a>(
+    graph: &RdfGraph<'a>,
+    sequence: SegmentSequence,
+) -> Result<Vec<(Digest, SegmentPage<'a>)>, SegmentError> {
+    let rows = collect_rows(graph, sequence)?;
+    let objects = Objects {
+        graph,
+        values: graph
+            .rdf
+            .values()
+            .iter()
+            .map(|(id, value)| (*id, value))
+            .collect(),
+    };
+    let blobs: HashMap<Digest, &Cow<'a, [u8]>> = graph
+        .blobs
+        .iter()
+        .map(|blob| (blob.name.digest, &blob.bytes))
+        .collect();
+    let mut pages = Vec::with_capacity(rows.len());
+    let mut next_ordinal = 0_u64;
+    for (expected, (number, rows)) in (0_u64..).zip(rows) {
+        if number != expected {
+            return Err(damaged(SegmentDamage::PageNumbers {
+                expected,
+                found: number,
+            }));
+        }
+        let envelope = objects
+            .envelope(&rows)
+            .map_err(|fact| page_damaged(number, fact))?;
+        if envelope.first != next_ordinal {
+            return Err(page_damaged(
+                number,
+                PageFault::Ordinal {
+                    expected: next_ordinal,
+                    found: envelope.first,
+                },
+            ));
+        }
+        next_ordinal = next_ordinal
+            .checked_add(envelope.records)
+            .ok_or_else(|| page_damaged(number, PageFault::WrongObject("records")))?;
+        let bytes = (*blobs
+            .get(&envelope.digest)
+            .ok_or_else(|| page_damaged(number, PageFault::NoBlob))?)
+        .clone();
+        let framing = frame(envelope.lengths, envelope.records, &bytes)
+            .map_err(|fault| page_damaged(number, PageFault::Framing(fault)))?;
+        pages.push((
+            envelope.digest,
+            SegmentPage {
+                source: envelope.source,
+                format: envelope.format,
+                received_at_ms: envelope.received_at_ms,
+                first: Ordinal::new(envelope.first),
+                records: envelope.records,
+                bytes,
+                framing,
+            },
+        ));
+    }
+    Ok(pages)
+}

@@ -1,0 +1,236 @@
+<!--
+SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+-->
+
+# Segment format
+
+A live segment is one file of accepted records written through PurRDF as GTS v2.
+`SegmentWriter` in `sparrow-core` appends flushes to one file and `read_segment`
+returns the pages of one file's bytes. This document is the contract of the stored
+format. The [glossary](glossary.md) defines the terms live segment, page, flush,
+ordinal and envelope by reference to it. The archive's files are a different
+format; see [Archive format](archive-format.md).
+
+## 1. Status
+
+The format is provisional until agreed. The envelope per page is the part that is
+costly to change once data exists. No segment exists outside tests and the
+measurement example, and no daemon path reaches the writer or the reader. Nothing
+stored depends on the format. The only shared piece is the closed set of format
+labels in `sparrow_core::format`, which the ingestion path parses through.
+
+## 2. File
+
+- One segment is one file named `<sequence>.gts`. The sequence is a `u64` the
+  caller supplies, written as 20 decimal digits in the file name and in every page
+  subject. The writer requires only that no file of that name exists. Uniqueness of
+  sequences and their order belong to the caller.
+- The writer is PurRDF's stream-profile writer, `SegmentWriter::new_live`: GTS v2,
+  registry version 1, stream profile. It writes the segment header, the frames of
+  each flush and a commit that ends each flush. PurRDF also writes a commit after
+  every 200 non-commit frames and a parity frame after each 4 MiB span.
+- The reader refuses a file whose stream-profile check fails. The check covers two
+  things: more than 200 frames without a valid commit, and a due 4 MiB span without
+  usable parity once a later ordinary frame follows it. A file cut before a cadence
+  commit or a parity frame has no later frame that is owed one, so it reads as its
+  prefix, including a cut at any byte inside a parity frame. A file with a later
+  frame and the commit or the parity missing or damaged is refused.
+- Creating a segment writes the header to the file, syncs the file and then syncs
+  the directory. A created segment is never an empty file.
+
+## 3. Flush and row groups
+
+A flush is the set of records one `append` call stores. The writer encodes the
+whole flush in memory and writes it to the file with one write.
+
+A flush is written as one or more row groups and ends with one commit. A row group
+is the `Blob` frames of at most 585 whole pages followed by one fold that holds
+exactly those pages' rows. Each page has at most seven rows, so a fold holds at
+most 4,095 rows and PurRDF writes it as one `Quads` frame. A file cut inside a
+flush therefore never holds a page with some of its rows.
+
+## 4. Page
+
+A page is the concatenated exact bytes of whole records of one source, one format
+and one receipt time, from one flush. Its blob has no media type.
+
+- The page key is the source, the format and the receipt time. Records that share
+  a key in a flush are laid out together, the keys in order of first appearance,
+  each batch's records contiguous and in input order. A record's page is therefore
+  not determined by the order of the batches in the flush.
+- A page holds at least one record, at most 16,384 records and at most 16,384
+  bytes. One record longer than 16,384 bytes is a page of its own.
+- Several pages may hold identical bytes and name one digest.
+
+## 5. Envelope
+
+Each page has one subject, `urn:sparrow:page:<sequence>:<page>`, with the sequence
+as 20 and the page as 10 decimal digits. Every row is a quad of the default graph
+and every predicate is under `urn:sparrow:vocab:`.
+
+| Predicate | Object | Presence |
+| --- | --- | --- |
+| `digest` | 32 octets, the unit digest of the page's blob | always |
+| `source` | `xsd:string` literal, the source label | always |
+| `format` | IRI `urn:sparrow:vocab:format:<label>` | always |
+| `receivedAt` | time value, millisecond precision, not before the epoch | always |
+| `first` | unsigned, the ordinal of the page's first record | always |
+| `records` | unsigned, the number of records in the page, at least one | always |
+| `lengths` | octets, the record lengths as unsigned little-endian base-128 integers | see section 6 |
+
+## 6. Framing
+
+A page of one record has no `lengths` row and its record is the whole blob. A page
+of two or more records has no `lengths` row when every record ends in a line feed
+and holds no other. Any other page of two or more records has a `lengths` row.
+
+A reader decides from the rows alone, in this order:
+
+1. With a `lengths` row, `records` is at least two, the value decodes to exactly
+   `records` integers in shortest form with no bytes left over, and the integers
+   sum to the length of the blob.
+2. Without a `lengths` row and with `records` equal to one, the record is the blob.
+3. Without a `lengths` row otherwise, the blob ends in a line feed and holds
+   exactly `records` line feeds, and each record ends at one.
+
+The reader enforces these rules and not the writer's page bounds of section 4.
+
+## 7. Formats and bounds
+
+- The format labels are `jsonl`, `log`, `json`, `markdown`, `opaque` and `syslog`.
+  `sparrow_core::format::Format` is the closed type for them. A reader refuses a
+  format IRI outside the set.
+- A source label is 1 to 512 bytes.
+- A record is at most 64 MiB. PurRDF's default read capacity admits 2^26 stored
+  bytes in one frame, and the writer never stores a record its reader refuses. The
+  bound is narrower than the 128 MiB atomic artifact bound of the present store.
+- The receipt time is Unix milliseconds, from 0 to 253,402,300,799,999
+  (9999-12-31T23:59:59.999Z), the last instant PurRDF's `xsd:dateTime` writer
+  formats. The writer refuses a batch with a later receipt time. A time value is
+  stored as seconds and nanoseconds, and a reader refuses a value finer than a
+  millisecond.
+
+## 8. Record identity
+
+A record is identified by `(sequence, ordinal)`. The writer numbers pages from zero
+in the order it writes them and records from zero in page order. The page number is
+stored in the subject and the ordinal of a page's first record in `first`. Frame
+order in the file carries no identity. Within a flush, ordinals follow the layout of
+section 4, and receipt times need not rise with ordinals.
+
+`append` returns, for each batch in input order, the range of ordinals its records
+received.
+
+## 9. Writer
+
+- `append` takes one flush: an ordered list of batches, each a source, a format, a
+  receipt time, bytes and the end offset of each record in the bytes. Record ends
+  are non-decreasing and the last equals the length of the bytes. A batch with no
+  bytes and no ends adds no record and receives an empty range. An empty flush
+  writes nothing.
+- An input that breaks these rules, the record bound, the source bound or the
+  receipt-time range of section 7 is refused before any write. No ordinal is assigned and the writer stays usable.
+- After a write error the writer is failed. It sets the file's length back to the
+  length after the last complete flush, and every later `append` returns the first
+  failure without writing. If the cut fails, a later read can return the failed
+  flush; the error says so when the write failure is the first failure, and the
+  cut's failure is logged when an earlier failure stands. A failure while PurRDF
+  encodes a flush also fails the writer and leaves the file unchanged.
+- `sync_handle` returns a handle over a duplicate of the file descriptor that syncs
+  from another thread. The writer and the handle share the file length and record
+  count of the complete flushes, and the length and count the last successful sync
+  covered. A sync reads the written counts before it syncs and returns them as
+  covered on success. The syncs of one segment, through any handle and in
+  `close`, run one at a time: a sync waits for the one in flight, so the sync that
+  receives a write-back error records it before another begins. An `append` does
+  not wait for a sync.
+- A failed sync is not a failed write. Nothing is cut back. Records written since
+  the last successful sync were acknowledged with unknown durability, and the
+  failure carries the covered counts and the count of those records. The failure
+  fails the writer: the next `append` writes nothing and returns it, and so does
+  the next sync, each with the count at that call. A later successful sync does
+  not change the unknown durability: after one failed sync the covered counts
+  never advance, also when a write failure stood first and is the failure
+  returned.
+- `close` syncs the file and returns the sequence, the record count, the page
+  count, the file length and the least and greatest receipt time. Every successful
+  `append` ends in a commit, so a segment with a flush ends at a valid commit, and a
+  segment with none is the header alone with zero counts and no receipt times. A
+  failed writer closes with its failure: after a write failure with the counts of
+  the last complete flush, covered when the closing sync succeeds and no sync has
+  failed, and after a sync failure with the written and the covered counts, never
+  claiming the difference durable. A `sync_all` that fails in `close` on a
+  healthy writer is a failed sync with the same report.
+- The writer reports its record count and byte length so that a caller can decide
+  to start a new segment.
+
+## 10. Reader
+
+- `read_segment` takes the bytes of a segment file and its sequence. It returns the
+  pages in page-number order, each with its source, format, receipt time, first
+  ordinal, record count and records, the least and greatest receipt time, and the
+  end of the file: PurRDF's end state, the trailing bytes and the number of blobs
+  whose digest no returned page names.
+- A reader finds a page's bytes by its digest and never by blob position, so it
+  reads a segment compacted by PurRDF to the same pages and records. Records borrow
+  from the supplied bytes in a live segment and are owned where PurRDF rebuilds or
+  decompresses them.
+- A reader returns every row group whose `Quads` frame is complete, committed or
+  not. A file cut inside a flush returns the leading row groups of that flush and
+  not the rest. Every returned page is whole. The records of a cut flush were never
+  acknowledged.
+- A file that is a proper prefix of the header the writer emits, the empty file
+  included, is a segment whose creation was cut. It reads as no pages with all its
+  bytes reported as trailing. Any other file shorter than the header is damaged.
+- The reader names the page and the fact when it refuses: a row outside the
+  envelope or not a default-graph quad; a page with a missing or repeated row; an
+  object of the wrong kind or value; a `records` of zero; a digest with no blob; a
+  framing rule of section 6 that does not hold; page numbers or ordinals that are
+  not contiguous from zero; a page subject of another sequence.
+- The reader also refuses what PurRDF reports: an end state of not read or
+  undelimitable; an item refusal or a recovery refusal; any resynchronization or
+  parity recovery; a count of left-out items other than zero for a file with no torn
+  tail or other than one for a file with one; a read that is not generation 2 or
+  holds more than one segment; a rebuild that is not verified; a frame failure; an
+  opaque item; a failed profile check; an invalid commit.
+
+## 11. Errors
+
+Segment failures convert to the crate's error with their retry semantics.
+
+| Failure | Code |
+| --- | --- |
+| a failed write, sync or encoding, or an exhausted counter | `STORAGE_PRESSURE`, retryable: the store starts a new segment and the same request can succeed |
+| a failed create or descriptor duplication | `STORAGE_FAILURE` |
+| a refused input | `INVALID_ARGUMENT` |
+| a record over the bound | `RESOURCE_LIMIT` as an input bound, not retryable |
+| a damaged or unreadable file | `EVIDENCE_UNAVAILABLE` |
+
+A failed sync reports the number of acknowledged records of unknown durability,
+counted when the failure is handed out, so a flush that completes after the sync
+failed is included.
+
+## 12. What the format does not carry
+
+- Artifact boundaries: they survive only as the ranges `append` returns.
+- Intake identity, the syslog receiver observation, and producer and tail
+  positions.
+- A receipt time or an event time per record: a record has the receipt time of its
+  page. Event time, host, severity and trace identifier are read from record bytes.
+- The byte extent of each page in the file.
+
+A fact that belongs to a page and not to a record needs a new predicate and joins
+the page key.
+
+## 13. Compatibility, migration and rollback
+
+- Compatibility: PurRDF GTS v2, registry version 1, stream profile.
+- Migration: none. No segment exists outside tests.
+- Rollback: remove the `segment` module. No stored data depends on it. The
+  `format` module stays as the home of the label set.
+
+## 14. Rule for change
+
+A changed meaning takes a new predicate IRI. A reader refuses a predicate it does
+not know.

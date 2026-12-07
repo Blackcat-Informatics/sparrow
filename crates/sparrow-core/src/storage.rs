@@ -284,7 +284,7 @@ fn validate_ingest_labels(request_id: &str, source: &str, format: &str) -> Resul
             "request_id and source must be bounded nonempty strings",
         ));
     }
-    if !["jsonl", "log", "json", "markdown", "opaque", "syslog"].contains(&format) {
+    if format.parse::<crate::format::Format>().is_err() {
         return Err(Error::new(
             "INVALID_ARGUMENT",
             "format must be jsonl, log, json, markdown, opaque, or syslog",

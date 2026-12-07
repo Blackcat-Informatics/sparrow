@@ -1,0 +1,501 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The writer over a sink whose write or sync fails on request: a write error
+//! fails the writer and cuts the flush back, a sync error fails it without cutting
+//! anything back and names what is of unknown durability.
+
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::Duration,
+};
+
+use super::{
+    CutBack, SegmentBatch, SegmentError, SegmentPosition, SegmentSequence, SegmentSource,
+    SegmentWriter, read,
+    sink::{Backing, Syncer},
+};
+use crate::{Error, format::Format};
+
+const SEQUENCE: SegmentSequence = SegmentSequence::new(9);
+
+const WRITE_OK: u8 = 0;
+const WRITE_REFUSED: u8 = 1;
+const WRITE_HALF: u8 = 2;
+const WRITE_ALL_THEN_ERROR: u8 = 3;
+
+/// Work the sink runs once, in the middle of a call, to order another thread's
+/// call against it.
+#[derive(Default)]
+struct Hook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
+impl Hook {
+    fn set(&self, run: impl FnOnce() + Send + 'static) {
+        *self.0.lock().expect("the hook lock") = Some(Box::new(run));
+    }
+
+    fn run(&self) {
+        let run = self.0.lock().expect("the hook lock").take();
+        if let Some(run) = run {
+            run();
+        }
+    }
+}
+
+/// What the sink does when asked.
+#[derive(Debug, Default)]
+struct Faults {
+    /// Runs inside the next `write_all`, before the bytes are written.
+    on_write: Hook,
+    /// Runs inside the next `sync_data`, before it syncs.
+    on_sync_data: Hook,
+    write: AtomicU8,
+    set_len: AtomicBool,
+    sync_data: AtomicBool,
+    sync_all: AtomicBool,
+    /// Writes that reached the file whole.
+    writes: AtomicUsize,
+}
+
+impl Faults {
+    fn refuse(flag: &AtomicBool, what: &str) -> io::Result<()> {
+        if flag.load(Ordering::SeqCst) {
+            Err(io::Error::other(format!("{what} refused")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Faulty {
+    file: File,
+    faults: Arc<Faults>,
+}
+
+impl Backing for Faulty {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.faults.on_write.run();
+        match self.faults.write.load(Ordering::SeqCst) {
+            WRITE_REFUSED => Err(io::Error::other("write refused")),
+            WRITE_HALF => {
+                Write::write_all(&mut self.file, &bytes[..bytes.len() / 2])?;
+                Err(io::Error::other("disk full"))
+            }
+            WRITE_ALL_THEN_ERROR => {
+                Write::write_all(&mut self.file, bytes)?;
+                Err(io::Error::other("write reported failure after writing"))
+            }
+            _ => {
+                self.faults.writes.fetch_add(1, Ordering::SeqCst);
+                Write::write_all(&mut self.file, bytes)
+            }
+        }
+    }
+
+    fn set_len(&mut self, length: u64) -> io::Result<()> {
+        Faults::refuse(&self.faults.set_len, "set_len")?;
+        self.file.set_len(length)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        Faults::refuse(&self.faults.sync_all, "sync_all")?;
+        self.file.sync_all()
+    }
+
+    fn syncer(&self) -> io::Result<Box<dyn Syncer>> {
+        Ok(Box::new(FaultySyncer {
+            file: self.file.try_clone()?,
+            faults: Arc::clone(&self.faults),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct FaultySyncer {
+    file: File,
+    faults: Arc<Faults>,
+}
+
+impl Syncer for FaultySyncer {
+    fn sync_data(&self) -> io::Result<()> {
+        self.faults.on_sync_data.run();
+        Faults::refuse(&self.faults.sync_data, "sync_data")?;
+        self.file.sync_data()
+    }
+}
+
+/// A writer over a faulty sink and the file it writes.
+fn writer_in(dir: &Path) -> (SegmentWriter, Arc<Faults>) {
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(SEQUENCE.file_name()))
+        .expect("a new file");
+    let faults = Arc::new(Faults::default());
+    let backing = Faulty {
+        file,
+        faults: Arc::clone(&faults),
+    };
+    let writer = SegmentWriter::start(Box::new(backing), SEQUENCE).expect("the header is written");
+    (writer, faults)
+}
+
+/// Append one batch of line records received at `at`.
+fn append(writer: &mut SegmentWriter, at: u64, lines: &[&str]) -> Result<(), SegmentError> {
+    let source = SegmentSource::new("unit").expect("a valid source");
+    let mut bytes = Vec::new();
+    let mut ends = Vec::new();
+    for line in lines {
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        ends.push(bytes.len());
+    }
+    writer
+        .append(&[SegmentBatch::new(&source, Format::Log, at, &bytes, &ends)])
+        .map(drop)
+}
+
+fn file_bytes(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join(SEQUENCE.file_name())).expect("the file")
+}
+
+/// The records a read of the file returns, as text.
+fn records_in(dir: &Path) -> Vec<String> {
+    let bytes = file_bytes(dir);
+    let read = read(&bytes, SEQUENCE).expect("the file reads");
+    read.pages
+        .iter()
+        .flat_map(|page| page.records())
+        .map(|record| String::from_utf8_lossy(record).trim_end().to_owned())
+        .collect()
+}
+
+/// INVARIANT: after a sink error the writer is failed, the flush is cut back out of
+/// the file, later appends write nothing and return the first failure's class, and
+/// the file reads back as the flushes before the failure.
+#[test]
+fn a_write_error_fails_the_writer_and_the_file_reads_as_the_flushes_before_it() {
+    for fault in [WRITE_REFUSED, WRITE_HALF] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (mut writer, faults) = writer_in(dir.path());
+        append(&mut writer, 1, &["alpha", "beta"]).expect("a healthy flush");
+        let good = writer.bytes();
+        faults.write.store(fault, Ordering::SeqCst);
+        let error = append(&mut writer, 2, &["gamma", "delta"]).expect_err("the write fails");
+        assert!(
+            matches!(
+                &error,
+                SegmentError::Write {
+                    cut: CutBack::Restored,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            file_bytes(dir.path()).len() as u64,
+            good,
+            "the flush is cut back"
+        );
+        assert_eq!(records_in(dir.path()), ["alpha", "beta"]);
+        let mapped = Error::from(error);
+        assert_eq!(mapped.code, "STORAGE_PRESSURE");
+        assert!(mapped.is_retryable());
+
+        faults.write.store(WRITE_OK, Ordering::SeqCst);
+        let writes = faults.writes.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            let again = append(&mut writer, 3, &["epsilon"]).expect_err("the writer stays failed");
+            assert!(matches!(again, SegmentError::Write { .. }));
+        }
+        assert_eq!(
+            faults.writes.load(Ordering::SeqCst),
+            writes,
+            "a failed writer writes nothing"
+        );
+        assert_eq!((writer.bytes(), writer.records()), (good, 2));
+        assert!(writer.sync_handle().expect("a handle").sync().is_err());
+
+        let failure = writer
+            .close()
+            .expect_err("a failed writer closes with its failure");
+        assert!(matches!(failure.error, SegmentError::Write { .. }));
+        assert_eq!(
+            (
+                failure.written.records,
+                failure.written.pages,
+                failure.written.bytes
+            ),
+            (2, 1, good)
+        );
+        assert_eq!(
+            failure.covered,
+            SegmentPosition {
+                bytes: good,
+                records: 2
+            }
+        );
+        assert_eq!(records_in(dir.path()), ["alpha", "beta"]);
+    }
+}
+
+/// INVARIANT: a write that cannot be cut back says so in its error, and the file
+/// may then hold the failed flush, which a later read returns.
+#[test]
+fn a_write_that_cannot_be_cut_back_says_so() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["alpha"]).expect("a healthy flush");
+    faults.write.store(WRITE_ALL_THEN_ERROR, Ordering::SeqCst);
+    faults.set_len.store(true, Ordering::SeqCst);
+    let error = append(&mut writer, 2, &["beta"]).expect_err("the write fails");
+    assert!(
+        matches!(
+            &error,
+            SegmentError::Write {
+                cut: CutBack::Failed(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let mapped = Error::from(error);
+    assert_eq!(mapped.code, "STORAGE_PRESSURE");
+    assert!(
+        mapped.message.contains("could not be cut back"),
+        "{}",
+        mapped.message
+    );
+    assert!(
+        mapped.message.contains("set_len refused"),
+        "{}",
+        mapped.message
+    );
+    assert_eq!(records_in(dir.path()), ["alpha", "beta"]);
+}
+
+/// INVARIANT: a successful sync covers the written counts, a failed sync cuts
+/// nothing back, fails the next append and reports the covered count and the count
+/// written since, and a later successful sync does not change that.
+#[test]
+fn a_failed_sync_fails_the_next_append_and_counts_the_unknown_records() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, faults) = writer_in(dir.path());
+    let handle = writer.sync_handle().expect("a handle");
+    append(&mut writer, 1, &["alpha", "beta"]).expect("a healthy flush");
+    let covered = handle.sync().expect("a healthy sync");
+    assert_eq!(
+        covered,
+        SegmentPosition {
+            bytes: writer.bytes(),
+            records: 2
+        }
+    );
+    append(&mut writer, 2, &["gamma", "delta", "epsilon"]).expect("a healthy flush");
+    let written = writer.bytes();
+
+    faults.sync_data.store(true, Ordering::SeqCst);
+    let error = handle.sync().expect_err("the sync fails");
+    let SegmentError::Sync { report, .. } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(report.covered, covered);
+    assert_eq!(report.unknown_records, 3);
+    assert_eq!(error.unknown_records(), Some(3));
+    assert_eq!(
+        file_bytes(dir.path()).len() as u64,
+        written,
+        "nothing is cut back"
+    );
+    let mapped = Error::from(error);
+    assert_eq!(mapped.code, "STORAGE_PRESSURE");
+    assert!(mapped.is_retryable());
+
+    faults.sync_data.store(false, Ordering::SeqCst);
+    let writes = faults.writes.load(Ordering::SeqCst);
+    let next = append(&mut writer, 3, &["zeta"]).expect_err("the next append fails");
+    assert_eq!(next.unknown_records(), Some(3));
+    assert_eq!(
+        faults.writes.load(Ordering::SeqCst),
+        writes,
+        "the failed writer writes nothing"
+    );
+    let again = handle
+        .sync()
+        .expect_err("a later sync does not clear the failure");
+    assert_eq!(
+        again.unknown_records(),
+        Some(3),
+        "a later sync counts the unknown records too"
+    );
+
+    let failure = writer.close().expect_err("close reports the sync failure");
+    assert_eq!(failure.error.unknown_records(), Some(3));
+    assert_eq!(
+        (failure.written.records, failure.written.bytes),
+        (5, written)
+    );
+    assert_eq!(
+        failure.covered, covered,
+        "the difference is not claimed durable"
+    );
+    drop(handle);
+    assert_eq!(records_in(dir.path()).len(), 5);
+}
+
+/// INVARIANT: a `sync_all` that fails inside `close` on a healthy writer is a failed
+/// sync with the same report.
+#[test]
+fn a_sync_all_that_fails_in_close_is_a_failed_sync() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, faults) = writer_in(dir.path());
+    let header = SegmentPosition {
+        bytes: writer.bytes(),
+        records: 0,
+    };
+    append(&mut writer, 1, &["alpha", "beta"]).expect("a healthy flush");
+    faults.sync_all.store(true, Ordering::SeqCst);
+    let failure = writer.close().expect_err("the sync_all fails");
+    let SegmentError::Sync { report, .. } = &failure.error else {
+        panic!("{:?}", failure.error)
+    };
+    assert_eq!((report.covered, report.unknown_records), (header, 2));
+    assert_eq!(failure.written.records, 2);
+    assert_eq!(failure.covered, header);
+}
+
+/// INVARIANT: the records of unknown durability are the written records past the
+/// covered ones when the failure is handed out, so a flush that completes after a
+/// sync failed is counted in what the next append and `close` return.
+#[test]
+fn a_flush_completing_after_a_failed_sync_is_counted_as_unknown() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, faults) = writer_in(dir.path());
+    let handle = writer.sync_handle().expect("a handle");
+    append(&mut writer, 1, &["a", "b"]).expect("a healthy flush");
+    let covered = handle.sync().expect("a healthy sync");
+    append(&mut writer, 2, &["c", "d", "e"]).expect("a healthy flush");
+
+    let during = Arc::clone(&faults);
+    faults.on_write.set(move || {
+        during.sync_data.store(true, Ordering::SeqCst);
+        let error = handle.sync().expect_err("the sync fails inside the write");
+        assert_eq!(error.unknown_records(), Some(3));
+    });
+    append(&mut writer, 3, &["f", "g", "h", "i"]).expect("the in-flight flush completes");
+    assert_eq!(writer.records(), 9);
+
+    let next = append(&mut writer, 4, &["j"]).expect_err("the next append fails");
+    assert_eq!(next.unknown_records(), Some(7));
+    let failure = writer.close().expect_err("close reports the failure");
+    assert_eq!(failure.error.unknown_records(), Some(7));
+    assert_eq!(failure.written.records, 9);
+    assert_eq!(failure.covered, covered);
+}
+
+/// INVARIANT: a sync that fails while a write failure already stands is not the
+/// failure handed out, and `close` still does not claim the records past the last
+/// successful sync durable, although its own sync succeeds.
+#[test]
+fn close_claims_nothing_past_a_failed_sync_hidden_by_a_write_failure() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, faults) = writer_in(dir.path());
+    let handle = writer.sync_handle().expect("a handle");
+    append(&mut writer, 1, &["a", "b"]).expect("a healthy flush");
+    let covered = handle.sync().expect("a healthy sync");
+    append(&mut writer, 2, &["c", "d", "e"]).expect("a healthy flush");
+
+    // The write fails while the handle's sync is in flight, then the sync fails.
+    let (give, take) = mpsc::channel();
+    faults.write.store(WRITE_REFUSED, Ordering::SeqCst);
+    faults.sync_data.store(true, Ordering::SeqCst);
+    faults.on_sync_data.set(move || {
+        let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
+        assert!(matches!(error, SegmentError::Write { .. }));
+        give.send(writer).expect("the writer returns");
+    });
+    let error = handle.sync().expect_err("the sync fails");
+    assert!(
+        matches!(error, SegmentError::Write { .. }),
+        "the first failure stands: {error:?}"
+    );
+    let writer = take.recv().expect("the writer");
+
+    faults.sync_data.store(false, Ordering::SeqCst);
+    let failure = writer.close().expect_err("close reports the write failure");
+    assert!(matches!(failure.error, SegmentError::Write { .. }));
+    assert_eq!(failure.written.records, 5);
+    assert_eq!(
+        failure.covered, covered,
+        "the difference is not claimed durable"
+    );
+}
+
+/// INVARIANT: the syncs of one segment take turns. `close` waits for the handle's
+/// sync in flight, so it sees that sync fail and does not claim the records past
+/// the last successful sync durable.
+#[test]
+fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, faults) = writer_in(dir.path());
+    let handle = writer.sync_handle().expect("a handle");
+    append(&mut writer, 1, &["a", "b"]).expect("a healthy flush");
+    let covered = handle.sync().expect("a healthy sync");
+    append(&mut writer, 2, &["c", "d", "e"]).expect("a healthy flush");
+
+    // The handle's sync stops inside `sync_data` until the test releases it.
+    let (in_flight, flying) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    faults.sync_data.store(true, Ordering::SeqCst);
+    faults.on_sync_data.set(move || {
+        in_flight.send(()).expect("the test listens");
+        released.recv().expect("the test releases the sync");
+    });
+    let syncing = thread::spawn(move || handle.sync());
+    flying.recv().expect("the sync is in flight");
+
+    let (closed, closing) = mpsc::channel();
+    let closer = thread::spawn(move || closed.send(writer.close()).expect("the test listens"));
+    // With the turn this wait always runs out; without it `close` returns at once.
+    assert!(
+        matches!(
+            closing.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "close waits for the sync in flight"
+    );
+
+    release.send(()).expect("the sync waits");
+    let error = syncing
+        .join()
+        .expect("the sync thread")
+        .expect_err("the sync fails");
+    assert_eq!(error.unknown_records(), Some(3));
+    let failure = closing
+        .recv()
+        .expect("close returns")
+        .expect_err("close reports the sync failure");
+    closer.join().expect("the close thread");
+    assert!(matches!(failure.error, SegmentError::Sync { .. }));
+    assert_eq!(failure.error.unknown_records(), Some(3));
+    assert_eq!(failure.written.records, 5);
+    assert_eq!(
+        failure.covered, covered,
+        "the difference is not claimed durable"
+    );
+}

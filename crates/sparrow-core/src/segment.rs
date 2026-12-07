@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! One live GTS v2 segment file, written and read through `PurRDF`.
+//!
+//! A segment is a file `<sequence>.gts` of whole records grouped in pages, each
+//! page with an envelope of RDF rows. [`SegmentWriter`] appends flushes to one
+//! file and [`read`] returns the pages of one file's bytes. The stored format is
+//! in `docs/segment-format.md`.
+
+mod envelope;
+mod error;
+mod layout;
+mod reader;
+mod sink;
+mod types;
+mod writer;
+
+#[cfg(test)]
+mod tests;
+
+pub use error::{
+    CutBack, EndsFault, FramingFault, PageFault, RowFault, SegmentDamage, SegmentError, SyncReport,
+};
+pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
+pub use types::{Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource};
+pub use writer::{SegmentCloseFailure, SegmentClosed, SegmentSyncHandle, SegmentWriter};
