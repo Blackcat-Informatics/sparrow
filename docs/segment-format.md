@@ -227,7 +227,7 @@ the page key.
 ## 13. Compatibility, migration and rollback
 
 - Compatibility: PurRDF GTS v2, registry version 1, stream profile.
-- Migration: none. No segment exists outside tests.
+- Migration: none. Scratch segments are disposable and are not migrated.
 - Rollback: remove the `segment` module. No stored data depends on it. The
   `format` module stays as the home of the label set.
 

@@ -3437,7 +3437,7 @@ leaves the field absent, so production results are unchanged.
 A scratch instance with `segment_store_path` accepts inline requests only: a staged
 import, including the `import` route the CLI uses for a file, is refused at publication
 with `INVALID_ARGUMENT`, and a replay of an import published before the segment store
-opened returns its receipt. Each appended record is also an acceptance; a request whose
+opened returns its receipt. Each acceptance is also appended; a request whose
 commit later fails after the append keeps its records in the segment, and a retry of
 that request appends them again. Segment records are therefore at-least-once: a segment
 may hold records that no artifact in the store names. The segment is a disposable intake

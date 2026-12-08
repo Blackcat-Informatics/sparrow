@@ -2607,9 +2607,9 @@ impl Store {
             receiver.publish(&mut batch);
         }
         check_atomic_batch(origin, batch.size_in_bytes())?;
-        // A scratch instance appends before the commit: a commit that then fails leaves a
-        // segment record that the retry appends again, never a committed artifact with no
-        // segment record.
+        // A scratch instance appends before the commit, so every committed artifact has its
+        // records in the segment. A commit that then fails leaves records in the segment that
+        // no artifact names, and a retry appends them again; segment records are at-least-once.
         let segment_receipt = self.append_records(source, format, bytes, ends)?;
         writer
             .apply(

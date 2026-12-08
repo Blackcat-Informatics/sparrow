@@ -28498,7 +28498,7 @@ fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
     assert_eq!(store.segment_store().unwrap().stats().records, 3);
 }
 
-/// Value (#672): a scratch store with a segment store refuses to publish a staged import, and
+/// Value: a scratch store with a segment store refuses to publish a staged import, and
 /// a replay of an import published before the segment store opened still returns its
 /// receipt. Protects: a staged publish never stores records that no segment holds, and the
 /// refusal leaves the segment store empty; a retry of an earlier publish is not refused.
