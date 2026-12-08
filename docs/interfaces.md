@@ -3423,6 +3423,17 @@ checks also apply. A refusal returns nonretryable `PERMISSION_DENIED`
 with the source label and producer class. No evidence is staged or
 published by the refused operation.
 
+### Scratch segment receipt (schema 75)
+
+The `Artifact` result of `ingest`, `eventsIngest` and `sealedEventsIngest` gains the
+field `segmentReceipt @12 :OptionalSegmentReceipt`, after `intake @11`. Its value is a
+`SegmentReceipt`: `sequence`, `receivedAtMs`, `firstOrdinal` and `lastOrdinal`, which
+give the segment that holds an accepted batch, its receipt time, and the ordinal range
+of its records. A scratch-role instance (`instance_role = "scratch"`) sets the field
+for each batch it appends to its segment store. A production instance leaves it absent,
+so production results are unchanged. `SCHEMA_VERSION` is 75; a client on an earlier
+schema is refused by a daemon on 75, as for every additive schema change.
+
 ### Producer contract `sparrow-producer/1`
 
 `Discovery.producerProfiles` names the ingestion contracts the daemon serves.
