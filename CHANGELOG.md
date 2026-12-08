@@ -20,6 +20,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   counters, including records of unknown durability after a failed sync. The
   `store_bench` example measures sustained paced append. The
   [segment store](docs/segment-store.md) is provisional and no daemon path uses it.
+- The segment store closes each rolled segment on a seal thread, so the writer thread
+  does not wait for its fsync. A rolled segment is sealed only after its fsync completes;
+  at most two rolled segments await their seal before intake is held.
 
 ### Changed
 

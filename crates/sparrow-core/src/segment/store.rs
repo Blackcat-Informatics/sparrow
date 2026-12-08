@@ -11,6 +11,7 @@
 mod directory;
 mod flush;
 mod queue;
+mod seal;
 mod stats;
 mod syncer;
 
@@ -30,6 +31,7 @@ pub use self::stats::{RollCounts, StoreStats};
 use self::{
     flush::{CloseResult, Core, Create, Wiring},
     queue::{Queue, Request},
+    seal::Gate,
     stats::SharedStats,
     syncer::SyncCommand,
 };
@@ -219,6 +221,7 @@ impl StoreAppender {
 struct Running {
     writer: JoinHandle<Option<CloseResult>>,
     syncer: JoinHandle<()>,
+    sealer: JoinHandle<()>,
     sync: mpsc::Sender<SyncCommand>,
     lock: File,
 }
@@ -285,18 +288,30 @@ impl SegmentStore {
                 syncer::run(&commands, config.sync_interval, queue, stats);
             })?
         };
+        let (seals, sealed) = mpsc::channel();
+        let gate = Arc::new(Gate::default());
+        let sealer = {
+            let (stats, gate) = (Arc::clone(&stats), Arc::clone(&gate));
+            spawn("sparrow-segment-seal", move || {
+                seal::run(sealed, stats, gate);
+            })?
+        };
         let wiring = Wiring {
             queue: Arc::clone(&queue),
             sync: sync.clone(),
             stats: Arc::clone(&stats),
+            seals,
+            gate,
         };
         let core = Core::new(dir.to_path_buf(), &config, highest, clock, create, wiring);
         let writer = match spawn("sparrow-segment-writer", move || core.run()) {
             Ok(writer) => writer,
             Err(error) => {
-                // The sync thread has no segment yet; stop it.
+                // The sync thread has no segment yet; stop it. The writer's closure, which
+                // held the sending end of the seal channel, was dropped with the failed spawn.
                 drop(sync.send(SyncCommand::Stop));
                 drop(syncer.join());
+                drop(sealer.join());
                 return Err(error);
             }
         };
@@ -306,6 +321,7 @@ impl SegmentStore {
             running: Some(Running {
                 writer,
                 syncer,
+                sealer,
                 sync,
                 lock,
             }),
@@ -349,6 +365,9 @@ impl SegmentStore {
         // The writer thread stops the sync thread itself unless it panicked.
         drop(running.sync.send(SyncCommand::Stop));
         let synced = running.syncer.join();
+        // The writer has dropped the seal channel's sender, so the seal thread ends once
+        // every rolled segment is sealed.
+        let sealed = running.sealer.join();
         if let Err(error) = running.lock.unlock() {
             // Closing the descriptor releases the lock all the same.
             tracing::warn!(%error, "the segment directory lock could not be released explicitly");
@@ -363,6 +382,12 @@ impl SegmentStore {
             Error::new(
                 "STORAGE_FAILURE",
                 "the segment store's sync thread panicked",
+            )
+        })?;
+        sealed.map_err(|_| {
+            Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's seal thread panicked",
             )
         })?;
         Ok(StoreShutdown {

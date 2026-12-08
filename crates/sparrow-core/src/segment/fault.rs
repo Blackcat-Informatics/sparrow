@@ -29,8 +29,8 @@ pub(super) const WRITE_HALF: u8 = 2;
 /// Every byte reaches the file, then the write reports a failure.
 pub(super) const WRITE_ALL_THEN_ERROR: u8 = 3;
 
-/// Work the sink runs once, in the middle of a call, to order another thread's
-/// call against it.
+/// Work the sink runs once, in the middle of its next call, to order another
+/// thread's call against it.
 #[derive(Default)]
 pub(super) struct Hook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
@@ -46,8 +46,9 @@ impl Hook {
     }
 
     fn run(&self) {
-        let run = self.0.lock().expect("the hook lock").take();
-        if let Some(run) = run {
+        // The lock is released before the work runs, so the work may set a hook.
+        let next = self.0.lock().expect("the hook lock").take();
+        if let Some(run) = next {
             run();
         }
     }
@@ -60,6 +61,8 @@ pub(super) struct Faults {
     pub(super) on_write: Hook,
     /// Runs inside the next `sync_data`, before it syncs.
     pub(super) on_sync_data: Hook,
+    /// Runs inside the next `sync_all`, before it syncs or is refused.
+    pub(super) on_sync_all: Hook,
     pub(super) write: AtomicU8,
     pub(super) set_len: AtomicBool,
     pub(super) sync_data: AtomicBool,
@@ -110,6 +113,7 @@ impl Backing for Faulty {
     }
 
     fn sync_all(&mut self) -> io::Result<()> {
+        self.faults.on_sync_all.run();
         Faults::refuse(&self.faults.sync_all, "sync_all")?;
         self.file.sync_all()
     }

@@ -24,6 +24,7 @@ use super::{
     AppendReceipt, Clock, SegmentStore, StoreBatch, StoreConfig,
     flush::{Core, Create, Wiring},
     queue::{Queue, Request},
+    seal::{self, Gate},
     stats::SharedStats,
     syncer::SyncCommand,
 };
@@ -418,10 +419,18 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     let config = config();
     let queue = Arc::new(Queue::new(&config));
     let (sync, commands) = mpsc::channel();
+    let (seals, sealed) = mpsc::channel();
+    let gate = Arc::new(Gate::default());
+    let sealer = {
+        let (stats, gate) = (Arc::clone(&stats), Arc::clone(&gate));
+        thread::spawn(move || seal::run(sealed, stats, gate))
+    };
     let wiring = Wiring {
         queue,
         sync,
         stats: Arc::clone(&stats),
+        seals,
+        gate,
     };
     let mut core = Core::new(
         dir.path().to_path_buf(),
@@ -448,6 +457,9 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     assert!(seq(&second) > seq(&first));
     assert_eq!(stored(dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(dir.path(), seq(&second)), ["c"]);
+    // Dropping the core ends the seal channel, so the seal thread finishes the roll.
+    drop(core);
+    sealer.join().expect("the seal thread ends");
     let counted = stats.snapshot();
     assert_eq!(counted.failed_syncs, 1);
     assert_eq!(counted.unknown_durability_records, 2);
@@ -468,11 +480,17 @@ fn a_failed_write_and_a_failed_closing_sync_count_the_records_past_the_last_sync
 
     let error = fixture.append(&["f"]).expect_err("the write fails");
     assert_eq!(error.code, "STORAGE_PRESSURE");
-    let stats = fixture.store.stats();
+    // The failed segment is closed on the seal thread; shutdown waits for that close
+    // before it returns the counters.
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    let stats = shutdown.stats;
     assert_eq!(stats.failed_writes, 1);
     assert_eq!(stats.failed_syncs, 1);
     assert_eq!(stats.unknown_durability_records, 3);
-    assert_eq!(fixture.stored(seq(&first)), ["a", "b", "c", "d", "e"]);
+    assert_eq!(
+        stored(fixture.dir.path(), seq(&first)),
+        ["a", "b", "c", "d", "e"]
+    );
 }
 
 /// INVARIANT: a segment that cannot be created answers its request as retryable
@@ -765,4 +783,82 @@ fn a_clock_past_the_receipt_time_limit_refuses_a_request_with_no_record() {
     let shutdown = fixture.store.shutdown().expect("the store shuts down");
     assert_eq!(entries(dir.path()), ["lock"]);
     assert!(matches!(shutdown.closed, Ok(None)));
+}
+
+/// INVARIANT: a rolled segment whose fsync is held open does not stop intake: the
+/// next segment takes appends, and the roll is not counted as sealed until its own
+/// fsync completes.
+#[test]
+fn appends_continue_while_a_rolled_segments_fsync_is_held_open() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let first = fixture.append(&["a"]).expect("appended");
+    let faults = fixture.plan.faults(0);
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let (held, wait_held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    {
+        let syncs = Arc::clone(&syncs);
+        faults.on_sync_all.set(move || {
+            // The first sync after the hook is set is the roll's fsync.
+            if syncs.fetch_add(1, Ordering::SeqCst) == 0 {
+                held.send(()).expect("the test waits for the fsync");
+                gate.recv().expect("the test releases the fsync");
+            }
+        });
+    }
+
+    let second = fixture.append(&["b"]).expect("the roll is acknowledged");
+    assert_eq!(seq(&second), seq(&first));
+    wait_held.recv().expect("the roll's fsync is held");
+    let third = fixture
+        .append(&["c"])
+        .expect("appended while the fsync is held");
+    assert!(seq(&third) > seq(&second));
+    assert_eq!(
+        fixture.store.stats().rolls.records,
+        0,
+        "a roll whose fsync is pending is not counted as sealed"
+    );
+
+    release.send(()).expect("the fsync resumes");
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.rolls.records, 1);
+    assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
+}
+
+/// INVARIANT: a deferred fsync that fails is counted as a failed sync with its
+/// records of unknown durability, is not retried, and the next segment takes the
+/// appends.
+#[test]
+fn a_failed_deferred_fsync_is_counted_and_the_next_segment_takes_the_appends() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let first = fixture.append(&["a"]).expect("appended");
+    fixture
+        .plan
+        .faults(0)
+        .sync_all
+        .store(true, Ordering::SeqCst);
+
+    let second = fixture
+        .append(&["b"])
+        .expect("the roll's fsync is deferred, so the append is acknowledged");
+    assert_eq!(seq(&second), seq(&first));
+    let third = fixture
+        .append(&["c"])
+        .expect("appended into the next segment");
+    assert!(seq(&third) > seq(&second));
+
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.failed_syncs, 1);
+    assert_eq!(shutdown.stats.unknown_durability_records, 2);
+    assert_eq!(shutdown.stats.rolls.records, 1);
+    assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
 }

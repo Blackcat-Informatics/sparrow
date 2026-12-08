@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The seal thread: it closes each rolled segment, so the writer thread does not
+//! wait for a segment's fsync or for a sync in flight.
+//!
+//! The writer hands over a segment when it rolls it. The seal thread closes the
+//! segment, which syncs it and waits for any sync in flight, and counts the outcome.
+//! It seals the segments in the order they were rolled. So a segment's seal is never
+//! overtaken by a later one, and a failed seal is named in the counters and the log.
+
+use std::{
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc::Receiver},
+    time::{Duration, Instant},
+};
+
+use super::{
+    flush::CloseResult,
+    stats::{RollCause, SharedStats},
+};
+use crate::segment::{SegmentError, SegmentWriter};
+
+/// The most rolled segments awaiting their seal at once. The writer thread waits
+/// before it rolls another, so intake waits behind the queue's bounds.
+pub(super) const MAX_PENDING_SEALS: usize = 2;
+
+/// A rolled segment and the cause of its roll, handed to the seal thread.
+#[derive(Debug)]
+pub(super) struct Seal {
+    pub(super) writer: SegmentWriter,
+    pub(super) cause: RollCause,
+}
+
+/// The number of rolled segments that await their seal.
+#[derive(Debug, Default)]
+pub(super) struct Gate {
+    pending: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, usize> {
+        // The count is one number: a panic while the lock is held cannot leave it
+        // inconsistent.
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait until fewer than [`MAX_PENDING_SEALS`] segments are pending, then count one
+    /// more. The writer thread calls this before it hands a segment over.
+    pub(super) fn admit(&self) {
+        let mut pending = self.lock();
+        while *pending >= MAX_PENDING_SEALS {
+            pending = self
+                .changed
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *pending += 1;
+    }
+
+    /// Count one admitted segment as sealed, or as not handed over.
+    pub(super) fn settle(&self) {
+        // INVARIANT: every call follows an `admit` that counted the segment.
+        *self.lock() -= 1;
+        // The writer thread and a test waiting for the seals both wait on this.
+        self.changed.notify_all();
+    }
+
+    /// Wait until no segment awaits its seal.
+    #[cfg(test)]
+    pub(super) fn idle(&self) {
+        let mut pending = self.lock();
+        while *pending > 0 {
+            pending = self
+                .changed
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Seal each segment in the order it was rolled, until the writer thread drops the
+/// sending end of the channel.
+pub(super) fn run(seals: Receiver<Seal>, stats: Arc<SharedStats>, gate: Arc<Gate>) {
+    for Seal { writer, cause } in seals {
+        let began = Instant::now();
+        let result = writer.close();
+        drop(finish(result, Some(cause), began.elapsed(), &stats));
+        gate.settle();
+    }
+}
+
+/// Count the outcome of a segment's close. A roll is timed and counted by its cause.
+/// A failed sync is counted as a failed sync and its records of unknown durability
+/// are counted, and it is logged; it is not retried.
+pub(super) fn finish(
+    result: CloseResult,
+    cause: Option<RollCause>,
+    took: Duration,
+    stats: &SharedStats,
+) -> CloseResult {
+    let (written, covered) = match &result {
+        Ok(closed) => (closed.records, closed.records),
+        Err(failure) => (failure.written.records, failure.covered.records),
+    };
+    let unknown = written.saturating_sub(covered);
+    let failed_sync = result
+        .as_ref()
+        .err()
+        .is_some_and(|failure| matches!(failure.error, SegmentError::Sync { .. }))
+        || covered < written;
+    if let Err(failure) = &result {
+        tracing::error!(
+            sequence = %failure.written.sequence,
+            written_records = written,
+            covered_records = covered,
+            covered_bytes = failure.covered.bytes,
+            unknown_durability_records = unknown,
+            error = %failure.error,
+            "the segment closed with a failed sync"
+        );
+    }
+    stats.update(|stats| {
+        stats.unknown_durability_records += unknown;
+        stats.failed_syncs += u64::from(failed_sync);
+        if let Some(cause) = cause {
+            stats.rolls.count(cause);
+            stats.roll_time += took;
+        }
+    });
+    result
+}

@@ -7,13 +7,17 @@
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc::Sender},
+    sync::{
+        Arc,
+        mpsc::{SendError, Sender},
+    },
     time::{Duration, Instant},
 };
 
 use super::{
     AppendReceipt, Clock, StoreConfig,
     queue::{Control, Queue, Request, Wake},
+    seal::{Gate, Seal, finish},
     stats::{RollCause, SharedStats},
     syncer::SyncCommand,
 };
@@ -80,6 +84,10 @@ pub(super) struct Wiring {
     pub(super) queue: Arc<Queue>,
     pub(super) sync: Sender<SyncCommand>,
     pub(super) stats: Arc<SharedStats>,
+    /// The rolled segments the seal thread closes, in roll order.
+    pub(super) seals: Sender<Seal>,
+    /// The count of rolled segments awaiting their seal.
+    pub(super) gate: Arc<Gate>,
 }
 
 /// What the writer thread owns.
@@ -94,6 +102,8 @@ pub(super) struct Core {
     queue: Arc<Queue>,
     sync: Sender<SyncCommand>,
     stats: Arc<SharedStats>,
+    seals: Sender<Seal>,
+    gate: Arc<Gate>,
     /// The highest sequence allocated, including one whose create failed, or
     /// found in the directory.
     highest: Option<u64>,
@@ -111,7 +121,13 @@ impl Core {
         create: Create,
         wiring: Wiring,
     ) -> Self {
-        let Wiring { queue, sync, stats } = wiring;
+        let Wiring {
+            queue,
+            sync,
+            stats,
+            seals,
+            gate,
+        } = wiring;
         Self {
             dir,
             segment_records: config.segment_records,
@@ -122,6 +138,8 @@ impl Core {
             queue,
             sync,
             stats,
+            seals,
+            gate,
             highest: highest.map(SegmentSequence::get),
             open: None,
             rolled: false,
@@ -140,7 +158,10 @@ impl Core {
                 break;
             }
         }
-        let closed = self.open.take().map(|open| self.close(open.writer, None));
+        let closed = self
+            .open
+            .take()
+            .map(|open| self.close_now(open.writer, None));
         // The sync thread may already be gone; it has nothing left to do then.
         let _ = self.sync.send(SyncCommand::Stop);
         closed
@@ -182,6 +203,11 @@ impl Core {
         if !wake.requests.is_empty() {
             self.flush(wake.requests, now);
         }
+        // A test's tick also waits for the segments this wake rolled to be sealed.
+        #[cfg(test)]
+        if !ticks.is_empty() {
+            self.gate.idle();
+        }
         #[cfg(test)]
         for reply in ticks {
             // The test may have stopped waiting.
@@ -217,48 +243,32 @@ impl Core {
     /// segment.
     fn retire(&mut self, cause: RollCause) {
         if let Some(open) = self.open.take() {
-            // The report is counted and logged in `close`.
-            drop(self.close(open.writer, Some(cause)));
+            self.rolled = true;
+            self.hand_off(open.writer, cause);
         }
     }
 
-    /// Close `writer` and count what its close report says. A close for a roll
-    /// is timed and counted by its cause.
-    fn close(&mut self, writer: SegmentWriter, cause: Option<RollCause>) -> CloseResult {
+    /// Hand a rolled segment to the seal thread, so this thread does not wait for its
+    /// fsync. This thread waits here only while [`super::seal::MAX_PENDING_SEALS`]
+    /// segments await their seal.
+    fn hand_off(&mut self, writer: SegmentWriter, cause: RollCause) {
+        self.gate.admit();
+        if let Err(SendError(Seal { writer, cause })) = self.seals.send(Seal { writer, cause }) {
+            // The seal thread has ended, so the segment is closed here instead: it is
+            // not left open, and its outcome is counted the same way.
+            self.gate.settle();
+            tracing::error!(
+                "the seal thread has ended; the rolled segment is closed on the writer thread"
+            );
+            drop(self.close_now(writer, Some(cause)));
+        }
+    }
+
+    /// Close `writer` on this thread and count what its close report says.
+    fn close_now(&self, writer: SegmentWriter, cause: Option<RollCause>) -> CloseResult {
         let began = Instant::now();
         let result = writer.close();
-        let took = began.elapsed();
-        let (written, covered) = match &result {
-            Ok(closed) => (closed.records, closed.records),
-            Err(failure) => (failure.written.records, failure.covered.records),
-        };
-        let unknown = written.saturating_sub(covered);
-        let failed_sync = result
-            .as_ref()
-            .err()
-            .is_some_and(|failure| matches!(failure.error, SegmentError::Sync { .. }))
-            || covered < written;
-        if let Err(failure) = &result {
-            tracing::warn!(
-                sequence = %failure.written.sequence,
-                written_records = written,
-                covered_records = covered,
-                covered_bytes = failure.covered.bytes,
-                unknown_durability_records = unknown,
-                error = %failure.error,
-                "the segment closed with a failure"
-            );
-        }
-        self.stats.update(|stats| {
-            stats.unknown_durability_records += unknown;
-            stats.failed_syncs += u64::from(failed_sync);
-            if let Some(cause) = cause {
-                stats.rolls.count(cause);
-                stats.roll_time += took;
-            }
-        });
-        self.rolled |= cause.is_some();
-        result
+        finish(result, cause, began.elapsed(), &self.stats)
     }
 
     /// Append one flush and answer its requests.
@@ -454,7 +464,7 @@ impl Core {
             Ok(handle) => handle,
             Err(error) => {
                 tracing::warn!(sequence = %sequence, %error, "a segment's sync handle could not be made");
-                drop(self.close(writer, Some(RollCause::Failure)));
+                drop(self.close_now(writer, Some(RollCause::Failure)));
                 return Err(unusable(error));
             }
         };
@@ -463,7 +473,7 @@ impl Core {
             .send(SyncCommand::Replace(sequence, handle))
             .is_err()
         {
-            drop(self.close(writer, Some(RollCause::Failure)));
+            drop(self.close_now(writer, Some(RollCause::Failure)));
             return Err(Error::new(
                 "STORAGE_FAILURE",
                 "the segment store's sync thread stopped",
