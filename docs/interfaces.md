@@ -5308,7 +5308,8 @@ on the unconfirmed backlog, not on the confirmed segments still on disk.
   `SpoolFull`.
 - An emit that would take the held events past the budget fails. A confirmed
   send returns `SendError::RecoveryQueueFull` carrying the bound and the
-  event. `try_send` returns a `SpoolFull` refusal (a `SpoolFull` drop in `lossy_spooled` mode). Nothing is dropped silently.
+  event. `try_send` returns a `SpoolFull` refusal (a `SpoolFull` drop in
+  `lossy_spooled` mode). Nothing is dropped silently.
 - `flush`, `shutdown`, `flush_local` and `close_local` wait for recovery to end
   within their timeout before they capture the sequences they cover.
   `accepted_token()` fails until recovery ends, because the cursor of the last
@@ -5322,9 +5323,10 @@ on the unconfirmed backlog, not on the confirmed segments still on disk.
 - A recovery failure (a corrupt frame, a gap in the segments, a checkpoint past
   the recoverable data) moves the producer to `Failed`. The cause is reported
   as an error event through the console, in `DeliveryStats::terminal_failure`
-  and in `ready()`. The spool is neither removed nor truncated: the scan and its
-  checks run first, and only a recovery that passes them cuts back an incomplete
-  final append. Every emit fails with the cause
+  and in `ready()`. A failure in the scan or its checks changes nothing on disk:
+  the scan and its checks run first, and only a recovery that passes them cuts
+  back an incomplete final append. An I/O error after the checks pass can leave
+  the spool partly changed. Every emit fails with the cause
   (`SendError::Failed`, or a `SpoolFailed` refusal from `try_send`), barriers
   return `FlushError::Delivery`, and the process keeps running.
 

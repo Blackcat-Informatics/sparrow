@@ -114,10 +114,11 @@ Starting a spooled producer returns once the spool is locked; a background task
 scans the unconfirmed backlog while `Delivery::state()` reports `Recovering`. Events
 emitted meanwhile wait in memory, in order, up to the spool byte budget, and are
 written behind the backlog when the state becomes `Ready`. A queued event is not
-durable until then and the next `flush_local`: a crash or a failed recovery loses it, and a full queue fails
-the emit with `SendError::RecoveryQueueFull`. A failed recovery leaves the spool
-untouched, moves the producer to `Failed` with the cause, logs the cause through
-the console and fails every later emit while the process keeps running. Damage to a
+durable until then and the next `flush_local`: a crash or a failed recovery loses
+it, and a full queue fails the emit with `SendError::RecoveryQueueFull`. A failure
+in the scan or its checks changes nothing on disk. It moves the producer to
+`Failed` with the cause, logs the cause through the console and fails every later
+emit while the process keeps running. Damage to a
 segment the spool already confirmed is found only if that segment is replayed.
 
 The default uses confirmed spooling. Memory-only configurations require a

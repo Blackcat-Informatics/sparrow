@@ -2634,6 +2634,33 @@ mod tests {
         );
     }
 
+    /// INVARIANT: a shutdown that times out while the spool recovers leaves admission closed,
+    /// and the events already held are still written once recovery ends.
+    #[tokio::test]
+    async fn a_shutdown_that_times_out_during_recovery_stays_closed_and_writes_held_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = lossless_in(dir.path(), 1 << 20);
+        leave_backlog(&config, 2).await;
+        let (delivery, open) = start_gated(config).await;
+        assert_eq!(delivery.send(named("held")).await.unwrap(), Emitted::Queued);
+        assert!(matches!(
+            delivery.shutdown_async(Duration::from_millis(1)).await,
+            Err(FlushError::TimedOut(_))
+        ));
+        assert_eq!(
+            delivery.try_send(named("late")),
+            Admission::Refused {
+                reason: Refusal::Closed
+            }
+        );
+        open.send(()).unwrap();
+        delivery.ready().await.unwrap();
+        assert_eq!(
+            delivery.close_local(Duration::from_secs(5)).await.unwrap(),
+            3
+        );
+    }
+
     /// INVARIANT: the events held during recovery are bounded by the spool byte budget. The
     /// emit past it fails with an error naming that bound and returns the event; every event
     /// held before it is still written.
