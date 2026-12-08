@@ -288,8 +288,8 @@ where
                 chunks = Some(strings(&mut reader, remaining, skip, None, &mut chunk)?);
                 json::Value::array(Vec::<String>::new())
             }
-            // The one bounded object member; the artifact codec checks its shape.
-            "intake" => {
+            // The bounded object members; the artifact codec checks their shape.
+            "intake" | "segment" => {
                 let slice = &bytes[reader.skip_value()?];
                 reserve(
                     remaining,

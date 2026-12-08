@@ -3423,7 +3423,7 @@ checks also apply. A refusal returns nonretryable `PERMISSION_DENIED`
 with the source label and producer class. No evidence is staged or
 published by the refused operation.
 
-### Scratch segment receipt (schema 75)
+### Scratch segment receipt and read-back (schemas 75 and 76)
 
 The `Artifact` result of `ingest`, `eventsIngest` and `sealedEventsIngest` gains the
 field `segmentReceipt @12 :OptionalSegmentReceipt`, after `intake @11`. Its value is a
@@ -3441,7 +3441,15 @@ opened returns its receipt. Each acceptance is also appended; a request whose
 commit later fails after the append keeps its records in the segment, and a retry of
 that request appends them again. Segment records are therefore at-least-once: a segment
 may hold records that no artifact in the store names. The segment is a disposable intake
-copy, not the record of acceptance; the artifact catalogue is. `SCHEMA_VERSION` is 75; a client on an earlier
+copy, not the record of acceptance; the artifact catalogue is.
+
+Schema 76 adds two read paths on a scratch instance. `payloadLookup` returns, in
+`segmentReceipts` (schema 76, field 5), the stored segment location of each artifact in
+`artifactIds`, by index; an artifact with no location is absent. `sequenceRead` (method
+58) returns the records of one segment whose ordinals lie in `firstOrdinal..endOrdinal`
+(end exclusive), in ordinal order, with their bytes. A sequence the store does not hold
+answers `NOT_FOUND`. A read serves only the records the segment file holds as complete
+pages; a segment still being written returns its complete pages. `SCHEMA_VERSION` is 76; a client on an earlier
 schema is refused by a daemon on 75, as for every additive schema change.
 
 ### Producer contract `sparrow-producer/1`

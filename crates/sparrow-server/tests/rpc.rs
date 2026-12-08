@@ -19892,3 +19892,91 @@ async fn client_cut_parts_are_accepted_by_the_daemon_and_one_more_unit_is_refuse
         })
         .await;
 }
+
+/// Value (#671): a record accepted by a scratch daemon reads back through `payloadLookup` with
+/// its segment location, and through `sequenceRead` by ordinal range with its bytes. Protects:
+/// the payload entry names the segment and ordinals that hold the accepted records, and a
+/// range read returns exactly those records' bytes in order.
+#[tokio::test(flavor = "current_thread")]
+async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let segments = dir.path().join("segments");
+            std::fs::create_dir(&segments).unwrap();
+            let config = write_server_config(dir.path(), &data, &socket);
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "instance_role = \"scratch\"\nsegment_store_path = \"{}\"\n",
+                segments.display()
+            ));
+            std::fs::write(&config, text).unwrap();
+            let _daemon = start(&config, &socket).await;
+            let connection = connect(&socket).await.unwrap();
+            let client = connection.client.clone();
+            let mut request = client.ingest_request();
+            let mut input = request.get().init_request();
+            input.set_request_id("read-back-1");
+            input.set_source("read-back");
+            input.set_format(wire::Format::Log);
+            input.set_bytes(b"alpha\nbeta\n");
+            let response = request.send().promise.await.unwrap();
+            let artifact = rpc_ok(response.get().unwrap().get_result().unwrap());
+            let store_id = artifact
+                .get_store_id()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let payload_id = artifact
+                .get_payload_id()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let receipt = match artifact.get_segment_receipt().unwrap().which().unwrap() {
+                wire::optional_segment_receipt::Value(value) => value.unwrap(),
+                wire::optional_segment_receipt::Absent(()) => {
+                    panic!("a scratch acceptance carries its segment receipt")
+                }
+            };
+
+            let mut lookup = client.payload_lookup_request();
+            let mut query = lookup.get().init_query();
+            query.set_store_id(&store_id);
+            query.set_schema_version(sparrow_client::SCHEMA_VERSION);
+            query.set_payload_id(&payload_id);
+            query.set_page_size(10);
+            let response = lookup.send().promise.await.unwrap();
+            let page = rpc_ok(response.get().unwrap().get_result().unwrap());
+            let located = page.get_segment_receipts().unwrap();
+            assert_eq!(located.len(), 1);
+            let location = match located.get(0).which().unwrap() {
+                wire::optional_segment_receipt::Value(value) => value.unwrap(),
+                wire::optional_segment_receipt::Absent(()) => {
+                    panic!("the payload lookup names the segment that holds the record")
+                }
+            };
+            assert_eq!(location.get_sequence(), receipt.get_sequence());
+            assert_eq!(location.get_first_ordinal(), 0);
+            assert_eq!(location.get_last_ordinal(), 1);
+
+            let mut read = client.sequence_read_request();
+            let mut range = read.get().init_query();
+            range.set_store_id(&store_id);
+            range.set_sequence(location.get_sequence());
+            range.set_first_ordinal(0);
+            range.set_end_ordinal(2);
+            let response = read.send().promise.await.unwrap();
+            let page = rpc_ok(response.get().unwrap().get_result().unwrap());
+            let records = page.get_records().unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records.get(0).get_ordinal(), 0);
+            assert_eq!(records.get(0).get_bytes().unwrap(), b"alpha\n");
+            assert_eq!(records.get(1).get_ordinal(), 1);
+            assert_eq!(records.get(1).get_bytes().unwrap(), b"beta\n");
+        })
+        .await;
+}

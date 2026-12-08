@@ -276,6 +276,7 @@ pub struct StoreShutdown {
 
 /// A directory of live segments, written by one thread.
 pub struct SegmentStore {
+    dir: std::path::PathBuf,
     appender: StoreAppender,
     stats: Arc<SharedStats>,
     running: Option<Running>,
@@ -393,6 +394,7 @@ impl SegmentStore {
             }
         };
         Ok(Self {
+            dir: dir.to_path_buf(),
             appender: StoreAppender { queue },
             stats,
             running: Some(Running {
@@ -471,6 +473,49 @@ impl SegmentStore {
     #[must_use]
     pub fn appender(&self) -> StoreAppender {
         self.appender.clone()
+    }
+
+    /// The records of one segment whose ordinals lie in `first..end`, each with its ordinal,
+    /// in ordinal order. The segment is read as a whole through the segment reader, which
+    /// returns only complete pages, so a segment still being written is read up to its last
+    /// complete page.
+    ///
+    /// # Errors
+    /// Fails with `NOT_FOUND` when the store holds no file for `sequence`, and with
+    /// `STORAGE_FAILURE` when the file cannot be read or does not parse as a segment.
+    pub fn records_between(
+        &self,
+        sequence: SegmentSequence,
+        first: u64,
+        end: u64,
+    ) -> Result<Vec<(Ordinal, Vec<u8>)>, Error> {
+        let path = self.dir.join(sequence.file_name());
+        let bytes = std::fs::read(&path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                Error::new("NOT_FOUND", format!("no segment {sequence} in this store"))
+            } else {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("could not read segment {sequence}: {source}"),
+                )
+            }
+        })?;
+        let read = crate::segment::read(&bytes, sequence).map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("segment {sequence} does not parse: {error}"),
+            )
+        })?;
+        let mut records = Vec::new();
+        for page in &read.pages {
+            for (index, record) in page.records().enumerate() {
+                let ordinal = page.first.get() + index as u64;
+                if (first..end).contains(&ordinal) {
+                    records.push((Ordinal::new(ordinal), record.to_vec()));
+                }
+            }
+        }
+        Ok(records)
     }
 
     /// The counters now.
