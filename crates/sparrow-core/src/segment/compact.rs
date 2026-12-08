@@ -15,10 +15,13 @@ use super::{SegmentEndState, SegmentError, SegmentSequence, error::Cause, read};
 /// The labelling lines one record of a closed segment may take, as a bound.
 ///
 /// Canonical labelling counts terms, rows, references and blob declarations
-/// together. One 5-record fixture measures 4.4 lines per record. The factor of 8
-/// is a safety margin over that single measurement, not a proven bound: the first
-/// measured run on a larger segment confirms or lowers it.
-const LABELLING_LINES_PER_RECORD: u64 = 8;
+/// together, and its size grows per page, not per record. A page costs 11 lines
+/// (six quads, four values and one blob). Measured on segments in which every
+/// record is its own page at a distinct receipt time (1, 2, 4, 8, 16, 64, 256 and
+/// 1024 records and pages): 11, 21, 43, 87, 175, 703, 2815 and 11263 lines, at
+/// most 11 per record. Pages of several records cost less per record. 16 covers
+/// that worst case with headroom.
+const LABELLING_LINES_PER_RECORD: u64 = 16;
 
 /// The bound on the summed weight of one compaction's labelling inputs.
 ///
@@ -49,8 +52,8 @@ impl CompactionBudget {
     /// the threshold plus one flush of `flush_records` records. A single request
     /// larger than `flush_records` forms a flush of its own and can exceed this
     /// bound; the store's request-size limit is an open contract item and a
-    /// segment so produced can be refused by size. The factor of 8 lines per
-    /// record rests on one measurement of 4.4 on a 5-record fixture. The weight
+    /// segment so produced can be refused by size. The factor of 16 lines per
+    /// record covers the measured worst case of 11, one record per page. The weight
     /// bound is a placeholder that admits any weight until a measured run sets it.
     #[must_use]
     pub fn for_segment_roll(segment_records: u64, flush_records: usize) -> Self {

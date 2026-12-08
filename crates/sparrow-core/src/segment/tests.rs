@@ -534,31 +534,57 @@ fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_dige
 }
 
 /// INVARIANT: a closed segment holds at most the roll threshold plus one flush,
-/// because the store checks the threshold only after a whole flush is written. A
-/// 5-record segment written as one flush, closed by a store that rolls at 2 records
-/// with a flush limit of 5, compacts under `for_segment_roll(2, 5)` (56 lines) with
-/// no size refusal, reads back at 5 records, and carries the live fold's content
-/// digest. A bound of the threshold alone (16 lines) would refuse it.
+/// because the store checks the threshold only after a whole flush is written. One
+/// flush of five records at five receipt times lays out as five pages, 50
+/// lines. A store that rolls at 2 records is refused that segment at the
+/// threshold alone with the size reason, and it compacts under
+/// `for_segment_roll(2, 5)`, reads back at 5 records and carries the live fold's
+/// content digest.
 #[test]
 fn a_segment_closed_past_the_roll_threshold_by_one_flush_compacts() {
-    use super::{CompactionBudget, compact};
+    use super::{CompactError, CompactionBudget, compact};
+    use purrdf::gts::v2::{CompactionStop, ContentLabellingRefusal};
+    use purrdf_core::canonical_labelling::LoweringRefusal;
+
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
-    append(
-        &mut writer,
-        1,
-        &["alpha", "beta", "gamma", "delta", "omega"],
-    )
-    .expect("one flush");
+    let source = SegmentSource::new("unit").expect("a valid source");
+    let words = ["alpha\n", "beta\n", "gamma\n", "delta\n", "omega\n"];
+    let ends: Vec<[usize; 1]> = words.iter().map(|word| [word.len()]).collect();
+    let batches: Vec<SegmentBatch<'_>> = words
+        .iter()
+        .zip(&ends)
+        .zip(1..)
+        .map(|((word, end), at)| SegmentBatch::new(&source, Format::Log, at, word.as_bytes(), end))
+        .collect();
+    writer.append(&batches).expect("one flush");
     writer.close().expect("the segment closes");
     let original = file_bytes(dir.path());
     assert_eq!(records_of(&original).len(), 5, "one flush of five records");
+    let pages = read(&original, SEQUENCE)
+        .expect("the file reads")
+        .pages
+        .len();
+    assert_eq!(pages, 5, "five receipt times are five pages");
+
+    let threshold_only = compact(
+        &original,
+        SEQUENCE,
+        CompactionBudget::for_segment_roll(2, 0),
+    );
+    assert!(
+        matches!(
+            threshold_only,
+            Err(CompactError::Stopped {
+                stop: CompactionStop::Labelling(ContentLabellingRefusal::Lowering(
+                    LoweringRefusal::Size { .. }
+                ))
+            })
+        ),
+        "{threshold_only:?}"
+    );
 
     let budget = CompactionBudget::for_segment_roll(2, 5);
-    assert_eq!(
-        budget.rows, 56,
-        "the threshold plus one flush, at 8 lines each"
-    );
     let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
     assert_eq!(records_of(&canonical).len(), 5);
     assert_eq!(
@@ -566,6 +592,37 @@ fn a_segment_closed_past_the_roll_threshold_by_one_flush_compacts() {
         segment_content_digest(&original, budget),
         "the content digest is the live fold's"
     );
+}
+
+/// INVARIANT: labelling size grows per page, and a segment of one-record pages at
+/// distinct receipt times is the largest per record (11 lines a page, measured
+/// from 1 to 1024 pages). 16 such records, the roll threshold of 8 plus a flush of
+/// 8, compact under the roll's budget.
+#[test]
+fn a_segment_of_one_record_pages_at_the_roll_bound_compacts() {
+    use super::compact;
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    for at in 1..=16 {
+        append(&mut writer, at, &["alpha"]).expect("a flush");
+    }
+    writer.close().expect("the segment closes");
+    let original = file_bytes(dir.path());
+    let pages = read(&original, SEQUENCE)
+        .expect("the file reads")
+        .pages
+        .len();
+    assert_eq!(pages, 16, "each record is its own page");
+
+    let config = super::StoreConfig {
+        segment_records: 8,
+        flush_records: 8,
+        ..super::StoreConfig::default()
+    };
+    let budget =
+        super::CompactionBudget::for_segment_roll(config.segment_records, config.flush_records);
+    let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
+    assert_eq!(records_of(&canonical).len(), 16);
 }
 
 /// INVARIANT: a line bound below the segment's labelling size (22 lines for this
