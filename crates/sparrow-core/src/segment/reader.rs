@@ -240,7 +240,7 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
             });
         }
     };
-    let (state, trailing_bytes) = check_graph(&graph)?;
+    let (state, trailing_bytes) = check_graph(&graph, bytes)?;
     let pages = pages_of(&graph, sequence)?;
     let named: HashSet<Digest> = pages.iter().map(|(digest, _)| *digest).collect();
     let unnamed: HashSet<Digest> = graph
@@ -277,7 +277,22 @@ impl std::error::Error for ReadFailure {}
 
 /// Require what PurRDF reports about the file to be what a cut or whole segment of
 /// this module's writer reports. Returns the end state and the trailing bytes.
-fn check_graph(graph: &RdfGraph<'_>) -> Result<(SegmentEndState, usize), SegmentError> {
+fn check_graph(
+    graph: &RdfGraph<'_>,
+    bytes: &[u8],
+) -> Result<(SegmentEndState, usize), SegmentError> {
+    // A zero tail is a file grown before its data reached disk. PurRDF reports one
+    // opaque item and one omitted item per trailing zero byte, and frames no damage.
+    // Any other omission or opaque item is refused below.
+    let zero_tail = bytes.iter().rev().take_while(|byte| **byte == 0).count();
+    let zero_run_start = bytes.len() - zero_tail;
+    let zero_tail_only = graph.framing_tail.is_none()
+        && zero_tail > 0
+        && graph.opaque_items.len() == zero_tail
+        && graph
+            .opaque_items
+            .iter()
+            .all(|item| item.offset >= zero_run_start);
     if graph.item_refusal.is_some() {
         return Err(damaged(SegmentDamage::ItemRefusal));
     }
@@ -302,6 +317,7 @@ fn check_graph(graph: &RdfGraph<'_>) -> Result<(SegmentEndState, usize), Segment
         state => return Err(damaged(SegmentDamage::EndState { state })),
     };
     let (trailing, expected_left_out) = match graph.framing_tail {
+        None if graph.left_out > 0 => (zero_tail, u64::try_from(zero_tail).unwrap_or(u64::MAX)),
         None => (0, 0),
         Some(FramingDamage::TornTail { length, .. }) => (length, 1),
         Some(_) => {
@@ -333,7 +349,7 @@ fn check_graph(graph: &RdfGraph<'_>) -> Result<(SegmentEndState, usize), Segment
             count: graph.frame_failures.len(),
         }));
     }
-    if !graph.opaque_items.is_empty() {
+    if !graph.opaque_items.is_empty() && !zero_tail_only {
         return Err(damaged(SegmentDamage::OpaqueItems {
             count: graph.opaque_items.len(),
         }));
