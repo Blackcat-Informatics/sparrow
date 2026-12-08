@@ -182,7 +182,11 @@ impl Catalog {
                 path.display()
             ))
         })?;
-        let length = u64::try_from(bytes.len()).map_err(|_| {
+        let trailing = segment.end.trailing_bytes;
+        if trailing > 0 {
+            super::directory::recover_tail(&self.dir, sequence, &bytes, trailing)?;
+        }
+        let length = u64::try_from(bytes.len() - trailing).map_err(|_| {
             Error::new(
                 "STORAGE_FAILURE",
                 format!(
