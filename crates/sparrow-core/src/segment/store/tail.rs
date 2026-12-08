@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The live tail: each flush the store appends is handed to the subscribers that
+//! follow it.
+//!
+//! A subscriber holds at most its capacity in records. When it falls behind, the
+//! oldest flushes are dropped and the count of dropped records is delivered in-band,
+//! as a [`Delivery::Gap`] before the flushes that remain. The writer never waits
+//! for a subscriber: publishing takes each subscriber's lock only to append.
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+};
+
+use crate::{
+    Error,
+    format::Format,
+    segment::{Ordinal, SegmentSequence, SegmentSource},
+};
+
+/// One record of a flush, as a subscriber receives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailRecord {
+    /// The record's ordinal in its segment.
+    pub ordinal: Ordinal,
+    /// The source the record was received from.
+    pub source: SegmentSource,
+    /// The format of the record.
+    pub format: Format,
+    /// The receipt time in Unix milliseconds.
+    pub received_at_ms: u64,
+    /// The record's bytes, exactly as accepted.
+    pub bytes: Vec<u8>,
+}
+
+/// One flush the store appended: its records, in ordinal order, in one segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailFlush {
+    /// The segment the flush was appended to.
+    pub sequence: SegmentSequence,
+    /// The records of the flush.
+    pub records: Vec<TailRecord>,
+}
+
+/// What a subscriber receives, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// An appended flush.
+    Flush(Arc<TailFlush>),
+    /// Records dropped since the last delivery, because the subscriber fell behind.
+    /// They are older than every flush delivered after this gap.
+    Gap {
+        /// The records dropped.
+        dropped: u64,
+    },
+}
+
+/// The state one subscriber shares with the publisher.
+#[derive(Debug)]
+struct Shared {
+    capacity: usize,
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    queue: VecDeque<Arc<TailFlush>>,
+    /// The records held in `queue`.
+    held: usize,
+    /// The records dropped and not yet delivered as a gap.
+    dropped: u64,
+    /// Set when the store has shut down: no more flushes will arrive.
+    closed: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue one flush, dropping the oldest flushes until it fits. A flush larger
+    /// than the whole capacity drops everything held and itself.
+    fn offer(&self, flush: &Arc<TailFlush>) {
+        let count = flush.records.len();
+        let mut state = self.lock();
+        if count > self.capacity {
+            let lost = state.held + count;
+            state.queue.clear();
+            state.held = 0;
+            state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+            return;
+        }
+        while state.held + count > self.capacity {
+            let Some(oldest) = state.queue.pop_front() else {
+                // INVARIANT: `held` is the sum of the queued flushes' records, so an
+                // empty queue holds nothing and the loop's condition cannot hold.
+                break;
+            };
+            let lost = oldest.records.len();
+            state.held -= lost;
+            state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+        }
+        state.queue.push_back(Arc::clone(flush));
+        state.held += count;
+        self.ready.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// A subscription to the live tail of a store.
+///
+/// Dropping it unsubscribes; the store stops offering it flushes.
+#[derive(Debug)]
+pub struct Subscription {
+    shared: Arc<Shared>,
+}
+
+impl Subscription {
+    /// Wait for the next delivery.
+    ///
+    /// Returns `None` once the store has shut down and every flush it appended
+    /// before then has been delivered.
+    #[must_use]
+    pub fn recv(&self) -> Option<Delivery> {
+        let mut state = self.shared.lock();
+        loop {
+            if state.dropped > 0 {
+                let dropped = std::mem::take(&mut state.dropped);
+                return Some(Delivery::Gap { dropped });
+            }
+            if let Some(flush) = state.queue.pop_front() {
+                state.held -= flush.records.len();
+                return Some(Delivery::Flush(flush));
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .shared
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The publisher side: the subscribers of one store.
+#[derive(Debug, Default)]
+pub(super) struct Tail {
+    inner: Mutex<TailState>,
+}
+
+#[derive(Debug, Default)]
+struct TailState {
+    subscribers: Vec<Weak<Shared>>,
+    closed: bool,
+}
+
+impl Tail {
+    /// Subscribe with room for `capacity` records.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
+    pub(super) fn subscribe(&self, capacity: usize) -> Result<Subscription, Error> {
+        if capacity == 0 {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a subscription needs room for at least one record",
+            ));
+        }
+        let shared = Arc::new(Shared {
+            capacity,
+            state: Mutex::new(State::default()),
+            ready: Condvar::new(),
+        });
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.closed {
+            shared.close();
+        } else {
+            inner.subscribers.push(Arc::downgrade(&shared));
+        }
+        Ok(Subscription { shared })
+    }
+
+    /// Whether any subscriber is still subscribed. Flushes are only copied for
+    /// publication when someone is listening.
+    pub(super) fn has_subscribers(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.subscribers.iter().any(|sub| sub.strong_count() > 0)
+    }
+
+    /// Offer a flush to every live subscriber, and forget the ones dropped.
+    pub(super) fn publish(&self, flush: TailFlush) {
+        let flush = Arc::new(flush);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.subscribers.retain(|sub| match sub.upgrade() {
+            Some(shared) => {
+                shared.offer(&flush);
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// Close every subscription: no flush follows, and each receives `None` once
+    /// it has drained what it holds.
+    pub(super) fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.closed = true;
+        for sub in inner.subscribers.drain(..) {
+            if let Some(shared) = sub.upgrade() {
+                shared.close();
+            }
+        }
+    }
+}

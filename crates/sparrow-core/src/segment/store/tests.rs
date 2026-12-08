@@ -443,6 +443,7 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
         seals,
         gate,
         catalog: Arc::clone(&catalog),
+        tail: Arc::new(super::tail::Tail::default()),
     };
     let mut core = Core::new(
         dir.path().to_path_buf(),
@@ -1367,4 +1368,67 @@ fn a_malformed_state_file_fails_the_open_and_names_the_file() {
     assert_eq!(error.code, "STORAGE_FAILURE");
     assert!(error.message.contains("state"), "{}", error.message);
     assert!(error.message.contains("line 2"), "{}", error.message);
+}
+
+/// INVARIANT: a subscriber receives every record of every flush appended after it
+/// subscribed, in ordinal order, with the bytes accepted, and ends after shutdown.
+#[test]
+fn a_subscriber_receives_each_appended_record_with_its_ordinal_and_bytes() {
+    let fixture = Fixture::new(config());
+    let subscription = fixture.store.subscribe(64).expect("subscribes");
+    fixture.append(&["alpha", "beta"]).expect("appended");
+    fixture.append(&["gamma"]).expect("appended");
+    let store = fixture.store;
+    store.shutdown().expect("the store shuts down");
+
+    let mut seen = Vec::new();
+    while let Some(delivery) = subscription.recv() {
+        let super::Delivery::Flush(flush) = delivery else {
+            panic!("no gap while the subscriber keeps up");
+        };
+        for record in &flush.records {
+            seen.push((record.ordinal.get(), record.bytes.clone()));
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (0, b"alpha\n".to_vec()),
+            (1, b"beta\n".to_vec()),
+            (2, b"gamma\n".to_vec()),
+        ]
+    );
+}
+
+/// INVARIANT: a subscriber that falls behind never delays the writer; it loses its
+/// oldest flushes, and the records it lost are reported before the flushes it kept.
+#[test]
+fn a_subscriber_that_falls_behind_is_told_how_many_records_it_lost() {
+    let fixture = Fixture::new(config());
+    let subscription = fixture.store.subscribe(2).expect("subscribes");
+    for line in ["one", "two", "three"] {
+        fixture
+            .append(&[line])
+            .expect("the writer is not blocked by the subscriber");
+    }
+    let store = fixture.store;
+    store.shutdown().expect("the store shuts down");
+
+    let Some(super::Delivery::Gap { dropped }) = subscription.recv() else {
+        panic!("the lost records are reported first");
+    };
+    assert_eq!(dropped, 1);
+    let mut ordinals = Vec::new();
+    while let Some(super::Delivery::Flush(flush)) = subscription.recv() {
+        ordinals.extend(flush.records.iter().map(|record| record.ordinal.get()));
+    }
+    assert_eq!(ordinals, vec![1, 2]);
+}
+
+/// INVARIANT: a subscription holds room for at least one record.
+#[test]
+fn a_subscription_with_no_room_is_refused() {
+    let fixture = Fixture::new(config());
+    let error = fixture.store.subscribe(0).expect_err("refused");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
 }

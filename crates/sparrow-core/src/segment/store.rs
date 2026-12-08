@@ -16,6 +16,7 @@ mod queue;
 mod seal;
 mod stats;
 mod syncer;
+mod tail;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ use std::{
 };
 
 pub use self::stats::{RollCounts, StoreStats};
+pub use self::tail::{Delivery, Subscription, TailFlush, TailRecord};
 use self::{
     catalog::Catalog,
     flush::{CloseResult, Core, Create, Wiring},
@@ -38,6 +40,7 @@ use self::{
     seal::Gate,
     stats::SharedStats,
     syncer::SyncCommand,
+    tail::Tail,
 };
 use super::{
     Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentSequence, SegmentSource,
@@ -283,6 +286,7 @@ pub struct SegmentStore {
     catalog: Arc<Mutex<Catalog>>,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
+    tail: Arc<Tail>,
 }
 
 impl fmt::Debug for SegmentStore {
@@ -340,6 +344,7 @@ impl SegmentStore {
         let highest = present.last().copied();
         let catalog = Arc::new(Mutex::new(Catalog::load(dir, &present)?));
         let stats = Arc::new(SharedStats::default());
+        let tail = Arc::new(Tail::default());
         let queue = Arc::new(Queue::new(&config));
         let (sync, commands) = mpsc::channel();
         let syncer = {
@@ -373,6 +378,7 @@ impl SegmentStore {
             seals,
             gate,
             catalog: Arc::clone(&catalog),
+            tail: Arc::clone(&tail),
         };
         let core = Core::new(
             dir.to_path_buf(),
@@ -407,6 +413,7 @@ impl SegmentStore {
             catalog,
             clock,
             retention_ms,
+            tail,
         })
     }
 
@@ -467,6 +474,16 @@ impl SegmentStore {
         // The catalogue is plain entries and a dirty flag: a panic while the lock is
         // held cannot leave them inconsistent.
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Follow the flushes the store appends from now on, with room for `capacity`
+    /// records. A subscription that falls behind drops its oldest flushes and is told
+    /// how many records it lost. After shutdown the subscription ends at once.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
+    pub fn subscribe(&self, capacity: usize) -> Result<Subscription, Error> {
+        self.tail.subscribe(capacity)
     }
 
     /// A handle that appends requests to this store.
@@ -546,6 +563,8 @@ impl SegmentStore {
         };
         self.appender.queue.stop_admission();
         let closed = running.writer.join();
+        // Every flush the writer appended has been offered; subscribers drain and end.
+        self.tail.close();
         // The writer thread stops the sync thread itself unless it panicked.
         drop(running.sync.send(SyncCommand::Stop));
         let synced = running.syncer.join();
