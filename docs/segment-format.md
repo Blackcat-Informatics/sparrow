@@ -16,9 +16,9 @@ format; see [Archive format](archive-format.md).
 ## 1. Status
 
 The format is fixed. The envelope per page is the part that is costly to change
-once data exists. No segment exists outside tests and the
-measurement examples, and no daemon path reaches the store, the writer or the reader. Nothing
-stored depends on the format. The only shared piece is the closed set of format
+once data exists. Only a scratch-role daemon writes segments in this format, through
+the segment store; a production daemon writes none. Nothing stored depends on the format
+outside scratch segments. The only shared piece is the closed set of format
 labels in `sparrow_core::format`, which the ingestion path parses through.
 
 ## 2. File

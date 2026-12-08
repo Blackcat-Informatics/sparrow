@@ -28497,3 +28497,55 @@ fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
     assert!(replay.segment_receipt.is_none(), "a replay appends nothing");
     assert_eq!(store.segment_store().unwrap().stats().records, 3);
 }
+
+/// Value (#672): a scratch store with a segment store refuses to publish a staged import, and
+/// a replay of an import published before the segment store opened still returns its
+/// receipt. Protects: a staged publish never stores records that no segment holds, and the
+/// refusal leaves the segment store empty; a retry of an earlier publish is not refused.
+#[test]
+fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
+    use sparrow_core::InstanceRole;
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    let stage_bytes = |store: &Store, request: &str| {
+        let bytes: &[u8] = b"{\"a\":1}\n";
+        let payload = format!(
+            "blake3:{}",
+            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        );
+        let stage = store
+            .import_begin(request, "events", "jsonl", bytes.len() as u64, &payload, 0)
+            .unwrap();
+        store.import_append(&stage.id, 0, bytes, 0).unwrap();
+        store.import_seal(&stage.id, 0).unwrap();
+        store.import_prepare_layout(&stage.id, 0).unwrap();
+        store.import_prepare_record(&stage.id, 0, 1).unwrap();
+        stage.id
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    let earlier = stage_bytes(&store, "staged-before-segments");
+    let published = store.import_publish(&earlier, 1).unwrap();
+    drop(store);
+
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let replay = store.import_publish(&earlier, 1).unwrap();
+    assert_eq!(
+        replay.id, published.id,
+        "a replay returns the earlier receipt"
+    );
+
+    let fresh = stage_bytes(&store, "staged-after-segments");
+    let refused = store.import_publish(&fresh, 2).unwrap_err();
+    assert_eq!(refused.code, "INVALID_ARGUMENT", "{refused}");
+    assert_eq!(
+        store.segment_store().unwrap().stats().records,
+        0,
+        "a refused publish appends nothing"
+    );
+}

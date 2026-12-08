@@ -17729,7 +17729,7 @@ async fn discover_and_status_report_the_configured_instance_role() {
         .await;
 }
 
-/// INVARIANT (#672): an inline ingest on a scratch daemon with `segment_store_path` appends
+/// INVARIANT: an inline ingest on a scratch daemon with `segment_store_path` appends
 /// its records to that segment store and returns where they went as `segmentReceipt`. The
 /// handler and the store it reaches are the daemon's own, so the receipt names the segment
 /// holding the acceptance's records in order.

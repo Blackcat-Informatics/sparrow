@@ -1123,7 +1123,7 @@ fn artifact(
     segment_receipt(
         out.reborrow().init_segment_receipt(),
         value.segment_receipt.as_ref(),
-    );
+    )?;
     let mut records = out.init_record_ids(
         value
             .record_ids
@@ -1138,31 +1138,37 @@ fn artifact(
 }
 
 /// The typed form of the segment a scratch instance appended an acceptance to. A request
-/// that held no record created no segment, so its receipt is absent.
+/// that held no record has no sequence and its receipt is absent. A sequence with no
+/// record range is an impossible state, so it is refused rather than sent.
 fn segment_receipt(
     mut out: wire::optional_segment_receipt::Builder<'_>,
     value: Option<&sparrow_core::AppendReceipt>,
-) {
+) -> capnp::Result<()> {
     let Some(receipt) = value else {
         out.set_absent(());
-        return;
+        return Ok(());
+    };
+    let Some(sequence) = receipt.sequence else {
+        out.set_absent(());
+        return Ok(());
     };
     // One batch is appended per request, so its range is the request's only range. The
     // range is half open; the wire carries the first and the last record's ordinal.
-    let (Some(sequence), Some(range)) = (receipt.sequence, receipt.ranges.first()) else {
-        out.set_absent(());
-        return;
+    let Some(range) = receipt
+        .ranges
+        .first()
+        .filter(|range| range.start < range.end)
+    else {
+        return Err(capnp::Error::failed(
+            "a segment receipt names a sequence with no record range".into(),
+        ));
     };
-    let (first, last) = (range.start.get(), range.end.get().saturating_sub(1));
-    if last < first {
-        out.set_absent(());
-        return;
-    }
     let mut out = out.init_value();
     out.set_sequence(sequence.get());
     out.set_received_at_ms(receipt.received_at_ms);
-    out.set_first_ordinal(first);
-    out.set_last_ordinal(last);
+    out.set_first_ordinal(range.start.get());
+    out.set_last_ordinal(range.end.get() - 1);
+    Ok(())
 }
 
 /// The typed form of an artifact's or record's ingest-socket provenance.

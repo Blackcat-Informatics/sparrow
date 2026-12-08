@@ -100,7 +100,7 @@ Leave the key out of a configuration for a store that has no role row.
 scratch daemon appends accepted records to, in addition to its store. Only a
 daemon whose role is `scratch` takes it: with any other role the daemon refuses to
 open the store and stops, saying that only a scratch instance opens one. The directory must exist and
-hold only segment files. A production daemon never opens a segment store.
+hold its segment files beside the store's `lock` and `state` files. A production daemon never opens a segment store.
 
 #### Stamp the role
 
