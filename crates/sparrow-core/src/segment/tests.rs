@@ -533,6 +533,41 @@ fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_dige
     );
 }
 
+/// INVARIANT: a closed segment holds at most the roll threshold plus one flush,
+/// because the store checks the threshold only after a whole flush is written. A
+/// 5-record segment written as one flush, closed by a store that rolls at 2 records
+/// with a flush limit of 5, compacts under `for_segment_roll(2, 5)` (56 lines) with
+/// no size refusal, reads back at 5 records, and carries the live fold's content
+/// digest. A bound of the threshold alone (16 lines) would refuse it.
+#[test]
+fn a_segment_closed_past_the_roll_threshold_by_one_flush_compacts() {
+    use super::{CompactionBudget, compact};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(
+        &mut writer,
+        1,
+        &["alpha", "beta", "gamma", "delta", "omega"],
+    )
+    .expect("one flush");
+    writer.close().expect("the segment closes");
+    let original = file_bytes(dir.path());
+    assert_eq!(records_of(&original).len(), 5, "one flush of five records");
+
+    let budget = CompactionBudget::for_segment_roll(2, 5);
+    assert_eq!(
+        budget.rows, 56,
+        "the threshold plus one flush, at 8 lines each"
+    );
+    let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
+    assert_eq!(records_of(&canonical).len(), 5);
+    assert_eq!(
+        segment_content_digest(&canonical, budget),
+        segment_content_digest(&original, budget),
+        "the content digest is the live fold's"
+    );
+}
+
 /// INVARIANT: a line bound below the segment's labelling size (22 lines for this
 /// 5-record segment) is refused with the labelling size reason, not a generic
 /// failure.
