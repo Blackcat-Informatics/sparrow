@@ -217,10 +217,11 @@ accepted. The writer hands a flush to every live subscriber before it answers th
 flush's requests; it never waits for a subscriber. Records are copied only while a
 subscriber is present.
 
-A subscriber holds at most `capacity` records, at least one. When a flush would exceed
-that, the subscriber drops its oldest flushes first. A flush larger than the whole
-capacity drops everything held and itself. The records dropped since the last delivery
-arrive as one `Delivery::Gap { dropped }` before the flushes that remain. Shutdown ends
+A subscriber holds at most `capacity` records, at least one, and 64 MiB of record bytes,
+the default bound on the record bytes in the queue. When a flush would exceed
+either, the subscriber drops its oldest flushes first. A flush larger than the whole
+capacity or the byte bound drops everything held and itself. The records dropped since
+the last delivery arrive as one `Delivery::Gap { dropped }` before the flushes that remain. Shutdown ends
 every subscription after it has delivered what it holds. A dropped `Subscription`
 stops being offered flushes. `Subscription::close` ends a subscription from another
 thread at once: it discards what it holds, takes no more flushes and releases a thread
@@ -326,6 +327,7 @@ of unknown durability.
 | record bytes in the queue | 64 MiB |
 | records in a flush | 65,536 |
 | record bytes in a flush | 16 MiB |
+| record bytes one subscriber holds | 64 MiB |
 
 ## 11. What the store does not do
 

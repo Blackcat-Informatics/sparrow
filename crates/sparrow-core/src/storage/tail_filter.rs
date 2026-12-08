@@ -8,7 +8,8 @@
 //! diagnostic capture of the record's source: its immutable diagnostic profile over
 //! JSON records, and the syslog header for syslog records. A JSON field equality is a
 //! [`JsonPredicate`] over the record's native occurrences. A text term is analyzed by
-//! the store's analyzer, and a record holds it when it holds every analyzed term.
+//! the store's analyzer, and a record holds it when it holds every analyzed term; an
+//! opaque record holds no text, as stored analysis finds.
 
 use std::collections::HashMap;
 
@@ -166,6 +167,11 @@ impl TailMatcher {
     /// Returns the store's error when a source's diagnostic profile cannot be read.
     pub fn matches(&mut self, record: &TailRecord) -> Result<bool, Error> {
         let filter = &self.filter;
+        // Stored analysis marks an opaque record's text not applicable, so no text term
+        // selects one.
+        if filter.text.is_some() && record.format == Format::Opaque {
+            return Ok(false);
+        }
         if filter
             .source
             .as_ref()
@@ -356,6 +362,25 @@ mod tests {
         assert!(passes(r#"{"outcome":"denied"}"#));
         assert!(!passes(r#"{"outcome":"allowed"}"#));
         assert!(!passes(r#"{"result":"denied"}"#));
+    }
+
+    /// INVARIANT: a text term selects a record that holds every analyzed token and never
+    /// an opaque record, whose text stored analysis marks not applicable, even when its
+    /// bytes hold the term.
+    #[test]
+    fn a_text_term_selects_text_records_and_never_an_opaque_one() {
+        let (_dir, mut matcher) = matcher(TailFilter {
+            text: Some("needle".into()),
+            ..TailFilter::default()
+        });
+        let mut passes = |format: Format, text: &str| {
+            matcher
+                .matches(&record("app", format, text))
+                .expect("the record is evaluated")
+        };
+        assert!(passes(Format::Log, "a needle here\n"));
+        assert!(!passes(Format::Log, "hay\n"));
+        assert!(!passes(Format::Opaque, "a needle here\n"));
     }
 
     /// INVARIANT: a filter that cannot select anything coherent is refused when it is

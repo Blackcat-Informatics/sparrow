@@ -238,3 +238,41 @@ async fn a_follow_that_falls_behind_is_told_in_band_and_status_counts_the_loss()
         })
         .await;
 }
+
+/// INVARIANT: ending a follow whose callback is stalled releases it: the callback task, the
+/// forwarder and the follow's place in `status`, which returns to no follows, without the
+/// callback ever returning.
+///
+/// Five single-record acceptances leave the callback holding the first delivery, one delivery
+/// in the hand-off channel and the forwarder parked behind it, so the follow is in the state
+/// that releasing the subscription alone would not end.
+#[tokio::test(flavor = "current_thread")]
+async fn ending_a_follow_with_a_stalled_callback_releases_it() {
+    LocalSet::new()
+        .run_until(async {
+            let daemon = scratch().await;
+            let hold = Rc::new(Semaphore::new(0));
+            let (follow, mut deliveries) = daemon.follow(0, |_| {}, &hold).await;
+            for (index, line) in [b"a\n", b"b\n", b"c\n", b"d\n", b"e\n"]
+                .into_iter()
+                .enumerate()
+            {
+                daemon
+                    .ingest(&format!("stalled-{index}"), "app", line)
+                    .await;
+            }
+            assert!(matches!(next(&mut deliveries).await, Seen::Batch(_)));
+            assert_eq!(daemon.follow_status().await.0, 1);
+
+            follow.end_request().send().promise.await.unwrap();
+            let released = async {
+                while daemon.follow_status().await.0 != 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(HANG_GUARD, released)
+                .await
+                .expect("the ended follow leaves the count within the hang guard");
+        })
+        .await;
+}

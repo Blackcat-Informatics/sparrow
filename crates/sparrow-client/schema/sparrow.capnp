@@ -1311,9 +1311,10 @@ struct TailFilter {
   source @0 :OptionalText; host @1 :List(Text); severityFloor @2 :OptionalText;
   text @3 :OptionalText; field @4 :OptionalJsonPredicate;
 }
-# `capacity` is the records the follow may hold while its callback is busy; zero selects the
-# server's default. A follow that falls behind loses its oldest flushes and is told how many
-# records in a `gap` delivery.
+# `capacity` is the records the follow may hold while its callback is busy, beside a byte bound
+# of 64 MiB, and up to two more flushes sit in the hand-off; zero selects the server's default.
+# A follow that falls behind loses its oldest flushes and is told how many records in a `gap`
+# delivery.
 struct TailQuery { storeId @0 :Text; filter @1 :TailFilter; capacity @2 :UInt32; }
 struct TailRecord {
   ordinal @0 :UInt64; source @1 :Text; format @2 :Format; receivedAt @3 :Instant; bytes @4 :Data;

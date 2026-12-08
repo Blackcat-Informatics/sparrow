@@ -3461,9 +3461,19 @@ because the older catalogue scanner rejects the `segment` member of an artifact 
 It takes a `TailQuery` (the store id, a `TailFilter` and a `capacity` in records, zero
 for the default of 65,536 and at most 1,048,576) and a `TailCallback` capability, and
 returns once the follow is subscribed, with a `TailFollow` capability. Calling `end` on
-that capability or releasing it ends the follow, as does a failing callback. An instance with no segment store
-answers `UNSUPPORTED`, and the producer-only endpoints refuse the method. The store's
-subscription is the follow's one bounded buffer; the daemon subscribes once per follow.
+that capability or releasing it ends the follow, as does a failing callback. Ending
+cancels the callback task even while a delivery is outstanding, so a stalled callback
+does not keep the follow. An instance with no segment store answers `UNSUPPORTED`, and
+the producer-only endpoints refuse the method. The daemon subscribes once per follow.
+
+The follow's buffer is the store's subscription, bounded by `capacity` records and by
+64 MiB of record bytes, the default bound on the record bytes in the writer's queue. When a flush would pass either bound the follow
+drops its oldest flushes first. A flush larger than either bound drops everything held
+and itself. A flush has at most 65,536 records and 16 MiB unless one request is larger,
+in which case that request is a flush of its own and drops itself if it passes a bound.
+Up to two flushes sit outside the buffer and are never counted as dropped: one in the
+hand-off to the callback task and one in the forwarding thread. A stalled callback
+therefore pins at most the buffer plus two flushes.
 
 The filter's members are optional and all must hold. `source` is an exact source.
 `host` is a list of alternatives matched against the record's diagnostic host by exact
@@ -3471,7 +3481,8 @@ decoded string. `severityFloor` is `emerg`, `alert`, `crit`, `err`, `warning`,
 `notice`, `info`, `debug` or a digit 0 to 7; a record passes when its diagnostic severity
 is on that ladder at the floor or more severe, and a severity off the ladder does not pass.
 `text` is analyzed by the store's analyzer and a record passes when it holds every token,
-in its raw text or a decoded JSON string. `field` is one JSON field equality, a
+in its raw text or a decoded JSON string; an opaque record holds no text and no term
+selects it, as for a search. `field` is one JSON field equality, a
 `JsonPredicate` with a path and a lexical or decoded value, over the record's native
 occurrences. Host and severity come from the record's source as for a search: the
 source's diagnostic profile over a JSON record, read once per source for the follow, and
@@ -3483,7 +3494,7 @@ The callback receives `TailDelivery` messages in order. A `batch` holds the matc
 records of one flush, in ordinal order, with the bytes accepted. A `gap` holds `dropped`,
 the records lost since the previous delivery, which are older than the next batch, and
 `totalDropped`, every record this follow has lost. The follow forwards from a thread of
-its own and waits for the callback to return before it takes the next delivery. While the
+its own, which takes deliveries until the hand-off to the callback task is full. While the
 callback is busy the subscription fills and the store drops the follow's oldest flushes,
 so a stalled callback never slows intake or another subscriber. `ended` is the last
 delivery when the follow cannot continue, with the failure that ended it; a store that

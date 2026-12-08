@@ -1650,6 +1650,39 @@ fn closing_a_subscription_releases_a_waiting_receiver() {
     );
 }
 
+/// INVARIANT: a subscriber is bounded in record bytes as well as records, so one that
+/// has stopped reading cannot hold more than `SUBSCRIBER_HELD_BYTES`: it loses its oldest
+/// flush when the next would pass the bound, and is told how many records that was.
+#[test]
+fn a_subscriber_that_holds_too_many_bytes_loses_its_oldest_flush() {
+    let tail = super::tail::Tail::default();
+    let subscription = tail.subscribe(1000).expect("subscribes");
+    let flush = |ordinal: u64| super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![super::TailRecord {
+            ordinal: crate::segment::Ordinal::new(ordinal),
+            source: source(),
+            format: Format::Log,
+            received_at_ms: T0,
+            bytes: vec![0; super::SUBSCRIBER_HELD_BYTES / 2 - 1],
+        }],
+    };
+    // Two flushes fit; the third passes the bound and displaces the first.
+    for ordinal in 0..3 {
+        tail.publish(flush(ordinal));
+    }
+    tail.close();
+    assert_eq!(
+        subscription.recv(),
+        Some(super::Delivery::Gap { dropped: 1 })
+    );
+    let mut ordinals = Vec::new();
+    while let Some(super::Delivery::Flush(flush)) = subscription.recv() {
+        ordinals.extend(flush.records.iter().map(|record| record.ordinal.get()));
+    }
+    assert_eq!(ordinals, vec![1, 2]);
+}
+
 /// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
 /// and no side file; the segment still holds its tail, so the next open writes the side
 /// file in full, removes the copy and truncates the segment.

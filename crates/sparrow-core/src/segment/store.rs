@@ -32,7 +32,7 @@ use std::{
 };
 
 pub use self::stats::{RollCounts, StoreStats};
-pub use self::tail::{Delivery, Subscription, TailFlush, TailRecord};
+pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};
 use self::{
     catalog::Catalog,
     flush::{CloseResult, Core, Create, Wiring},

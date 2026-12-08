@@ -4,13 +4,17 @@
 //! The live tail over RPC: a follow subscribes to the segment store once, filters each
 //! flush on its own thread and hands what matches to the caller's callback.
 //!
-//! The store's subscription is the follow's bounded buffer. The forwarding thread takes
-//! one delivery at a time and waits for room in a one-slot channel to the callback task,
-//! so a callback that stalls leaves the thread waiting and the subscription's queue
-//! fills. The store then drops the follow's oldest flushes and counts the records, which
-//! reach the callback in-band as a gap and `status` as a cumulative count. Publishing
-//! only appends to the subscription's queue under its own lock, so a stalled callback
-//! slows neither intake nor any other subscriber.
+//! The store's subscription is the follow's bounded buffer, bounded in records by the
+//! follow's capacity and in bytes by the store's per-subscriber byte bound. Up to two
+//! flushes sit outside that buffer: one in the one-slot channel to the callback task and
+//! one in the forwarding thread's hand, so a stalled callback pins the capacity plus two
+//! flushes. The forwarding thread waits for room in the channel, so a callback that
+//! stalls leaves the thread waiting and the subscription's queue fills. The store then
+//! drops the follow's oldest flushes and counts the records, which reach the callback
+//! in-band as a gap and `status` as a cumulative count. Publishing only appends to the
+//! subscription's queue under its own lock, so a stalled callback slows neither intake
+//! nor any other subscriber. Ending the follow cancels the callback task even while a
+//! delivery is outstanding.
 
 use std::{
     rc::Rc,
@@ -25,14 +29,16 @@ use sparrow_core::{
     TailMatcher, TailSeverity,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     rpc::{invalid, optional, optional_kind, stored_format},
     sparrow_capnp as wire,
 };
 
-/// Records a follow holds when its query names no capacity: the most one flush may carry,
-/// so a single flush never drops itself.
+/// Records a follow holds when its query names no capacity: the store's default bound on
+/// the records of one flush. A request larger than the flush bounds is a flush of its own
+/// and drops itself whenever it exceeds the capacity or the byte bound.
 const DEFAULT_CAPACITY: usize = 65_536;
 /// The most records a follow may ask to hold.
 const MAX_CAPACITY: usize = 1_048_576;
@@ -147,8 +153,20 @@ impl Drop for Running {
     }
 }
 
-/// The capability the caller holds while it follows; releasing it ends the follow.
-struct Handle(Arc<Subscription>);
+/// The capability the caller holds while it follows. Ending it, or releasing it, cancels
+/// the callback task even while a delivery is outstanding: the pending call is dropped,
+/// which releases the forwarder's hand-off channel, the subscription and the count.
+struct Handle {
+    subscription: Arc<Subscription>,
+    cancel: CancellationToken,
+}
+
+impl Handle {
+    fn finish(&self) {
+        self.cancel.cancel();
+        self.subscription.close();
+    }
+}
 
 impl wire::tail_follow::Server for Handle {
     async fn end(
@@ -156,14 +174,14 @@ impl wire::tail_follow::Server for Handle {
         _: wire::tail_follow::EndParams,
         _: wire::tail_follow::EndResults,
     ) -> capnp::Result<()> {
-        self.0.close();
+        self.finish();
         Ok(())
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.0.close();
+        self.finish();
     }
 }
 
@@ -202,20 +220,40 @@ pub(crate) fn follow(
         subscription: Arc::clone(&subscription),
         stats: stats.clone(),
     };
-    tokio::task::spawn_local(async move {
-        let _running = running;
-        while let Some(event) = inbox.recv().await {
-            let ended = matches!(event, Event::Ended(_));
-            if let Err(error) = deliver(&callback, &event).await {
-                tracing::warn!(%error, "live tail callback failed; the follow ends");
-                break;
-            }
-            if ended {
-                break;
+    let cancel = CancellationToken::new();
+    tokio::task::spawn_local({
+        let cancel = cancel.clone();
+        async move {
+            let _running = running;
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    event = inbox.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
+                let ended = matches!(event, Event::Ended(_));
+                let delivered = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    delivered = deliver(&callback, &event) => delivered,
+                };
+                if let Err(error) = delivered {
+                    tracing::warn!(%error, "live tail callback failed; the follow ends");
+                    break;
+                }
+                if ended {
+                    break;
+                }
             }
         }
     });
-    Ok(capnp_rpc::new_client(Handle(subscription)))
+    Ok(capnp_rpc::new_client(Handle {
+        subscription,
+        cancel,
+    }))
 }
 
 /// Take the store's deliveries until the follow or the store ends, passing each flush's
