@@ -375,3 +375,60 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
         "the difference is not claimed durable"
     );
 }
+
+/// The records of the file bytes, as text.
+fn records_of(bytes: &[u8]) -> Vec<String> {
+    let read = read(bytes, SEQUENCE).expect("the file reads");
+    read.pages
+        .iter()
+        .flat_map(|page| page.records())
+        .map(|record| String::from_utf8_lossy(record).trim_end().to_owned())
+        .collect()
+}
+
+/// INVARIANT: a closed segment compacts to canonical bytes that the segment reader
+/// accepts with the same records in the same order; a segment over the budget is
+/// refused with the original bytes untouched, and a file that does not end at a
+/// valid commit is refused as not closed.
+#[test]
+fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
+    use super::{CompactError, CompactionBudget, compact};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["alpha", "beta", "gamma"]).expect("a flush");
+    append(&mut writer, 2, &["delta", "alpha"]).expect("a flush");
+    writer.close().expect("the segment closes");
+    let original = file_bytes(dir.path());
+    let budget = CompactionBudget {
+        rows: 1_000,
+        bytes: 1 << 24,
+    };
+    let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
+    assert_ne!(canonical, original);
+    assert_eq!(records_of(&canonical), records_of(&original));
+
+    let refused = compact(&original, SEQUENCE, CompactionBudget { rows: 1, bytes: 1 });
+    assert!(
+        matches!(refused, Err(CompactError::Stopped { .. })),
+        "{refused:?}"
+    );
+
+    let torn = &original[..original.len() - 5];
+    assert!(
+        matches!(
+            compact(torn, SEQUENCE, budget),
+            Err(CompactError::NotClosed { .. } | CompactError::Read { .. })
+        ),
+        "a torn segment is refused"
+    );
+    let mut zero_tail = original.clone();
+    zero_tail.resize(zero_tail.len() + 16, 0);
+    let zero_result = compact(&zero_tail, SEQUENCE, budget);
+    assert!(
+        matches!(
+            zero_result,
+            Err(CompactError::NotClosed { .. } | CompactError::Read { .. })
+        ),
+        "a zero tail is refused: {zero_result:?}"
+    );
+}
