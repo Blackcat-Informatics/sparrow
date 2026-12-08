@@ -28,6 +28,8 @@ const EXTENSION: &str = ".gts";
 /// The extension of the side file that holds the bytes a recovered segment had after
 /// its last valid frame.
 const TAIL_EXTENSION: &str = ".tail";
+/// The suffix of the temporary copy a side file is written as before it is renamed.
+const TAIL_TEMP: &str = ".tail.tmp";
 
 /// The failure to list `dir`.
 fn unlistable(dir: &Path, error: &io::Error) -> Error {
@@ -92,10 +94,10 @@ fn is_store_file(name: &OsStr) -> bool {
 
 /// Whether `name` is the side file of a segment: 20 decimal digits and `.tail`.
 fn is_tail_file(name: &OsStr) -> bool {
-    let Some(digits) = name
-        .to_str()
-        .and_then(|name| name.strip_suffix(TAIL_EXTENSION))
-    else {
+    let Some(digits) = name.to_str().and_then(|name| {
+        name.strip_suffix(TAIL_TEMP)
+            .or_else(|| name.strip_suffix(TAIL_EXTENSION))
+    }) else {
         return false;
     };
     digits.len() == SEQUENCE_DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -144,7 +146,7 @@ pub(super) fn lock(dir: &Path) -> Result<File, Error> {
 /// # Errors
 /// Returns the reader's error with the file's path, and the failure of a tail move.
 /// The file is neither removed nor rewritten by a refusal.
-pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(), Error> {
+pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<u64, Error> {
     let path = dir.join(sequence.file_name());
     let bytes = fs::read(&path).map_err(|error| {
         Error::new(
@@ -162,10 +164,18 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(),
                 trailing_bytes = trailing,
                 "the highest segment is read to its last valid frame"
             );
-            if trailing > 0 {
-                recover_tail(dir, sequence, &bytes, trailing)?;
+            if trailing == 0 {
+                return u64::try_from(bytes.len()).map_err(|_| {
+                    Error::new(
+                        "STORAGE_FAILURE",
+                        format!(
+                            "the segment {} is longer than a file can hold",
+                            path.display()
+                        ),
+                    )
+                });
             }
-            Ok(())
+            recover_tail(dir, sequence, &bytes, trailing)
         }
         Err(error) => Err(Error::from(error).with_context(&format!(
             "the highest segment {} is refused and stays in place; move it out of the \
@@ -185,19 +195,25 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(),
 ///
 /// # Errors
 /// Returns `STORAGE_FAILURE` when the side file cannot be written, synced or read,
-/// holds other bytes, or the truncated segment does not read to a valid end.
+/// holds other bytes, or the truncated segment does not read to a valid end. On success
+/// it returns the segment's length after the truncate.
 pub(super) fn recover_tail(
     dir: &Path,
     sequence: SegmentSequence,
     bytes: &[u8],
     trailing: usize,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let valid = bytes.len() - trailing;
     let tail = &bytes[valid..];
     let side = dir.join(format!("{sequence}{TAIL_EXTENSION}"));
     let path = dir.join(sequence.file_name());
     match fs::read(&side) {
-        Ok(existing) if existing == tail => {}
+        Ok(existing) if existing == tail => {
+            // The copy is complete (a side file exists only after its rename), but a
+            // crash may have left the rename unsynced; make it durable before the
+            // truncate depends on it.
+            sync_side_file(dir, &side)?;
+        }
         Ok(_) => {
             return Err(Error::new(
                 "STORAGE_FAILURE",
@@ -275,10 +291,13 @@ pub(super) fn recover_tail(
         "the bytes after the last valid frame were moved to a side file; \
          the records they held are not counted"
     );
-    Ok(())
+    Ok(length)
 }
 
-/// Create `side` with `tail` as its whole content and sync it and its directory.
+/// Create `side` with `tail` as its whole content, atomically: the content is written
+/// and synced under a temporary name, renamed to `side`, and the directory is synced.
+/// A crash before the rename leaves only the temporary copy, which the segment still
+/// holds in full; the next open overwrites it.
 fn write_side_file(dir: &Path, side: &Path, tail: &[u8]) -> Result<(), Error> {
     let failed = |error: io::Error| {
         Error::new(
@@ -286,13 +305,33 @@ fn write_side_file(dir: &Path, side: &Path, tail: &[u8]) -> Result<(), Error> {
             format!("could not write the side file {}: {error}", side.display()),
         )
     };
+    let temp = side.with_extension(&TAIL_TEMP[1..]);
     let mut file = OpenOptions::new()
         .write(true)
-        .create_new(true)
-        .open(side)
+        .create(true)
+        .truncate(true)
+        .open(&temp)
         .map_err(failed)?;
     file.write_all(tail).map_err(failed)?;
     file.sync_all().map_err(failed)?;
+    drop(file);
+    fs::rename(&temp, side).map_err(failed)?;
+    File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(failed)
+}
+
+/// Sync the side file at `side` and its directory, so its name and content are durable.
+fn sync_side_file(dir: &Path, side: &Path) -> Result<(), Error> {
+    let failed = |error: io::Error| {
+        Error::new(
+            "STORAGE_FAILURE",
+            format!("could not sync the side file {}: {error}", side.display()),
+        )
+    };
+    File::open(side)
+        .and_then(|file| file.sync_all())
+        .map_err(failed)?;
     File::open(dir)
         .and_then(|directory| directory.sync_all())
         .map_err(failed)

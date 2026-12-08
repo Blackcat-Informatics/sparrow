@@ -303,19 +303,22 @@ impl fmt::Debug for SegmentStore {
 impl SegmentStore {
     /// Open the store in `dir`.
     ///
-    /// The directory must exist and hold only segment files `<sequence>.gts`, the
-    /// lock file `lock` and the state file `state`. The store takes an exclusive lock
-    /// on the lock file, loads the catalogue from the state file and reads every
-    /// segment the state file does not describe. It leaves the segments as written
-    /// and creates no segment file: the first flush does.
+    /// The directory must exist and hold only segment files `<sequence>.gts`, side
+    /// files `<sequence>.tail`, the lock file `lock` and the state file `state`. The
+    /// store takes an exclusive lock on the lock file, loads the catalogue from the state
+    /// file and reads every segment the state file does not describe. The highest
+    /// segment and each segment read at open have the bytes after their last valid frame
+    /// moved to a side file, and the segment is truncated to that frame. No segment file
+    /// is created: the first flush does.
     ///
     /// # Errors
     /// Fails when a bound is zero, when the directory holds another entry (the
     /// error names it), when another store holds the lock (the error names the
     /// directory), when the state file is malformed (the error names it and its
-    /// line), when a segment the state file does not describe cannot be read or synced
-    /// (the error names the file, which stays in place and blocks the store until it is
-    /// moved away), and when a thread cannot be started.
+    /// line), when a segment cannot be read or synced (the error names the file, which
+    /// stays in place and blocks the store until it is moved away), when a side file
+    /// holds bytes other than the ones being moved to it (the error names the side file,
+    /// which is not overwritten), and when a thread cannot be started.
     pub fn open(dir: &Path, config: StoreConfig, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         Self::open_with(dir, config, clock, Box::new(SegmentWriter::create))
     }
@@ -338,11 +341,16 @@ impl SegmentStore {
         directory::segment_sequences(dir)?;
         let lock = directory::lock(dir)?;
         let present = directory::segment_sequences(dir)?;
-        if let Some(&sequence) = present.last() {
-            directory::check_segment(dir, sequence)?;
-        }
         let highest = present.last().copied();
-        let catalog = Arc::new(Mutex::new(Catalog::load(dir, &present)?));
+        let recovered = match highest {
+            Some(sequence) => Some((sequence, directory::check_segment(dir, sequence)?)),
+            None => None,
+        };
+        let mut catalog = Catalog::load(dir, &present)?;
+        if let Some((sequence, length)) = recovered {
+            catalog.set_length(sequence, length)?;
+        }
+        let catalog = Arc::new(Mutex::new(catalog));
         let stats = Arc::new(SharedStats::default());
         let tail = Arc::new(Tail::default());
         let queue = Arc::new(Queue::new(&config));

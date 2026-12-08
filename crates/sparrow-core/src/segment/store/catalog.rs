@@ -115,7 +115,7 @@ impl Catalog {
         catalog.dirty |= !missing.is_empty();
         for sequence in present {
             if !catalog.entries.contains_key(sequence) {
-                catalog.add_from_file(*sequence, Durability::Known)?;
+                catalog.add_from_file(*sequence, Durability::Known, true)?;
             }
         }
         catalog.save()?;
@@ -157,6 +157,7 @@ impl Catalog {
         &mut self,
         sequence: SegmentSequence,
         durability: Durability,
+        recover: bool,
     ) -> Result<(), Error> {
         let path = self.dir.join(sequence.file_name());
         if durability == Durability::Known {
@@ -183,18 +184,19 @@ impl Catalog {
             ))
         })?;
         let trailing = segment.end.trailing_bytes;
-        if trailing > 0 {
-            super::directory::recover_tail(&self.dir, sequence, &bytes, trailing)?;
-        }
-        let length = u64::try_from(bytes.len() - trailing).map_err(|_| {
-            Error::new(
-                "STORAGE_FAILURE",
-                format!(
-                    "the segment {} is longer than the catalogue can hold",
-                    path.display()
-                ),
-            )
-        })?;
+        let length = if recover && trailing > 0 {
+            super::directory::recover_tail(&self.dir, sequence, &bytes, trailing)?
+        } else {
+            u64::try_from(bytes.len()).map_err(|_| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!(
+                        "the segment {} is longer than the catalogue can hold",
+                        path.display()
+                    ),
+                )
+            })?
+        };
         self.entries.insert(
             sequence,
             Entry {
@@ -208,6 +210,29 @@ impl Catalog {
             },
         );
         self.dirty = true;
+        Ok(())
+    }
+
+    /// Set the catalogued size of the described segment `sequence` to `length` after the
+    /// open recovered its tail. Its records and receipt range are unchanged: the moved
+    /// bytes held no complete frame.
+    ///
+    /// # Errors
+    /// Fails when the state file cannot be saved.
+    pub(super) fn set_length(
+        &mut self,
+        sequence: SegmentSequence,
+        length: u64,
+    ) -> Result<(), Error> {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&sequence)
+            .filter(|entry| entry.bytes != length)
+        {
+            entry.bytes = length;
+            self.dirty = true;
+            self.save()?;
+        }
         Ok(())
     }
 

@@ -1610,3 +1610,60 @@ fn a_waiting_subscriber_is_woken_by_a_flush_larger_than_its_room() {
     assert_eq!(delivery, Some(super::Delivery::Gap { dropped: 2 }));
     waiter.join().expect("the waiter ends");
 }
+
+/// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
+/// and no side file; the segment still holds its tail, so the next open writes the side
+/// file in full, removes the copy and truncates the segment.
+#[test]
+fn a_crash_while_the_side_file_is_written_is_completed_at_open() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let sequence = SegmentSequence::new(T0 - 5);
+    let path = written_segment(dir.path(), sequence);
+    let whole = fs::read(&path).expect("the file");
+    let mut padded = whole.clone();
+    padded.resize(padded.len() + 16, 0);
+    fs::write(&path, &padded).expect("the padded file");
+    fs::write(dir.path().join(format!("{sequence}.tail.tmp")), [0; 5]).expect("the partial copy");
+
+    let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
+    store.shutdown().expect("the store shuts down");
+    assert_eq!(fs::read(&path).expect("the segment"), whole);
+    assert_eq!(
+        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
+        vec![0; 16]
+    );
+    assert!(!dir.path().join(format!("{sequence}.tail.tmp")).exists());
+}
+
+/// INVARIANT: the highest segment of unknown durability, whose close failed and whose
+/// state entry is recorded with durability 0, has its zero tail recovered at open, and
+/// its catalogued size becomes its size after the truncate.
+#[test]
+fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
+    let fixture = Fixture::new(config());
+    let failed = seq(&fixture.append(&["alpha", "beta"]).expect("appended"));
+    fixture
+        .plan
+        .faults(0)
+        .sync_all
+        .store(true, Ordering::SeqCst);
+    let dir = fixture.dir.path().to_path_buf();
+    fixture.store.shutdown().expect("the store shuts down");
+    let path = dir.join(failed.file_name());
+    let whole = fs::read(&path).expect("the segment");
+    let mut padded = whole.clone();
+    padded.resize(padded.len() + 9, 0);
+    fs::write(&path, &padded).expect("the padded segment");
+
+    let store = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens");
+    assert_eq!(
+        store.catalog_bytes(),
+        u64::try_from(whole.len()).expect("a length")
+    );
+    store.shutdown().expect("the store shuts down");
+    assert_eq!(fs::read(&path).expect("the segment"), whole);
+    assert_eq!(
+        fs::read(side_file(&dir, failed)).expect("the side file"),
+        vec![0; 9]
+    );
+}

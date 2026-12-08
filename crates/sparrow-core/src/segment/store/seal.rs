@@ -206,7 +206,9 @@ pub(super) fn finish(
                 } else {
                     Durability::Known
                 };
-                if let Err(error) = catalog.add_from_file(failure.written.sequence, durability) {
+                if let Err(error) =
+                    catalog.add_from_file(failure.written.sequence, durability, false)
+                {
                     tracing::error!(%error, "a failed close could not be recorded from its file");
                 }
             }
