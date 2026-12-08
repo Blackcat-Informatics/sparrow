@@ -352,6 +352,23 @@ pub struct ArtifactReceipt {
     pub record_ids: Vec<String>,
     /// Acknowledged write durability.
     pub durability: wire::Durability,
+    /// The segment that holds this acceptance on a scratch instance; absent on a production
+    /// instance and on an acceptance that appended nothing.
+    pub segment_receipt: Option<SegmentReceipt>,
+}
+
+/// Where a scratch instance appended an acceptance: the segment, its receipt time and the
+/// ordinals of its first and last record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentReceipt {
+    /// The segment's sequence.
+    pub sequence: u64,
+    /// The receipt time in Unix milliseconds.
+    pub received_at_ms: u64,
+    /// Ordinal of the acceptance's first record in the segment.
+    pub first_ordinal: u64,
+    /// Ordinal of the acceptance's last record in the segment.
+    pub last_ordinal: u64,
 }
 
 impl ArtifactReceipt {
@@ -394,6 +411,18 @@ impl ArtifactReceipt {
                 .map(|id| Ok(id?.to_str()?.to_owned()))
                 .collect::<Result<_, Error>>()?,
             durability: value.get_durability()?,
+            segment_receipt: match value.get_segment_receipt()?.which()? {
+                wire::optional_segment_receipt::Absent(()) => None,
+                wire::optional_segment_receipt::Value(value) => {
+                    let value = value?;
+                    Some(SegmentReceipt {
+                        sequence: value.get_sequence(),
+                        received_at_ms: value.get_received_at_ms(),
+                        first_ordinal: value.get_first_ordinal(),
+                        last_ordinal: value.get_last_ordinal(),
+                    })
+                }
+            },
         };
         receipt.validate()?;
         Ok(receipt)
@@ -616,6 +645,7 @@ mod tests {
             payload_id: expected.payload_id.clone(),
             record_ids: vec!["record:test".into()],
             durability: wire::Durability::Durable,
+            segment_receipt: None,
         };
         assert_eq!(expected.certify(valid.clone()).unwrap(), valid);
         for alteration in 0..8 {
