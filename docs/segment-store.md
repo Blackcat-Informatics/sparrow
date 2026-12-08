@@ -18,7 +18,7 @@ allocation by reference to this document.
 ## 1. Status
 
 The stored format is fixed. A scratch-role daemon configured with `segment_store_path`
-appends its inline intake to this store; no other daemon path reaches it, and a
+appends its inline intake to this store, and its `sequenceRead` method reads from it; a
 production daemon never opens it. The scratch contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
 default bounds in section 10 are provisional.
