@@ -55,6 +55,14 @@ sequence still yields a higher sequence.
   segment that was open when the last store stopped. It is left as written: a header
   prefix or a torn tail stays in place and is never appended to. The next flush creates
   a new segment of a higher sequence.
+- A zero-filled tail on that segment is not a torn tail. The reader refuses it, so `open`
+  refuses the segment and blocks the store until an operator moves it out of the
+  directory, which also removes its records from the store. A power loss can leave such a
+  tail where the unsynced bytes were. This is a limit of the store's reader; it is not
+  handled by a repair.
+- A restart reports no count of records lost to a truncated tail. The unknown-durability
+  counters are per process and are not persisted, so a restart does not count the records
+  of receipts acknowledged before their sync that a power loss took.
 - `open` reads each other segment only when the state file does not describe it (section
   4.1). A segment that the state file describes is not read at open.
 - A segment the reader refuses fails `open` with the reader's error and the file's path.
@@ -75,12 +83,17 @@ sequence still yields a higher sequence.
   removed at open.
 - `open` refuses a state file it cannot parse, naming the file and the line. It drops an
   entry whose file is gone. It reads and records each closed segment that has no entry.
-- A close that fails is recorded from its segment file. A state save that fails is logged
-  and the catalogue stays dirty: the next save retries it, and the next open reads any
-  segment the state file misses. The writer keeps appending through a failed save.
+  Before it records a segment read at open, it syncs the segment's file, so an entry
+  never describes bytes that a power loss could still remove.
+- A close that fails is recorded from its segment file, after the file is synced. A
+  segment whose sync fails is not recorded; the next open reads it and syncs it again. A
+  close that panics is not recorded; the next open reads it. A state save that fails is
+  logged and the catalogue stays dirty: the next save retries it, and the next open reads
+  any segment the state file misses. The writer keeps appending through a failed save.
 - `pin` and `unpin` take a sequence of a closed segment. `mark_archived` records the
   length and digest of an archive copy that the caller has verified; the store does not
-  verify the archive itself. The digest is one token with no whitespace.
+  verify the archive itself. The digest is one non-empty ASCII token without whitespace,
+  and it is not `-`, which a state line reserves for an absent value.
 
 ### 4.2 Retention
 
@@ -88,10 +101,18 @@ sequence still yields a higher sequence.
   an archive mark whose length equals the file's current length; and it is expired. A
   segment is expired when its greatest receipt time plus the retention (section 10) is
   not after the clock's reading. A segment with no record is expired.
+- The highest catalogued segment is never deleted. Its sequence is the floor that keeps
+  sequences from being reused after a restart (section 3), so the store keeps it until a
+  higher segment closes.
 - A deletion unlinks the file, syncs the directory, drops the entry and saves the state.
-  A failure stops `retain`; the deletions made before it stay made.
-- `catalog_bytes` is the sum of the file lengths of the closed segments. It measures disk
-  use; it does not limit it.
+  A failure stops `retain`; the deletions made before it stay made, and the sequences
+  deleted are logged with the failure.
+- The bytes of a deleted segment return to the disk when its last descriptor closes. The
+  sync thread holds the handle of the last rolled segment until the next segment is
+  created (section 7), so those bytes return then rather than at the deletion.
+- `catalog_bytes` is the sum of the file lengths of the catalogued closed segments. It
+  excludes the open segment and a rolled segment whose close has not yet recorded it. It
+  measures disk use; it does not limit it.
 
 ## 5. Queue and appender
 
@@ -161,6 +182,11 @@ sequence still yields a higher sequence.
   completed its seal.
 - The syncs of one segment, through the handle and in `close`, run one at a time;
   an append never waits for a sync.
+- Recording a close writes the state file under the catalogue lock: the segment's fsync,
+  then the state file's fsync, rename and directory sync. Retention holds that lock across
+  its unlinks and their directory sync. The writer thread does not take the lock, but it
+  waits for the seal thread at the pending bound, so a long save or retention can hold
+  intake there.
 - The seal thread closes each rolled segment, in the order the segments were rolled.
   Closing a segment syncs it and waits for any sync in flight on its handle. A rolled
   segment is not reported sealed, durable or eligible for archive until that close

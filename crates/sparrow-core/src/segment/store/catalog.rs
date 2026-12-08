@@ -126,13 +126,24 @@ impl Catalog {
         self.dirty = true;
     }
 
-    /// Record a closed segment from its file, for a close whose report is not
-    /// available or a segment the state file does not describe.
+    /// Record a closed segment from its file: a close that failed, or a segment the
+    /// state file does not describe. The file is synced before it is recorded, so an
+    /// entry never describes bytes that a power loss could still remove. A segment
+    /// whose sync fails is not recorded.
     ///
     /// # Errors
-    /// Fails when the file cannot be read or is refused, naming the file.
+    /// Fails when the file cannot be synced or read, or when the reader refuses it;
+    /// the error names the file. Nothing is recorded then.
     pub(super) fn add_from_file(&mut self, sequence: SegmentSequence) -> Result<(), Error> {
         let path = self.dir.join(sequence.file_name());
+        File::open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("could not sync {}: {error}", path.display()),
+                )
+            })?;
         let bytes = fs::read(&path).map_err(|error| {
             Error::new(
                 "STORAGE_FAILURE",
@@ -141,7 +152,8 @@ impl Catalog {
         })?;
         let segment = read(&bytes, sequence).map_err(|error| {
             Error::from(error).with_context(&format!(
-                "the segment {} is refused and stays in place",
+                "the segment {} is refused and blocks the store until it is moved out of the \
+                 directory",
                 path.display()
             ))
         })?;
@@ -194,17 +206,17 @@ impl Catalog {
     /// Record the archive copy of a closed segment, and save the state.
     ///
     /// # Errors
-    /// Fails when no closed segment has `sequence`, when the digest is empty or
-    /// holds whitespace, and when the state cannot be saved.
+    /// Fails when no closed segment has `sequence`, when the digest is not a valid
+    /// digest token (see [`valid_digest`]), and when the state cannot be saved.
     pub(super) fn mark_archived(
         &mut self,
         sequence: SegmentSequence,
         copy: ArchiveCopy,
     ) -> Result<(), Error> {
-        if copy.digest.is_empty() || copy.digest.chars().any(char::is_whitespace) {
+        if !valid_digest(&copy.digest) {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
-                "an archive digest is one non-empty token without whitespace",
+                "an archive digest is one non-empty ASCII token without whitespace, and is not `-`",
             ));
         }
         let entry = self.entry_mut(sequence)?;
@@ -221,17 +233,24 @@ impl Catalog {
     /// A segment is expired when its greatest receipt time plus `retention_ms` is not
     /// after `now_ms`. A segment with no record has no receipt time and is expired.
     ///
+    /// The catalogue's highest segment is never deleted. Its sequence is the floor
+    /// that keeps sequences from being reused after a restart, so the store keeps it
+    /// until a higher segment closes.
+    ///
     /// # Errors
     /// Fails when a file cannot be deleted or the directory or state cannot be synced;
     /// the deletions made before the failure stay made and the state is saved for them.
+    /// The sequences deleted before the failure are logged with it.
     pub(super) fn retain(
         &mut self,
         now_ms: u64,
         retention_ms: u64,
     ) -> Result<Vec<SegmentSequence>, Error> {
+        let highest = self.entries.keys().next_back().copied();
         let candidates: Vec<SegmentSequence> = self
             .entries
             .iter()
+            .filter(|(sequence, _)| Some(**sequence) != highest)
             .filter(|(_, entry)| expired(entry, now_ms, retention_ms) && !entry.pinned)
             .filter(|(sequence, entry)| self.archived_at_length(**sequence, entry))
             .map(|(sequence, _)| *sequence)
@@ -253,7 +272,15 @@ impl Catalog {
             self.sync_dir()
         };
         let saved = self.save();
-        outcome.and(synced).and(saved)?;
+        let outcome = outcome.and(synced).and(saved);
+        if let Err(error) = &outcome {
+            tracing::error!(
+                %error,
+                ?deleted,
+                "retention stopped before it finished; these segments were deleted"
+            );
+        }
+        outcome?;
         Ok(deleted)
     }
 
@@ -335,6 +362,12 @@ impl Catalog {
                 )
             })
     }
+}
+
+/// Whether `digest` is a valid archive digest: one non-empty ASCII token without
+/// whitespace, and not the absent placeholder, which a state line reserves.
+fn valid_digest(digest: &str) -> bool {
+    !digest.is_empty() && digest != ABSENT && digest.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// Whether an entry is expired at `now_ms` under `retention_ms`.
@@ -430,7 +463,7 @@ fn parse_line(line: &str) -> Result<(SegmentSequence, Entry), &'static str> {
     }
     let archive = match (*archive_bytes, *archive_digest) {
         (ABSENT, ABSENT) => None,
-        (length, digest) if digest != ABSENT && !digest.is_empty() => Some(ArchiveCopy {
+        (length, digest) if valid_digest(digest) => Some(ArchiveCopy {
             bytes: number(length)?,
             digest: digest.to_owned(),
         }),
@@ -471,7 +504,8 @@ fn malformed(path: &Path, line: usize, detail: &str) -> Error {
         "STORAGE_FAILURE",
         format!(
             "the state file {} is malformed at line {line}: {detail}; move it out of the \
-             directory to rebuild the catalogue from the segment files",
+             directory to rebuild the catalogue from the segment files, which drops every \
+             pin and archive mark",
             path.display()
         ),
     )

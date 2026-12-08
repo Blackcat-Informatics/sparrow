@@ -189,6 +189,25 @@ pub(super) fn finish(
             outcome
         );
     }
+    // The catalogue is updated before the counters: if recording panics, the segment is
+    // counted once, by the panic handler, rather than counted here and again there.
+    // A clean close is recorded from its close report. A failed close is recorded from
+    // its file, which add_from_file syncs first; a file that cannot be synced or read
+    // is not recorded, and the next open reads it again.
+    {
+        let mut catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        match &result {
+            Ok(closed) => catalog.record(closed),
+            Err(failure) => {
+                if let Err(error) = catalog.add_from_file(failure.written.sequence) {
+                    tracing::error!(%error, "a failed close could not be recorded from its file");
+                }
+            }
+        }
+        if let Err(error) = catalog.save() {
+            tracing::error!(%error, "a closed segment could not be recorded in the state file");
+        }
+    }
     stats.update(|stats| {
         stats.unknown_durability_records += unknown;
         stats.failed_syncs += u64::from(failed_sync);
@@ -197,14 +216,5 @@ pub(super) fn finish(
             stats.roll_time += took;
         }
     });
-    // Only a clean close is catalogued here. A failed or panicked close is catalogued
-    // by the next open, which reads any segment the state file does not describe.
-    if let Ok(closed) = &result {
-        let mut catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
-        catalog.record(closed);
-        if let Err(error) = catalog.save() {
-            tracing::error!(%error, "a closed segment could not be recorded in the state file");
-        }
-    }
     result
 }
