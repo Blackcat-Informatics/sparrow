@@ -88,6 +88,7 @@ pub(crate) mod syslog;
 mod table_options;
 pub(crate) mod tail;
 pub(crate) mod tail_evidence;
+pub(crate) mod tail_filter;
 mod tail_ranges;
 mod temporal_index;
 mod text_index;

@@ -115,6 +115,8 @@ pub struct Rpc {
     pause: crate::floor_pause::FloorPause,
     /// The archive worker's published state (#365); `notConfigured` without a worker.
     archive: crate::archive::ArchiveStatus,
+    /// The live tail follows, shared by every connection and reported by `status`.
+    tail: crate::live_tail::FollowStats,
 }
 
 /// The full typed service and the ingest socket run no CHAP; only anonymous TCP does.
@@ -275,6 +277,7 @@ impl Rpc {
             intake: None,
             ingest_socket: None,
             admin: None,
+            tail: crate::live_tail::FollowStats::default(),
         }
     }
 
@@ -1058,7 +1061,9 @@ fn query_text(
     optional(value).map_err(invalid)
 }
 
-fn optional_kind(value: wire::optional_kind::Reader<'_>) -> capnp::Result<Option<String>> {
+pub(crate) fn optional_kind(
+    value: wire::optional_kind::Reader<'_>,
+) -> capnp::Result<Option<String>> {
     match value.which()? {
         wire::optional_kind::Absent(()) => Ok(None),
         wire::optional_kind::Value(kind) => Ok(Some(
@@ -1553,7 +1558,7 @@ fn context_side(
     Ok(())
 }
 
-fn optional(value: wire::optional_text::Reader<'_>) -> capnp::Result<Option<String>> {
+pub(crate) fn optional(value: wire::optional_text::Reader<'_>) -> capnp::Result<Option<String>> {
     match value.which()? {
         wire::optional_text::Absent(()) => Ok(None),
         wire::optional_text::Value(value) => Ok(Some(value?.to_str()?.to_owned())),
@@ -2709,6 +2714,47 @@ impl wire::sparrow::Server for Rpc {
         Ok(())
     }
 
+    async fn tail_follow(
+        self: Rc<Self>,
+        params: wire::sparrow::TailFollowParams,
+        mut results: wire::sparrow::TailFollowResults,
+    ) -> capnp::Result<()> {
+        let input = params.get()?;
+        let started = async {
+            let request = crate::live_tail::decode(input.get_query().map_err(invalid)?)?;
+            self.check_store(&request.store_id)?;
+            let segments = self.store.segment_store().ok_or_else(|| {
+                Error::new(
+                    "UNSUPPORTED",
+                    "the live tail needs a scratch instance with a segment store",
+                )
+            })?;
+            let filter = request.filter;
+            let matcher = self
+                .lookup(move |store, _| store.tail_matcher(filter))
+                .await?;
+            let callback = input.get_callback().map_err(invalid)?;
+            let follow = crate::live_tail::follow(
+                segments,
+                &self.tail,
+                matcher,
+                request.capacity,
+                callback,
+            )?;
+            Ok::<_, Error>((follow, self.store.store_id()?))
+        }
+        .await;
+        match started {
+            Ok((follow, store_id)) => {
+                let mut out = results.get().init_result().init_ok();
+                out.set_store_id(&store_id);
+                out.set_follow(follow);
+            }
+            Err(error) => failure(results.get().init_result(), error),
+        }
+        Ok(())
+    }
+
     async fn ingest_part_receipt(
         self: Rc<Self>,
         params: wire::sparrow::IngestPartReceiptParams,
@@ -3537,6 +3583,7 @@ impl wire::sparrow::Server for Rpc {
                     .encode(admission, self.connections.as_deref());
                 crate::transport::encode_lease_limits(out.reborrow().init_connection_lease());
                 self.pause.encode(out.reborrow().init_floor_pause());
+                self.tail.encode(out.reborrow().init_tail_follow());
                 match &self.ingest_socket {
                     Some(socket) => socket.encode(out.reborrow().init_ingest_socket().init_value()),
                     None => out.reborrow().init_ingest_socket().set_absent(()),

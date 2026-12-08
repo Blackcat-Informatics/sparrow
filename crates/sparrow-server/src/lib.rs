@@ -32,6 +32,7 @@ mod ingest_gate;
 pub mod ingest_socket;
 pub mod journal_export;
 pub mod journal_forward;
+mod live_tail;
 mod pressure;
 pub mod pressure_wake;
 mod query_only;

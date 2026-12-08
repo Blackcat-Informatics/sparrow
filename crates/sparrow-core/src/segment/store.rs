@@ -32,7 +32,7 @@ use std::{
 };
 
 pub use self::stats::{RollCounts, StoreStats};
-pub use self::tail::{Delivery, Subscription, TailFlush, TailRecord};
+pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};
 use self::{
     catalog::Catalog,
     flush::{CloseResult, Core, Create, Wiring},
@@ -495,6 +495,20 @@ impl SegmentStore {
     /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
     pub fn subscribe(&self, capacity: usize) -> Result<Subscription, Error> {
         self.tail.subscribe(capacity)
+    }
+
+    /// As [`SegmentStore::subscribe`], adding each record the subscription drops to `lost`
+    /// as it is dropped, so the count includes records the subscriber ends without taking
+    /// as a gap.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
+    pub fn subscribe_counting(
+        &self,
+        capacity: usize,
+        lost: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Subscription, Error> {
+        self.tail.subscribe_counting(capacity, lost)
     }
 
     /// A handle that appends requests to this store.

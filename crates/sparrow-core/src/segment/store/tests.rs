@@ -1611,6 +1611,114 @@ fn a_waiting_subscriber_is_woken_by_a_flush_larger_than_its_room() {
     waiter.join().expect("the waiter ends");
 }
 
+/// INVARIANT: closing a subscription from another thread ends a waiting `recv` with
+/// `None` and discards what the subscription holds, so a forwarder blocked on an idle
+/// store is released when its follow ends. The waiter may reach `recv` before or after
+/// the close; both orders end it. The channel receive is a hang guard, not a timing
+/// assertion.
+#[test]
+fn closing_a_subscription_releases_a_waiting_receiver() {
+    let tail = Arc::new(super::tail::Tail::default());
+    let subscription = Arc::new(tail.subscribe(4).expect("subscribes"));
+    let (delivered, received) = mpsc::channel();
+    let waiter = thread::spawn({
+        let subscription = Arc::clone(&subscription);
+        move || {
+            let _ = delivered.send(subscription.recv());
+        }
+    });
+    subscription.close();
+    let delivery = received
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the waiter is released");
+    assert_eq!(delivery, None);
+    waiter.join().expect("the waiter ends");
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![super::TailRecord {
+            ordinal: crate::segment::Ordinal::new(0),
+            source: source(),
+            format: Format::Log,
+            received_at_ms: T0,
+            bytes: b"r\n".to_vec(),
+        }],
+    });
+    assert_eq!(
+        subscription.recv(),
+        None,
+        "a closed subscription is offered nothing"
+    );
+}
+
+/// INVARIANT: a subscriber is bounded in record bytes as well as records, so one that
+/// has stopped reading cannot hold more than `SUBSCRIBER_HELD_BYTES`: it loses its oldest
+/// flush when the next would pass the bound, and is told how many records that was.
+#[test]
+fn a_subscriber_that_holds_too_many_bytes_loses_its_oldest_flush() {
+    let tail = super::tail::Tail::default();
+    let subscription = tail.subscribe(1000).expect("subscribes");
+    let flush = |ordinal: u64| super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![super::TailRecord {
+            ordinal: crate::segment::Ordinal::new(ordinal),
+            source: source(),
+            format: Format::Log,
+            received_at_ms: T0,
+            bytes: vec![0; super::SUBSCRIBER_HELD_BYTES / 2 - 1],
+        }],
+    };
+    // Two flushes fit; the third passes the bound and displaces the first.
+    for ordinal in 0..3 {
+        tail.publish(flush(ordinal));
+    }
+    tail.close();
+    assert_eq!(
+        subscription.recv(),
+        Some(super::Delivery::Gap { dropped: 1 })
+    );
+    let mut ordinals = Vec::new();
+    while let Some(super::Delivery::Flush(flush)) = subscription.recv() {
+        ordinals.extend(flush.records.iter().map(|record| record.ordinal.get()));
+    }
+    assert_eq!(ordinals, vec![1, 2]);
+}
+
+/// INVARIANT: a counted subscription adds each record it drops to the caller's counter
+/// as it is dropped, so records still pending as a gap when the subscription is closed
+/// are in the count. The count is read after the close, which discards the gap.
+#[test]
+fn a_counted_subscription_keeps_the_records_it_dropped_after_it_is_closed() {
+    let tail = super::tail::Tail::default();
+    let lost = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let subscription = tail
+        .subscribe_counting(1, Arc::clone(&lost))
+        .expect("subscribes");
+    let record = |ordinal: u64| super::TailRecord {
+        ordinal: crate::segment::Ordinal::new(ordinal),
+        source: source(),
+        format: Format::Log,
+        received_at_ms: T0,
+        bytes: b"r\n".to_vec(),
+    };
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(0), record(1)],
+    });
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(2)],
+    });
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(3)],
+    });
+    // The first flush dropped itself (2) and the third displaced the second (1).
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
+    subscription.close();
+    assert_eq!(subscription.recv(), None, "the pending gap is discarded");
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
 /// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
 /// and no side file; the segment still holds its tail, so the next open writes the side
 /// file in full, removes the copy and truncates the segment.

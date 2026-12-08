@@ -361,6 +361,9 @@ struct Status {
   producerProfiles @68 :List(Text);
   connectionLease @69 :ConnectionLeaseLimits;
   importJournals @70 :ImportJournalStatus;
+  # Schema 76 additive: the live tail follows. A reader that does not know this field sees no
+  # change.
+  tailFollow @71 :TailFollowStatus;
 }
 # What a store is for, fixed at creation from the `instance_role` configuration key. A sender
 # that must refuse the live store reads it from `Discovery`. `unspecified` is a store with no
@@ -1128,6 +1131,11 @@ interface Sparrow {
   # firstOrdinal..endOrdinal (end exclusive), in ordinal order. A store with no such segment
   # answers NOT_FOUND.
   sequenceRead @58 (query :SequenceReadQuery) -> (result :Result(SequenceReadPage));
+  # Schema 76 additive: follow the records a scratch instance accepts after the call, filtered at
+  # the server. The server hands each matching flush, and each gap, to `callback` in order and
+  # returns once the follow is subscribed. Calling `end` on the returned `follow` or releasing it
+  # ends the follow, as does the callback failing. A daemon with no segment store answers UNSUPPORTED.
+  tailFollow @59 (query :TailQuery, callback :TailCallback) -> (result :Result(TailStarted));
 }
 
 struct TcpChallenge { nonce @0 :Data; }
@@ -1291,3 +1299,39 @@ struct SequenceRecord { ordinal @0 :UInt64; bytes @1 :Data; }
 struct SequenceReadPage {
   storeId @0 :Text; sequence @1 :UInt64; records @2 :List(SequenceRecord);
 }
+
+# Schema 76 additive: the live tail. Every present member of a filter must hold for a record
+# to be delivered. `host` is any one of its alternatives, by exact diagnostic host. The severity
+# floor is `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info`, `debug` or a digit 0 to
+# 7; a record passes at that level or a more severe one on its diagnostic severity. `text` is
+# analyzed by the store's analyzer and a record must hold every token. `field` is one JSON
+# field equality: a path with an exact lexical or decoded value.
+struct OptionalJsonPredicate { union { absent @0 :Void; value @1 :JsonPredicate; } }
+struct TailFilter {
+  source @0 :OptionalText; host @1 :List(Text); severityFloor @2 :OptionalText;
+  text @3 :OptionalText; field @4 :OptionalJsonPredicate;
+}
+# `capacity` is the records the follow may hold while its callback is busy, beside a byte bound
+# of 64 MiB on the queued bytes; zero selects the server's default. Three flushes sit outside
+# that buffer: the one being delivered, the one in the hand-off and the one in the forwarder's
+# hand. They are additional to the byte bound, and each is bounded by the flush limit of 65,536
+# records and 16 MiB unless one request is larger. A follow that falls behind loses its oldest
+# flushes and is told how many records in a `gap` delivery.
+struct TailQuery { storeId @0 :Text; filter @1 :TailFilter; capacity @2 :UInt32; }
+struct TailRecord {
+  ordinal @0 :UInt64; source @1 :Text; format @2 :Format; receivedAt @3 :Instant; bytes @4 :Data;
+}
+# One flush's matching records, in ordinal order, all in one segment.
+struct TailBatch { sequence @0 :UInt64; records @1 :List(TailRecord); }
+# `dropped` counts the records lost since the previous delivery, all older than the next batch;
+# `totalDropped` counts every record this follow has lost.
+struct TailGap { dropped @0 :UInt64; totalDropped @1 :UInt64; }
+struct TailDelivery { union { batch @0 :TailBatch; gap @1 :TailGap; ended @2 :Failure; } }
+# The follow's last delivery is `ended` when it cannot continue; a store that shuts down ends it
+# with no delivery.
+interface TailCallback { deliver @0 (delivery :TailDelivery) -> (); }
+interface TailFollow { end @0 () -> (); }
+struct TailStarted { storeId @0 :Text; follow @1 :TailFollow; }
+# Follows since the daemon started: how many run now, and the records they lost, counted as the
+# store drops them, including those a follow ended without taking as a gap.
+struct TailFollowStatus { active @0 :UInt32; droppedRecords @1 :UInt64; }

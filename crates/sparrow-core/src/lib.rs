@@ -23,11 +23,11 @@ pub use query::{
 };
 pub use segment::{
     AppendReceipt, Clock, CompactError, CompactionBudget, CutBack, Delivery, EndsFault,
-    FramingFault, Ordinal, PageFault, RollCounts, RowFault, SegmentBatch, SegmentCloseFailure,
-    SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState, SegmentError, SegmentPage,
-    SegmentPosition, SegmentRead, SegmentRecords, SegmentSequence, SegmentSource, SegmentStore,
-    SegmentSyncHandle, SegmentWriter, StoreAppender, StoreBatch, StoreConfig, StoreShutdown,
-    StoreStats, Subscription, SyncReport, SystemClock, TailFlush, TailRecord,
+    FramingFault, Ordinal, PageFault, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES, SegmentBatch,
+    SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState, SegmentError,
+    SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentSequence, SegmentSource,
+    SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender, StoreBatch, StoreConfig,
+    StoreShutdown, StoreStats, Subscription, SyncReport, SystemClock, TailFlush, TailRecord,
     compact as compact_segment_bytes, read as read_segment,
 };
 pub use storage::archive::{
@@ -149,6 +149,7 @@ pub use storage::tail::{
 pub use storage::tail_evidence::{
     MAX_NAMED_UNRECORDED_TAILS, TailRegistryEvidence, UnrecordedTail,
 };
+pub use storage::tail_filter::{TailFilter, TailMatcher, TailSeverity};
 pub use storage::watch_registry::MAX_WATCH_REGISTRY_BYTES;
 pub use storage::{
     Artifact, Config, Error, INLINE_ARTIFACT_BYTES, OpenPhase, Pin, QUERY_SCOPE_PROFILE,

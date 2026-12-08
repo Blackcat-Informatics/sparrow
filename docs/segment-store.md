@@ -217,14 +217,23 @@ accepted. The writer hands a flush to every live subscriber before it answers th
 flush's requests; it never waits for a subscriber. Records are copied only while a
 subscriber is present.
 
-A subscriber holds at most `capacity` records, at least one. When a flush would exceed
-that, the subscriber drops its oldest flushes first. A flush larger than the whole
-capacity drops everything held and itself. The records dropped since the last delivery
-arrive as one `Delivery::Gap { dropped }` before the flushes that remain. Shutdown ends
+A subscriber holds at most `capacity` records, at least one, and 64 MiB of record bytes,
+the default bound on the record bytes in the queue. When a flush would exceed
+either, the subscriber drops its oldest flushes first. A flush larger than the whole
+capacity or the byte bound drops everything held and itself. The records dropped since
+the last delivery arrive as one `Delivery::Gap { dropped }` before the flushes that remain. Shutdown ends
 every subscription after it has delivered what it holds. A dropped `Subscription`
-stops being offered flushes.
+stops being offered flushes. `Subscription::close` ends a subscription from another
+thread at once: it discards what it holds, takes no more flushes and releases a thread
+waiting in `recv`. `subscribe_counting` adds each record a subscription drops to a
+caller's counter at the moment it is dropped, so the count includes records the
+subscriber ends without taking as a gap.
 
-The tail does not replay records from an earlier position and is not served over RPC.
+The tail does not replay records from an earlier position. The `tailFollow` method
+serves it over RPC (see the interfaces document): the daemon subscribes once per follow
+with a bounded capacity, filters each flush on a thread of its own and hands the matching
+records to the caller's callback. A callback that stalls leaves that thread waiting, so
+the follow's subscription fills and drops; the publish path never waits on it.
 
 ## 7. Sync and seal threads
 
@@ -320,13 +329,14 @@ of unknown durability.
 | record bytes in the queue | 64 MiB |
 | records in a flush | 65,536 |
 | record bytes in a flush | 16 MiB |
+| record bytes one subscriber holds | 64 MiB |
 
 ## 11. What the store does not do
 
 - It does not make a receipt wait for durability.
 - It does not gather records of quiet sources across flushes. A flush takes what is
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
-- It does not replay the live tail from a record identity or serve it over RPC.
+- It does not replay the live tail from a record identity.
 - It does not archive segments or verify an archive copy; the caller verifies a copy
   before it marks one. It enforces no disk budget. Its daemon paths are the scratch
   inline intake in section 1 and the `sequenceRead` method, which reads its segments.

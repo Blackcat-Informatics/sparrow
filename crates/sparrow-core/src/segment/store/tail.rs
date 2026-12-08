@@ -4,14 +4,17 @@
 //! The live tail: each flush the store appends is handed to the subscribers that
 //! follow it.
 //!
-//! A subscriber holds at most its capacity in records. When it falls behind, the
-//! oldest flushes are dropped and the count of dropped records is delivered in-band,
+//! A subscriber holds at most its capacity in records and [`SUBSCRIBER_HELD_BYTES`] in
+//! record bytes. When it falls behind, the oldest flushes are dropped and the count of dropped records is delivered in-band,
 //! as a [`Delivery::Gap`] before the flushes that remain. The writer never waits
 //! for a subscriber: publishing takes each subscriber's lock only to append.
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::StoreBatch;
@@ -58,19 +61,35 @@ pub enum Delivery {
     },
 }
 
+/// The most record bytes one subscriber holds. It is the default bound on the record
+/// bytes in the writer's queue, so a subscriber that has stopped reading never holds more
+/// than the store admits in flight. A flush with more bytes than this drops itself.
+pub const SUBSCRIBER_HELD_BYTES: usize = 64 * 1024 * 1024;
+
 /// The state one subscriber shares with the publisher.
 #[derive(Debug)]
 struct Shared {
     capacity: usize,
+    /// Told each record the subscriber drops, when the subscriber is counted.
+    lost: Option<Arc<AtomicU64>>,
     state: Mutex<State>,
     ready: Condvar,
 }
 
+/// One flush in a subscriber's queue, with the record bytes it holds.
+#[derive(Debug)]
+struct Queued {
+    flush: Arc<TailFlush>,
+    bytes: usize,
+}
+
 #[derive(Debug, Default)]
 struct State {
-    queue: VecDeque<Arc<TailFlush>>,
+    queue: VecDeque<Queued>,
     /// The records held in `queue`.
     held: usize,
+    /// The record bytes held in `queue`.
+    held_bytes: usize,
     /// The records dropped and not yet delivered as a gap.
     dropped: u64,
     /// Set when the store has shut down: no more flushes will arrive.
@@ -82,37 +101,70 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queue one flush, dropping the oldest flushes until it fits. A flush larger
-    /// than the whole capacity drops everything held and itself.
-    fn offer(&self, flush: &Arc<TailFlush>) {
+    /// Add `records` to the counter of lost records, if the subscriber has one, as they
+    /// are dropped, and return them as a count.
+    fn count_lost(&self, records: usize) -> u64 {
+        let records = u64::try_from(records).unwrap_or(u64::MAX);
+        if let Some(lost) = &self.lost {
+            lost.fetch_add(records, Ordering::Relaxed);
+        }
+        records
+    }
+
+    /// Queue one flush, dropping the oldest flushes until it fits within the capacity
+    /// in records and [`SUBSCRIBER_HELD_BYTES`] in bytes. A flush larger than either
+    /// bound drops everything held and itself.
+    fn offer(&self, flush: &Arc<TailFlush>, bytes: usize) {
         let count = flush.records.len();
         let mut state = self.lock();
-        if count > self.capacity {
+        if state.closed {
+            return;
+        }
+        if count > self.capacity || bytes > SUBSCRIBER_HELD_BYTES {
             let lost = state.held + count;
             state.queue.clear();
             state.held = 0;
-            state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+            state.held_bytes = 0;
+            state.dropped += self.count_lost(lost);
             self.ready.notify_one();
             return;
         }
-        while state.held + count > self.capacity {
+        while state.held + count > self.capacity || state.held_bytes + bytes > SUBSCRIBER_HELD_BYTES
+        {
             let Some(oldest) = state.queue.pop_front() else {
-                // INVARIANT: `held` is the sum of the queued flushes' records, so an
-                // empty queue holds nothing and the loop's condition cannot hold.
+                // INVARIANT: `held` and `held_bytes` are the sums over the queued
+                // flushes, so an empty queue holds nothing and, as the flush fits each
+                // bound alone, the loop's condition cannot hold.
                 break;
             };
-            let lost = oldest.records.len();
+            let lost = oldest.flush.records.len();
             state.held -= lost;
-            state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+            state.held_bytes -= oldest.bytes;
+            state.dropped += self.count_lost(lost);
         }
-        state.queue.push_back(Arc::clone(flush));
+        state.queue.push_back(Queued {
+            flush: Arc::clone(flush),
+            bytes,
+        });
         state.held += count;
+        state.held_bytes += bytes;
         self.ready.notify_one();
     }
 
     fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
+        self.ready.notify_all();
+    }
+
+    /// End the subscription at once: what it holds is discarded and nothing more is queued.
+    fn cancel(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.queue.clear();
+        state.held = 0;
+        state.held_bytes = 0;
+        state.dropped = 0;
         self.ready.notify_all();
     }
 }
@@ -138,9 +190,10 @@ impl Subscription {
                 let dropped = std::mem::take(&mut state.dropped);
                 return Some(Delivery::Gap { dropped });
             }
-            if let Some(flush) = state.queue.pop_front() {
-                state.held -= flush.records.len();
-                return Some(Delivery::Flush(flush));
+            if let Some(queued) = state.queue.pop_front() {
+                state.held -= queued.flush.records.len();
+                state.held_bytes -= queued.bytes;
+                return Some(Delivery::Flush(queued.flush));
             }
             if state.closed {
                 return None;
@@ -151,6 +204,15 @@ impl Subscription {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// End the subscription from another thread.
+    ///
+    /// The flushes and gap it holds are discarded, the store stops queueing for it, and
+    /// a thread waiting in [`Subscription::recv`] returns `None` at once. A closed
+    /// subscription stays closed.
+    pub fn close(&self) {
+        self.shared.cancel();
     }
 }
 
@@ -197,6 +259,24 @@ impl Tail {
     /// # Errors
     /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
     pub(super) fn subscribe(&self, capacity: usize) -> Result<Subscription, Error> {
+        self.open(capacity, None)
+    }
+
+    /// Subscribe with room for `capacity` records, adding every record the subscriber
+    /// drops to `lost` at the moment it is dropped, whether or not the subscriber ever
+    /// takes the gap.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
+    pub(super) fn subscribe_counting(
+        &self,
+        capacity: usize,
+        lost: Arc<AtomicU64>,
+    ) -> Result<Subscription, Error> {
+        self.open(capacity, Some(lost))
+    }
+
+    fn open(&self, capacity: usize, lost: Option<Arc<AtomicU64>>) -> Result<Subscription, Error> {
         if capacity == 0 {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
@@ -205,6 +285,7 @@ impl Tail {
         }
         let shared = Arc::new(Shared {
             capacity,
+            lost,
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
         });
@@ -227,11 +308,12 @@ impl Tail {
 
     /// Offer a flush to every live subscriber, and forget the ones dropped.
     pub(super) fn publish(&self, flush: TailFlush) {
+        let bytes: usize = flush.records.iter().map(|record| record.bytes.len()).sum();
         let flush = Arc::new(flush);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.subscribers.retain(|sub| match sub.upgrade() {
             Some(shared) => {
-                shared.offer(&flush);
+                shared.offer(&flush, bytes);
                 true
             }
             None => false,
