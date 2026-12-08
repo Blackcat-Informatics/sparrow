@@ -115,6 +115,42 @@ pub(crate) fn facts(
     })
 }
 
+/// The distinct terms the analyzer extracts from a query, in order of first appearance.
+pub(crate) fn query_terms(analyzer: &Analyzer, query: &str) -> Result<Vec<String>, Error> {
+    let analysis = analyzer
+        .projections(query)
+        .map_err(|e| Error::new("PROJECTION_FAILURE", e.to_string()))?;
+    let mut terms = Vec::<String>::new();
+    for projection in analysis.lexical {
+        if !terms.contains(&projection.text) {
+            terms.push(projection.text);
+        }
+    }
+    Ok(terms)
+}
+
+/// Whether a record holds every one of `terms`, analyzed as a stored record is: its raw
+/// text and each decoded JSON string scalar. A record the stored profile cannot analyze
+/// (bytes that are not UTF-8, more than 1 MiB, more than 16,384 token occurrences) holds
+/// none.
+pub(crate) fn holds_terms(
+    analyzer: &Analyzer,
+    terms: &[String],
+    bytes: &[u8],
+    json: Option<&Value>,
+) -> bool {
+    if bytes.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok((_, rows, _)) = analyze(analyzer, bytes, json) else {
+        return false;
+    };
+    terms.iter().all(|wanted| {
+        rows.iter()
+            .any(|row| row.get("term").and_then(Value::as_str) == Some(wanted.as_str()))
+    })
+}
+
 fn analyze(
     analyzer: &Analyzer,
     bytes: &[u8],

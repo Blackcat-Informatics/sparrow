@@ -3457,6 +3457,40 @@ acceptance's receipt omits `segmentReceipt`; its location is read through `paylo
 Rollback to a binary before schema 76 is possible only if the scratch store is discarded,
 because the older catalogue scanner rejects the `segment` member of an artifact row.
 
+`tailFollow` (method 59) follows the records a scratch instance accepts after the call.
+It takes a `TailQuery` (the store id, a `TailFilter` and a `capacity` in records, zero
+for the default of 65,536 and at most 1,048,576) and a `TailCallback` capability, and
+returns once the follow is subscribed, with a `TailFollow` capability. Calling `end` on
+that capability or releasing it ends the follow, as does a failing callback. An instance with no segment store
+answers `UNSUPPORTED`, and the producer-only endpoints refuse the method. The store's
+subscription is the follow's one bounded buffer; the daemon subscribes once per follow.
+
+The filter's members are optional and all must hold. `source` is an exact source.
+`host` is a list of alternatives matched against the record's diagnostic host by exact
+decoded string. `severityFloor` is `emerg`, `alert`, `crit`, `err`, `warning`,
+`notice`, `info`, `debug` or a digit 0 to 7; a record passes when its diagnostic severity
+is on that ladder at the floor or more severe, and a severity off the ladder does not pass.
+`text` is analyzed by the store's analyzer and a record passes when it holds every token,
+in its raw text or a decoded JSON string. `field` is one JSON field equality, a
+`JsonPredicate` with a path and a lexical or decoded value, over the record's native
+occurrences. Host and severity come from the record's source as for a search: the
+source's diagnostic profile over a JSON record, read once per source for the follow, and
+the header of a syslog record. A record that cannot show a value the filter names, such as
+a record that is not JSON, does not pass. A malformed filter is refused when the follow
+starts.
+
+The callback receives `TailDelivery` messages in order. A `batch` holds the matching
+records of one flush, in ordinal order, with the bytes accepted. A `gap` holds `dropped`,
+the records lost since the previous delivery, which are older than the next batch, and
+`totalDropped`, every record this follow has lost. The follow forwards from a thread of
+its own and waits for the callback to return before it takes the next delivery. While the
+callback is busy the subscription fills and the store drops the follow's oldest flushes,
+so a stalled callback never slows intake or another subscriber. `ended` is the last
+delivery when the follow cannot continue, with the failure that ended it; a store that
+shuts down ends the follow with no delivery. `status.tailFollow` reports the follows
+running and the records they have lost since the daemon started; the loss is counted when
+the follow takes its gap, which can follow the loss while the callback is busy.
+
 ### Producer contract `sparrow-producer/1`
 
 `Discovery.producerProfiles` names the ingestion contracts the daemon serves.

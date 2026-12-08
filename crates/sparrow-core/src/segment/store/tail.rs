@@ -87,6 +87,9 @@ impl Shared {
     fn offer(&self, flush: &Arc<TailFlush>) {
         let count = flush.records.len();
         let mut state = self.lock();
+        if state.closed {
+            return;
+        }
         if count > self.capacity {
             let lost = state.held + count;
             state.queue.clear();
@@ -113,6 +116,16 @@ impl Shared {
     fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
+        self.ready.notify_all();
+    }
+
+    /// End the subscription at once: what it holds is discarded and nothing more is queued.
+    fn cancel(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.queue.clear();
+        state.held = 0;
+        state.dropped = 0;
         self.ready.notify_all();
     }
 }
@@ -151,6 +164,15 @@ impl Subscription {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// End the subscription from another thread.
+    ///
+    /// The flushes and gap it holds are discarded, the store stops queueing for it, and
+    /// a thread waiting in [`Subscription::recv`] returns `None` at once. A closed
+    /// subscription stays closed.
+    pub fn close(&self) {
+        self.shared.cancel();
     }
 }
 

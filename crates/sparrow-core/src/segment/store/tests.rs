@@ -1611,6 +1611,45 @@ fn a_waiting_subscriber_is_woken_by_a_flush_larger_than_its_room() {
     waiter.join().expect("the waiter ends");
 }
 
+/// INVARIANT: closing a subscription from another thread ends a waiting `recv` with
+/// `None` and discards what the subscription holds, so a forwarder blocked on an idle
+/// store is released when its follow ends. The waiter may reach `recv` before or after
+/// the close; both orders end it. The channel receive is a hang guard, not a timing
+/// assertion.
+#[test]
+fn closing_a_subscription_releases_a_waiting_receiver() {
+    let tail = Arc::new(super::tail::Tail::default());
+    let subscription = Arc::new(tail.subscribe(4).expect("subscribes"));
+    let (delivered, received) = mpsc::channel();
+    let waiter = thread::spawn({
+        let subscription = Arc::clone(&subscription);
+        move || {
+            let _ = delivered.send(subscription.recv());
+        }
+    });
+    subscription.close();
+    let delivery = received
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the waiter is released");
+    assert_eq!(delivery, None);
+    waiter.join().expect("the waiter ends");
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![super::TailRecord {
+            ordinal: crate::segment::Ordinal::new(0),
+            source: source(),
+            format: Format::Log,
+            received_at_ms: T0,
+            bytes: b"r\n".to_vec(),
+        }],
+    });
+    assert_eq!(
+        subscription.recv(),
+        None,
+        "a closed subscription is offered nothing"
+    );
+}
+
 /// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
 /// and no side file; the segment still holds its tail, so the next open writes the side
 /// file in full, removes the copy and truncates the segment.

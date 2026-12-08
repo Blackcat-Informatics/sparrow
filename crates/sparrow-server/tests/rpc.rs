@@ -17,6 +17,8 @@ use sparrow_test_support::crash::PROCESS_START;
 type TcpReservation = (std::net::TcpListener, std::sync::MutexGuard<'static, ()>);
 #[path = "rpc/journal.rs"]
 mod journal;
+#[path = "rpc/live_tail.rs"]
+mod live_tail;
 #[path = "rpc/mcp_http.rs"]
 mod mcp_http;
 #[path = "rpc/source_binding.rs"]

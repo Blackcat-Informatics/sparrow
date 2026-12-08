@@ -1,0 +1,379 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The server-side filter of the live tail: one record at a time, with the search
+//! filter's vocabulary.
+//!
+//! A record is interpreted as a stored record is. Host and severity come from the
+//! diagnostic capture of the record's source: its immutable diagnostic profile over
+//! JSON records, and the syslog header for syslog records. A JSON field equality is a
+//! [`JsonPredicate`] over the record's native occurrences. A text term is analyzed by
+//! the store's analyzer, and a record holds it when it holds every analyzed term.
+
+use std::collections::HashMap;
+
+use super::{Store, diagnostic, syslog};
+use crate::{
+    DiagnosticDimension, DiagnosticProfile, DiagnosticValue, Error, JsonPredicate,
+    QueryAlternatives, RECORD_QUERY_TEXT_BYTES, TailRecord, format::Format, projection, text,
+};
+
+/// Severity spellings Sparrow itself produces, most severe first: the syslog names the
+/// journal forwarder writes, then the decimal digit a syslog packet's PRI yields.
+const SEVERITIES: [&str; 8] = [
+    "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
+];
+
+/// The least severe level a record may have to pass the filter.
+///
+/// The ladder is the syslog one, `emerg` (0) down to `debug` (7). A floor is spelled as
+/// a name or as its digit. A record's severity is its diagnostic severity, compared by
+/// exact spelling on the same ladder: a spelling not on it is unknown, and an unknown
+/// severity does not pass a floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailSeverity(u8);
+
+impl TailSeverity {
+    /// Parse a floor.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when the spelling is not one of `emerg`, `alert`,
+    /// `crit`, `err`, `warning`, `notice`, `info`, `debug` or the digits `0` to `7`.
+    pub fn parse(spelling: &str) -> Result<Self, Error> {
+        Self::level(spelling).map(Self).ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "severity floor must be emerg, alert, crit, err, warning, notice, info, debug or 0 to 7",
+            )
+        })
+    }
+
+    fn level(spelling: &str) -> Option<u8> {
+        if let [digit @ b'0'..=b'7'] = spelling.as_bytes() {
+            return Some(digit - b'0');
+        }
+        SEVERITIES
+            .iter()
+            .position(|name| *name == spelling)
+            .and_then(|level| u8::try_from(level).ok())
+    }
+
+    /// Whether `spelling` is this level or more severe.
+    fn admits(self, spelling: &str) -> bool {
+        Self::level(spelling).is_some_and(|level| level <= self.0)
+    }
+}
+
+/// What a follow selects. Every present member must hold for a record to pass; an
+/// absent member selects every record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TailFilter {
+    /// The exact logical source.
+    pub source: Option<String>,
+    /// The diagnostic host: any one of the alternatives, by exact decoded string.
+    pub host: Option<QueryAlternatives>,
+    /// The diagnostic severity: this level or more severe.
+    pub severity_floor: Option<TailSeverity>,
+    /// A text term every analyzed token of which the record holds.
+    pub text: Option<String>,
+    /// One JSON field equality: a path with an exact lexical or decoded value.
+    pub field: Option<JsonPredicate>,
+}
+
+/// A filter bound to a store: its analyzer, and each source's diagnostic profile as the
+/// first record of that source found it.
+pub struct TailMatcher {
+    store: Store,
+    filter: TailFilter,
+    terms: Vec<String>,
+    analyzer: purrdf::text::Analyzer,
+    json: purrdf::json::Profile,
+    profiles: HashMap<String, Option<DiagnosticProfile>>,
+}
+
+impl std::fmt::Debug for TailMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailMatcher")
+            .field("filter", &self.filter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Bind `filter` to this store.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when the source is empty or over 512 bytes, when the
+    /// text is over 64 KiB or analyzes to no term, or when the field does not name a
+    /// valid path with a lexical or decoded value. Returns the store's error when it
+    /// cannot be read.
+    pub fn tail_matcher(&self, filter: TailFilter) -> Result<TailMatcher, Error> {
+        if filter
+            .source
+            .as_ref()
+            .is_some_and(|source| source.is_empty() || source.len() > 512)
+        {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "source must be 1..512 bytes",
+            ));
+        }
+        if let Some(field) = &filter.field {
+            field.validate()?;
+            if field.path.is_none() || (field.lexical.is_none() && field.decoded.is_none()) {
+                return Err(Error::new(
+                    "INVALID_ARGUMENT",
+                    "a field equality needs a path and a lexical or decoded value",
+                ));
+            }
+        }
+        let analyzer = self.lock()?.config.text_analyzer.clone();
+        let terms = match &filter.text {
+            None => Vec::new(),
+            Some(text) if text.len() > RECORD_QUERY_TEXT_BYTES => {
+                return Err(Error::input_bound("text term exceeds 64 KiB"));
+            }
+            Some(text) => {
+                let terms = text::query_terms(&analyzer, text)?;
+                if terms.is_empty() {
+                    return Err(Error::new(
+                        "INVALID_ARGUMENT",
+                        "the text term analyzes to no token",
+                    ));
+                }
+                terms
+            }
+        };
+        Ok(TailMatcher {
+            store: self.clone(),
+            filter,
+            terms,
+            analyzer,
+            json: projection::json_profile()?,
+            profiles: HashMap::new(),
+        })
+    }
+}
+
+impl TailMatcher {
+    /// Whether `record` passes the filter.
+    ///
+    /// A record whose source, host, severity, field or text the filter names but the
+    /// record cannot show (not JSON, no profile, an ambiguous or missing field) does
+    /// not pass.
+    ///
+    /// # Errors
+    /// Returns the store's error when a source's diagnostic profile cannot be read.
+    pub fn matches(&mut self, record: &TailRecord) -> Result<bool, Error> {
+        let filter = &self.filter;
+        if filter
+            .source
+            .as_ref()
+            .is_some_and(|source| source != record.source.as_str())
+        {
+            return Ok(false);
+        }
+        let diagnostic = filter.host.is_some() || filter.severity_floor.is_some();
+        let json = matches!(record.format, Format::Jsonl | Format::Json)
+            && (diagnostic || filter.field.is_some() || filter.text.is_some());
+        let facts = if json {
+            let length = u64::try_from(record.bytes.len()).unwrap_or(u64::MAX);
+            Some(projection::json_facts(Some(&record.bytes), length, "tail", &self.json)?.0)
+        } else {
+            None
+        };
+        if diagnostic && !self.passes_diagnostics(record, facts.as_ref())? {
+            return Ok(false);
+        }
+        if let Some(field) = &self.filter.field
+            && !facts
+                .as_ref()
+                .is_some_and(|facts| holds_field(field, facts))
+        {
+            return Ok(false);
+        }
+        Ok(self.filter.text.is_none()
+            || text::holds_terms(&self.analyzer, &self.terms, &record.bytes, facts.as_ref()))
+    }
+
+    fn passes_diagnostics(
+        &mut self,
+        record: &TailRecord,
+        facts: Option<&purrdf_lex::json::Value>,
+    ) -> Result<bool, Error> {
+        let length = u64::try_from(record.bytes.len()).unwrap_or(u64::MAX);
+        let snapshot = if record.format == Format::Syslog {
+            syslog::capture(&record.bytes, 0)?.diagnostics()
+        } else {
+            let source = record.source.as_str();
+            if !self.profiles.contains_key(source) {
+                let profile = self.store.diagnostic_profile(source)?;
+                self.profiles.insert(source.to_owned(), profile);
+            }
+            let profile = self.profiles.get(source).and_then(Option::as_ref);
+            diagnostic::capture(profile, facts, 0, length)?
+        };
+        let known = |dimension: DiagnosticDimension| match snapshot.fields.get(&dimension) {
+            Some(DiagnosticValue::Known { value, .. }) => Some(value.as_str()),
+            _ => None,
+        };
+        if let Some(hosts) = &self.filter.host
+            && !known(DiagnosticDimension::Host)
+                .is_some_and(|host| hosts.ids().iter().any(|wanted| wanted == host))
+        {
+            return Ok(false);
+        }
+        Ok(self.filter.severity_floor.is_none_or(|floor| {
+            known(DiagnosticDimension::Severity).is_some_and(|spelling| floor.admits(spelling))
+        }))
+    }
+}
+
+/// Whether any native occurrence of a complete projection satisfies the equality.
+fn holds_field(field: &JsonPredicate, facts: &purrdf_lex::json::Value) -> bool {
+    facts.get("state").and_then(purrdf_lex::json::Value::as_str) == Some("complete")
+        && facts
+            .get("values")
+            .and_then(purrdf_lex::json::Value::as_array)
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|fact| field.matches(fact).unwrap_or(false))
+            })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Ordinal, SegmentSource};
+
+    fn record(source: &str, format: Format, bytes: &str) -> TailRecord {
+        TailRecord {
+            ordinal: Ordinal::new(0),
+            source: SegmentSource::new(source).expect("a valid source"),
+            format,
+            received_at_ms: 0,
+            bytes: bytes.as_bytes().to_vec(),
+        }
+    }
+
+    fn matcher(filter: TailFilter) -> (tempfile::TempDir, TailMatcher) {
+        let dir = tempfile::tempdir().expect("a temporary store directory");
+        let store = Store::open(dir.path(), sparrow_test_support::storage_config!(Config))
+            .expect("the store opens");
+        store
+            .define_diagnostic_profile(
+                "app",
+                [
+                    (DiagnosticDimension::Host, "/host".to_owned()),
+                    (DiagnosticDimension::Severity, "/level".to_owned()),
+                ]
+                .into(),
+            )
+            .expect("the profile is defined");
+        let matcher = store.tail_matcher(filter).expect("the filter is valid");
+        (dir, matcher)
+    }
+
+    /// INVARIANT: the severity floor admits its own level and every more severe one on
+    /// the syslog ladder, by exact spelling, and refuses a less severe or an unknown one.
+    #[test]
+    fn a_severity_floor_admits_its_level_and_the_more_severe() {
+        let floor = TailSeverity::parse("warning").expect("a known floor");
+        for admitted in ["emerg", "crit", "err", "warning", "0", "4"] {
+            assert!(floor.admits(admitted), "{admitted}");
+        }
+        for refused in ["notice", "info", "debug", "5", "WARNING", "fatal", ""] {
+            assert!(!floor.admits(refused), "{refused}");
+        }
+        assert_eq!(
+            TailSeverity::parse("loud")
+                .expect_err("not on the ladder")
+                .code,
+            "INVALID_ARGUMENT"
+        );
+    }
+
+    /// INVARIANT: host and severity are read through the source's diagnostic profile, a
+    /// record whose value the profile cannot show does not pass, and every present
+    /// member of the filter must hold.
+    #[test]
+    fn host_and_severity_filter_through_the_diagnostic_profile() {
+        let (_dir, mut matcher) = matcher(TailFilter {
+            host: Some(QueryAlternatives::new(vec!["web-1".into()]).expect("one alternative")),
+            severity_floor: Some(TailSeverity::parse("err").expect("a known floor")),
+            ..TailFilter::default()
+        });
+        let json = |text: &str| record("app", Format::Jsonl, text);
+        let passes = |matcher: &mut TailMatcher, record: &TailRecord| {
+            matcher.matches(record).expect("the record is evaluated")
+        };
+        assert!(passes(
+            &mut matcher,
+            &json(r#"{"host":"web-1","level":"crit"}"#)
+        ));
+        assert!(!passes(
+            &mut matcher,
+            &json(r#"{"host":"web-2","level":"crit"}"#)
+        ));
+        assert!(!passes(
+            &mut matcher,
+            &json(r#"{"host":"web-1","level":"info"}"#)
+        ));
+        assert!(!passes(&mut matcher, &json(r#"{"host":"web-1"}"#)));
+        assert!(!passes(&mut matcher, &json("not json")));
+        assert!(!passes(
+            &mut matcher,
+            &record(
+                "unprofiled",
+                Format::Jsonl,
+                r#"{"host":"web-1","level":"crit"}"#
+            )
+        ));
+        assert!(!passes(
+            &mut matcher,
+            &record("app", Format::Log, "web-1 crit\n")
+        ));
+    }
+
+    /// INVARIANT: a JSON field equality compares the path's decoded value exactly, and a
+    /// record without that path, or with another value, does not pass.
+    #[test]
+    fn a_field_equality_compares_the_decoded_value_at_the_path() {
+        let (_dir, mut matcher) = matcher(TailFilter {
+            field: Some(JsonPredicate {
+                path: Some("/outcome".into()),
+                decoded: Some("denied".into()),
+                ..JsonPredicate::default()
+            }),
+            ..TailFilter::default()
+        });
+        let mut passes = |text: &str| {
+            matcher
+                .matches(&record("app", Format::Jsonl, text))
+                .expect("the record is evaluated")
+        };
+        assert!(passes(r#"{"outcome":"denied"}"#));
+        assert!(!passes(r#"{"outcome":"allowed"}"#));
+        assert!(!passes(r#"{"result":"denied"}"#));
+    }
+
+    /// INVARIANT: a filter that cannot select anything coherent is refused when it is
+    /// bound, not applied.
+    #[test]
+    fn an_incomplete_field_equality_is_refused_when_bound() {
+        let dir = tempfile::tempdir().expect("a temporary store directory");
+        let store = Store::open(dir.path(), sparrow_test_support::storage_config!(Config))
+            .expect("the store opens");
+        let refused = store
+            .tail_matcher(TailFilter {
+                field: Some(JsonPredicate {
+                    path: Some("/outcome".into()),
+                    ..JsonPredicate::default()
+                }),
+                ..TailFilter::default()
+            })
+            .expect_err("a path alone is not an equality");
+        assert_eq!(refused.code, "INVALID_ARGUMENT");
+    }
+}

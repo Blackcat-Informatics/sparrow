@@ -139,6 +139,8 @@ classify! {
         ingest_part_receipt: IngestPartReceiptParams, IngestPartReceiptResults;
         payload_lookup: PayloadLookupParams, PayloadLookupResults;
         sequence_read: SequenceReadParams, SequenceReadResults;
+        // Reads the segment store's live flushes; it writes nothing.
+        tail_follow: TailFollowParams, TailFollowResults;
         import_get: ImportGetParams, ImportGetResults;
         retention_metrics: RetentionMetricsParams, RetentionMetricsResults;
         sparql_query: SparqlQueryParams, SparqlQueryResults;

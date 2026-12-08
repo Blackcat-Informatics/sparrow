@@ -222,9 +222,15 @@ that, the subscriber drops its oldest flushes first. A flush larger than the who
 capacity drops everything held and itself. The records dropped since the last delivery
 arrive as one `Delivery::Gap { dropped }` before the flushes that remain. Shutdown ends
 every subscription after it has delivered what it holds. A dropped `Subscription`
-stops being offered flushes.
+stops being offered flushes. `Subscription::close` ends a subscription from another
+thread at once: it discards what it holds, takes no more flushes and releases a thread
+waiting in `recv`.
 
-The tail does not replay records from an earlier position and is not served over RPC.
+The tail does not replay records from an earlier position. The `tailFollow` method
+serves it over RPC (see the interfaces document): the daemon subscribes once per follow
+with a bounded capacity, filters each flush on a thread of its own and hands the matching
+records to the caller's callback. A callback that stalls leaves that thread waiting, so
+the follow's subscription fills and drops; the publish path never waits on it.
 
 ## 7. Sync and seal threads
 
@@ -326,7 +332,7 @@ of unknown durability.
 - It does not make a receipt wait for durability.
 - It does not gather records of quiet sources across flushes. A flush takes what is
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
-- It does not replay the live tail from a record identity or serve it over RPC.
+- It does not replay the live tail from a record identity.
 - It does not archive segments or verify an archive copy; the caller verifies a copy
   before it marks one. It enforces no disk budget. Its daemon paths are the scratch
   inline intake in section 1 and the `sequenceRead` method, which reads its segments.

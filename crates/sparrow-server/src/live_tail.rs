@@ -1,0 +1,301 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The live tail over RPC: a follow subscribes to the segment store once, filters each
+//! flush on its own thread and hands what matches to the caller's callback.
+//!
+//! The store's subscription is the follow's bounded buffer. The forwarding thread takes
+//! one delivery at a time and waits for room in a one-slot channel to the callback task,
+//! so a callback that stalls leaves the thread waiting and the subscription's queue
+//! fills. The store then drops the follow's oldest flushes and counts the records, which
+//! reach the callback in-band as a gap and `status` as a cumulative count. Publishing
+//! only appends to the subscription's queue under its own lock, so a stalled callback
+//! slows neither intake nor any other subscriber.
+
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+};
+
+use sparrow_core::{
+    Delivery, Error, QueryAlternatives, SegmentStore, Subscription, TailFilter, TailFlush,
+    TailMatcher, TailSeverity,
+};
+use tokio::sync::mpsc;
+
+use crate::{
+    rpc::{invalid, optional, optional_kind, stored_format},
+    sparrow_capnp as wire,
+};
+
+/// Records a follow holds when its query names no capacity: the most one flush may carry,
+/// so a single flush never drops itself.
+const DEFAULT_CAPACITY: usize = 65_536;
+/// The most records a follow may ask to hold.
+const MAX_CAPACITY: usize = 1_048_576;
+
+#[derive(Default)]
+struct Counters {
+    active: AtomicU32,
+    dropped: AtomicU64,
+}
+
+/// What `status` reports of the follows since the daemon started; clones share it.
+#[derive(Clone, Default)]
+pub(crate) struct FollowStats(Arc<Counters>);
+
+impl FollowStats {
+    pub(crate) fn encode(&self, mut out: wire::tail_follow_status::Builder<'_>) {
+        out.set_active(self.0.active.load(Ordering::Relaxed));
+        out.set_dropped_records(self.0.dropped.load(Ordering::Relaxed));
+    }
+}
+
+/// A follow as its query describes it.
+pub(crate) struct Request {
+    pub(crate) store_id: String,
+    pub(crate) filter: TailFilter,
+    pub(crate) capacity: usize,
+}
+
+/// Decode a follow query, refusing a malformed filter or an unbounded capacity.
+pub(crate) fn decode(query: wire::tail_query::Reader<'_>) -> Result<Request, Error> {
+    let store_id = query
+        .get_store_id()
+        .map_err(invalid)?
+        .to_str()
+        .map_err(invalid)?
+        .to_owned();
+    let capacity = match usize::try_from(query.get_capacity()).map_err(invalid)? {
+        0 => DEFAULT_CAPACITY,
+        capacity if capacity <= MAX_CAPACITY => capacity,
+        _ => return Err(Error::input_bound("a follow holds at most 1048576 records")),
+    };
+    let filter = query.get_filter().map_err(invalid)?;
+    let hosts = filter.get_host().map_err(invalid)?;
+    let host = if hosts.is_empty() {
+        None
+    } else {
+        let hosts = hosts
+            .iter()
+            .map(|host| Ok(host?.to_str()?.to_owned()))
+            .collect::<capnp::Result<Vec<_>>>()
+            .map_err(invalid)?;
+        Some(QueryAlternatives::new(hosts)?)
+    };
+    let field = match filter
+        .get_field()
+        .map_err(invalid)?
+        .which()
+        .map_err(invalid)?
+    {
+        wire::optional_json_predicate::Absent(()) => None,
+        wire::optional_json_predicate::Value(predicate) => {
+            let predicate = predicate.map_err(invalid)?;
+            Some(sparrow_core::JsonPredicate {
+                path: optional(predicate.get_path().map_err(invalid)?).map_err(invalid)?,
+                kind: optional_kind(predicate.get_kind().map_err(invalid)?).map_err(invalid)?,
+                lexical: optional(predicate.get_lexical().map_err(invalid)?).map_err(invalid)?,
+                decoded: optional(predicate.get_decoded().map_err(invalid)?).map_err(invalid)?,
+            })
+        }
+    };
+    let severity_floor = optional(filter.get_severity_floor().map_err(invalid)?)
+        .map_err(invalid)?
+        .map(|floor| TailSeverity::parse(&floor))
+        .transpose()?;
+    Ok(Request {
+        store_id,
+        filter: TailFilter {
+            source: optional(filter.get_source().map_err(invalid)?).map_err(invalid)?,
+            host,
+            severity_floor,
+            text: optional(filter.get_text().map_err(invalid)?).map_err(invalid)?,
+            field,
+        },
+        capacity,
+    })
+}
+
+/// What the forwarding thread hands the callback task.
+enum Event {
+    /// The records of one flush that passed the filter.
+    Batch {
+        flush: Arc<TailFlush>,
+        selected: Vec<usize>,
+    },
+    /// Records the follow lost, and every record it has lost.
+    Gap { dropped: u64, total: u64 },
+    /// The follow cannot continue.
+    Ended(Error),
+}
+
+/// Ends the follow when the callback task does, wherever the task ends: its subscription
+/// closes, which releases the forwarding thread, and the follow leaves the count.
+struct Running {
+    subscription: Arc<Subscription>,
+    stats: FollowStats,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.subscription.close();
+        self.stats.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The capability the caller holds while it follows; releasing it ends the follow.
+struct Handle(Arc<Subscription>);
+
+impl wire::tail_follow::Server for Handle {
+    async fn end(
+        self: Rc<Self>,
+        _: wire::tail_follow::EndParams,
+        _: wire::tail_follow::EndResults,
+    ) -> capnp::Result<()> {
+        self.0.close();
+        Ok(())
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Subscribe to `segments` once and forward what `matcher` passes to `callback`.
+///
+/// Must run inside the connection's `LocalSet`, which drives the callback task.
+///
+/// # Errors
+/// Returns the store's error when it refuses the capacity, and `RESOURCE_LIMIT` when the
+/// forwarding thread cannot start.
+pub(crate) fn follow(
+    segments: &SegmentStore,
+    stats: &FollowStats,
+    matcher: TailMatcher,
+    capacity: usize,
+    callback: wire::tail_callback::Client,
+) -> Result<wire::tail_follow::Client, Error> {
+    let subscription = Arc::new(segments.subscribe(capacity)?);
+    let (events, mut inbox) = mpsc::channel(1);
+    let forwarder = std::thread::Builder::new()
+        .name("tail-follow".into())
+        .spawn({
+            let subscription = Arc::clone(&subscription);
+            let stats = stats.clone();
+            move || forward(&subscription, matcher, &events, &stats)
+        });
+    if let Err(error) = forwarder {
+        subscription.close();
+        return Err(Error::new(
+            "RESOURCE_LIMIT",
+            format!("the live tail forwarder did not start: {error}"),
+        ));
+    }
+    stats.0.active.fetch_add(1, Ordering::Relaxed);
+    let running = Running {
+        subscription: Arc::clone(&subscription),
+        stats: stats.clone(),
+    };
+    tokio::task::spawn_local(async move {
+        let _running = running;
+        while let Some(event) = inbox.recv().await {
+            let ended = matches!(event, Event::Ended(_));
+            if let Err(error) = deliver(&callback, &event).await {
+                tracing::warn!(%error, "live tail callback failed; the follow ends");
+                break;
+            }
+            if ended {
+                break;
+            }
+        }
+    });
+    Ok(capnp_rpc::new_client(Handle(subscription)))
+}
+
+/// Take the store's deliveries until the follow or the store ends, passing each flush's
+/// matching records and each gap to the callback task.
+fn forward(
+    subscription: &Subscription,
+    mut matcher: TailMatcher,
+    events: &mpsc::Sender<Event>,
+    stats: &FollowStats,
+) {
+    let mut total = 0_u64;
+    while let Some(delivery) = subscription.recv() {
+        let event = match delivery {
+            Delivery::Gap { dropped } => {
+                total = total.saturating_add(dropped);
+                stats.0.dropped.fetch_add(dropped, Ordering::Relaxed);
+                Event::Gap { dropped, total }
+            }
+            Delivery::Flush(flush) => match select(&mut matcher, &flush) {
+                Ok(selected) if selected.is_empty() => continue,
+                Ok(selected) => Event::Batch { flush, selected },
+                Err(error) => {
+                    // A closed channel means the follow already ended; nothing is owed.
+                    let _ = events.blocking_send(Event::Ended(error));
+                    return;
+                }
+            },
+        };
+        if events.blocking_send(event).is_err() {
+            return;
+        }
+    }
+}
+
+fn select(matcher: &mut TailMatcher, flush: &TailFlush) -> Result<Vec<usize>, Error> {
+    let mut selected = Vec::new();
+    for (index, record) in flush.records.iter().enumerate() {
+        if matcher.matches(record)? {
+            selected.push(index);
+        }
+    }
+    Ok(selected)
+}
+
+/// Hand one event to the callback and wait for it to return.
+async fn deliver(callback: &wire::tail_callback::Client, event: &Event) -> capnp::Result<()> {
+    let mut request = callback.deliver_request();
+    let out = request.get().init_delivery();
+    match event {
+        Event::Batch { flush, selected } => {
+            let mut batch = out.init_batch();
+            batch.set_sequence(flush.sequence.get());
+            let mut rows =
+                batch
+                    .init_records(u32::try_from(selected.len()).map_err(|_| {
+                        capnp::Error::failed("a flush exceeds 2^32 records".into())
+                    })?);
+            for (slot, &index) in selected.iter().enumerate() {
+                let record = &flush.records[index];
+                let mut row = rows.reborrow().get(slot as u32);
+                row.set_ordinal(record.ordinal.get());
+                row.set_source(record.source.as_str());
+                row.set_format(stored_format(record.format.label())?);
+                row.reborrow()
+                    .init_received_at()
+                    .set_unix_millis(record.received_at_ms);
+                row.set_bytes(&record.bytes);
+            }
+        }
+        Event::Gap { dropped, total } => {
+            let mut gap = out.init_gap();
+            gap.set_dropped(*dropped);
+            gap.set_total_dropped(*total);
+        }
+        Event::Ended(error) => {
+            let mut ended = out.init_ended();
+            ended.set_code(error.code);
+            ended.set_message(&error.message);
+            ended.set_retryable(error.is_retryable());
+        }
+    }
+    request.send().promise.await.map(|_| ())
+}
