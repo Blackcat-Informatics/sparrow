@@ -103,7 +103,8 @@ sequence still yields a higher sequence.
   thread. A roll only hands over: the next flush creates the next segment. The answers
   to a flush go out before the roll's fsync. The writer thread waits only while
   `MAX_PENDING_SEALS` rolled segments await their seal; it then takes intake again.
-  `roll_time` counts the time the seal thread spends closing each rolled segment.
+  `roll_time` counts the time the seal thread spends closing each rolled segment, and
+  the closes the writer thread runs itself when a segment cannot be handed over.
 - A segment whose counter would pass its range returns `Exhausted`. The store closes
   the segment and appends the flush to the next one. Any other refusal of a gathered
   flush breaks an invariant of the store: its requests receive the error and the
@@ -173,9 +174,12 @@ sequence still yields a higher sequence.
 
 `stats` returns a snapshot of: the requests, records and record bytes appended; the
 flushes; the pages written; the most records in one flush; the segments closed before
-shutdown by cause (records, bytes, age, exhausted, failure); the roll time; the syncs
-and their total time; the segments failed by a write or an encoding; the segments
-counted as failed syncs; and the records of unknown durability.
+shutdown by cause (records, bytes, age, exhausted, failure); the roll time, which is
+the time spent closing rolled segments, as section 6 states; the seal wait, which is the
+time the writer thread spends in admission before it hands over a segment, including
+the lock overhead when it does not wait; the syncs and their total time; the segments
+failed by a write or an encoding; the segments counted as failed syncs; and the records
+of unknown durability.
 
 ## 10. Clock and bounds
 
