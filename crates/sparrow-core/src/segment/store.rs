@@ -9,6 +9,7 @@
 //! timer, and a seal thread closes each rolled segment. The contract is in
 //! `docs/segment-store.md`.
 
+mod catalog;
 mod directory;
 mod flush;
 mod queue;
@@ -20,16 +21,18 @@ mod syncer;
 mod tests;
 
 use std::{
+    fmt,
     fs::File,
     ops::Range,
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 pub use self::stats::{RollCounts, StoreStats};
 use self::{
+    catalog::Catalog,
     flush::{CloseResult, Core, Create, Wiring},
     queue::{Queue, Request},
     seal::Gate,
@@ -77,6 +80,9 @@ pub struct StoreConfig {
     /// The most bytes of records one flush takes from the queue, unless one request
     /// holds more.
     pub flush_bytes: usize,
+    /// How long a closed segment is kept after its greatest receipt time, once it is
+    /// archived and unpinned. Retention deletes it whole after that.
+    pub retention: Duration,
 }
 
 impl Default for StoreConfig {
@@ -90,6 +96,7 @@ impl Default for StoreConfig {
             queue_bytes: 64 << 20,
             flush_records: 64 << 10,
             flush_bytes: 16 << 20,
+            retention: Duration::from_secs(30 * 24 * 60 * 60),
         }
     }
 }
@@ -105,6 +112,7 @@ impl StoreConfig {
             ("queue_bytes", self.queue_bytes == 0),
             ("flush_records", self.flush_records == 0),
             ("flush_bytes", self.flush_bytes == 0),
+            ("retention", self.retention.is_zero()),
         ];
         match positive.into_iter().find(|(_, zero)| *zero) {
             Some((name, _)) => Err(Error::new(
@@ -114,6 +122,18 @@ impl StoreConfig {
             None => Ok(()),
         }
     }
+}
+
+/// The archive copy of a closed segment, as the archive verified it.
+///
+/// The store records the copy; the archive verifies it before the caller marks it.
+/// Retention deletes the segment only when the file's length still equals `bytes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveCopy {
+    /// The length of the verified copy in bytes.
+    pub bytes: u64,
+    /// The content digest the archive verified: one token with no whitespace.
+    pub digest: String,
 }
 
 /// Complete records of one source and one format, owned, for one request.
@@ -239,28 +259,42 @@ pub struct StoreShutdown {
 }
 
 /// A directory of live segments, written by one thread.
-#[derive(Debug)]
 pub struct SegmentStore {
     appender: StoreAppender,
     stats: Arc<SharedStats>,
     running: Option<Running>,
+    catalog: Arc<Mutex<Catalog>>,
+    clock: Arc<dyn Clock>,
+    retention_ms: u64,
+}
+
+impl fmt::Debug for SegmentStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentStore")
+            .field("appender", &self.appender)
+            .field("stats", &self.stats)
+            .field("running", &self.running)
+            .field("retention_ms", &self.retention_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SegmentStore {
     /// Open the store in `dir`.
     ///
-    /// The directory must exist and hold only segment files `<sequence>.gts` and
-    /// the lock file `lock`. The store takes an exclusive lock on the lock file and
-    /// reads the segment of the highest sequence, which is the one that was open
-    /// when the last store stopped, and leaves it as written. It creates no segment
-    /// file: the first flush does.
+    /// The directory must exist and hold only segment files `<sequence>.gts`, the
+    /// lock file `lock` and the state file `state`. The store takes an exclusive lock
+    /// on the lock file, loads the catalogue from the state file and reads every
+    /// segment the state file does not describe. It leaves the segments as written
+    /// and creates no segment file: the first flush does.
     ///
     /// # Errors
     /// Fails when a bound is zero, when the directory holds another entry (the
     /// error names it), when another store holds the lock (the error names the
-    /// directory), when the highest segment cannot be read (the error names the
-    /// file, which stays in place and blocks the store until it is moved away), and
-    /// when a thread cannot be started.
+    /// directory), when the state file is malformed (the error names it and its
+    /// line), when a segment the state file does not describe cannot be read or synced
+    /// (the error names the file, which stays in place and blocks the store until it is
+    /// moved away), and when a thread cannot be started.
     pub fn open(dir: &Path, config: StoreConfig, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         Self::open_with(dir, config, clock, Box::new(SegmentWriter::create))
     }
@@ -273,13 +307,21 @@ impl SegmentStore {
         create: Create,
     ) -> Result<Self, Error> {
         config.validate()?;
+        let retention_ms = u64::try_from(config.retention.as_millis()).map_err(|_| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "the store bound retention is longer than the catalogue can hold",
+            )
+        })?;
         // Refuse a directory that is not a store's before the lock file is made in it.
-        directory::highest_segment(dir)?;
+        directory::segment_sequences(dir)?;
         let lock = directory::lock(dir)?;
-        let highest = directory::highest_segment(dir)?;
-        if let Some(sequence) = highest {
+        let present = directory::segment_sequences(dir)?;
+        if let Some(&sequence) = present.last() {
             directory::check_segment(dir, sequence)?;
         }
+        let highest = present.last().copied();
+        let catalog = Arc::new(Mutex::new(Catalog::load(dir, &present)?));
         let stats = Arc::new(SharedStats::default());
         let queue = Arc::new(Queue::new(&config));
         let (sync, commands) = mpsc::channel();
@@ -292,9 +334,10 @@ impl SegmentStore {
         let (seals, sealed) = mpsc::channel();
         let gate = Arc::new(Gate::default());
         let sealer = {
-            let (stats, gate) = (Arc::clone(&stats), Arc::clone(&gate));
+            let (stats, gate, catalog) =
+                (Arc::clone(&stats), Arc::clone(&gate), Arc::clone(&catalog));
             match spawn("sparrow-segment-seal", move || {
-                seal::run(sealed, stats, gate);
+                seal::run(sealed, stats, gate, catalog);
             }) {
                 Ok(sealer) => sealer,
                 Err(error) => {
@@ -312,8 +355,16 @@ impl SegmentStore {
             stats: Arc::clone(&stats),
             seals,
             gate,
+            catalog: Arc::clone(&catalog),
         };
-        let core = Core::new(dir.to_path_buf(), &config, highest, clock, create, wiring);
+        let core = Core::new(
+            dir.to_path_buf(),
+            &config,
+            highest,
+            Arc::clone(&clock),
+            create,
+            wiring,
+        );
         let writer = match spawn("sparrow-segment-writer", move || core.run()) {
             Ok(writer) => writer,
             Err(error) => {
@@ -335,7 +386,69 @@ impl SegmentStore {
                 sync,
                 lock,
             }),
+            catalog,
+            clock,
+            retention_ms,
         })
+    }
+
+    /// Pin the closed segment `sequence`. A pinned segment is never deleted.
+    ///
+    /// # Errors
+    /// Fails when no closed segment has `sequence`, and when the state cannot be saved.
+    pub fn pin(&self, sequence: SegmentSequence) -> Result<(), Error> {
+        self.lock_catalog().set_pinned(sequence, true)
+    }
+
+    /// Clear the pin of the closed segment `sequence`.
+    ///
+    /// # Errors
+    /// Fails when no closed segment has `sequence`, and when the state cannot be saved.
+    pub fn unpin(&self, sequence: SegmentSequence) -> Result<(), Error> {
+        self.lock_catalog().set_pinned(sequence, false)
+    }
+
+    /// Record the archive copy of the closed segment `sequence`, as the archive
+    /// verified it. Retention deletes the segment only after this.
+    ///
+    /// # Errors
+    /// Fails when no closed segment has `sequence`, when the segment's durability is
+    /// unknown (its close failed a sync), when the digest is not one token without
+    /// whitespace, and when the state cannot be saved.
+    pub fn record_archive_copy(
+        &self,
+        sequence: SegmentSequence,
+        copy: ArchiveCopy,
+    ) -> Result<(), Error> {
+        self.lock_catalog().record_archive_copy(sequence, copy)
+    }
+
+    /// Delete each closed segment that is unpinned, archived at its current length and
+    /// expired by the store's clock, whole. Returns the sequences deleted.
+    ///
+    /// A segment is expired when its greatest receipt time plus the configured
+    /// retention is not after the clock's reading. The open segment is never a
+    /// candidate.
+    ///
+    /// # Errors
+    /// Fails when a file cannot be deleted or the directory or state cannot be synced.
+    /// The deletions made before the failure stay made.
+    pub fn retain(&self) -> Result<Vec<SegmentSequence>, Error> {
+        let now = self.clock.now_ms();
+        self.lock_catalog().retain(now, self.retention_ms)
+    }
+
+    /// The sum of the file lengths of the closed segments. It is a measure of disk
+    /// use, not a limit: the store enforces no budget.
+    #[must_use]
+    pub fn catalog_bytes(&self) -> u64 {
+        self.lock_catalog().bytes()
+    }
+
+    fn lock_catalog(&self) -> MutexGuard<'_, Catalog> {
+        // The catalogue is plain entries and a dirty flag: a panic while the lock is
+        // held cannot leave them inconsistent.
+        self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A handle that appends requests to this store.

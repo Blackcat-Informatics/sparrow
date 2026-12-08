@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{SendError, Sender},
     },
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use std::{
 
 use super::{
     AppendReceipt, Clock, StoreConfig,
+    catalog::Catalog,
     queue::{Control, Queue, Request, Wake},
     seal::{Gate, Seal, finish},
     stats::{RollCause, SharedStats},
@@ -88,6 +89,8 @@ pub(super) struct Wiring {
     pub(super) seals: Sender<Seal>,
     /// The count of rolled segments awaiting their seal.
     pub(super) gate: Arc<Gate>,
+    /// The closed segments, recorded by the seal thread as each one closes.
+    pub(super) catalog: Arc<Mutex<Catalog>>,
 }
 
 /// What the writer thread owns.
@@ -104,6 +107,8 @@ pub(super) struct Core {
     stats: Arc<SharedStats>,
     seals: Sender<Seal>,
     gate: Arc<Gate>,
+    /// The closed segments, recorded by the seal thread as each one closes.
+    catalog: Arc<Mutex<Catalog>>,
     /// The highest sequence allocated, including one whose create failed, or
     /// found in the directory.
     highest: Option<u64>,
@@ -125,6 +130,7 @@ impl Core {
             stats,
             seals,
             gate,
+            catalog,
         } = wiring;
         Self {
             dir,
@@ -138,6 +144,7 @@ impl Core {
             stats,
             seals,
             gate,
+            catalog,
             highest: highest.map(SegmentSequence::get),
             open: None,
         }
@@ -267,7 +274,7 @@ impl Core {
     fn close_now(&self, writer: SegmentWriter, cause: Option<RollCause>) -> CloseResult {
         let began = Instant::now();
         let result = writer.close();
-        finish(result, cause, began.elapsed(), &self.stats)
+        finish(result, cause, began.elapsed(), &self.stats, &self.catalog)
     }
 
     /// Append one flush and answer its requests.

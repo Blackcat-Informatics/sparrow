@@ -22,6 +22,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   on a seal thread, so the writer thread does not wait for its fsync; at most two
   rolled segments await their seal before intake is held. The
   [segment store](docs/segment-store.md) is provisional and no daemon path uses it.
+- `sparrow-core` store catalogue: closed segments carry their size, receipt
+  range, pin and archive mark in a `state` file replaced atomically. Retention
+  deletes an expired, archived, unpinned segment whole. The
+  [segment store](docs/segment-store.md) describes the contract.
 
 ### Changed
 

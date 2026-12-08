@@ -17,6 +17,7 @@ use std::{
 };
 
 use super::{
+    catalog::{Catalog, Durability},
     flush::CloseResult,
     stats::{RollCause, SharedStats},
 };
@@ -87,13 +88,24 @@ impl Gate {
 /// A panic while a segment closes is caught, so the thread goes on to the next
 /// segment and every admitted segment is settled. The panicking segment is counted
 /// by [`finish_panicked`].
-pub(super) fn run(seals: Receiver<Seal>, stats: Arc<SharedStats>, gate: Arc<Gate>) {
+pub(super) fn run(
+    seals: Receiver<Seal>,
+    stats: Arc<SharedStats>,
+    gate: Arc<Gate>,
+    catalog: Arc<Mutex<Catalog>>,
+) {
     for Seal { writer, cause } in seals {
         let began = Instant::now();
         let sequence = writer.sequence();
         let written = writer.records();
         let closed = panic::catch_unwind(AssertUnwindSafe(|| {
-            drop(finish(writer.close(), Some(cause), began.elapsed(), &stats));
+            drop(finish(
+                writer.close(),
+                Some(cause),
+                began.elapsed(),
+                &stats,
+                &catalog,
+            ));
         }));
         if let Err(panic) = closed {
             finish_panicked(
@@ -148,6 +160,7 @@ pub(super) fn finish(
     cause: Option<RollCause>,
     took: Duration,
     stats: &SharedStats,
+    catalog: &Mutex<Catalog>,
 ) -> CloseResult {
     let (written, covered) = match &result {
         Ok(closed) => (closed.records, closed.records),
@@ -175,6 +188,32 @@ pub(super) fn finish(
             "the segment closed {}",
             outcome
         );
+    }
+    // The catalogue is updated before the counters: if recording panics, the segment is
+    // counted once, by the panic handler, rather than counted here and again there.
+    // A clean close is recorded from its close report. A failed close is recorded from
+    // its file. When the close's own sync failed, the segment's durability is unknown:
+    // the file is not synced again, since a failed fsync leaves nothing a later sync can
+    // confirm. Otherwise the file is synced first. A file that cannot be read, or whose
+    // sync fails, is not recorded, and the next open reads it again.
+    {
+        let mut catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        match &result {
+            Ok(closed) => catalog.record(closed),
+            Err(failure) => {
+                let durability = if failed_sync {
+                    Durability::Unknown
+                } else {
+                    Durability::Known
+                };
+                if let Err(error) = catalog.add_from_file(failure.written.sequence, durability) {
+                    tracing::error!(%error, "a failed close could not be recorded from its file");
+                }
+            }
+        }
+        if let Err(error) = catalog.save() {
+            tracing::error!(%error, "a closed segment could not be recorded in the state file");
+        }
     }
     stats.update(|stats| {
         stats.unknown_durability_records += unknown;
