@@ -12,6 +12,24 @@ use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
 
 use super::{SegmentEndState, SegmentError, SegmentSequence, error::Cause, read};
 
+/// The labelling lines one record of a closed segment may take, as a bound.
+///
+/// Canonical labelling counts terms, rows, references and blob declarations
+/// together, and its size grows per page, not per record. A page costs 11 lines
+/// (six quads, four values and one blob). Measured on segments in which every
+/// record is its own page at a distinct receipt time (1, 2, 4, 8, 16, 64, 256 and
+/// 1024 records and pages): 11, 21, 43, 87, 175, 703, 2815 and 11263 lines, at
+/// most 11 per record. Pages of several records cost less per record. 16 covers
+/// that worst case with headroom.
+const LABELLING_LINES_PER_RECORD: u64 = 16;
+
+/// The bound on the summed weight of one compaction's labelling inputs.
+///
+/// This is a placeholder, not a measured limit: the first measured run on the
+/// archive worker's memory limit sets it. Until then it is the largest weight the
+/// labelling can account, so the line bound alone limits a compaction.
+const COMPACTION_BYTES: u64 = u64::MAX;
+
 /// The bounds one compaction runs under.
 ///
 /// Canonical labelling holds an expanded copy of the segment's rows, so these
@@ -23,6 +41,30 @@ pub struct CompactionBudget {
     pub rows: u64,
     /// The bound on the summed weight of the labelling's inputs.
     pub bytes: u64,
+}
+
+impl CompactionBudget {
+    /// The budget for a segment the store rolls.
+    ///
+    /// The line bound is `(segment_records + flush_records)` times the labelling
+    /// lines one record may take. `segment_records` is a roll threshold: the store
+    /// checks it after a whole flush is written, so a closed segment holds at most
+    /// the threshold plus one flush of `flush_records` records. A single request
+    /// larger than `flush_records` forms a flush of its own and can exceed this
+    /// bound; the store's request-size limit is an open contract item and a
+    /// segment so produced can be refused by size. The factor of 16 lines per
+    /// record covers the measured worst case of 11, one record per page. The weight
+    /// bound is a placeholder that admits any weight until a measured run sets it.
+    #[must_use]
+    pub fn for_segment_roll(segment_records: u64, flush_records: usize) -> Self {
+        let flush_records = u64::try_from(flush_records).unwrap_or(u64::MAX);
+        Self {
+            rows: segment_records
+                .saturating_add(flush_records)
+                .saturating_mul(LABELLING_LINES_PER_RECORD),
+            bytes: COMPACTION_BYTES,
+        }
+    }
 }
 
 /// Why a segment was not compacted. The segment is unchanged in every case.
