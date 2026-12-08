@@ -376,12 +376,23 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
     );
 }
 
-/// INVARIANT: compacting a closed segment yields canonical bytes that read back
-/// as a whole file holding the same number of records, and a segment over the
-/// budget is refused with the original untouched.
+/// The records of the file bytes, as text.
+fn records_of(bytes: &[u8]) -> Vec<String> {
+    let read = read(bytes, SEQUENCE).expect("the file reads");
+    read.pages
+        .iter()
+        .flat_map(|page| page.records())
+        .map(|record| String::from_utf8_lossy(record).trim_end().to_owned())
+        .collect()
+}
+
+/// INVARIANT: a closed segment compacts to canonical bytes that the segment reader
+/// accepts with the same records in the same order; a segment over the budget is
+/// refused with the original bytes untouched, and a file that does not end at a
+/// valid commit is refused as not closed.
 #[test]
 fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
-    use super::{CompactionBudget, compact};
+    use super::{CompactError, CompactionBudget, compact};
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
     append(&mut writer, 1, &["alpha", "beta", "gamma"]).expect("a flush");
@@ -392,30 +403,32 @@ fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
         rows: 1_000,
         bytes: 1 << 24,
     };
-    let canonical = compact(&original, budget).expect("the segment compacts");
+    let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
     assert_ne!(canonical, original);
-    let graph = purrdf::gts::v2::read(&canonical, purrdf::gts::v2::ReadCapacity::default())
-        .expect("the canonical bytes read");
-    let purrdf::gts::v2::ReadGraph::Second(graph) = graph else {
-        panic!("a generation-two file");
-    };
-    assert_eq!(graph.left_out, 0);
-    let before = purrdf::gts::v2::read(&original, purrdf::gts::v2::ReadCapacity::default())
-        .expect("the original reads");
-    let purrdf::gts::v2::ReadGraph::Second(before) = before else {
-        panic!("a generation-two file");
-    };
-    let digests = |graph: &purrdf::gts::v2::RdfGraph<'_>| {
-        let mut all: Vec<_> = graph.blobs.iter().map(|blob| blob.name.digest).collect();
-        all.sort_unstable();
-        all
-    };
-    assert_eq!(digests(&graph), digests(&before), "the same record bytes");
-    assert!(!digests(&graph).is_empty());
+    assert_eq!(records_of(&canonical), records_of(&original));
 
-    let refused = compact(&original, CompactionBudget { rows: 1, bytes: 1 });
+    let refused = compact(&original, SEQUENCE, CompactionBudget { rows: 1, bytes: 1 });
     assert!(
-        matches!(refused, Err(super::CompactError::Stopped { .. })),
+        matches!(refused, Err(CompactError::Stopped { .. })),
         "{refused:?}"
+    );
+
+    let torn = &original[..original.len() - 5];
+    assert!(
+        matches!(
+            compact(torn, SEQUENCE, budget),
+            Err(CompactError::NotClosed { .. } | CompactError::Read { .. })
+        ),
+        "a torn segment is refused"
+    );
+    let mut zero_tail = original.clone();
+    zero_tail.resize(zero_tail.len() + 16, 0);
+    let zero_result = compact(&zero_tail, SEQUENCE, budget);
+    assert!(
+        matches!(
+            zero_result,
+            Err(CompactError::NotClosed { .. } | CompactError::Read { .. })
+        ),
+        "a zero tail is refused: {zero_result:?}"
     );
 }

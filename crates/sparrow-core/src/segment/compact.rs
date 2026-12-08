@@ -3,52 +3,49 @@
 
 //! Compaction of one closed segment to PurRDF's canonical form.
 
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, sync::Arc};
 
 use purrdf::gts::v2::{
     CompactionOutcome, CompactionStop, ReadCapacity, ReadGraph, compact_segment, read as read_gts,
 };
 use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
 
-use super::error::Cause;
+use super::{SegmentEndState, SegmentError, SegmentSequence, error::Cause, read};
 
 /// The bounds one compaction runs under.
 ///
-/// Canonical labelling holds an expanded copy of every row of the segment, so
-/// the bounds are the memory the service gives one compaction.
+/// Canonical labelling holds an expanded copy of the segment's rows, so these
+/// bounds are the memory the service gives one compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionBudget {
-    /// The most rows the segment may hold. A segment is bounded by its roll at
-    /// this many records.
+    /// The bound on the size of PurRDF's canonical labelling in lines. The
+    /// labelling counts terms, rows, references and blob declarations together.
     pub rows: u64,
-    /// The most bytes of labelling weight the segment may sum to.
+    /// The bound on the summed weight of the labelling's inputs.
     pub bytes: u64,
 }
 
-/// Why a segment was not compacted.
+/// Why a segment was not compacted. The segment is unchanged in every case.
 #[derive(Debug)]
 pub enum CompactError {
-    /// PurRDF could not read the segment.
-    Unreadable {
-        /// The cause.
-        source: Cause,
+    /// The strict segment reader refused the file as damaged or unreadable.
+    Read {
+        /// The reader's refusal.
+        source: SegmentError,
     },
-    /// The file is not a generation-two file with exactly one segment, whole to
-    /// its end.
-    NotWhole {
-        /// The segments the read found.
-        segments: usize,
-        /// The regions the read left out.
-        left_out: u64,
+    /// The file does not end at a valid commit: it is torn, carries a zero tail,
+    /// or holds frames after its last commit. Only a closed segment is compacted.
+    NotClosed {
+        /// How the file ends.
+        state: SegmentEndState,
     },
-    /// PurRDF declined to write a canonical file, for the named reason. The
-    /// segment is unchanged and still the only copy.
+    /// PurRDF declined to write a canonical file. The sink received no bytes.
     Stopped {
         /// The first condition that prevented compaction.
-        reason: String,
+        stop: CompactionStop,
     },
-    /// PurRDF failed while compacting.
-    Write {
+    /// PurRDF failed while reading or writing the canonical form.
+    Purrdf {
         /// The cause.
         source: Cause,
     },
@@ -57,13 +54,12 @@ pub enum CompactError {
 impl fmt::Display for CompactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreadable { .. } => f.write_str("the segment could not be read"),
-            Self::NotWhole { segments, left_out } => write!(
-                f,
-                "the file is not one whole segment: {segments} segments, {left_out} regions left out"
-            ),
-            Self::Stopped { reason } => write!(f, "the segment cannot be compacted: {reason}"),
-            Self::Write { .. } => f.write_str("the segment could not be compacted"),
+            Self::Read { .. } => f.write_str("the segment was refused by the reader"),
+            Self::NotClosed { state } => {
+                write!(f, "the segment does not end at a valid commit: {state:?}")
+            }
+            Self::Stopped { stop } => write!(f, "the segment cannot be compacted: {stop:?}"),
+            Self::Purrdf { .. } => f.write_str("PurRDF failed to compact the segment"),
         }
     }
 }
@@ -71,95 +67,111 @@ impl fmt::Display for CompactError {
 impl StdError for CompactError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Unreadable { source } | Self::Write { source } => Some(&**source),
-            Self::NotWhole { .. } | Self::Stopped { .. } => None,
+            Self::Read { source } => Some(source),
+            Self::Purrdf { source } => Some(&**source),
+            Self::NotClosed { .. } | Self::Stopped { .. } => None,
         }
     }
 }
 
-/// Compact the closed segment in `bytes` to canonical bytes.
+/// Compact the closed segment `sequence` held in `bytes` to canonical bytes.
 ///
-/// The output holds the same records, with a sorted dictionary, packs, parity, a
-/// closing index and a content digest. It is a new file: the caller owns the
-/// copy, the verification and the decision to keep or delete the original.
+/// The bytes are first read by the strict segment reader, so every file the store
+/// would refuse at open is refused here too. The output holds the same records in
+/// PurRDF's canonical form, with a sorted dictionary, packs, parity, a closing index
+/// and a content digest. It is a new file: the caller owns the copy, its
+/// verification and the decision to keep or delete the original.
 ///
 /// # Errors
-/// Returns [`CompactError::Unreadable`] when PurRDF cannot read the bytes,
-/// [`CompactError::NotWhole`] when the file is a torn or multi-segment file,
+/// Returns [`CompactError::Read`] when the reader refuses the bytes,
+/// [`CompactError::NotClosed`] when they do not end at a valid commit,
 /// [`CompactError::Stopped`] when PurRDF refuses the canonical form (including a
-/// segment over `budget`), and [`CompactError::Write`] when PurRDF fails while
-/// writing.
-pub fn compact(bytes: &[u8], budget: CompactionBudget) -> Result<Vec<u8>, CompactError> {
+/// segment over `budget`), and [`CompactError::Purrdf`] when PurRDF fails.
+pub fn compact(
+    bytes: &[u8],
+    sequence: SegmentSequence,
+    budget: CompactionBudget,
+) -> Result<Vec<u8>, CompactError> {
+    let segment = read(bytes, sequence).map_err(|source| CompactError::Read { source })?;
+    if segment.end.state != SegmentEndState::AtValidCommit {
+        return Err(CompactError::NotClosed {
+            state: segment.end.state,
+        });
+    }
     let graph = match read_gts(bytes, ReadCapacity::default()) {
         Ok(ReadGraph::Second(graph)) => graph,
         Ok(_) => {
-            return Err(CompactError::NotWhole {
-                segments: 0,
-                left_out: 0,
+            return Err(CompactError::Purrdf {
+                source: Arc::new(NotGenerationTwo),
             });
         }
         Err(error) => {
-            return Err(CompactError::Unreadable {
-                source: std::sync::Arc::new(ReadFailure(format!("{error:?}"))),
+            return Err(CompactError::Purrdf {
+                source: Arc::new(error),
             });
         }
     };
-    let ordinals: Vec<u64> = graph
-        .segment_durability
-        .iter()
-        .map(|segment| segment.segment)
-        .collect();
-    let [ordinal] = ordinals[..] else {
-        return Err(CompactError::NotWhole {
-            segments: ordinals.len(),
-            left_out: graph.left_out,
+    let [durability] = &graph.segment_durability[..] else {
+        return Err(CompactError::Purrdf {
+            source: Arc::new(NotOneSegment),
         });
     };
     let mut capacity = LabellingCapacity::new(budget.rows, budget.bytes);
     let compaction = compact_segment(
         &graph,
-        ordinal,
+        durability.segment,
         None,
         Limit::ENGINE,
         &mut capacity,
         Vec::new(),
     )
-    .map_err(|error| CompactError::Write {
-        source: std::sync::Arc::new(ReadFailure(format!("{error:?}"))),
+    .map_err(|error| CompactError::Purrdf {
+        source: Arc::new(error),
     })?
-    .ok_or(CompactError::NotWhole {
-        segments: ordinals.len(),
-        left_out: graph.left_out,
+    .ok_or(CompactError::Purrdf {
+        source: Arc::new(NotOneSegment),
     })?;
-    if compaction.left_out != 0 {
-        return Err(CompactError::NotWhole {
-            segments: ordinals.len(),
-            left_out: compaction.left_out,
-        });
-    }
     match compaction.outcome {
-        CompactionOutcome::Written(sink) => Ok(sink),
-        CompactionOutcome::Stopped(stop) => Err(CompactError::Stopped {
-            reason: stop_reason(&stop),
-        }),
-        _ => Err(CompactError::Stopped {
-            reason: "an outcome this reader does not know".to_owned(),
+        CompactionOutcome::Written(canonical) => Ok(canonical),
+        CompactionOutcome::Stopped(stop) => Err(CompactError::Stopped { stop }),
+        _ => Err(CompactError::Purrdf {
+            source: Arc::new(UnknownOutcome),
         }),
     }
 }
 
-fn stop_reason(stop: &CompactionStop) -> String {
-    format!("{stop:?}")
-}
-
-/// A PurRDF error kept as text, because the library's errors are debug values.
+/// PurRDF read the file as something other than a generation-two file.
 #[derive(Debug)]
-struct ReadFailure(String);
+struct NotGenerationTwo;
 
-impl fmt::Display for ReadFailure {
+impl fmt::Display for NotGenerationTwo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str("the file is not generation two")
     }
 }
 
-impl StdError for ReadFailure {}
+impl StdError for NotGenerationTwo {}
+
+/// The file's read does not hold exactly one segment with its own fold.
+#[derive(Debug)]
+struct NotOneSegment;
+
+impl fmt::Display for NotOneSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the file does not hold exactly one segment")
+    }
+}
+
+impl StdError for NotOneSegment {}
+
+/// PurRDF returned a compaction outcome this crate does not know.
+#[derive(Debug)]
+struct UnknownOutcome;
+
+impl fmt::Display for UnknownOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PurRDF returned an unknown compaction outcome")
+    }
+}
+
+impl StdError for UnknownOutcome {}
