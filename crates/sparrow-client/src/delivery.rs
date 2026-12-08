@@ -275,10 +275,12 @@ pub enum Admission {
         /// Machine-readable refusal reason.
         reason: Refusal,
     },
-    /// The event is retained under the queue quota, with this assigned sequence.
+    /// The event is retained under the queue quota. It is not yet on disk.
     Queued {
-        /// Client sequence within this producer instance.
-        sequence: u64,
+        /// Client sequence within this producer instance. A spooled producer that is still
+        /// [`ProducerState::Recovering`] assigns the sequence when it writes the event,
+        /// after recovery, and reports `None`.
+        sequence: Option<u64>,
     },
     /// The event was discarded and its reason counted.
     Dropped {
@@ -325,6 +327,31 @@ pub struct SpoolReceipt {
     pub sequence: u64,
 }
 
+/// Where a confirmed emit stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emitted {
+    /// The event is on synchronized local disk.
+    Spooled(SpoolReceipt),
+    /// The spool is still [`ProducerState::Recovering`]. The event waits in memory, in
+    /// order, and is written once recovery completes. It is not durable until
+    /// [`Delivery::ready`] succeeds and [`Delivery::flush_local`] covers it. If recovery
+    /// fails, the event is counted as dropped.
+    Queued,
+}
+
+/// Lifecycle of a producer's local spool.
+#[derive(Clone, Debug)]
+pub enum ProducerState {
+    /// The spool directory is held and recovery is scanning it on a background task. Emits
+    /// are queued in memory up to the spool byte budget.
+    Recovering,
+    /// Recovery is complete. Emits are written to the spool.
+    Ready,
+    /// Recovery or a later local write failed. The spool is left as found, the failure is
+    /// the cause, and every emit fails with it. The process keeps running.
+    Failed(Arc<Error>),
+}
+
 /// A refused offer retains its input. A failed post-admission write has an unknown outcome.
 #[derive(Debug)]
 pub enum SendError {
@@ -340,6 +367,21 @@ pub enum SendError {
         /// Assigned spool sequence.
         sequence: u64,
     },
+    /// The spool is recovering and the events held for it reached the spool byte budget.
+    /// No sequence assigned. Retry after [`Delivery::ready`].
+    RecoveryQueueFull {
+        /// The bound that was reached: the spool's total byte budget.
+        bound: u64,
+        /// Original event with its fields intact.
+        event: Box<ProducerEvent>,
+    },
+    /// The producer is [`ProducerState::Failed`]. No sequence assigned.
+    Failed {
+        /// The failure that ended the producer.
+        cause: Arc<Error>,
+        /// Original event with its fields intact.
+        event: Box<ProducerEvent>,
+    },
 }
 
 impl std::fmt::Display for SendError {
@@ -349,10 +391,22 @@ impl std::fmt::Display for SendError {
             Self::Uncertain { sequence } => {
                 write!(f, "spool append outcome unknown for sequence {sequence}")
             }
+            Self::RecoveryQueueFull { bound, .. } => write!(
+                f,
+                "spool is recovering and the events held for it reached the {bound} byte spool budget"
+            ),
+            Self::Failed { cause, .. } => write!(f, "producer failed: {cause}"),
         }
     }
 }
-impl std::error::Error for SendError {}
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Durable accepted progress at an explicit flush/shutdown fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +479,8 @@ impl std::error::Error for FlushError {
 pub struct DeliveryStats {
     /// Stable instance for joining local progress and the server's producer window.
     pub client_instance: [u8; 16],
+    /// Whether the spool is recovering, ready or failed. A producer without a spool is ready.
+    pub producer: ProducerState,
     /// Assigned disk-free offer sequences lost to a named drop reason.
     pub dropped_sequences: u64,
     /// Latest permanent disk-free refusal, including the typed daemon code and message.
@@ -531,6 +587,9 @@ struct State {
     sequence: u64,
     admitted_sequence: u64,
     admitted: u64,
+    /// The spool is being scanned on the background task. Admitted events wait in `queue`
+    /// without a sequence; the scan's end assigns each its place.
+    recovering: bool,
     durable_sequence: u64,
     durable: u64,
     batch_number: u64,
@@ -556,6 +615,15 @@ struct State {
     /// keeps retrying the write and the events are never counted delivered.
     held_unsaved_events: u64,
 }
+impl State {
+    fn producer(&self) -> ProducerState {
+        match &self.failure {
+            Some(cause) => ProducerState::Failed(cause.clone()),
+            None if self.recovering => ProducerState::Recovering,
+            None => ProducerState::Ready,
+        }
+    }
+}
 struct Shared {
     request_prefix: String,
     spool: Option<Arc<Mutex<crate::spool::Log>>>,
@@ -574,6 +642,8 @@ struct Shared {
     retry_wake: tokio::sync::Notify,
     /// Explicit operator retry for a permanently held spool prefix.
     operator_retry: tokio::sync::Notify,
+    /// Signalled when recovery ends, whether it succeeded or failed.
+    recovery_ended: tokio::sync::Notify,
     /// Flush and shutdown calls currently waiting. A `retry_wake` signal ends a retry delay only
     /// while this is nonzero, so a signal left by a barrier that already returned cannot shorten
     /// the first delay of a later outage.
@@ -622,16 +692,106 @@ impl Delivery {
     }
 
     /// Start only an owned producer worker. This does not synchronously connect.
+    ///
+    /// A configured spool is locked and its checkpoint read before this returns. The scan
+    /// of the unconfirmed backlog runs on a background task: the producer is
+    /// [`ProducerState::Recovering`] until it ends. Events offered meanwhile wait in
+    /// memory, in order, and are written after the scan ([`Emitted::Queued`]). Await
+    /// [`Self::ready`] for the end of recovery.
+    ///
+    /// # Errors
+    /// Invalid configuration, a spool that is locked, not private or belongs to another
+    /// source, or an unreadable checkpoint. A damaged segment fails recovery instead.
     pub fn start(config: DeliveryConfig) -> Result<Self, Error> {
+        Self::start_with(config, || {})
+    }
+
+    /// As [`Self::start`], running `before_recovery` on the recovery task before it reads
+    /// the spool.
+    fn start_with(
+        config: DeliveryConfig,
+        before_recovery: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, Error> {
         config.validate()?;
         let mut instance = [0; 16];
         getrandom::fill(&mut instance).map_err(|error| std::io::Error::other(error.to_string()))?;
         let spool = config
             .mode
             .spool()
-            .map(|settings| crate::spool::Log::open(settings, &config.source, instance))
+            .map(|settings| crate::spool::Log::begin(settings, &config.source, instance))
             .transpose()?;
-        Self::spawn(config, instance, spool)
+        let recovery: Option<spooled::Recovery> = spool
+            .is_some()
+            .then(|| Box::new(before_recovery) as spooled::Recovery);
+        Self::spawn(config, instance, spool, recovery)
+    }
+
+    /// The producer's spool state.
+    #[must_use]
+    pub fn state(&self) -> ProducerState {
+        match self.shared.state.lock() {
+            Ok(state) => state.producer(),
+            Err(_) => {
+                ProducerState::Failed(Arc::new(Error::Protocol("producer queue state poisoned")))
+            }
+        }
+    }
+
+    /// Wait until the spool is recovered and every event queued during recovery is
+    /// sequenced behind it. Returns at once for a producer without a spool.
+    ///
+    /// # Errors
+    /// The failure that left the producer [`ProducerState::Failed`].
+    pub async fn ready(&self) -> Result<(), Arc<Error>> {
+        loop {
+            let ended = self.shared.recovery_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            match self.state() {
+                ProducerState::Ready => return Ok(()),
+                ProducerState::Failed(cause) => return Err(cause),
+                ProducerState::Recovering => ended.await,
+            }
+        }
+    }
+
+    /// Wait for recovery to end before a barrier captures the sequences it covers, within
+    /// `deadline`.
+    async fn recovered_by(&self, deadline: tokio::time::Instant) -> Result<(), FlushError> {
+        match tokio::time::timeout_at(deadline, self.ready()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(cause)) => Err(FlushError::Delivery(cause)),
+            Err(_) => Err(FlushError::TimedOut(Box::new(self.stats()?))),
+        }
+    }
+
+    /// Close admission before a shutdown waits for recovery, so a timeout or cancellation
+    /// of the wait leaves the producer closed. Events already held are still written.
+    fn close_admission(&self) -> Result<(), FlushError> {
+        self.shared.barrier_state()?.closing = true;
+        self.shared.intake_room.notify_waiters();
+        self.shared.intake_work.notify_all();
+        Ok(())
+    }
+
+    /// Blocking form of [`Self::recovered_by`].
+    fn recovered_by_blocking(&self, deadline: Instant) -> Result<(), FlushError> {
+        let mut state = self.shared.barrier_state()?;
+        while state.recovering && state.failure.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(FlushError::TimedOut(Box::new(self.shared.stats(&state))));
+            }
+            (state, _) = self
+                .shared
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| FlushError::Unavailable("producer barrier wait poisoned"))?;
+        }
+        match &state.failure {
+            Some(cause) => Err(FlushError::Delivery(cause.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Drain an existing inactive producer journal to its confirmed remote watermark.
@@ -647,7 +807,7 @@ impl Delivery {
             endpoint.validate()?;
             let spool = crate::spool::Log::existing(&settings)?;
             let config = DeliveryConfig::lossless(endpoint, spool.head.source.clone(), settings);
-            Self::spawn(config, spool.head.instance, Some(spool))
+            Self::spawn(config, spool.head.instance, Some(spool), None)
         })
         .await
         .map_err(std::io::Error::other)
@@ -657,10 +817,13 @@ impl Delivery {
         delivery.shutdown_async(timeout).await
     }
 
+    /// Start the workers. `recovery` is the hook for a spool whose scan is still to run on the
+    /// intake worker; a spool passed without it is already recovered.
     fn spawn(
         mut config: DeliveryConfig,
         instance: [u8; 16],
         spool: Option<crate::spool::Log>,
+        recovery: Option<spooled::Recovery>,
     ) -> Result<Self, Error> {
         // Retain only bounded source/path allocations supplied at setup.
         config.source = config.source.as_str().to_owned();
@@ -670,7 +833,7 @@ impl Delivery {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let shared = Shared::with_spool(config, instance, spool);
+        let shared = Shared::with_spool(config, instance, spool, recovery.is_some());
         let worker = shared.clone();
         let completed = spooled::Completion::new(&shared);
         std::thread::Builder::new()
@@ -709,7 +872,7 @@ impl Delivery {
                 }
             })?;
         if shared.spool.is_some()
-            && let Err(error) = spooled::start_intake(&shared)
+            && let Err(error) = spooled::start_intake(&shared, recovery)
         {
             shared.aborted.store(true, Ordering::Release);
             shared.abort_wake.notify_one();
@@ -799,7 +962,9 @@ impl Delivery {
         });
         drop(state);
         shared.wake.notify_one();
-        Admission::Queued { sequence }
+        Admission::Queued {
+            sequence: Some(sequence),
+        }
     }
 
     /// A capture adapter has no caller to reclaim a refused event. Report that loss at its fence.
@@ -892,6 +1057,10 @@ impl Delivery {
 
     fn barrier(&self, timeout: Duration, closing: bool) -> Result<DeliveryWatermark, FlushError> {
         let deadline = Instant::now().checked_add(timeout).ok_or(DEADLINE_RANGE)?;
+        if closing {
+            self.close_admission()?;
+        }
+        self.recovered_by_blocking(deadline)?;
         let fence = self.shared.fence(closing)?;
         let mut state = self.shared.barrier_state()?;
         loop {
@@ -915,6 +1084,10 @@ impl Delivery {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or(DEADLINE_RANGE)?;
+        if closing {
+            self.close_admission()?;
+        }
+        self.recovered_by(deadline).await?;
         let fence = self.shared.fence(closing)?;
         loop {
             // Exactly one barrier owns the slot. notify_one retains a permit if the
@@ -1047,12 +1220,13 @@ impl Shared {
     }
     #[cfg(test)]
     fn new(config: DeliveryConfig, instance: [u8; 16]) -> Arc<Self> {
-        Self::with_spool(config, instance, None)
+        Self::with_spool(config, instance, None, false)
     }
     fn with_spool(
         config: DeliveryConfig,
         mut instance: [u8; 16],
         spool: Option<crate::spool::Log>,
+        recovering: bool,
     ) -> Arc<Self> {
         let (mut sequence, mut confirmed, mut span, mut span_limit) = (0, 0, 0, u64::MAX);
         let stats = spool.as_ref().map(|log| {
@@ -1092,6 +1266,7 @@ impl Shared {
                 sequence,
                 admitted_sequence: sequence,
                 admitted: sequence,
+                recovering,
                 durable_sequence: confirmed,
                 durable: confirmed,
                 batch_number: 0,
@@ -1118,6 +1293,7 @@ impl Shared {
             wake: tokio::sync::Notify::new(),
             retry_wake: tokio::sync::Notify::new(),
             operator_retry: tokio::sync::Notify::new(),
+            recovery_ended: tokio::sync::Notify::new(),
             barrier_active: AtomicBool::new(false),
             abort_wake: tokio::sync::Notify::new(),
             owners: AtomicUsize::new(1),
@@ -1184,6 +1360,7 @@ impl Shared {
         let offered_events = self.offered.load(Ordering::Relaxed);
         DeliveryStats {
             client_instance: self.instance,
+            producer: state.producer(),
             dropped_sequences: if self.config.disk_free() {
                 dropped_by_reason
                     .iter()
@@ -1242,6 +1419,57 @@ impl Shared {
             quarantine_write_failures: state.quarantine_failures,
             held_unsaved_events: state.held_unsaved_events,
         }
+    }
+    /// Tell waiters that recovery ended, whether it succeeded or failed.
+    fn announce_recovery_end(&self) {
+        self.changed.notify_all();
+        self.async_changed.notify_one();
+        self.recovery_ended.notify_waiters();
+        self.intake_room.notify_waiters();
+        self.wake.notify_one();
+    }
+
+    /// Report a recovery failure through the console, before it becomes the producer's state.
+    /// Reporting first means that a caller who sees `Failed` can rely on the report having
+    /// been issued. Does nothing once recovery has ended.
+    fn report_recovery_failure(&self, error: &Error) {
+        let held = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.recovering {
+                return;
+            }
+            state.queue.len()
+        };
+        tracing::error!(
+            %error,
+            held_events = held,
+            "spool recovery failed; the spool was left as found and the producer refuses events"
+        );
+    }
+
+    /// Settle a recovery that failed. The failure is already the producer's state and the spool
+    /// is as the failed scan found it. The events held for the scan are counted as dropped.
+    fn recovery_failed(&self) {
+        let held = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !std::mem::take(&mut state.recovering) {
+                return;
+            }
+            let held = state.queue.len() as u64;
+            state.queue.clear();
+            state.count = 0;
+            state.bytes = 0;
+            state.reserved_disk = 0;
+            held
+        };
+        self.drops[DropReason::Failed as usize].fetch_add(held, Ordering::Relaxed);
+        self.announce_recovery_end();
     }
     fn fail(&self, error: Error) {
         let guard = self.state.lock();
@@ -2113,7 +2341,7 @@ mod tests {
         delivery.capture_failed();
         assert_eq!(
             delivery.try_send(event()),
-            Admission::Queued { sequence: 3 }
+            Admission::Queued { sequence: Some(3) }
         );
         for sequence in 4..=10_000 {
             assert_eq!(
@@ -2158,7 +2386,7 @@ mod tests {
         let delayed = shared.offer_ticket().unwrap();
         assert_eq!(
             delivery.try_send(event()),
-            Admission::Queued { sequence: 2 }
+            Admission::Queued { sequence: Some(2) }
         );
         let first = shared.fence(false).unwrap();
         let Action::Send(batch) = shared.next(None).unwrap() else {
@@ -2166,7 +2394,7 @@ mod tests {
         };
         assert_eq!(
             delivery.enqueue_memory(event(), delayed),
-            Admission::Queued { sequence: 1 }
+            Admission::Queued { sequence: Some(1) }
         );
         shared
             .discard_batch(&batch, Error::InvalidArgument("input-bound"), None, true)
@@ -2198,11 +2426,11 @@ mod tests {
         let earlier = shared.offer_ticket().unwrap();
         assert_eq!(
             delivery.try_send(event()),
-            Admission::Queued { sequence: 4 }
+            Admission::Queued { sequence: Some(4) }
         );
         assert_eq!(
             delivery.enqueue_memory(event(), earlier),
-            Admission::Queued { sequence: 3 }
+            Admission::Queued { sequence: Some(3) }
         );
         let Action::Send(ordered) = shared
             .next(Some(crate::events::BatchLimits::NATIVE))
@@ -2235,18 +2463,22 @@ mod tests {
         );
         config.max_queued_events = 1;
         let delivery = Delivery::start_async(config).await.unwrap();
+        delivery.ready().await.unwrap();
         let offer = delivery.offer_spooled(event());
         tokio::pin!(offer);
         {
             let _disk = delivery.shared.spool.as_ref().unwrap().lock().unwrap();
             assert_eq!(
                 delivery.try_send(event()),
-                Admission::Queued { sequence: 1 }
+                Admission::Queued { sequence: Some(1) }
             );
             assert!(offer.as_mut().now_or_never().is_none());
             assert_eq!(delivery.stats().unwrap().admitted_events, 1);
         }
-        assert_eq!(offer.await.unwrap().unwrap().sequence, 2);
+        assert!(matches!(
+            offer.await.unwrap(),
+            Some(Emitted::Spooled(SpoolReceipt { sequence: 2, .. }))
+        ));
         let stats = delivery.stats().unwrap();
         assert_eq!(stats.spool.unwrap().synced_sequence, 2);
         assert_eq!(stats.refused_by_reason, [0; 5]);
@@ -2255,6 +2487,285 @@ mod tests {
             .close_local(Duration::from_secs(5))
             .await
             .unwrap();
+    }
+
+    fn named(name: &str) -> ProducerEvent {
+        ProducerEvent {
+            name: name.into(),
+            ..event()
+        }
+    }
+
+    /// A lossless configuration over a fresh private spool directory and an absent daemon.
+    fn lossless_in(dir: &std::path::Path, max_bytes: u64) -> DeliveryConfig {
+        let mut spool = crate::SpoolConfig::new(dir.join("spool"));
+        spool.max_bytes = max_bytes;
+        DeliveryConfig::lossless(
+            crate::Endpoint::Unix(dir.join("absent.sock")),
+            "recovery",
+            spool,
+        )
+    }
+
+    /// Leave `count` accepted events in the spool of `config`, then release it.
+    async fn leave_backlog(config: &DeliveryConfig, count: u64) {
+        let delivery = Delivery::start_async(config.clone()).await.unwrap();
+        delivery.ready().await.unwrap();
+        for _ in 0..count {
+            assert!(matches!(
+                delivery.send(named("backlog")).await.unwrap(),
+                Emitted::Spooled(_)
+            ));
+        }
+        delivery.close_local(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// Start with recovery held at its gate. Dropping or signalling the returned sender
+    /// lets the scan proceed.
+    async fn start_gated(config: DeliveryConfig) -> (Delivery, std::sync::mpsc::Sender<()>) {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let delivery = tokio::task::spawn_blocking(move || {
+            Delivery::start_with(config, move || {
+                let _ = gate.recv();
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        (delivery, open)
+    }
+
+    /// INVARIANT: starting a producer returns once the spool is locked and its checkpoint is
+    /// read; the scan of the backlog runs behind the caller, who sees `Recovering` until the
+    /// scan ends and `Ready` after it, with the backlog's sequences recovered.
+    #[tokio::test]
+    async fn start_returns_while_the_spool_scan_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = lossless_in(dir.path(), 1 << 20);
+        leave_backlog(&config, 3).await;
+        let (delivery, open) = start_gated(config).await;
+        assert!(matches!(delivery.state(), ProducerState::Recovering));
+        assert!(matches!(
+            delivery.stats().unwrap().producer,
+            ProducerState::Recovering
+        ));
+        open.send(()).unwrap();
+        delivery.ready().await.unwrap();
+        assert!(matches!(delivery.state(), ProducerState::Ready));
+        assert_eq!(delivery.stats().unwrap().spool.unwrap().spooled_sequence, 3);
+        assert!(matches!(
+            delivery.send(named("after")).await.unwrap(),
+            Emitted::Spooled(SpoolReceipt { sequence: 4, .. })
+        ));
+    }
+
+    /// INVARIANT: events emitted while the spool recovers wait in arrival order, are reported
+    /// `Queued` and are written behind the recovered backlog once it is `Ready`; an emit after
+    /// that is `Spooled`.
+    #[tokio::test]
+    async fn events_queued_during_recovery_are_written_in_order_behind_the_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = lossless_in(dir.path(), 1 << 20);
+        leave_backlog(&config, 2).await;
+        let (delivery, open) = start_gated(config.clone()).await;
+        assert_eq!(
+            delivery
+                .send_with_token(named("held-1"), b"one")
+                .await
+                .unwrap(),
+            Emitted::Queued
+        );
+        assert_eq!(
+            delivery.send(named("held-2")).await.unwrap(),
+            Emitted::Queued
+        );
+        assert_eq!(
+            delivery.try_send(named("held-3")),
+            Admission::Queued { sequence: None }
+        );
+        assert!(matches!(
+            delivery.accepted_token(),
+            Err(FlushError::Unavailable(_))
+        ));
+        open.send(()).unwrap();
+        delivery.ready().await.unwrap();
+        assert!(matches!(
+            delivery.send(named("after")).await.unwrap(),
+            Emitted::Spooled(SpoolReceipt { sequence: 6, .. })
+        ));
+        assert_eq!(
+            delivery.flush_local(Duration::from_secs(5)).await.unwrap(),
+            6
+        );
+        delivery.close_local(Duration::from_secs(5)).await.unwrap();
+        let mut log = crate::spool::Log::open(
+            match &config.mode {
+                crate::DeliveryMode::LosslessConfirmed(spool) => spool,
+                _ => unreachable!("the test configures a lossless spool"),
+            },
+            "recovery",
+            [7; 16],
+        )
+        .unwrap();
+        let prepared = log
+            .prepare(
+                "store:00000000000000000000000000000001",
+                20,
+                crate::events::BatchLimits::NATIVE,
+            )
+            .unwrap()
+            .unwrap();
+        let written: Vec<_> = prepared
+            .batch
+            .events
+            .iter()
+            .map(|event| (event.sequence, event.name.as_str()))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                (1, "backlog"),
+                (2, "backlog"),
+                (3, "held-1"),
+                (4, "held-2"),
+                (5, "held-3"),
+                (6, "after")
+            ]
+        );
+    }
+
+    /// INVARIANT: a shutdown that times out while the spool recovers leaves admission closed,
+    /// and the events already held are still written once recovery ends.
+    #[tokio::test]
+    async fn a_shutdown_that_times_out_during_recovery_stays_closed_and_writes_held_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = lossless_in(dir.path(), 1 << 20);
+        leave_backlog(&config, 2).await;
+        let (delivery, open) = start_gated(config).await;
+        assert_eq!(delivery.send(named("held")).await.unwrap(), Emitted::Queued);
+        assert!(matches!(
+            delivery.shutdown_async(Duration::from_millis(1)).await,
+            Err(FlushError::TimedOut(_))
+        ));
+        assert_eq!(
+            delivery.try_send(named("late")),
+            Admission::Refused {
+                reason: Refusal::Closed
+            }
+        );
+        open.send(()).unwrap();
+        delivery.ready().await.unwrap();
+        assert_eq!(
+            delivery.close_local(Duration::from_secs(5)).await.unwrap(),
+            3
+        );
+    }
+
+    /// INVARIANT: the events held during recovery are bounded by the spool byte budget. The
+    /// emit past it fails with an error naming that bound and returns the event; every event
+    /// held before it is still written.
+    #[tokio::test]
+    async fn a_full_recovery_queue_fails_the_emit_naming_the_spool_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 1 << 20;
+        let (delivery, open) = start_gated(lossless_in(dir.path(), budget)).await;
+        let large = || ProducerEvent {
+            fields: vec![crate::EventField {
+                name: "message".into(),
+                value: crate::FieldValue::Text("x".repeat(5000)),
+            }],
+            ..event()
+        };
+        let mut held = 0;
+        let error = loop {
+            match delivery.send(large()).await {
+                Ok(Emitted::Queued) => held += 1,
+                Ok(Emitted::Spooled(_)) => panic!("the spool is still recovering"),
+                Err(error) => break error,
+            }
+            assert!(held < 1000, "the queue never filled");
+        };
+        let SendError::RecoveryQueueFull { bound, event } = &error else {
+            panic!("unexpected failure {error:?}");
+        };
+        assert_eq!((*bound, event.fields.len()), (budget, 1));
+        assert!(error.to_string().contains(&budget.to_string()));
+        assert!(held > 1);
+        assert_eq!(
+            delivery.stats().unwrap().refused_by_reason[Refusal::SpoolFull as usize],
+            1
+        );
+        open.send(()).unwrap();
+        delivery.ready().await.unwrap();
+        assert_eq!(
+            delivery.flush_local(Duration::from_secs(5)).await.unwrap(),
+            held
+        );
+        assert_eq!(
+            delivery.stats().unwrap().dropped_by_reason,
+            [0; DROP_REASONS]
+        );
+    }
+
+    /// INVARIANT: a failed recovery leaves the spool byte for byte as found, counts the events
+    /// held for it as dropped, and fails every later emit with the cause. The caller keeps
+    /// running: reads of the producer and barriers answer instead of hanging.
+    #[tokio::test]
+    async fn a_failed_recovery_leaves_the_spool_untouched_and_emits_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = lossless_in(dir.path(), 1 << 20);
+        leave_backlog(&config, 3).await;
+        let spool = dir.path().join("spool");
+        let segment = spool.join(format!("seg-{:020}", 0));
+        let mut damaged = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&segment)
+            .unwrap();
+        std::io::Seek::seek(&mut damaged, std::io::SeekFrom::Start(12)).unwrap();
+        std::io::Write::write_all(&mut damaged, &[0; 32]).unwrap();
+        drop(damaged);
+        let snapshot = || {
+            let mut files: Vec<_> = std::fs::read_dir(&spool)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (path.clone(), std::fs::read(path).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = snapshot();
+        let (delivery, open) = start_gated(config).await;
+        assert_eq!(delivery.send(named("held")).await.unwrap(), Emitted::Queued);
+        open.send(()).unwrap();
+        let cause = delivery.ready().await.unwrap_err();
+        assert!(matches!(
+            cause.as_ref(),
+            Error::Protocol("corrupt spool frame checksum")
+        ));
+        assert!(matches!(
+            delivery.state(),
+            ProducerState::Failed(failure) if Arc::ptr_eq(&failure, &cause)
+        ));
+        assert_eq!(snapshot(), before);
+        assert!(matches!(
+            delivery.send(named("after")).await,
+            Err(SendError::Failed { cause: failure, .. }) if Arc::ptr_eq(&failure, &cause)
+        ));
+        assert_eq!(
+            delivery.try_send(named("after")),
+            Admission::Refused {
+                reason: Refusal::SpoolFailed
+            }
+        );
+        let stats = delivery.stats().unwrap();
+        assert_eq!(stats.dropped_by_reason[DropReason::Failed as usize], 1);
+        assert!(stats.terminal_failure.is_some());
+        assert!(matches!(
+            delivery.flush_async(Duration::from_secs(5)).await,
+            Err(FlushError::Delivery(failure)) if Arc::ptr_eq(&failure, &cause)
+        ));
     }
 
     /// INVARIANT: retries back off from the configured interval, double up to the maximum
@@ -2496,7 +3007,7 @@ mod tests {
         drop(guard);
         assert_eq!(
             sender.join().unwrap(),
-            Admission::Queued { sequence: 1 },
+            Admission::Queued { sequence: Some(1) },
             "a briefly held lock must not discard an event"
         );
         let mut oversized = event();
@@ -2631,7 +3142,7 @@ mod tests {
             .unwrap();
             assert!(matches!(
                 delivery.try_send(event()),
-                Admission::Queued { sequence: 1 }
+                Admission::Queued { sequence: Some(1) }
             ));
             let saved = delivery.shared.save_held(
                 &Error::Protocol("terminal for the test"),
@@ -2891,6 +3402,7 @@ mod tests {
         );
         config.batch_events = 1;
         let delivery = Delivery::start_async(config).await.unwrap();
+        delivery.ready().await.unwrap();
         let first = delivery.offer_spooled(event());
         let second = delivery.send(event());
         tokio::pin!(first, second);
@@ -2962,7 +3474,7 @@ mod tests {
         };
         assert_eq!(
             disk_free.try_send(event()),
-            Admission::Queued { sequence: 1 }
+            Admission::Queued { sequence: Some(1) }
         );
         poison_queue(disk_free.shared.clone());
         disk_free.shared.fail(Error::Protocol("sender panic"));

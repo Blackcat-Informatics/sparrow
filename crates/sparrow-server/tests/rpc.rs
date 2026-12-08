@@ -8290,32 +8290,32 @@ async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
             config.mode = DeliveryMode::LossySpooled(spool);
         }
         let delivery = Delivery::start_async(config).await.unwrap();
+        delivery.ready().await.unwrap();
         assert_eq!(delivery.next_span_id().unwrap(), 1);
         for index in 1..=12u64 {
             let event = delivery_event("crash recovery");
             if index % 2 == 0 {
                 assert_eq!(
-                    delivery
-                        .send_with_token(event, &index.to_le_bytes())
-                        .await
-                        .unwrap()
-                        .sequence,
+                    spooled(
+                        delivery
+                            .send_with_token(event, &index.to_le_bytes())
+                            .await
+                            .unwrap()
+                    )
+                    .sequence,
                     index
                 );
             } else if name == "lossy" && index == 1 {
                 assert_eq!(
-                    delivery
-                        .offer_spooled(event)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .sequence,
+                    spooled(delivery.offer_spooled(event).await.unwrap().unwrap()).sequence,
                     index
                 );
             } else {
                 assert_eq!(
                     delivery.try_send(event),
-                    Admission::Queued { sequence: index }
+                    Admission::Queued {
+                        sequence: Some(index)
+                    }
                 );
             }
         }
@@ -8349,6 +8349,7 @@ async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
             config.mode = DeliveryMode::LossySpooled(settings);
         }
         let delivery = Delivery::start_async(config).await.unwrap();
+        delivery.ready().await.unwrap();
         assert!(delivery.next_span_id().unwrap() > u64::from(u32::MAX));
         assert_eq!(delivery.accepted_token().unwrap(), 12u64.to_le_bytes());
         let fence = delivery
@@ -8384,11 +8385,12 @@ async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
         spool.clone(),
     );
     let producer = Delivery::start_async(config.clone()).await.unwrap();
+    producer.ready().await.unwrap();
     let large = delivery_event(&"x".repeat(7900));
     let mut accepted = 0;
     while let Some(receipt) = producer.offer_spooled(large.clone()).await.unwrap() {
         accepted += 1;
-        assert_eq!(receipt.sequence, accepted);
+        assert_eq!(spooled(receipt).sequence, accepted);
         assert!(accepted < 200);
     }
     let stats = producer.stats().unwrap();
@@ -8410,11 +8412,13 @@ async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
     let fence = producer.flush_async(timeout).await.unwrap();
     assert_eq!(fence.durable_sequence, accepted);
     assert_eq!(producer.stats().unwrap().spool.unwrap().bytes, 0);
-    let next = producer
-        .offer_spooled(delivery_event("after recovery"))
-        .await
-        .unwrap()
-        .unwrap();
+    let next = spooled(
+        producer
+            .offer_spooled(delivery_event("after recovery"))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     assert_eq!(next.sequence, accepted + 1);
     assert_eq!(
         producer
@@ -8444,9 +8448,19 @@ fn delivery_event(text: &str) -> sparrow_client::ProducerEvent {
     }
 }
 
+/// The receipt of an emit that reached the spool; a producer that has awaited `ready` never queues.
+fn spooled(emitted: sparrow_client::Emitted) -> sparrow_client::SpoolReceipt {
+    match emitted {
+        sparrow_client::Emitted::Spooled(receipt) => receipt,
+        sparrow_client::Emitted::Queued => panic!("emit queued behind a recovering spool"),
+    }
+}
+
 fn admit(delivery: &sparrow_client::Delivery, event: sparrow_client::ProducerEvent) -> u64 {
     match delivery.try_send(event) {
-        sparrow_client::Admission::Queued { sequence } => sequence,
+        sparrow_client::Admission::Queued {
+            sequence: Some(sequence),
+        } => sequence,
         admission => panic!("unexpected admission: {admission:?}"),
     }
 }
@@ -9509,10 +9523,13 @@ async fn cli_drains_only_an_existing_inactive_producer_spool() {
             SpoolConfig::new(&path),
         );
         let producer = Delivery::start_async(offline).await.unwrap();
-        let accepted = producer
-            .send_with_token(delivery_event("kept"), b"cursor")
-            .await
-            .unwrap();
+        producer.ready().await.unwrap();
+        let accepted = spooled(
+            producer
+                .send_with_token(delivery_event("kept"), b"cursor")
+                .await
+                .unwrap(),
+        );
         let locked = drain(&path).wait_with_output().await.unwrap();
         assert!(!locked.status.success());
         assert!(String::from_utf8_lossy(&locked.stderr).contains("already open"));
@@ -9562,6 +9579,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
         );
         let deadline = HANG_GUARD;
         let delivery = Delivery::start_async(config.clone()).await.unwrap();
+        delivery.ready().await.unwrap();
         delivery
             .send_with_token(delivery_event("lost reply"), b"one")
             .await
@@ -9579,6 +9597,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
         state.profile.set(Some((true, 256)));
         state.artifact_limits.set(Some((256, 1)));
         let delivery = Delivery::start_async(config.clone()).await.unwrap();
+        delivery.ready().await.unwrap();
         let short = Duration::from_millis(350);
         assert!(matches!(
             delivery.flush_async(short).await,
@@ -10538,7 +10557,9 @@ async fn disk_free_delivery_reports_gaps_and_rebinds_only_to_the_observed_store(
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match handle.try_send(delivery_event(text)) {
-                    Admission::Queued { sequence } => return sequence,
+                    Admission::Queued {
+                        sequence: Some(sequence),
+                    } => return sequence,
                     Admission::Dropped {
                         reason: DropReason::Contended,
                         ..

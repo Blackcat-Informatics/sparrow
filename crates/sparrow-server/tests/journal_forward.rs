@@ -331,6 +331,7 @@ impl Rig {
         ))
         .await
         .expect("reopen the spool");
+        delivery.ready().await.expect("recover the spool");
         let token = delivery.accepted_token().expect("read the accepted token");
         delivery
             .close_local(Duration::from_secs(5))
