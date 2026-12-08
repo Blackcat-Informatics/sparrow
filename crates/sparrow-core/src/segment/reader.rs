@@ -199,6 +199,9 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// included, is a segment whose creation was cut: it reads as no pages with all
 /// its bytes trailing.
 ///
+/// A zero-filled tail after the last frame is stripped before PurRDF reads the file
+/// and is reported as trailing bytes. Zero bytes after a torn end are refused.
+///
 /// # Errors
 /// Returns [`SegmentError::Damaged`], naming the page and the fact where there is
 /// one, when the file is not a segment of `sequence` that the writer could have
@@ -207,7 +210,8 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// no blob, a framing rule that does not hold, page numbers or ordinals that are
 /// not contiguous from zero, a page of another sequence, or a PurRDF finding of
 /// damage, recovery, an unverified rebuild, a failed profile check or an invalid
-/// commit. Returns [`SegmentError::Unreadable`] when PurRDF cannot read the file.
+/// commit, or zero bytes after a torn end. Returns [`SegmentError::Unreadable`]
+/// when PurRDF cannot read the file.
 pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, SegmentError> {
     let header = live_header()?;
     if bytes.len() < header.len() {
@@ -231,7 +235,12 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
             },
         });
     }
-    let graph = match read_gts(bytes, ReadCapacity::default()) {
+    // A file grown before its data reached disk ends in zero bytes that are no frame.
+    // They are stripped here, so PurRDF never counts them, and the rest must read
+    // whole.
+    let zero_tail = bytes.iter().rev().take_while(|byte| **byte == 0).count();
+    let body = &bytes[..bytes.len() - zero_tail];
+    let graph = match read_gts(body, ReadCapacity::default()) {
         Ok(ReadGraph::Second(graph)) => graph,
         Ok(_) => return Err(damaged(SegmentDamage::NotGenerationTwo)),
         Err(error) => {
@@ -240,7 +249,13 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
             });
         }
     };
-    let (state, trailing_bytes) = check_graph(&graph, bytes)?;
+    let (state, trailing) = check_graph(&graph)?;
+    if zero_tail > 0 && trailing > 0 {
+        return Err(damaged(SegmentDamage::ZeroTailAfterTorn {
+            zeros: zero_tail,
+        }));
+    }
+    let trailing_bytes = trailing + zero_tail;
     let pages = pages_of(&graph, sequence)?;
     let named: HashSet<Digest> = pages.iter().map(|(digest, _)| *digest).collect();
     let unnamed: HashSet<Digest> = graph
@@ -277,22 +292,7 @@ impl std::error::Error for ReadFailure {}
 
 /// Require what PurRDF reports about the file to be what a cut or whole segment of
 /// this module's writer reports. Returns the end state and the trailing bytes.
-fn check_graph(
-    graph: &RdfGraph<'_>,
-    bytes: &[u8],
-) -> Result<(SegmentEndState, usize), SegmentError> {
-    // A zero tail is a file grown before its data reached disk. PurRDF reports one
-    // opaque item and one omitted item per trailing zero byte, and frames no damage.
-    // Any other omission or opaque item is refused below.
-    let zero_tail = bytes.iter().rev().take_while(|byte| **byte == 0).count();
-    let zero_run_start = bytes.len() - zero_tail;
-    let zero_tail_only = graph.framing_tail.is_none()
-        && zero_tail > 0
-        && graph.opaque_items.len() == zero_tail
-        && graph
-            .opaque_items
-            .iter()
-            .all(|item| item.offset >= zero_run_start);
+fn check_graph(graph: &RdfGraph<'_>) -> Result<(SegmentEndState, usize), SegmentError> {
     if graph.item_refusal.is_some() {
         return Err(damaged(SegmentDamage::ItemRefusal));
     }
@@ -317,7 +317,6 @@ fn check_graph(
         state => return Err(damaged(SegmentDamage::EndState { state })),
     };
     let (trailing, expected_left_out) = match graph.framing_tail {
-        None if graph.left_out > 0 => (zero_tail, u64::try_from(zero_tail).unwrap_or(u64::MAX)),
         None => (0, 0),
         Some(FramingDamage::TornTail { length, .. }) => (length, 1),
         Some(_) => {
@@ -349,7 +348,7 @@ fn check_graph(
             count: graph.frame_failures.len(),
         }));
     }
-    if !graph.opaque_items.is_empty() && !zero_tail_only {
+    if !graph.opaque_items.is_empty() {
         return Err(damaged(SegmentDamage::OpaqueItems {
             count: graph.opaque_items.len(),
         }));

@@ -195,6 +195,9 @@ received.
   tail or other than one for a file with one; a read that is not generation 2 or
   holds more than one segment; a rebuild that is not verified; a frame failure; an
   opaque item; a failed profile check; an invalid commit.
+- Before PurRDF reads a file, the reader strips the zero bytes after its last byte that
+  is not zero. A stripped run is reported as trailing bytes. Zero bytes that follow a
+  torn end are refused.
 
 ## 11. Errors
 
