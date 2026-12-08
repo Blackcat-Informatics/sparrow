@@ -2620,18 +2620,10 @@ impl wire::sparrow::Server for Rpc {
         };
         let echoed = (store_id, payload_id.clone());
         match self
-            .lookup(move |store, _| {
-                let page = store.payload_lookup(&payload_id, cursor.as_deref(), page_size)?;
-                // Each artifact's stored location, by index, so a reader finds its records.
-                let mut locations = Vec::with_capacity(page.artifacts.len());
-                for id in &page.artifacts {
-                    locations.push(store.artifact(id)?.segment_receipt);
-                }
-                Ok((page, locations))
-            })
+            .lookup(move |store, _| store.payload_lookup(&payload_id, cursor.as_deref(), page_size))
             .await
         {
-            Ok((page, locations)) => {
+            Ok(page) => {
                 let mut out = results.get().init_result().init_ok();
                 out.set_store_id(&echoed.0);
                 out.set_payload_id(&echoed.1);
@@ -2642,8 +2634,10 @@ impl wire::sparrow::Server for Rpc {
                 for (index, id) in page.artifacts.iter().enumerate() {
                     ids.set(index as u32, id);
                 }
-                let mut segments = out.reborrow().init_segment_receipts(locations.len() as u32);
-                for (index, location) in locations.iter().enumerate() {
+                let mut segments = out
+                    .reborrow()
+                    .init_segment_receipts(page.segments.len() as u32);
+                for (index, location) in page.segments.iter().enumerate() {
                     segment_receipt(segments.reborrow().get(index as u32), location.as_ref())?;
                 }
                 match page.next {
@@ -2683,6 +2677,10 @@ impl wire::sparrow::Server for Rpc {
                 return Ok(());
             }
         };
+        if let Err(error) = self.check_store(&store_id) {
+            failure(results.get().init_result(), error);
+            return Ok(());
+        }
         let sequence = sparrow_core::SegmentSequence::new(sequence);
         let current = match self.store.store_id() {
             Ok(id) => id,
@@ -2691,13 +2689,6 @@ impl wire::sparrow::Server for Rpc {
                 return Ok(());
             }
         };
-        if store_id != current {
-            failure(
-                results.get().init_result(),
-                Error::new("INVALID_ARGUMENT", "sequence read names another store"),
-            );
-            return Ok(());
-        }
         match self
             .lookup(move |store, _| store.segment_records(sequence, first, end))
             .await

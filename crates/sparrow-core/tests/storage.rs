@@ -28587,6 +28587,34 @@ fn a_scratch_acceptance_keeps_its_segment_location_across_a_reopen() {
     assert!(read_back.segment_receipt.is_none());
 }
 
+/// Value: a scratch acceptance whose artifact row names a segment location expires with
+/// the rest of the store. Protects: retirement accepts the `segment` member of an artifact
+/// row, so expiry reads and deletes it without a storage failure.
+#[test]
+fn a_scratch_acceptance_with_a_segment_location_expires_without_refusal() {
+    use sparrow_core::{EvictionLimits, InstanceRole};
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let accepted = store
+        .ingest("expiry-located", "source", "log", b"old\n", 0)
+        .unwrap();
+    assert!(accepted.segment_receipt.is_some());
+    let limits = EvictionLimits::default();
+    loop {
+        let report = store.expire_bounded(31 * DAY, limits).unwrap();
+        if !report.continuation {
+            break;
+        }
+    }
+    assert_eq!(store.artifact(&accepted.id).unwrap_err().code, "NOT_FOUND");
+}
+
 /// Value: the records of a segment are read back by sequence and ordinal range, in
 /// order, with their ordinals. Protects: a range read returns exactly the records of the
 /// requested ordinals, and a sequence the store does not hold is refused as `NOT_FOUND`.

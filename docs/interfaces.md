@@ -3445,12 +3445,16 @@ copy, not the record of acceptance; the artifact catalogue is.
 
 Schema 76 adds two read paths on a scratch instance. `payloadLookup` returns, in
 `segmentReceipts` (schema 76, field 5), the stored segment location of each artifact in
-`artifactIds`, by index; an artifact with no location is absent. `sequenceRead` (method
+`artifactIds`, by index; an artifact with no location is absent. Both reads come from one
+snapshot and take no writer lock; only a scratch instance reads the locations. `sequenceRead` (method
 58) returns the records of one segment whose ordinals lie in `firstOrdinal..endOrdinal`
 (end exclusive), in ordinal order, with their bytes. A sequence the store does not hold
 answers `NOT_FOUND`. A read serves only the records the segment file holds as complete
 pages; a segment still being written returns its complete pages. `SCHEMA_VERSION` is 76; a client on an earlier
-schema is refused by a daemon on 75, as for every additive schema change.
+schema is refused by a daemon on 75, as for every additive schema change. A replayed
+acceptance's receipt omits `segmentReceipt`; its location is read through `payloadLookup`.
+Rollback to a binary before schema 76 is possible only while the scratch store is discarded,
+because the older catalogue scanner rejects the `segment` member of an artifact row.
 
 ### Producer contract `sparrow-producer/1`
 

@@ -514,8 +514,8 @@ pub struct Artifact {
     /// Endpoint and caller identity, present only for evidence accepted on the ingest socket.
     pub intake: Option<intake::Intake>,
     /// Where a scratch-role instance appended this acceptance's records in its segment
-    /// store. Absent on every other instance and on a replayed acceptance, which appends
-    /// nothing. Catalog encoding excludes this ephemeral receipt state.
+    /// store. Absent on every other instance. The artifact row keeps the location; the
+    /// receipt of a replayed acceptance omits it, because a replay appends nothing.
     pub segment_receipt: Option<crate::segment::AppendReceipt>,
     chunks: Vec<String>,
     evicted: bool,
