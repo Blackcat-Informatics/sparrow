@@ -14,6 +14,14 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   A file cut at any byte reads back every page whose rows are complete. The
   [segment format](docs/segment-format.md) is provisional and no daemon path
   writes it.
+- `sparrow-core` has a segment store: a directory of live segments written by one
+  thread behind a bounded queue, with sequence allocation, a lock, recovery of the
+  highest segment at open, roll on records, bytes or age, a timed sync thread, and
+  counters, including records of unknown durability after a failed sync. The
+  `store_bench` example measures sustained paced append. A rolled segment is closed
+  on a seal thread, so the writer thread does not wait for its fsync; at most two
+  rolled segments await their seal before intake is held. The
+  [segment store](docs/segment-store.md) is provisional and no daemon path uses it.
 
 ### Changed
 

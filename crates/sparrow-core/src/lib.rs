@@ -22,10 +22,11 @@ pub use query::{
     RECORD_QUERY_TEXT_BYTES, RecordQuery,
 };
 pub use segment::{
-    CutBack, EndsFault, FramingFault, Ordinal, PageFault, RowFault, SegmentBatch,
-    SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState, SegmentError,
-    SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentSequence, SegmentSource,
-    SegmentSyncHandle, SegmentWriter, SyncReport, read as read_segment,
+    AppendReceipt, Clock, CutBack, EndsFault, FramingFault, Ordinal, PageFault, RollCounts,
+    RowFault, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd,
+    SegmentEndState, SegmentError, SegmentPage, SegmentPosition, SegmentRead, SegmentRecords,
+    SegmentSequence, SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender,
+    StoreBatch, StoreConfig, StoreShutdown, StoreStats, SyncReport, read as read_segment,
 };
 pub use storage::archive::{
     ARCHIVE_MAX_SEGMENT_BYTES, ARCHIVE_MIN_SEGMENT_BYTES, ARCHIVE_SEGMENT_BYTES,

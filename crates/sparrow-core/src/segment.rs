@@ -13,9 +13,12 @@ mod error;
 mod layout;
 mod reader;
 mod sink;
+mod store;
 mod types;
 mod writer;
 
+#[cfg(test)]
+mod fault;
 #[cfg(test)]
 mod tests;
 
@@ -23,5 +26,9 @@ pub use error::{
     CutBack, EndsFault, FramingFault, PageFault, RowFault, SegmentDamage, SegmentError, SyncReport,
 };
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
+pub use store::{
+    AppendReceipt, Clock, RollCounts, SegmentStore, StoreAppender, StoreBatch, StoreConfig,
+    StoreShutdown, StoreStats,
+};
 pub use types::{Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource};
 pub use writer::{SegmentCloseFailure, SegmentClosed, SegmentSyncHandle, SegmentWriter};

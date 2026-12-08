@@ -261,6 +261,12 @@ impl SegmentWriter {
         self.shared.with(|state| state.written.bytes)
     }
 
+    /// The pages in the complete flushes.
+    #[must_use]
+    pub(super) const fn pages(&self) -> u64 {
+        self.pages
+    }
+
     /// Append one flush and return the ordinals each batch received, in input
     /// order.
     ///

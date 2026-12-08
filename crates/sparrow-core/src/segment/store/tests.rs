@@ -1,0 +1,961 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The store over a test clock and, where a test needs a failure, over the failing
+//! sink. No test sleeps for the clock: the writer thread's wake path and the sync
+//! thread's timed sync are driven by `tick` and `sync_now`, which run the code the
+//! timer and the age deadline run.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+
+use super::{
+    AppendReceipt, Clock, SegmentStore, StoreBatch, StoreConfig,
+    flush::{Core, Create, Wiring},
+    queue::{Queue, Request},
+    seal::{self, Gate},
+    stats::SharedStats,
+    syncer::SyncCommand,
+};
+use crate::{
+    Error,
+    format::Format,
+    segment::{
+        SegmentError, SegmentSequence, SegmentSource, SegmentWriter,
+        fault::{Faults, WRITE_REFUSED, faulty_writer},
+        layout::RECEIVED_AT_MS_MAX,
+        read,
+    },
+};
+
+/// A clock the test sets.
+#[derive(Debug)]
+struct TestClock(AtomicU64);
+
+impl TestClock {
+    fn at(ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(ms)))
+    }
+
+    fn set(&self, ms: u64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The time the tests start at: Unix milliseconds, well inside the format's range.
+const T0: u64 = 1_700_000_000_000;
+
+/// The bounds of a test store: nothing rolls or syncs unless the test makes it.
+fn config() -> StoreConfig {
+    StoreConfig {
+        segment_records: u64::MAX,
+        segment_bytes: u64::MAX,
+        segment_age: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(3600),
+        ..StoreConfig::default()
+    }
+}
+
+/// The segments the failing create function made and the creates it refused.
+#[derive(Default)]
+struct Plan {
+    /// Creates still to refuse.
+    refuse: AtomicUsize,
+    /// The sequence of every create attempt, refused or not.
+    attempts: Mutex<Vec<SegmentSequence>>,
+    /// The sink of every segment made, in creation order.
+    made: Mutex<Vec<Arc<Faults>>>,
+}
+
+impl Plan {
+    fn faults(&self, index: usize) -> Arc<Faults> {
+        Arc::clone(
+            self.made
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(index)
+                .expect("the segment was created"),
+        )
+    }
+
+    fn attempts(&self) -> Vec<SegmentSequence> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// A create function over the failing sink that refuses the creates `plan` names.
+fn faulty_create(plan: &Arc<Plan>) -> Create {
+    let plan = Arc::clone(plan);
+    Box::new(move |dir, sequence| {
+        plan.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sequence);
+        let create = |source: io::Error| SegmentError::Create {
+            path: dir.join(sequence.file_name()),
+            source: Arc::new(source),
+        };
+        if plan
+            .refuse
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(create(io::Error::other("create refused")));
+        }
+        let (writer, faults) = faulty_writer(dir, sequence).map_err(create)?;
+        plan.made
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(faults);
+        Ok(writer)
+    })
+}
+
+/// A store over a new directory, the test clock and the failing create function.
+struct Fixture {
+    dir: TempDir,
+    clock: Arc<TestClock>,
+    plan: Arc<Plan>,
+    store: SegmentStore,
+}
+
+impl Fixture {
+    fn new(config: StoreConfig) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let clock = TestClock::at(T0);
+        let plan = Arc::new(Plan::default());
+        let store =
+            SegmentStore::open_with(dir.path(), config, clock.clone(), faulty_create(&plan))
+                .expect("the store opens");
+        Self {
+            dir,
+            clock,
+            plan,
+            store,
+        }
+    }
+
+    fn append(&self, lines: &[&str]) -> Result<AppendReceipt, Error> {
+        self.store.appender().append(request(lines))
+    }
+
+    fn stored(&self, sequence: SegmentSequence) -> Vec<String> {
+        stored(self.dir.path(), sequence)
+    }
+}
+
+fn source() -> SegmentSource {
+    SegmentSource::new("unit").expect("a valid source")
+}
+
+/// The sequence of a receipt of records. A test that reads it holds a request with
+/// a record, which always has one.
+fn seq(receipt: &super::AppendReceipt) -> SegmentSequence {
+    receipt.sequence.expect("a receipt of records")
+}
+
+/// One batch of line records.
+fn batch(lines: &[&str]) -> StoreBatch {
+    let mut bytes = Vec::new();
+    let mut ends = Vec::new();
+    for line in lines {
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        ends.push(bytes.len());
+    }
+    StoreBatch::new(source(), Format::Log, bytes, ends)
+}
+
+fn request(lines: &[&str]) -> Vec<StoreBatch> {
+    vec![batch(lines)]
+}
+
+/// One batch holding a single record of `length` bytes.
+fn sized(length: usize) -> Vec<StoreBatch> {
+    let mut bytes = vec![b'x'; length];
+    bytes.push(b'\n');
+    let ends = vec![bytes.len()];
+    vec![StoreBatch::new(source(), Format::Log, bytes, ends)]
+}
+
+/// The records of one segment file, read back as text.
+fn stored(dir: &Path, sequence: SegmentSequence) -> Vec<String> {
+    let bytes = fs::read(dir.join(sequence.file_name())).expect("the segment file");
+    let segment = read(&bytes, sequence).expect("the segment reads");
+    segment
+        .pages
+        .iter()
+        .flat_map(|page| page.records())
+        .map(|record| String::from_utf8_lossy(record).trim_end().to_owned())
+        .collect()
+}
+
+/// Wait until `ready` holds. The wait is for a logical state; the limit only turns
+/// a hang into a failure.
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(
+            Instant::now() < limit,
+            "no progress while waiting for {what}"
+        );
+        thread::yield_now();
+    }
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("the directory lists")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// INVARIANT: a segment closes when its record count reaches the bound, and not
+/// before; the next request opens a new segment of a higher sequence; both segments
+/// read back whole.
+#[test]
+fn a_segment_rolls_when_it_reaches_the_record_bound() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 5,
+        ..config()
+    });
+    let first = fixture.append(&["a", "b", "c"]).expect("appended");
+    fixture.store.tick();
+    assert_eq!(fixture.store.stats().rolls.records, 0, "below the bound");
+    let second = fixture.append(&["d", "e"]).expect("appended");
+    assert_eq!(seq(&second), seq(&first));
+    fixture.store.tick();
+    let stats = fixture.store.stats();
+    assert_eq!(stats.rolls.records, 1);
+    assert_eq!(stats.rolls.bytes + stats.rolls.age, 0);
+
+    let third = fixture.append(&["f"]).expect("appended");
+    assert!(seq(&third) > seq(&first));
+    assert_eq!(fixture.stored(seq(&first)), ["a", "b", "c", "d", "e"]);
+    assert_eq!(fixture.stored(seq(&third)), ["f"]);
+}
+
+/// INVARIANT: a segment closes when its file length reaches the byte bound, and not
+/// before.
+#[test]
+fn a_segment_rolls_when_it_reaches_the_byte_bound() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_bytes: 50_000,
+        ..config()
+    });
+    let first = fixture.append_sized(10_000);
+    fixture.store.tick();
+    assert_eq!(fixture.store.stats().rolls.bytes, 0, "below the bound");
+    let second = fixture.append_sized(60_000);
+    assert_eq!(seq(&second), seq(&first));
+    fixture.store.tick();
+    let stats = fixture.store.stats();
+    assert_eq!(stats.rolls.bytes, 1);
+    assert_eq!(stats.rolls.records + stats.rolls.age, 0);
+    let third = fixture.append_sized(100);
+    assert!(seq(&third) > seq(&first));
+}
+
+impl Fixture {
+    fn append_sized(&self, length: usize) -> AppendReceipt {
+        self.store
+            .appender()
+            .append(sized(length))
+            .expect("appended")
+    }
+}
+
+/// INVARIANT: a segment closes when the clock reaches the age bound counted from
+/// its first flush's receipt time, with no request to wake the writer thread; a
+/// clock that reads earlier than the first flush is an age of zero.
+#[test]
+fn a_segment_rolls_when_the_clock_reaches_its_age_bound() {
+    let fixture = Fixture::new(config());
+    let first = fixture.append(&["a"]).expect("appended");
+    assert_eq!(first.received_at_ms, T0);
+
+    fixture.clock.set(T0 - 1_000);
+    fixture.store.tick();
+    fixture.clock.set(T0 + 59_999);
+    fixture.store.tick();
+    assert_eq!(fixture.store.stats().rolls.age, 0, "one millisecond short");
+
+    fixture.clock.set(T0 + 60_000);
+    fixture.store.tick();
+    assert_eq!(fixture.store.stats().rolls.age, 1);
+    let second = fixture.append(&["b"]).expect("appended");
+    assert!(seq(&second) > seq(&first));
+    assert_eq!(fixture.stored(seq(&first)), ["a"]);
+}
+
+/// INVARIANT: a store that has received no record creates no segment file, however
+/// long it idles and whether it is ticked or shut down.
+#[test]
+fn an_idle_store_creates_no_segment_file() {
+    let fixture = Fixture::new(config());
+    fixture.clock.set(T0 + 10 * 60_000);
+    fixture.store.tick();
+    let dir = fixture.dir;
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(entries(dir.path()), ["lock"]);
+    assert!(matches!(shutdown.closed, Ok(None)));
+    assert_eq!(shutdown.stats.rolls, super::RollCounts::default());
+}
+
+/// INVARIANT: a request that holds no record writes nothing and creates no segment:
+/// its receipt has no sequence and empty ranges, and the store's file set is unchanged.
+#[test]
+fn a_request_with_no_record_creates_no_segment() {
+    let fixture = Fixture::new(config());
+    let appender = fixture.store.appender();
+    let receipt = appender
+        .append(vec![batch(&[]), batch(&[])])
+        .expect("a request with no record gets its receipt");
+    assert_eq!(receipt.sequence, None);
+    assert!(receipt.ranges.iter().all(|range| range.is_empty()));
+    assert_eq!(receipt.ranges.len(), 2);
+    let dir = fixture.dir;
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(entries(dir.path()), ["lock"]);
+    assert!(matches!(shutdown.closed, Ok(None)));
+}
+
+/// INVARIANT: a failed write fails its flush's requests as retryable
+/// `STORAGE_PRESSURE`, cuts the flush out of the segment and closes it; the next
+/// request succeeds in a new segment; both segments read back whole.
+#[test]
+fn a_failed_write_fails_its_requests_and_the_next_request_uses_a_new_segment() {
+    let fixture = Fixture::new(config());
+    let first = fixture.append(&["alpha", "beta"]).expect("appended");
+    fixture
+        .plan
+        .faults(0)
+        .write
+        .store(WRITE_REFUSED, Ordering::SeqCst);
+
+    let error = fixture.append(&["gamma"]).expect_err("the write fails");
+    assert_eq!(error.code, "STORAGE_PRESSURE");
+    assert!(error.is_retryable());
+
+    let next = fixture.append(&["delta"]).expect("appended");
+    assert!(seq(&next) > seq(&first));
+    assert_eq!(fixture.stored(seq(&first)), ["alpha", "beta"]);
+    assert_eq!(fixture.stored(seq(&next)), ["delta"]);
+    let stats = fixture.store.stats();
+    assert_eq!(stats.failed_writes, 1);
+    assert_eq!(stats.rolls.failure, 1);
+    assert_eq!(
+        stats.unknown_durability_records, 0,
+        "the closing sync covers it"
+    );
+}
+
+/// INVARIANT: a sync that fails on the sync thread fails no request. The segment
+/// closes, its records past the last successful sync are counted once as of unknown
+/// durability, it reads back whole, and the next request succeeds in a new segment.
+#[test]
+fn a_failed_sync_fails_no_request_and_counts_the_records_since_the_last_sync() {
+    let fixture = Fixture::new(config());
+    let first = fixture.append(&["a", "b", "c"]).expect("appended");
+    fixture.store.sync_now();
+    fixture.append(&["d", "e"]).expect("appended");
+    fixture
+        .plan
+        .faults(0)
+        .sync_data
+        .store(true, Ordering::SeqCst);
+    fixture.store.sync_now();
+    fixture.store.tick();
+
+    let stats = fixture.store.stats();
+    assert_eq!((stats.syncs, stats.failed_syncs), (2, 1));
+    assert_eq!(stats.unknown_durability_records, 2);
+    assert_eq!((stats.failed_writes, stats.rolls.failure), (0, 1));
+    assert_eq!(fixture.stored(seq(&first)), ["a", "b", "c", "d", "e"]);
+
+    let next = fixture.append(&["f"]).expect("appended");
+    assert!(seq(&next) > seq(&first));
+    assert_eq!(fixture.stored(seq(&next)), ["f"]);
+}
+
+/// INVARIANT: a flush that a segment refuses because a sync failure stands wrote
+/// nothing, so it moves once to the next segment and its request succeeds.
+#[test]
+fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let clock = TestClock::at(T0);
+    let plan = Arc::new(Plan::default());
+    let stats = Arc::new(SharedStats::default());
+    let config = config();
+    let queue = Arc::new(Queue::new(&config));
+    let (sync, commands) = mpsc::channel();
+    let (seals, sealed) = mpsc::channel();
+    let gate = Arc::new(Gate::default());
+    let sealer = {
+        let (stats, gate) = (Arc::clone(&stats), Arc::clone(&gate));
+        thread::spawn(move || seal::run(sealed, stats, gate))
+    };
+    let wiring = Wiring {
+        queue,
+        sync,
+        stats: Arc::clone(&stats),
+        seals,
+        gate,
+    };
+    let mut core = Core::new(
+        dir.path().to_path_buf(),
+        &config,
+        None,
+        clock,
+        faulty_create(&plan),
+        wiring,
+    );
+    let flush = |core: &mut Core, lines: &[&str]| {
+        let (reply, answer) = mpsc::channel();
+        core.flush(vec![Request::new(request(lines), reply)], T0);
+        answer.recv().expect("the flush gets a result")
+    };
+
+    let first = flush(&mut core, &["a", "b"]).expect("appended");
+    let SyncCommand::Replace(_, handle) = commands.recv().expect("a handle") else {
+        panic!("the first command hands over the segment's handle")
+    };
+    plan.faults(0).sync_data.store(true, Ordering::SeqCst);
+    handle.sync().expect_err("the sync fails");
+
+    let second = flush(&mut core, &["c"]).expect("the moved flush succeeds");
+    assert!(seq(&second) > seq(&first));
+    assert_eq!(stored(dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(dir.path(), seq(&second)), ["c"]);
+    // Dropping the core ends the seal channel, so the seal thread finishes the roll.
+    drop(core);
+    sealer.join().expect("the seal thread ends");
+    let counted = stats.snapshot();
+    assert_eq!(counted.failed_syncs, 1);
+    assert_eq!(counted.unknown_durability_records, 2);
+    assert_eq!(counted.requests, 2);
+}
+
+/// INVARIANT: a write failure followed by a failed closing sync counts every record
+/// past the last successful sync as of unknown durability.
+#[test]
+fn a_failed_write_and_a_failed_closing_sync_count_the_records_past_the_last_sync() {
+    let fixture = Fixture::new(config());
+    let first = fixture.append(&["a", "b"]).expect("appended");
+    fixture.store.sync_now();
+    fixture.append(&["c", "d", "e"]).expect("appended");
+    let faults = fixture.plan.faults(0);
+    faults.write.store(WRITE_REFUSED, Ordering::SeqCst);
+    faults.sync_all.store(true, Ordering::SeqCst);
+
+    let error = fixture.append(&["f"]).expect_err("the write fails");
+    assert_eq!(error.code, "STORAGE_PRESSURE");
+    // The failed segment is closed on the seal thread; shutdown waits for that close
+    // before it returns the counters.
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    let stats = shutdown.stats;
+    assert_eq!(stats.failed_writes, 1);
+    assert_eq!(stats.failed_syncs, 1);
+    assert_eq!(stats.unknown_durability_records, 3);
+    assert_eq!(
+        stored(fixture.dir.path(), seq(&first)),
+        ["a", "b", "c", "d", "e"]
+    );
+}
+
+/// INVARIANT: a segment that cannot be created answers its request as retryable
+/// `STORAGE_PRESSURE`, and the failed attempt consumes its sequence: the next
+/// request succeeds in a segment of a higher sequence.
+#[test]
+fn a_failed_create_fails_its_request_and_consumes_its_sequence() {
+    let fixture = Fixture::new(config());
+    fixture.plan.refuse.store(1, Ordering::SeqCst);
+
+    let error = fixture.append(&["a"]).expect_err("the create fails");
+    assert_eq!(error.code, "STORAGE_PRESSURE");
+    assert!(error.is_retryable());
+
+    let next = fixture.append(&["b"]).expect("appended");
+    let attempts = fixture.plan.attempts();
+    assert_eq!(attempts.len(), 2);
+    assert!(seq(&next) > attempts[0], "the failed sequence is spent");
+    assert_eq!(fixture.stored(seq(&next)), ["b"]);
+}
+
+/// INVARIANT: a directory holding any entry that is not a segment file or the lock
+/// file is refused with the entry named, before the store creates anything in it.
+#[test]
+fn a_directory_with_an_unknown_entry_is_refused() {
+    for name in ["notes.txt", "1.gts", "00000000000000000001.gts.tmp"] {
+        let dir = tempfile::tempdir().expect("a directory");
+        fs::write(dir.path().join(name), b"x").expect("the entry");
+        let error = SegmentStore::open(dir.path(), config(), TestClock::at(T0))
+            .expect_err("the directory is refused");
+        assert!(error.message.contains(name), "{}", error.message);
+        assert_eq!(entries(dir.path()), [name], "nothing is created in it");
+    }
+}
+
+/// INVARIANT: one store owns a directory at a time, and shutdown releases it.
+#[test]
+fn a_second_store_on_one_directory_is_refused_until_the_first_shuts_down() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let first = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
+    let error = SegmentStore::open(dir.path(), config(), TestClock::at(T0))
+        .expect_err("the directory is in use");
+    assert!(
+        error.message.contains(&dir.path().display().to_string()),
+        "{}",
+        error.message
+    );
+    first.shutdown().expect("the store shuts down");
+    SegmentStore::open(dir.path(), config(), TestClock::at(T0))
+        .expect("the lock is released")
+        .shutdown()
+        .expect("the store shuts down");
+}
+
+/// A valid segment file of `sequence` holding one flush, closed.
+fn written_segment(dir: &Path, sequence: SegmentSequence) -> PathBuf {
+    let mut writer = SegmentWriter::create(dir, sequence).expect("a segment");
+    let source = source();
+    let (bytes, ends) = (b"one\ntwo\n".to_vec(), vec![4, 8]);
+    writer
+        .append(&[crate::segment::SegmentBatch::new(
+            &source,
+            Format::Log,
+            T0,
+            &bytes,
+            &ends,
+        )])
+        .expect("a flush");
+    writer.close().expect("closes");
+    dir.join(sequence.file_name())
+}
+
+/// INVARIANT: the highest segment may be a header prefix or have a torn tail, as a
+/// killed store leaves it; the store opens, leaves the file as written and starts a
+/// segment of a higher sequence at its first flush.
+#[test]
+fn a_highest_segment_with_a_torn_end_opens_and_stays_as_written() {
+    for cut in [10, 3] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let sequence = SegmentSequence::new(T0 - 5);
+        let path = written_segment(dir.path(), sequence);
+        let whole = fs::read(&path).expect("the file");
+        let kept = if cut == 10 { cut } else { whole.len() - cut };
+        fs::write(&path, &whole[..kept]).expect("the cut file");
+
+        let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
+        let receipt = store.appender().append(request(&["a"])).expect("appended");
+        assert!(seq(&receipt) > sequence);
+        store.shutdown().expect("the store shuts down");
+        assert_eq!(fs::read(&path).expect("the file"), whole[..kept]);
+    }
+}
+
+/// INVARIANT: a highest segment the reader refuses fails the open, with the file
+/// named, and the store neither removes nor rewrites it.
+#[test]
+fn a_refused_highest_segment_fails_the_open_and_is_not_modified() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let sequence = SegmentSequence::new(T0);
+    let path = dir.path().join(sequence.file_name());
+    let garbage = vec![0xAB; 4096];
+    fs::write(&path, &garbage).expect("the file");
+
+    let error = SegmentStore::open(dir.path(), config(), TestClock::at(T0))
+        .expect_err("the segment is refused");
+    assert_eq!(error.code, "EVIDENCE_UNAVAILABLE");
+    assert!(
+        error.message.contains(&path.display().to_string()),
+        "{}",
+        error.message
+    );
+    assert_eq!(fs::read(&path).expect("the file"), garbage);
+}
+
+/// INVARIANT: a clock that reads behind the highest sequence on disk still yields a
+/// higher sequence.
+#[test]
+fn a_clock_behind_the_highest_sequence_still_yields_a_higher_sequence() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let highest = SegmentSequence::new(T0 + 1_000_000);
+    written_segment(dir.path(), highest);
+    let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
+    let receipt = store.appender().append(request(&["a"])).expect("appended");
+    assert_eq!(seq(&receipt).get(), highest.get() + 1);
+    store.shutdown().expect("the store shuts down");
+}
+
+/// INVARIANT: shutdown appends every queued request before it closes the segment,
+/// and a request that arrives after it starts returns `SHUTTING_DOWN`.
+#[test]
+fn shutdown_appends_what_is_queued_and_then_refuses_requests() {
+    let fixture = Fixture::new(config());
+    let appender = fixture.store.appender();
+    let first = fixture.append(&["w"]).expect("appended");
+    let (entered, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    fixture.plan.faults(0).on_write.set(move || {
+        entered.send(()).expect("the test listens");
+        released.recv().expect("the test releases the write");
+    });
+    let queue = Arc::clone(&appender.queue);
+    let (dir, store) = (fixture.dir, fixture.store);
+    let receipts = thread::scope(|scope| {
+        let held_flush = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["a"])))
+        };
+        held.recv().expect("the first flush is held in its write");
+        let queued: Vec<_> = ["b", "c"]
+            .into_iter()
+            .map(|line| {
+                let appender = appender.clone();
+                scope.spawn(move || appender.append(request(&[line])))
+            })
+            .collect();
+        wait_for("both requests to queue", || queue.queued() == 2);
+        let stopping = scope.spawn(move || store.shutdown());
+        wait_for("admission to stop", || !queue.admitting());
+        release.send(()).expect("the write waits");
+        let receipts: Vec<_> = std::iter::once(held_flush)
+            .chain(queued)
+            .map(|handle| handle.join().expect("an appender").expect("appended"))
+            .collect();
+        (receipts, stopping.join().expect("shutdown"))
+    });
+    let (receipts, shutdown) = receipts;
+    let shutdown = shutdown.expect("the store shuts down");
+    assert!(receipts.iter().all(|receipt| seq(receipt) == seq(&first)));
+    let closed = shutdown
+        .closed
+        .expect("closes")
+        .expect("a segment was open");
+    assert_eq!(closed.records, 4);
+    assert_eq!(stored(dir.path(), seq(&first)).len(), 4);
+
+    let error = appender
+        .append(request(&["late"]))
+        .expect_err("the store is shut down");
+    assert_eq!(error.code, "SHUTTING_DOWN");
+}
+
+/// INVARIANT: a request that is queued when the writer thread stops receives an
+/// error instead of waiting for ever, and admission is closed afterwards.
+#[test]
+fn a_request_queued_when_the_writer_stops_receives_an_error() {
+    let queue = Queue::new(&config());
+    let (reply, answer) = mpsc::channel();
+    queue
+        .admit(Request::new(request(&["a"]), reply))
+        .expect("admitted");
+    queue.fail_pending(&Error::new("STORAGE_FAILURE", "the writer stopped"));
+    let error = answer
+        .recv()
+        .expect("the request gets a result")
+        .expect_err("with an error");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    let (reply, _answer) = mpsc::channel();
+    let late = queue
+        .admit(Request::new(request(&["b"]), reply))
+        .expect_err("admission is closed");
+    assert_eq!(late.code, "SHUTTING_DOWN");
+}
+
+/// INVARIANT: a refused batch fails only its own request; requests queued around it
+/// are appended, together in one flush.
+#[test]
+fn a_refused_request_does_not_fail_the_requests_queued_around_it() {
+    let fixture = Fixture::new(config());
+    let appender = fixture.store.appender();
+    fixture.append(&["w"]).expect("appended");
+    let (entered, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    fixture.plan.faults(0).on_write.set(move || {
+        entered.send(()).expect("the test listens");
+        released.recv().expect("the test releases the write");
+    });
+    let queue = Arc::clone(&appender.queue);
+    let refused = StoreBatch::new(source(), Format::Log, b"abc\n".to_vec(), vec![9]);
+    let receipts = thread::scope(|scope| {
+        let held_flush = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["held"])))
+        };
+        held.recv().expect("the flush is held in its write");
+        let beside: Vec<_> = ["left", "right"]
+            .into_iter()
+            .map(|line| {
+                let appender = appender.clone();
+                scope.spawn(move || appender.append(request(&[line])))
+            })
+            .collect();
+        wait_for("both requests to queue", || queue.queued() == 2);
+        let error = appender
+            .append(vec![refused])
+            .expect_err("the batch is refused");
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        release.send(()).expect("the write waits");
+        let mut receipts = vec![held_flush.join().expect("an appender").expect("appended")];
+        receipts.extend(
+            beside
+                .into_iter()
+                .map(|handle| handle.join().expect("an appender").expect("appended")),
+        );
+        receipts
+    });
+    let stats = fixture.store.stats();
+    assert_eq!(stats.flushes, 3, "the two queued requests share one flush");
+    assert_eq!(stats.records, 4);
+    let sequence = seq(&receipts[0]);
+    let mut texts = fixture.stored(sequence);
+    texts.sort();
+    assert_eq!(texts, ["held", "left", "right", "w"]);
+}
+
+/// INVARIANT: a clock that reads past the format's last receipt time fails only the
+/// requests of that flush, as `STORAGE_FAILURE`; the segment stays open and the
+/// next flush after the clock is corrected succeeds in it.
+#[test]
+fn a_clock_past_the_receipt_time_limit_fails_only_that_flush() {
+    let fixture = Fixture::new(config());
+    let first = fixture.append(&["a"]).expect("appended");
+    fixture.clock.set(RECEIVED_AT_MS_MAX + 1);
+
+    let error = fixture
+        .append(&["b"])
+        .expect_err("the clock is past the limit");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(error.message.contains("past"), "{}", error.message);
+
+    fixture.clock.set(T0 + 1);
+    let next = fixture.append(&["c"]).expect("appended");
+    assert_eq!(seq(&next), seq(&first));
+    assert_eq!(fixture.stored(seq(&first)), ["a", "c"]);
+}
+
+/// INVARIANT: a clock past the format's last receipt time refuses a request that
+/// holds no record too, so no receipt carries an unrepresentable receipt time.
+#[test]
+fn a_clock_past_the_receipt_time_limit_refuses_a_request_with_no_record() {
+    let fixture = Fixture::new(config());
+    fixture.clock.set(RECEIVED_AT_MS_MAX + 1);
+
+    let error = fixture
+        .store
+        .appender()
+        .append(vec![batch(&[])])
+        .expect_err("the clock is past the limit");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    let dir = fixture.dir;
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(entries(dir.path()), ["lock"]);
+    assert!(matches!(shutdown.closed, Ok(None)));
+}
+
+/// INVARIANT: a rolled segment whose fsync is held open does not stop intake: the
+/// next segment takes appends, and the roll is not counted as sealed until its own
+/// fsync completes.
+#[test]
+fn appends_continue_while_a_rolled_segments_fsync_is_held_open() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let first = fixture.append(&["a"]).expect("appended");
+    let faults = fixture.plan.faults(0);
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let (held, wait_held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    {
+        let syncs = Arc::clone(&syncs);
+        faults.on_sync_all.set(move || {
+            // The first sync after the hook is set is the roll's fsync.
+            if syncs.fetch_add(1, Ordering::SeqCst) == 0 {
+                held.send(()).expect("the test waits for the fsync");
+                gate.recv().expect("the test releases the fsync");
+            }
+        });
+    }
+
+    let second = fixture.append(&["b"]).expect("the roll is acknowledged");
+    assert_eq!(seq(&second), seq(&first));
+    wait_held.recv().expect("the roll's fsync is held");
+    let third = fixture
+        .append(&["c"])
+        .expect("appended while the fsync is held");
+    assert!(seq(&third) > seq(&second));
+    assert_eq!(
+        fixture.store.stats().rolls.records,
+        0,
+        "a roll whose fsync is pending is not counted as sealed"
+    );
+
+    release.send(()).expect("the fsync resumes");
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.rolls.records, 1);
+    assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
+}
+
+/// INVARIANT: a deferred fsync that fails is counted as a failed sync with its
+/// records of unknown durability, is not retried, and the next segment takes the
+/// appends.
+#[test]
+fn a_failed_deferred_fsync_is_counted_and_the_next_segment_takes_the_appends() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let first = fixture.append(&["a"]).expect("appended");
+    fixture
+        .plan
+        .faults(0)
+        .sync_all
+        .store(true, Ordering::SeqCst);
+
+    let second = fixture
+        .append(&["b"])
+        .expect("the roll's fsync is deferred, so the append is acknowledged");
+    assert_eq!(seq(&second), seq(&first));
+    let third = fixture
+        .append(&["c"])
+        .expect("appended into the next segment");
+    assert!(seq(&third) > seq(&second));
+
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.failed_syncs, 1);
+    assert_eq!(shutdown.stats.unknown_durability_records, 2);
+    assert_eq!(shutdown.stats.rolls.records, 1);
+    assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
+}
+
+/// INVARIANT: a close that panics on the seal thread does not stop the seal thread.
+/// The panicking segment is counted as a failed sync with all its records of unknown
+/// durability, and the segments after it are still sealed, so a later roll does not
+/// wait for a seal that can never finish.
+#[test]
+fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_seal() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    fixture.append(&["a"]).expect("appended");
+    fixture
+        .plan
+        .faults(0)
+        .on_sync_all
+        .set(|| panic!("the close panics"));
+    let first = fixture
+        .append(&["b"])
+        .expect("the roll is acknowledged before its close");
+    let second = fixture
+        .append(&["c"])
+        .expect("appended into the next segment");
+    let third = fixture
+        .append(&["d"])
+        .expect("the next segment rolls and its seal runs after the panic");
+    assert_eq!(seq(&third), seq(&second));
+
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.failed_syncs, 1);
+    assert_eq!(shutdown.stats.unknown_durability_records, 2);
+    assert_eq!(shutdown.stats.rolls.records, 2);
+    assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&second)), ["c", "d"]);
+}
+/// INVARIANT: with `MAX_PENDING_SEALS` rolled segments awaiting their seal, the writer
+/// thread waits before it hands over another. Intake behind it waits, and once a seal
+/// completes the writer resumes and every record is stored in its segment.
+#[test]
+fn the_writer_waits_at_the_pending_seal_bound_and_resumes_with_every_record() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let appender = fixture.store.appender();
+    let queue = Arc::clone(&appender.queue);
+    fixture.append(&["a"]).expect("appended");
+    let (held, wait_held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    fixture.plan.faults(0).on_sync_all.set(move || {
+        held.send(()).expect("the test waits for the seal");
+        gate.recv().expect("the test releases the seal");
+    });
+
+    // Seal 1 of segment 0 blocks; segment 1 rolls behind it, filling the bound.
+    let second = fixture
+        .append(&["b"])
+        .expect("the first roll is acknowledged");
+    wait_held.recv().expect("the first seal is held");
+    fixture
+        .append(&["c", "d"])
+        .expect("the second segment rolls");
+    // Segment 2 rolls a third time: its roll waits at the bound, after its answer.
+    fixture.append(&["e"]).expect("appended");
+    let third_roll = fixture
+        .append(&["f"])
+        .expect("the third roll is acknowledged");
+
+    // The writer is at the bound and takes no further request.
+    let blocked = thread::scope(|scope| {
+        let next = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["g"])))
+        };
+        wait_for("the next request to queue", || queue.queued() == 1);
+        assert_eq!(
+            fixture.store.stats().requests,
+            5,
+            "no request past the bound is taken"
+        );
+        release.send(()).expect("the seal resumes");
+        next.join().expect("the append thread ends")
+    });
+    let fourth = blocked.expect("the request behind the bound is appended after the seal");
+    assert!(seq(&fourth) > seq(&third_roll));
+
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.rolls.records, 3);
+    assert_eq!(shutdown.stats.requests, 6);
+    assert!(
+        shutdown.stats.seal_wait > Duration::ZERO,
+        "the writer's wait at the bound is counted"
+    );
+    assert_eq!(stored(fixture.dir.path(), seq(&second)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&third_roll)), ["e", "f"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&fourth)), ["g"]);
+}

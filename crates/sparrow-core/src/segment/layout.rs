@@ -66,7 +66,7 @@ struct PageKey<'a> {
 }
 
 /// Check one batch against the rules of the writer's input.
-fn check_batch(index: usize, batch: &SegmentBatch<'_>) -> Result<(), SegmentError> {
+pub(super) fn check_batch(index: usize, batch: &SegmentBatch<'_>) -> Result<(), SegmentError> {
     if batch.received_at_ms > RECEIVED_AT_MS_MAX {
         return Err(SegmentError::ReceiptTime {
             batch: index,

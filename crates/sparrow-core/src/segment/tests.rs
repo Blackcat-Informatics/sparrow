@@ -6,12 +6,10 @@
 //! anything back and names what is of unknown durability.
 
 use std::{
-    fs::File,
-    io::{self, Write},
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        Arc,
+        atomic::Ordering,
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -20,139 +18,17 @@ use std::{
 
 use super::{
     CutBack, SegmentBatch, SegmentError, SegmentPosition, SegmentSequence, SegmentSource,
-    SegmentWriter, read,
-    sink::{Backing, Syncer},
+    SegmentWriter,
+    fault::{Faults, WRITE_ALL_THEN_ERROR, WRITE_HALF, WRITE_OK, WRITE_REFUSED, faulty_writer},
+    read,
 };
 use crate::{Error, format::Format};
 
 const SEQUENCE: SegmentSequence = SegmentSequence::new(9);
 
-const WRITE_OK: u8 = 0;
-const WRITE_REFUSED: u8 = 1;
-const WRITE_HALF: u8 = 2;
-const WRITE_ALL_THEN_ERROR: u8 = 3;
-
-/// Work the sink runs once, in the middle of a call, to order another thread's
-/// call against it.
-#[derive(Default)]
-struct Hook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
-
-impl std::fmt::Debug for Hook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Hook")
-    }
-}
-
-impl Hook {
-    fn set(&self, run: impl FnOnce() + Send + 'static) {
-        *self.0.lock().expect("the hook lock") = Some(Box::new(run));
-    }
-
-    fn run(&self) {
-        let run = self.0.lock().expect("the hook lock").take();
-        if let Some(run) = run {
-            run();
-        }
-    }
-}
-
-/// What the sink does when asked.
-#[derive(Debug, Default)]
-struct Faults {
-    /// Runs inside the next `write_all`, before the bytes are written.
-    on_write: Hook,
-    /// Runs inside the next `sync_data`, before it syncs.
-    on_sync_data: Hook,
-    write: AtomicU8,
-    set_len: AtomicBool,
-    sync_data: AtomicBool,
-    sync_all: AtomicBool,
-    /// Writes that reached the file whole.
-    writes: AtomicUsize,
-}
-
-impl Faults {
-    fn refuse(flag: &AtomicBool, what: &str) -> io::Result<()> {
-        if flag.load(Ordering::SeqCst) {
-            Err(io::Error::other(format!("{what} refused")))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Faulty {
-    file: File,
-    faults: Arc<Faults>,
-}
-
-impl Backing for Faulty {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.faults.on_write.run();
-        match self.faults.write.load(Ordering::SeqCst) {
-            WRITE_REFUSED => Err(io::Error::other("write refused")),
-            WRITE_HALF => {
-                Write::write_all(&mut self.file, &bytes[..bytes.len() / 2])?;
-                Err(io::Error::other("disk full"))
-            }
-            WRITE_ALL_THEN_ERROR => {
-                Write::write_all(&mut self.file, bytes)?;
-                Err(io::Error::other("write reported failure after writing"))
-            }
-            _ => {
-                self.faults.writes.fetch_add(1, Ordering::SeqCst);
-                Write::write_all(&mut self.file, bytes)
-            }
-        }
-    }
-
-    fn set_len(&mut self, length: u64) -> io::Result<()> {
-        Faults::refuse(&self.faults.set_len, "set_len")?;
-        self.file.set_len(length)
-    }
-
-    fn sync_all(&mut self) -> io::Result<()> {
-        Faults::refuse(&self.faults.sync_all, "sync_all")?;
-        self.file.sync_all()
-    }
-
-    fn syncer(&self) -> io::Result<Box<dyn Syncer>> {
-        Ok(Box::new(FaultySyncer {
-            file: self.file.try_clone()?,
-            faults: Arc::clone(&self.faults),
-        }))
-    }
-}
-
-#[derive(Debug)]
-struct FaultySyncer {
-    file: File,
-    faults: Arc<Faults>,
-}
-
-impl Syncer for FaultySyncer {
-    fn sync_data(&self) -> io::Result<()> {
-        self.faults.on_sync_data.run();
-        Faults::refuse(&self.faults.sync_data, "sync_data")?;
-        self.file.sync_data()
-    }
-}
-
 /// A writer over a faulty sink and the file it writes.
 fn writer_in(dir: &Path) -> (SegmentWriter, Arc<Faults>) {
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(dir.join(SEQUENCE.file_name()))
-        .expect("a new file");
-    let faults = Arc::new(Faults::default());
-    let backing = Faulty {
-        file,
-        faults: Arc::clone(&faults),
-    };
-    let writer = SegmentWriter::start(Box::new(backing), SEQUENCE).expect("the header is written");
-    (writer, faults)
+    faulty_writer(dir, SEQUENCE).expect("a writer over a new file")
 }
 
 /// Append one batch of line records received at `at`.

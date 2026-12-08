@@ -1,0 +1,481 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The writer thread: it owns the open segment, appends the flushes, rolls the
+//! segment and answers each request.
+
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{SendError, Sender},
+    },
+    time::{Duration, Instant},
+};
+
+use super::{
+    AppendReceipt, Clock, StoreConfig,
+    queue::{Control, Queue, Request, Wake},
+    seal::{Gate, Seal, finish},
+    stats::{RollCause, SharedStats},
+    syncer::SyncCommand,
+};
+use crate::{
+    Error,
+    segment::{
+        Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
+        SegmentWriter, layout::RECEIVED_AT_MS_MAX,
+    },
+};
+
+/// Creates the file of a segment. Production passes [`SegmentWriter::create`]; a
+/// test passes a function over a failing sink.
+pub(super) type Create =
+    Box<dyn FnMut(&Path, SegmentSequence) -> Result<SegmentWriter, SegmentError> + Send>;
+
+/// The result of closing a segment.
+pub(super) type CloseResult = Result<SegmentClosed, Box<SegmentCloseFailure>>;
+
+/// The open segment.
+struct Open {
+    writer: SegmentWriter,
+    /// The receipt time of the segment's first flush; the age of the segment runs
+    /// from it. `None` while the segment holds no record.
+    first_received_ms: Option<u64>,
+}
+
+/// Where a flush went.
+struct Placed {
+    sequence: SegmentSequence,
+    /// The ordinals of each batch of the flush, in input order.
+    ranges: Vec<Range<Ordinal>>,
+}
+
+/// The size of a flush that was appended.
+#[derive(Clone, Copy)]
+struct Appended {
+    requests: usize,
+    records: usize,
+    bytes: usize,
+}
+
+/// A segment the store could not use: the request fails as retryable pressure.
+fn unusable(error: SegmentError) -> Error {
+    Error::new("STORAGE_PRESSURE", Error::from(error).message)
+}
+
+/// Answers every queued request when the writer thread ends, however it ends, so
+/// no appender waits for ever.
+struct StopGuard(Arc<Queue>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.fail_pending(&Error::new(
+            "STORAGE_FAILURE",
+            "the segment store's writer thread stopped",
+        ));
+    }
+}
+
+/// The queue, the sync thread's commands and the counters the writer thread
+/// shares with the rest of the store.
+pub(super) struct Wiring {
+    pub(super) queue: Arc<Queue>,
+    pub(super) sync: Sender<SyncCommand>,
+    pub(super) stats: Arc<SharedStats>,
+    /// The rolled segments the seal thread closes, in roll order.
+    pub(super) seals: Sender<Seal>,
+    /// The count of rolled segments awaiting their seal.
+    pub(super) gate: Arc<Gate>,
+}
+
+/// What the writer thread owns.
+pub(super) struct Core {
+    dir: PathBuf,
+    segment_records: u64,
+    segment_bytes: u64,
+    /// The age bound in milliseconds.
+    segment_age_ms: u64,
+    clock: Arc<dyn Clock>,
+    create: Create,
+    queue: Arc<Queue>,
+    sync: Sender<SyncCommand>,
+    stats: Arc<SharedStats>,
+    seals: Sender<Seal>,
+    gate: Arc<Gate>,
+    /// The highest sequence allocated, including one whose create failed, or
+    /// found in the directory.
+    highest: Option<u64>,
+    open: Option<Open>,
+}
+
+impl Core {
+    pub(super) fn new(
+        dir: PathBuf,
+        config: &StoreConfig,
+        highest: Option<SegmentSequence>,
+        clock: Arc<dyn Clock>,
+        create: Create,
+        wiring: Wiring,
+    ) -> Self {
+        let Wiring {
+            queue,
+            sync,
+            stats,
+            seals,
+            gate,
+        } = wiring;
+        Self {
+            dir,
+            segment_records: config.segment_records,
+            segment_bytes: config.segment_bytes,
+            segment_age_ms: u64::try_from(config.segment_age.as_millis()).unwrap_or(u64::MAX),
+            clock,
+            create,
+            queue,
+            sync,
+            stats,
+            seals,
+            gate,
+            highest: highest.map(SegmentSequence::get),
+            open: None,
+        }
+    }
+
+    /// Run until admission has stopped and the queue is drained, then close the
+    /// open segment and stop the sync thread.
+    pub(super) fn run(mut self) -> Option<CloseResult> {
+        let _guard = StopGuard(Arc::clone(&self.queue));
+        loop {
+            let wake = self.queue.wait(self.age_wait());
+            let drained = wake.closing && wake.requests.is_empty();
+            self.on_wake(wake);
+            if drained {
+                break;
+            }
+        }
+        let closed = self
+            .open
+            .take()
+            .map(|open| self.close_now(open.writer, None));
+        // The sync thread may already be gone; it has nothing left to do then.
+        let _ = self.sync.send(SyncCommand::Stop);
+        closed
+    }
+
+    /// How long the thread may wait before the open segment is due to roll on age,
+    /// or `None` when there is no deadline.
+    fn age_wait(&self) -> Option<Duration> {
+        let first = self.open.as_ref()?.first_received_ms?;
+        let now = self.clock.now_ms();
+        if now > RECEIVED_AT_MS_MAX {
+            // A reading past the format's limit rolls nothing, so waiting for the
+            // deadline would wake the thread to no end; look again after an age.
+            return Some(Duration::from_millis(self.segment_age_ms.max(1)));
+        }
+        let deadline = first.saturating_add(self.segment_age_ms);
+        Some(Duration::from_millis(deadline.saturating_sub(now).max(1)))
+    }
+
+    /// What the thread does on every wake, whether a request, a control message
+    /// or the age deadline woke it: handle the control messages, roll a segment
+    /// that is due on age, append the flush. The clock is read once.
+    pub(super) fn on_wake(&mut self, wake: Wake) {
+        let now = self.clock.now_ms();
+        #[cfg(test)]
+        let mut ticks = Vec::new();
+        for control in wake.control {
+            match control {
+                Control::SegmentFailed { sequence } => self.segment_failed(sequence),
+                #[cfg(test)]
+                Control::Tick(reply) => ticks.push(reply),
+            }
+        }
+        // A reading past the format's limit fails the flush and is not an age: the
+        // segment stays open for the next flush, which is stamped again.
+        if now <= RECEIVED_AT_MS_MAX {
+            self.roll_if_due(now);
+        }
+        if !wake.requests.is_empty() {
+            self.flush(wake.requests, now);
+        }
+        // A test's tick also waits for the segments this wake rolled to be sealed.
+        #[cfg(test)]
+        if !ticks.is_empty() {
+            self.gate.idle();
+        }
+        #[cfg(test)]
+        for reply in ticks {
+            // The test may have stopped waiting.
+            let _ = reply.send(());
+        }
+    }
+
+    /// A sync of segment `sequence` failed. A report about a segment that is no
+    /// longer open concerns a segment already closed.
+    fn segment_failed(&mut self, sequence: SegmentSequence) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.writer.sequence() == sequence)
+        {
+            self.retire(RollCause::Failure);
+        }
+    }
+
+    /// Close the open segment when its age has reached the bound.
+    fn roll_if_due(&mut self, now: u64) {
+        let due = self
+            .open
+            .as_ref()
+            .and_then(|open| open.first_received_ms)
+            .is_some_and(|first| now.saturating_sub(first) >= self.segment_age_ms);
+        if due {
+            self.retire(RollCause::Age);
+        }
+    }
+
+    /// Close the open segment for `cause`. The next flush creates the next
+    /// segment.
+    fn retire(&mut self, cause: RollCause) {
+        if let Some(open) = self.open.take() {
+            self.hand_off(open.writer, cause);
+        }
+    }
+
+    /// Hand a rolled segment to the seal thread, so this thread does not wait for its
+    /// fsync. This thread waits here only while [`super::seal::MAX_PENDING_SEALS`]
+    /// segments await their seal.
+    fn hand_off(&mut self, writer: SegmentWriter, cause: RollCause) {
+        let began = Instant::now();
+        self.gate.admit();
+        let waited = began.elapsed();
+        self.stats.update(|stats| stats.seal_wait += waited);
+        if let Err(SendError(Seal { writer, cause })) = self.seals.send(Seal { writer, cause }) {
+            // The seal thread has ended, so the segment is closed here instead: it is
+            // not left open, and its outcome is counted the same way.
+            self.gate.settle();
+            tracing::error!(
+                "the seal thread has ended; the rolled segment is closed on the writer thread"
+            );
+            drop(self.close_now(writer, Some(cause)));
+        }
+    }
+
+    /// Close `writer` on this thread and count what its close report says.
+    fn close_now(&self, writer: SegmentWriter, cause: Option<RollCause>) -> CloseResult {
+        let began = Instant::now();
+        let result = writer.close();
+        finish(result, cause, began.elapsed(), &self.stats)
+    }
+
+    /// Append one flush and answer its requests.
+    pub(super) fn flush(&mut self, requests: Vec<Request>, now: u64) {
+        // The clock is checked first: a receipt time past the format's limit is
+        // never handed out, even by a request that holds no record.
+        if now > RECEIVED_AT_MS_MAX {
+            let error = Error::new(
+                "STORAGE_FAILURE",
+                format!(
+                    "the clock reads {now} ms, past the format's last receipt time of \
+                     {RECEIVED_AT_MS_MAX} ms"
+                ),
+            );
+            for request in requests {
+                let _ = request.reply.send(Err(error.clone()));
+            }
+            return;
+        }
+        if requests.iter().all(|request| request.records == 0) {
+            // Nothing to store: the requests are answered without a segment, and the
+            // ranges are empty at the ordinal the next record would take.
+            let next = self.open.as_ref().map_or(0, |open| open.writer.records());
+            for request in requests {
+                let ranges = request
+                    .batches
+                    .iter()
+                    .map(|_| Ordinal::new(next)..Ordinal::new(next))
+                    .collect();
+                // An appender that gave up has no one to tell.
+                let _ = request.reply.send(Ok(AppendReceipt {
+                    sequence: None,
+                    received_at_ms: now,
+                    ranges,
+                }));
+            }
+            return;
+        }
+        let outcome = self.place(&requests, now);
+        let appended = outcome.is_ok();
+        match outcome {
+            Ok(placed) => {
+                let mut ranges = placed.ranges.into_iter();
+                for request in requests {
+                    let own = ranges.by_ref().take(request.batches.len()).collect();
+                    // An appender that gave up has no one to tell.
+                    let _ = request.reply.send(Ok(AppendReceipt {
+                        sequence: (request.records > 0).then_some(placed.sequence),
+                        received_at_ms: now,
+                        ranges: own,
+                    }));
+                }
+            }
+            Err(error) => {
+                for request in requests {
+                    let _ = request.reply.send(Err(error.clone()));
+                }
+            }
+        }
+        // The roll follows the answers: its sync does not delay an acknowledgement.
+        if appended {
+            self.roll_if_full();
+        }
+    }
+
+    /// Append the flush to the open segment, creating it when none is open. A
+    /// flush that the segment refuses with a standing sync failure, or because a
+    /// counter is exhausted, wrote nothing and moves once to the next segment.
+    fn place(&mut self, requests: &[Request], now: u64) -> Result<Placed, Error> {
+        let views: Vec<SegmentBatch<'_>> = requests
+            .iter()
+            .flat_map(|request| &request.batches)
+            .map(|batch| batch.view(now))
+            .collect();
+        let size = Appended {
+            requests: requests.len(),
+            records: requests.iter().map(|request| request.records).sum(),
+            bytes: requests.iter().map(|request| request.bytes).sum(),
+        };
+        let mut moved = false;
+        loop {
+            let open = self.open_segment()?;
+            let sequence = open.writer.sequence();
+            let pages = open.writer.pages();
+            match open.writer.append(&views) {
+                Ok(ranges) => {
+                    self.appended(now, pages, size);
+                    return Ok(Placed { sequence, ranges });
+                }
+                Err(error) => self.refused(error, &mut moved)?,
+            }
+        }
+    }
+
+    /// Decide what a refused flush does. `Ok` means the flush moves to the next
+    /// segment; `Err` is its answer.
+    fn refused(&mut self, error: SegmentError, moved: &mut bool) -> Result<(), Error> {
+        let cause = match &error {
+            SegmentError::Sync { .. } => RollCause::Failure,
+            SegmentError::Exhausted { .. } => RollCause::Exhausted,
+            SegmentError::Write { .. } | SegmentError::Encode { .. } => {
+                self.stats.update(|stats| stats.failed_writes += 1);
+                self.retire(RollCause::Failure);
+                return Err(Error::from(error));
+            }
+            // Any other refusal of a gathered flush breaks an invariant of the
+            // store, which checks every batch before it queues it: the requests
+            // receive the error and the segment stays open.
+            _ => return Err(Error::from(error)),
+        };
+        self.retire(cause);
+        if std::mem::replace(moved, true) {
+            return Err(Error::from(error));
+        }
+        Ok(())
+    }
+
+    /// Count an appended flush.
+    fn appended(&mut self, now: u64, pages_before: u64, size: Appended) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let (records, pages) = (open.writer.records(), open.writer.pages());
+        if open.first_received_ms.is_none() && records > 0 {
+            open.first_received_ms = Some(now);
+        }
+        let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        self.stats.update(|stats| {
+            stats.requests += count(size.requests);
+            stats.records += count(size.records);
+            stats.bytes += count(size.bytes);
+            stats.flushes += 1;
+            stats.pages += pages.saturating_sub(pages_before);
+            stats.largest_flush_records = stats.largest_flush_records.max(count(size.records));
+        });
+    }
+
+    /// Close the open segment when it has reached its record or byte bound.
+    fn roll_if_full(&mut self) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        if open.writer.records() >= self.segment_records {
+            self.retire(RollCause::Records);
+        } else if open.writer.bytes() >= self.segment_bytes {
+            self.retire(RollCause::Bytes);
+        }
+    }
+
+    /// The open segment, created first when none is open.
+    fn open_segment(&mut self) -> Result<&mut Open, Error> {
+        if self.open.is_none() {
+            let created = self.create_segment()?;
+            self.open = Some(created);
+        }
+        self.open.as_mut().ok_or_else(|| {
+            Error::new(
+                "STORAGE_FAILURE",
+                "the segment store has no open segment after creating one",
+            )
+        })
+    }
+
+    /// The next sequence: the clock's reading, or one past the highest sequence
+    /// seen if that is more. A sequence is consumed when it is allocated.
+    fn allocate(&mut self) -> Result<SegmentSequence, Error> {
+        let floor = match self.highest {
+            Some(highest) => highest.checked_add(1).ok_or_else(|| {
+                Error::new("STORAGE_FAILURE", "the segment sequence space is exhausted")
+            })?,
+            None => 0,
+        };
+        let sequence = self.clock.now_ms().max(floor);
+        self.highest = Some(sequence);
+        Ok(SegmentSequence::new(sequence))
+    }
+
+    /// Create the next segment and hand its sync handle to the sync thread. A
+    /// segment that cannot be created, or whose handle cannot be made, is not
+    /// used.
+    fn create_segment(&mut self) -> Result<Open, Error> {
+        let sequence = self.allocate()?;
+        let writer = (self.create)(&self.dir, sequence).map_err(|error| {
+            tracing::warn!(sequence = %sequence, %error, "a segment could not be created");
+            unusable(error)
+        })?;
+        let handle = match writer.sync_handle() {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(sequence = %sequence, %error, "a segment's sync handle could not be made");
+                drop(self.close_now(writer, Some(RollCause::Failure)));
+                return Err(unusable(error));
+            }
+        };
+        if self
+            .sync
+            .send(SyncCommand::Replace(sequence, handle))
+            .is_err()
+        {
+            drop(self.close_now(writer, Some(RollCause::Failure)));
+            return Err(Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's sync thread stopped",
+            ));
+        }
+        Ok(Open {
+            writer,
+            first_received_ms: None,
+        })
+    }
+}
