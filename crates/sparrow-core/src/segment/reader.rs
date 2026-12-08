@@ -199,6 +199,10 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// included, is a segment whose creation was cut: it reads as no pages with all
 /// its bytes trailing.
 ///
+/// Zero bytes at the end of the file are stripped before PurRDF reads it and are
+/// reported as trailing bytes together with any torn bytes before them, so a torn
+/// frame that ends in a zero byte reads as torn.
+///
 /// # Errors
 /// Returns [`SegmentError::Damaged`], naming the page and the fact where there is
 /// one, when the file is not a segment of `sequence` that the writer could have
@@ -207,7 +211,8 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// no blob, a framing rule that does not hold, page numbers or ordinals that are
 /// not contiguous from zero, a page of another sequence, or a PurRDF finding of
 /// damage, recovery, an unverified rebuild, a failed profile check or an invalid
-/// commit. Returns [`SegmentError::Unreadable`] when PurRDF cannot read the file.
+/// commit. Returns [`SegmentError::Unreadable`]
+/// when PurRDF cannot read the file.
 pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, SegmentError> {
     let header = live_header()?;
     if bytes.len() < header.len() {
@@ -231,7 +236,12 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
             },
         });
     }
-    let graph = match read_gts(bytes, ReadCapacity::default()) {
+    // A file grown before its data reached disk ends in zero bytes that are no frame.
+    // They are stripped here, so PurRDF never counts them, and the rest must read
+    // whole.
+    let zero_tail = bytes.iter().rev().take_while(|byte| **byte == 0).count();
+    let body = &bytes[..bytes.len() - zero_tail];
+    let graph = match read_gts(body, ReadCapacity::default()) {
         Ok(ReadGraph::Second(graph)) => graph,
         Ok(_) => return Err(damaged(SegmentDamage::NotGenerationTwo)),
         Err(error) => {
@@ -240,7 +250,8 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
             });
         }
     };
-    let (state, trailing_bytes) = check_graph(&graph)?;
+    let (state, trailing) = check_graph(&graph)?;
+    let trailing_bytes = trailing + zero_tail;
     let pages = pages_of(&graph, sequence)?;
     let named: HashSet<Digest> = pages.iter().map(|(digest, _)| *digest).collect();
     let unnamed: HashSet<Digest> = graph
