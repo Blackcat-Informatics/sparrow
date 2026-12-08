@@ -399,7 +399,7 @@ fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
     append(&mut writer, 2, &["delta", "alpha"]).expect("a flush");
     writer.close().expect("the segment closes");
     let original = file_bytes(dir.path());
-    let budget = CompactionBudget::for_segment_roll(5);
+    let budget = roll_budget(5);
     let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
     assert_ne!(canonical, original);
     assert_eq!(records_of(&canonical), records_of(&original));
@@ -430,6 +430,16 @@ fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
     );
 }
 
+/// The budget for a store that rolls at `segment_records`, with the flush limit
+/// taken from the store's configuration.
+fn roll_budget(segment_records: u64) -> super::CompactionBudget {
+    let config = super::StoreConfig {
+        segment_records,
+        ..super::StoreConfig::default()
+    };
+    super::CompactionBudget::for_segment_roll(config.segment_records, config.flush_records)
+}
+
 /// The content digest of the single segment in `bytes`, from its own fold.
 fn segment_content_digest(bytes: &[u8], budget: super::CompactionBudget) -> [u8; 32] {
     use purrdf::gts::v2::{ReadCapacity, ReadGraph, read as read_gts};
@@ -454,12 +464,44 @@ fn segment_content_digest(bytes: &[u8], budget: super::CompactionBudget) -> [u8;
         .expect("the fold has a digest")
 }
 
+/// Asserts the closing index the canonical file carries is present and that its
+/// own statistics and content digest match the fold.
+fn assert_closing_index_matches(bytes: &[u8], budget: super::CompactionBudget) {
+    use purrdf::gts::v2::{ReadCapacity, ReadGraph, read as read_gts};
+    use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
+
+    let ReadGraph::Second(graph) = read_gts(bytes, ReadCapacity::default()).expect("a read") else {
+        panic!("a generation-two file");
+    };
+    let labelling = graph
+        .label_read(
+            Limit::ENGINE,
+            &mut LabellingCapacity::new(budget.rows, budget.bytes),
+        )
+        .expect("the fold labels");
+    let [segment] = &labelling.segments[..] else {
+        panic!("one segment");
+    };
+    let index = segment
+        .closing_index
+        .as_ref()
+        .expect("the canonical file carries a closing index");
+    assert!(
+        index.content_digest_matches,
+        "the carried digest is the fold's"
+    );
+    assert!(
+        index.statistics_match,
+        "the carried statistics are the fold's"
+    );
+}
+
 /// INVARIANT: a closed segment holding exactly the roll's record count compacts
 /// under the roll's budget, reads back at the same record count, and its content
 /// digest equals the live segment's fold. A different segment digests differently.
 #[test]
 fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_digest() {
-    use super::{CompactionBudget, compact};
+    use super::compact;
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
     append(&mut writer, 1, &["alpha", "beta", "gamma"]).expect("a flush");
@@ -468,7 +510,7 @@ fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_dige
     let original = file_bytes(dir.path());
     let roll_records = records_of(&original).len() as u64;
     assert_eq!(roll_records, 5, "the fixture is at the roll's record count");
-    let budget = CompactionBudget::for_segment_roll(roll_records);
+    let budget = roll_budget(roll_records);
 
     let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
     assert_eq!(records_of(&canonical).len() as u64, roll_records);
@@ -478,6 +520,7 @@ fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_dige
         live,
         "the content digest is the live fold's"
     );
+    assert_closing_index_matches(&canonical, budget);
 
     let other_dir = tempfile::tempdir().expect("a directory");
     let (mut other, _faults) = writer_in(other_dir.path());
@@ -490,10 +533,11 @@ fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_dige
     );
 }
 
-/// INVARIANT: a segment above the roll's record bound is refused with the
-/// labelling size reason, not a generic failure.
+/// INVARIANT: a line bound below the segment's labelling size (22 lines for this
+/// 5-record segment) is refused with the labelling size reason, not a generic
+/// failure.
 #[test]
-fn a_closed_segment_above_the_roll_record_bound_is_refused_for_labelling_size() {
+fn a_line_bound_below_the_segments_labelling_size_is_refused_for_labelling_size() {
     use super::{CompactError, CompactionBudget, compact};
     use purrdf::gts::v2::{CompactionStop, ContentLabellingRefusal};
     use purrdf_core::canonical_labelling::LoweringRefusal;
@@ -505,7 +549,14 @@ fn a_closed_segment_above_the_roll_record_bound_is_refused_for_labelling_size() 
     writer.close().expect("the segment closes");
     let original = file_bytes(dir.path());
 
-    let refused = compact(&original, SEQUENCE, CompactionBudget::for_segment_roll(1));
+    let refused = compact(
+        &original,
+        SEQUENCE,
+        CompactionBudget {
+            rows: 8,
+            bytes: u64::MAX,
+        },
+    );
     assert!(
         matches!(
             refused,

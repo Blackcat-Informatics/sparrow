@@ -15,9 +15,9 @@ use super::{SegmentEndState, SegmentError, SegmentSequence, error::Cause, read};
 /// The labelling lines one record of a closed segment may take, as a bound.
 ///
 /// Canonical labelling counts terms, rows, references and blob declarations
-/// together, which measures 4.4 lines per record on a small closed segment. The
-/// factor of 8 sits above that measurement so that no segment the roll can
-/// produce is refused by size. A segment refused at this factor is a defect.
+/// together. One 5-record fixture measures 4.4 lines per record. The factor of 8
+/// is a safety margin over that single measurement, not a proven bound: the first
+/// measured run on a larger segment confirms or lowers it.
 const LABELLING_LINES_PER_RECORD: u64 = 8;
 
 /// The bound on the summed weight of one compaction's labelling inputs.
@@ -41,14 +41,24 @@ pub struct CompactionBudget {
 }
 
 impl CompactionBudget {
-    /// The budget under which no segment the store can roll is refused by size:
-    /// the line bound is `segment_records`, the roll's record bound, times the
-    /// labelling lines one record may take, and the weight bound is
-    /// [`COMPACTION_BYTES`].
+    /// The budget for a segment the store rolls.
+    ///
+    /// The line bound is `(segment_records + flush_records)` times the labelling
+    /// lines one record may take. `segment_records` is a roll threshold: the store
+    /// checks it after a whole flush is written, so a closed segment holds at most
+    /// the threshold plus one flush of `flush_records` records. A single request
+    /// larger than `flush_records` forms a flush of its own and can exceed this
+    /// bound; the store's request-size limit is an open contract item and a
+    /// segment so produced can be refused by size. The factor of 8 lines per
+    /// record rests on one measurement of 4.4 on a 5-record fixture. The weight
+    /// bound is a placeholder that admits any weight until a measured run sets it.
     #[must_use]
-    pub const fn for_segment_roll(segment_records: u64) -> Self {
+    pub fn for_segment_roll(segment_records: u64, flush_records: usize) -> Self {
+        let flush_records = u64::try_from(flush_records).unwrap_or(u64::MAX);
         Self {
-            rows: segment_records.saturating_mul(LABELLING_LINES_PER_RECORD),
+            rows: segment_records
+                .saturating_add(flush_records)
+                .saturating_mul(LABELLING_LINES_PER_RECORD),
             bytes: COMPACTION_BYTES,
         }
     }
