@@ -184,6 +184,14 @@ impl Catalog {
             ))
         })?;
         let trailing = segment.end.trailing_bytes;
+        if recover {
+            tracing::info!(
+                sequence = %sequence,
+                records = segment.records(),
+                trailing_bytes = trailing,
+                "a segment the state file does not describe is read to its last valid frame"
+            );
+        }
         let length = if recover && trailing > 0 {
             super::directory::recover_tail(&self.dir, sequence, &bytes, trailing)?
         } else {

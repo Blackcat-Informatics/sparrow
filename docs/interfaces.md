@@ -5316,10 +5316,11 @@ an exclusive lock and binds one persistent producer instance to its source.
 
 | Call | What success establishes |
 | --- | --- |
-| `try_send(event)` | `Admission::Queued` assigns a sequence and transfers the event to bounded RAM without file or socket I/O. |
-| `send(event).await` or `send_with_token(event, cursor).await` | A local disk sync covers the event and its optional application cursor of up to 256 bytes, even offline. |
-| `offer_spooled(event).await` in `lossy_spooled` mode | `Ok(Some(receipt))` confirms local disk sync. `Ok(None)` counts one drop when the encoded frame exceeds the remaining disk budget. |
-| `flush_local(timeout).await` | All admitted events through the captured sequence have reached synchronized local disk. |
+| `try_send(event)` | `Admission::Queued` assigns a sequence and transfers the event to bounded RAM without file or socket I/O. While the spool recovers the sequence is `None`: it is assigned when the event is written. |
+| `send(event).await` or `send_with_token(event, cursor).await` | `Emitted::Spooled` means a local disk sync covers the event and its optional application cursor of up to 256 bytes, even offline. `Emitted::Queued` means the spool is recovering and the event is held in memory, not yet durable. |
+| `offer_spooled(event).await` in `lossy_spooled` mode | `Ok(Some(Emitted::Spooled(receipt)))` confirms local disk sync. `Ok(Some(Emitted::Queued))` is held during recovery. `Ok(None)` counts one drop when the encoded frame exceeds the remaining disk budget. |
+| `ready().await` | Recovery has ended and every event held during it is sequenced behind the recovered backlog. It returns the failure of a producer that could not recover. |
+| `flush_local(timeout).await` | Recovery has ended and all admitted events through the captured sequence have reached synchronized local disk. |
 | `close_local(timeout).await` | Local flush completes and both workers stop. Release other producer handles before reopening its directory. |
 | `flush_async(timeout).await` or `shutdown_async(timeout).await` | Sparrow has durably acknowledged the captured prefix. Shutdown also closes admission and stops delivery. |
 
@@ -5331,6 +5332,51 @@ send returns the original event in `SendError::Refused` if admission fails.
 `SendError::Uncertain` names the assigned sequence if a disk acknowledgement
 was lost. Recover the cursor before resuming that input. Cancelling an
 already queued send leaves its append running.
+
+#### Spool recovery
+
+`Delivery::start` and `start_async` return once the spool directory is locked
+and its checkpoint is read. They do not read segments. A background task scans
+the backlog of unconfirmed events, publishes the recovered checkpoint and then
+reclaims confirmed segments. `Delivery::state()` and `DeliveryStats::producer`
+report `Recovering` until that task ends, then `Ready`, or `Failed` with the
+cause. A caller binds its own service at once; the scan's duration depends only
+on the unconfirmed backlog, not on the confirmed segments still on disk.
+`DeliveryStats::spool` reports the checkpoint's counters until recovery ends.
+
+- Events emitted while `Recovering` wait in one FIFO in memory, bounded by the
+  spool byte budget (`spool_max_bytes`). A confirmed send returns
+  `Emitted::Queued`; `try_send` returns `Admission::Queued { sequence: None }`.
+  When recovery ends the task writes them in arrival order behind the backlog,
+  assigning sequences then. An emit after `Ready` returns `Emitted::Spooled`.
+- A queued event is not durable. A process crash, or a recovery failure, loses
+  it. A failure counts each such event in `DropReason::Failed`. Await `ready()`
+  and then `flush_local` to make the queued events durable. A queued event that
+  no longer fits the space the recovered spool leaves is refused and counted as
+  `SpoolFull`.
+- An emit that would take the held events past the budget fails. A confirmed
+  send returns `SendError::RecoveryQueueFull` carrying the bound and the
+  event. `try_send` returns a `SpoolFull` refusal (a `SpoolFull` drop in
+  `lossy_spooled` mode). Nothing is dropped silently.
+- `flush`, `shutdown`, `flush_local` and `close_local` wait for recovery to end
+  within their timeout before they capture the sequences they cover.
+  `accepted_token()` fails until recovery ends, because the cursor of the last
+  appended event is known only after the scan. Await `ready()` before reading it.
+- Recovery validates only segments at or after the confirmed cursor. It does not
+  read the frames of a confirmed segment: the sequence check for confirmed events
+  is dropped. Damage to a confirmed segment is found only by the frame checksums
+  when that segment is opened for replay. Confirmed segments are deleted after
+  the checkpoint that confirmed them is durable, so damage in one is not
+  detected before deletion.
+- A recovery failure (a corrupt frame, a gap in the segments, a checkpoint past
+  the recoverable data) moves the producer to `Failed`. The cause is reported
+  as an error event through the console, in `DeliveryStats::terminal_failure`
+  and in `ready()`. A failure in the scan or its checks changes nothing on disk:
+  the scan and its checks run first, and only a recovery that passes them cuts
+  back an incomplete final append. An I/O error after the checks pass can leave
+  the spool partly changed. Every emit fails with the cause
+  (`SendError::Failed`, or a `SpoolFailed` refusal from `try_send`), barriers
+  return `FlushError::Delivery`, and the process keeps running.
 
 The private `sparrow-spool/1` layout uses `LOCK` for exclusive ownership,
 `HEADER` for the checksummed Cap'n Proto checkpoint and
@@ -5381,7 +5427,7 @@ certification and a synchronized local checkpoint precede segment removal.
 After a certified reply, the sender retains the receipt in memory and retries
 a failed local checkpoint even if the daemon goes offline.
 An incomplete final append is truncated on recovery. Interior corruption
-stops startup. A missing compatible daemon, a replaced store, a permanent
+fails recovery and leaves the producer `Failed`. A missing compatible daemon, a replaced store, a permanent
 input refusal or an uncertain receipt retains the prefix on disk.
 Connection and discovery failures retry on backoff and appear in
 `last_transient_failure`. A permanent refusal or store replacement stops
