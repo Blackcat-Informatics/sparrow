@@ -21,7 +21,7 @@ use super::{
     seal::{Gate, Seal, finish},
     stats::{RollCause, SharedStats},
     syncer::SyncCommand,
-    tail::{Tail, TailFlush, TailRecord},
+    tail::{self, Tail, TailFlush},
 };
 use crate::{
     Error,
@@ -354,25 +354,16 @@ impl Core {
         if !self.tail.has_subscribers() {
             return;
         }
-        let mut records = Vec::new();
+        let mut batches = Vec::new();
         let mut ranges = placed.ranges.iter();
         for batch in requests.iter().flat_map(|request| &request.batches) {
             let Some(range) = ranges.next() else {
                 // INVARIANT: `place` returns one range per batch of every request.
                 break;
             };
-            let mut start = 0;
-            for (index, &end) in batch.ends.iter().enumerate() {
-                records.push(TailRecord {
-                    ordinal: Ordinal::new(range.start.get() + index as u64),
-                    source: batch.source.clone(),
-                    format: batch.format,
-                    received_at_ms: now,
-                    bytes: batch.bytes[start..end].to_vec(),
-                });
-                start = end;
-            }
+            batches.push((batch, range.start.get()));
         }
+        let records = tail::records_in_order(&batches, now);
         if !records.is_empty() {
             self.tail.publish(TailFlush {
                 sequence: placed.sequence,

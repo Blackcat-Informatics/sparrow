@@ -14,6 +14,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, PoisonError, Weak},
 };
 
+use super::StoreBatch;
 use crate::{
     Error,
     format::Format,
@@ -91,6 +92,7 @@ impl Shared {
             state.queue.clear();
             state.held = 0;
             state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+            self.ready.notify_one();
             return;
         }
         while state.held + count > self.capacity {
@@ -152,6 +154,31 @@ impl Subscription {
     }
 }
 
+/// The records of a flush, built from each batch and the ordinal its first record
+/// received, sorted by ordinal. The writer groups a flush's batches by source and
+/// format, so the batches arrive in request order and their ordinals do not.
+pub(super) fn records_in_order(
+    batches: &[(&StoreBatch, u64)],
+    received_at_ms: u64,
+) -> Vec<TailRecord> {
+    let mut records = Vec::new();
+    for &(batch, first) in batches {
+        let mut start = 0;
+        for (index, &end) in batch.ends.iter().enumerate() {
+            records.push(TailRecord {
+                ordinal: Ordinal::new(first + index as u64),
+                source: batch.source.clone(),
+                format: batch.format,
+                received_at_ms,
+                bytes: batch.bytes[start..end].to_vec(),
+            });
+            start = end;
+        }
+    }
+    records.sort_by_key(|record| record.ordinal.get());
+    records
+}
+
 /// The publisher side: the subscribers of one store.
 #[derive(Debug, Default)]
 pub(super) struct Tail {
@@ -193,8 +220,9 @@ impl Tail {
     /// Whether any subscriber is still subscribed. Flushes are only copied for
     /// publication when someone is listening.
     pub(super) fn has_subscribers(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.subscribers.iter().any(|sub| sub.strong_count() > 0)
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.subscribers.retain(|sub| sub.strong_count() > 0);
+        !inner.subscribers.is_empty()
     }
 
     /// Offer a flush to every live subscriber, and forget the ones dropped.

@@ -17,6 +17,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Added
 
+- `sparrow-core` delivers each appended flush to live-tail subscribers. A subscriber
+  holds a bounded number of records, drops its oldest flushes when behind and receives
+  the count of records it lost in order. Subscriptions end at shutdown.
 - `sparrow-core` writes and reads live segments: GTS v2 stream-profile files that
   hold the exact bytes of accepted records in pages, with one envelope per page.
   A file cut at any byte reads back every page whose rows are complete. The

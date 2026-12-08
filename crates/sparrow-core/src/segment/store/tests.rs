@@ -1432,3 +1432,78 @@ fn a_subscription_with_no_room_is_refused() {
     let error = fixture.store.subscribe(0).expect_err("refused");
     assert_eq!(error.code, "INVALID_ARGUMENT");
 }
+
+/// INVARIANT: the records of a flush are delivered in ordinal order even when the
+/// batches arrive in request order, which differs from the order of their ordinals
+/// when producers share a flush; an empty batch contributes no record.
+#[test]
+fn a_flush_from_mixed_sources_is_delivered_in_ordinal_order() {
+    let source_a = SegmentSource::new("a").expect("a valid source");
+    let source_b = SegmentSource::new("b").expect("a valid source");
+    let mixed_a = StoreBatch::new(
+        source_a.clone(),
+        Format::Log,
+        b"x\ny\n".to_vec(),
+        vec![2, 4],
+    );
+    let lone_b = StoreBatch::new(source_b, Format::Log, b"z\n".to_vec(), vec![2]);
+    let later_a = StoreBatch::new(source_a, Format::Log, b"w\n".to_vec(), vec![2]);
+    let empty = StoreBatch::new(
+        SegmentSource::new("c").expect("a valid source"),
+        Format::Log,
+        Vec::new(),
+        Vec::new(),
+    );
+    let batches = [(&lone_b, 2), (&mixed_a, 0), (&empty, 9), (&later_a, 3)];
+    let records = super::tail::records_in_order(&batches, T0);
+    let seen: Vec<(u64, String, Vec<u8>)> = records
+        .iter()
+        .map(|record| {
+            (
+                record.ordinal.get(),
+                record.source.as_str().to_owned(),
+                record.bytes.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (0, "a".to_owned(), b"x\n".to_vec()),
+            (1, "a".to_owned(), b"y\n".to_vec()),
+            (2, "b".to_owned(), b"z\n".to_vec()),
+            (3, "a".to_owned(), b"w\n".to_vec()),
+        ]
+    );
+}
+
+/// INVARIANT: a subscriber waiting for a flush is woken by one larger than its room,
+/// and receives the gap while the store is still running.
+///
+/// The waiter may reach `recv` before or after the publish; both orders must deliver
+/// the gap. The channel receive is a hang guard, not a timing assertion.
+#[test]
+fn a_waiting_subscriber_is_woken_by_a_flush_larger_than_its_room() {
+    let tail = Arc::new(super::tail::Tail::default());
+    let subscription = tail.subscribe(1).expect("subscribes");
+    let (delivered, received) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = delivered.send(subscription.recv());
+    });
+    let record = |ordinal: u64| super::TailRecord {
+        ordinal: crate::segment::Ordinal::new(ordinal),
+        source: source(),
+        format: Format::Log,
+        received_at_ms: T0,
+        bytes: b"r\n".to_vec(),
+    };
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(0), record(1)],
+    });
+    let delivery = received
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the waiter is woken");
+    assert_eq!(delivery, Some(super::Delivery::Gap { dropped: 2 }));
+    waiter.join().expect("the waiter ends");
+}
