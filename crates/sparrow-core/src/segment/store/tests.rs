@@ -370,9 +370,16 @@ fn a_failed_write_fails_its_requests_and_the_next_request_uses_a_new_segment() {
 
     let next = fixture.append(&["delta"]).expect("appended");
     assert!(seq(&next) > seq(&first));
-    assert_eq!(fixture.stored(seq(&first)), ["alpha", "beta"]);
-    assert_eq!(fixture.stored(seq(&next)), ["delta"]);
-    let stats = fixture.store.stats();
+    let dir = fixture.dir.path().to_path_buf();
+    // The failed segment closes on the seal thread; shutdown waits for that close
+    // before it returns the counters.
+    let stats = fixture
+        .store
+        .shutdown()
+        .expect("the store shuts down")
+        .stats;
+    assert_eq!(stored(&dir, seq(&first)), ["alpha", "beta"]);
+    assert_eq!(stored(&dir, seq(&next)), ["delta"]);
     assert_eq!(stats.failed_writes, 1);
     assert_eq!(stats.rolls.failure, 1);
     assert_eq!(
@@ -1180,6 +1187,78 @@ fn a_failed_close_is_recorded_from_its_file_when_it_closes() {
     );
 }
 
+/// INVARIANT: a close whose own sync fails is recorded with unknown durability. The
+/// segment counts in the catalogue and keeps that mark across a restart, and it is
+/// refused for archive, so retention never deletes it.
+#[test]
+fn a_close_whose_sync_fails_is_counted_with_unknown_durability_and_never_archived() {
+    let fixture = Fixture::new(config());
+    let failed = seq(&fixture.append(&["alpha", "beta"]).expect("appended"));
+    fixture
+        .plan
+        .faults(0)
+        .sync_all
+        .store(true, Ordering::SeqCst);
+    let dir = fixture.dir.path().to_path_buf();
+    fixture.store.shutdown().expect("the store shuts down");
+    let bytes = file_len(&dir, failed);
+
+    let state = fs::read_to_string(dir.join("state")).expect("the state file");
+    let prefix = format!("segment {} ", failed.get());
+    let line = state
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .expect("the failed close is recorded");
+    assert_eq!(
+        line.split_whitespace().nth(7),
+        Some("0"),
+        "the durability field is 0: {line}"
+    );
+
+    let store = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens");
+    assert_eq!(store.catalog_bytes(), bytes);
+    let error = store
+        .mark_archived(
+            failed,
+            ArchiveCopy {
+                bytes,
+                digest: "sha256-test".to_owned(),
+            },
+        )
+        .expect_err("a segment of unknown durability is not archived");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    store.shutdown().expect("the store shuts down");
+}
+
+/// INVARIANT: the highest closed segment is never deleted, even when it is expired and
+/// archived at its current length, because its sequence is the floor against reuse
+/// after a restart.
+#[test]
+fn the_highest_closed_segment_is_kept_when_it_is_expired_and_archived() {
+    let fixture = Fixture::new(retention_config());
+    let older = seq(&fixture.append(&["a"]).expect("appended"));
+    let newer = seq(&fixture.append(&["b"]).expect("appended"));
+    let dir = fixture.dir.path();
+    wait_for_catalog(&fixture.store, file_len(dir, older) + file_len(dir, newer));
+    for sequence in [older, newer] {
+        fixture
+            .store
+            .mark_archived(
+                sequence,
+                ArchiveCopy {
+                    bytes: file_len(dir, sequence),
+                    digest: "sha256-test".to_owned(),
+                },
+            )
+            .expect("marked");
+    }
+
+    fixture.clock.set(T0 + 60_000);
+    assert_eq!(fixture.store.retain().expect("retains"), vec![older]);
+    assert!(dir.join(newer.file_name()).exists());
+    assert_eq!(fixture.store.catalog_bytes(), file_len(dir, newer));
+}
+
 /// INVARIANT: a state save that fails is logged and fails no append; the segment stays
 /// uncatalogued until the next open reads it, and that open catalogues it.
 #[test]
@@ -1277,7 +1356,7 @@ fn a_malformed_state_file_fails_the_open_and_names_the_file() {
     let dir = tempfile::tempdir().expect("a directory");
     fs::write(
         dir.path().join("state"),
-        "sparrow-segment-state 1\nsegment nonsense\n",
+        "sparrow-segment-state 2\nsegment nonsense\n",
     )
     .expect("the state file");
 

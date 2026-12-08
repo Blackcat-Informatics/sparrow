@@ -292,9 +292,9 @@ impl SegmentStore {
     /// Fails when a bound is zero, when the directory holds another entry (the
     /// error names it), when another store holds the lock (the error names the
     /// directory), when the state file is malformed (the error names it and its
-    /// line), when a segment cannot be read (the error names the file, which stays in
-    /// place and blocks the store until it is moved away), and when a thread cannot
-    /// be started.
+    /// line), when a segment the state file does not describe cannot be read or synced
+    /// (the error names the file, which stays in place and blocks the store until it is
+    /// moved away), and when a thread cannot be started.
     pub fn open(dir: &Path, config: StoreConfig, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         Self::open_with(dir, config, clock, Box::new(SegmentWriter::create))
     }

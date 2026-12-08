@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// The first line of the state file. It names the format version.
-const HEADER: &str = "sparrow-segment-state 1";
+const HEADER: &str = "sparrow-segment-state 2";
 /// The placeholder for an absent value in a state line.
 const ABSENT: &str = "-";
 
@@ -37,8 +37,23 @@ pub(super) struct Entry {
     pub(super) greatest_received_ms: Option<u64>,
     /// Whether the segment is pinned: a pinned segment is never deleted.
     pub(super) pinned: bool,
+    /// Whether the segment's durability is known. It is not when the segment's own
+    /// sync failed: the kernel may have dropped the unwritten pages, and a later sync
+    /// proves nothing about them. Such a segment is counted but is never eligible for
+    /// archive.
+    pub(super) durable: bool,
     /// The archive copy the caller verified, if any.
     pub(super) archive: Option<ArchiveCopy>,
+}
+
+/// Whether a segment recorded from its file is synced before it is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Durability {
+    /// The file is synced, and the entry records it as durable.
+    Known,
+    /// The segment's own sync failed. The file is read, not synced, and the entry is
+    /// recorded with unknown durability.
+    Unknown,
 }
 
 /// The closed segments of one store directory, with their state file.
@@ -59,8 +74,9 @@ impl Catalog {
     ///
     /// # Errors
     /// Fails when the state file cannot be read or is malformed (the error names the
-    /// file and line), when a segment file the state file does not describe is
-    /// refused, and when the reconciled state cannot be saved.
+    /// file and line), when a segment file the state file does not describe cannot be
+    /// synced or is refused, and when the reconciled state cannot be saved. Each of these
+    /// refuses the open.
     pub(super) fn load(dir: &Path, present: &[SegmentSequence]) -> Result<Self, Error> {
         discard_temporary(dir)?;
         let path = dir.join(STATE_NAME);
@@ -99,7 +115,7 @@ impl Catalog {
         catalog.dirty |= !missing.is_empty();
         for sequence in present {
             if !catalog.entries.contains_key(sequence) {
-                catalog.add_from_file(*sequence)?;
+                catalog.add_from_file(*sequence, Durability::Known)?;
             }
         }
         catalog.save()?;
@@ -120,6 +136,7 @@ impl Catalog {
                 least_received_ms: closed.least_received_ms,
                 greatest_received_ms: closed.greatest_received_ms,
                 pinned,
+                durable: true,
                 archive: None,
             },
         );
@@ -127,23 +144,31 @@ impl Catalog {
     }
 
     /// Record a closed segment from its file: a close that failed, or a segment the
-    /// state file does not describe. The file is synced before it is recorded, so an
-    /// entry never describes bytes that a power loss could still remove. A segment
-    /// whose sync fails is not recorded.
+    /// state file does not describe. With [`Durability::Known`] the file is synced
+    /// before it is recorded, so an entry never describes bytes that a power loss could
+    /// still remove, and a segment whose sync fails is not recorded. With
+    /// [`Durability::Unknown`] the file is read and recorded without a sync, because a
+    /// failed sync leaves no sync that can establish durability.
     ///
     /// # Errors
-    /// Fails when the file cannot be synced or read, or when the reader refuses it;
-    /// the error names the file. Nothing is recorded then.
-    pub(super) fn add_from_file(&mut self, sequence: SegmentSequence) -> Result<(), Error> {
+    /// Fails when a known file cannot be synced, when the file cannot be read, and when
+    /// the reader refuses it; the error names the file. Nothing is recorded then.
+    pub(super) fn add_from_file(
+        &mut self,
+        sequence: SegmentSequence,
+        durability: Durability,
+    ) -> Result<(), Error> {
         let path = self.dir.join(sequence.file_name());
-        File::open(&path)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    format!("could not sync {}: {error}", path.display()),
-                )
-            })?;
+        if durability == Durability::Known {
+            File::open(&path)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| {
+                    Error::new(
+                        "STORAGE_FAILURE",
+                        format!("could not sync {}: {error}", path.display()),
+                    )
+                })?;
+        }
         let bytes = fs::read(&path).map_err(|error| {
             Error::new(
                 "STORAGE_FAILURE",
@@ -174,6 +199,7 @@ impl Catalog {
                 least_received_ms: segment.least_received_ms,
                 greatest_received_ms: segment.greatest_received_ms,
                 pinned: false,
+                durable: durability == Durability::Known,
                 archive: None,
             },
         );
@@ -206,8 +232,9 @@ impl Catalog {
     /// Record the archive copy of a closed segment, and save the state.
     ///
     /// # Errors
-    /// Fails when no closed segment has `sequence`, when the digest is not a valid
-    /// digest token (see [`valid_digest`]), and when the state cannot be saved.
+    /// Fails when no closed segment has `sequence`, when its durability is unknown, when
+    /// the digest is not a valid digest token (see [`valid_digest`]), and when the state
+    /// cannot be saved.
     pub(super) fn mark_archived(
         &mut self,
         sequence: SegmentSequence,
@@ -220,6 +247,15 @@ impl Catalog {
             ));
         }
         let entry = self.entry_mut(sequence)?;
+        if !entry.durable {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                format!(
+                    "the durability of segment {sequence} is unknown: its sync failed, so it is \
+                     not eligible for archive"
+                ),
+            ));
+        }
         entry.archive = Some(copy);
         self.dirty = true;
         self.save()
@@ -400,13 +436,14 @@ fn render(entries: &BTreeMap<SegmentSequence, Entry>) -> String {
     for (sequence, entry) in entries {
         let archive = entry.archive.as_ref();
         let line = format!(
-            "segment {} {} {} {} {} {} {} {}\n",
+            "segment {} {} {} {} {} {} {} {} {}\n",
             sequence.get(),
             entry.bytes,
             entry.records,
             optional(entry.least_received_ms),
             optional(entry.greatest_received_ms),
             u8::from(entry.pinned),
+            u8::from(entry.durable),
             archive.map_or_else(|| ABSENT.to_owned(), |copy| copy.bytes.to_string()),
             archive.map_or(ABSENT, |copy| copy.digest.as_str()),
         );
@@ -452,11 +489,12 @@ fn parse_line(line: &str) -> Result<(SegmentSequence, Entry), &'static str> {
         least,
         greatest,
         pinned,
+        durable,
         archive_bytes,
         archive_digest,
     ] = fields.as_slice()
     else {
-        return Err("the line does not have nine fields");
+        return Err("the line does not have ten fields");
     };
     if *tag != "segment" {
         return Err("the line does not start with segment");
@@ -469,11 +507,11 @@ fn parse_line(line: &str) -> Result<(SegmentSequence, Entry), &'static str> {
         }),
         _ => return Err("the archive fields are neither both absent nor both present"),
     };
-    let pinned = match *pinned {
-        "0" => false,
-        "1" => true,
-        _ => return Err("the pin field is not 0 or 1"),
-    };
+    let pinned = flag(pinned, "the pin field is not 0 or 1")?;
+    let durable = flag(durable, "the durability field is not 0 or 1")?;
+    if !durable && archive.is_some() {
+        return Err("a segment of unknown durability has an archive mark");
+    }
     Ok((
         SegmentSequence::new(number(sequence)?),
         Entry {
@@ -482,9 +520,18 @@ fn parse_line(line: &str) -> Result<(SegmentSequence, Entry), &'static str> {
             least_received_ms: optional_number(least)?,
             greatest_received_ms: optional_number(greatest)?,
             pinned,
+            durable,
             archive,
         },
     ))
+}
+
+fn flag(field: &str, detail: &'static str) -> Result<bool, &'static str> {
+    match field {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(detail),
+    }
 }
 
 fn number<T: FromStr>(field: &str) -> Result<T, &'static str> {

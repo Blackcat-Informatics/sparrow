@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::{
-    catalog::Catalog,
+    catalog::{Catalog, Durability},
     flush::CloseResult,
     stats::{RollCause, SharedStats},
 };
@@ -192,14 +192,21 @@ pub(super) fn finish(
     // The catalogue is updated before the counters: if recording panics, the segment is
     // counted once, by the panic handler, rather than counted here and again there.
     // A clean close is recorded from its close report. A failed close is recorded from
-    // its file, which add_from_file syncs first; a file that cannot be synced or read
-    // is not recorded, and the next open reads it again.
+    // its file. When the close's own sync failed, the segment's durability is unknown:
+    // the file is not synced again, since a failed fsync leaves nothing a later sync can
+    // confirm. Otherwise the file is synced first. A file that cannot be read, or whose
+    // sync fails, is not recorded, and the next open reads it again.
     {
         let mut catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
         match &result {
             Ok(closed) => catalog.record(closed),
             Err(failure) => {
-                if let Err(error) = catalog.add_from_file(failure.written.sequence) {
+                let durability = if failed_sync {
+                    Durability::Unknown
+                } else {
+                    Durability::Known
+                };
+                if let Err(error) = catalog.add_from_file(failure.written.sequence, durability) {
                     tracing::error!(%error, "a failed close could not be recorded from its file");
                 }
             }
