@@ -17,8 +17,8 @@ use std::{
 };
 
 use super::{
-    CutBack, SegmentBatch, SegmentDamage, SegmentError, SegmentPosition, SegmentSequence,
-    SegmentSource, SegmentWriter,
+    CutBack, SegmentBatch, SegmentDamage, SegmentEndState, SegmentError, SegmentPosition,
+    SegmentSequence, SegmentSource, SegmentWriter,
     fault::{Faults, WRITE_ALL_THEN_ERROR, WRITE_HALF, WRITE_OK, WRITE_REFUSED, faulty_writer},
     read,
 };
@@ -376,27 +376,6 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
     );
 }
 
-/// INVARIANT: zero bytes after a torn end are damage, so the reader refuses the
-/// segment and names the zero bytes.
-#[test]
-fn zeros_after_a_torn_end_are_refused() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let (mut writer, _faults) = writer_in(dir.path());
-    append(&mut writer, 1, &["alpha", "beta"]).expect("a flush");
-    writer.close().expect("the segment closes");
-    let mut bytes = file_bytes(dir.path());
-    bytes.truncate(bytes.len() - 5);
-    bytes.resize(bytes.len() + 16, 0);
-    let error = read(&bytes, SEQUENCE).expect_err("the segment is refused");
-    assert!(
-        matches!(
-            error,
-            SegmentError::Damaged(SegmentDamage::ZeroTailAfterTorn { zeros: 16 })
-        ),
-        "{error:?}"
-    );
-}
-
 /// The records of the file bytes, as text.
 fn records_of(bytes: &[u8]) -> Vec<String> {
     let read = read(bytes, SEQUENCE).expect("the file reads");
@@ -405,6 +384,26 @@ fn records_of(bytes: &[u8]) -> Vec<String> {
         .flat_map(|page| page.records())
         .map(|record| String::from_utf8_lossy(record).trim_end().to_owned())
         .collect()
+}
+
+/// INVARIANT: a torn tail whose last bytes are zero reads as torn, with the zero bytes
+/// trailing together with the rest of the torn tail.
+#[test]
+fn a_torn_tail_ending_in_zeros_reads_as_torn() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["alpha", "beta"]).expect("a flush");
+    writer.close().expect("the segment closes");
+    let mut torn = file_bytes(dir.path());
+    torn.truncate(torn.len() - 5);
+    let plain = read(&torn, SEQUENCE).expect("the torn segment reads");
+    assert_eq!(plain.end.state, SegmentEndState::Torn);
+    let mut zeroed = torn.clone();
+    zeroed.resize(zeroed.len() + 16, 0);
+    let segment = read(&zeroed, SEQUENCE).expect("the zeroed torn segment reads");
+    assert_eq!(segment.end.state, SegmentEndState::Torn);
+    assert_eq!(segment.end.trailing_bytes, plain.end.trailing_bytes + 16);
+    assert_eq!(records_of(&zeroed), records_of(&torn));
 }
 
 /// INVARIANT: a zero-filled tail longer than PurRDF's per-read item limit reads as
@@ -424,15 +423,25 @@ fn a_large_zero_tail_reads_as_the_segment_with_trailing_bytes() {
     assert_eq!(records_of(&bytes), records_of(&whole));
 }
 
-/// INVARIANT: bytes that are not frames stay damage when zero bytes follow them.
+/// INVARIANT: a complete item that is not a frame stays damage when zero bytes follow
+/// it: the stripping never hides an opaque item.
 #[test]
-fn garbage_followed_by_zeros_is_refused() {
+fn a_non_frame_item_followed_by_zeros_is_refused() {
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
     append(&mut writer, 1, &["alpha", "beta"]).expect("a flush");
     writer.close().expect("the segment closes");
     let mut bytes = file_bytes(dir.path());
-    bytes.extend_from_slice(&[0xAB; 8]);
+    bytes.push(0x01);
     bytes.resize(bytes.len() + 16, 0);
-    assert!(read(&bytes, SEQUENCE).is_err(), "garbage is refused");
+    let error = read(&bytes, SEQUENCE).expect_err("the segment is refused");
+    assert!(
+        matches!(
+            error,
+            SegmentError::Damaged(
+                SegmentDamage::OpaqueItems { .. } | SegmentDamage::LeftOut { .. }
+            )
+        ),
+        "{error:?}"
+    );
 }

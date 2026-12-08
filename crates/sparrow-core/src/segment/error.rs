@@ -177,12 +177,6 @@ pub enum SegmentDamage {
         /// The items.
         count: usize,
     },
-    /// Zero bytes follow a torn end. Only a file that ends at a frame may have a
-    /// zero-filled tail.
-    ZeroTailAfterTorn {
-        /// The zero bytes.
-        zeros: usize,
-    },
     /// The stream profile check failed.
     ProfileViolations {
         /// The violations.
@@ -321,9 +315,6 @@ impl fmt::Display for SegmentDamage {
             Self::RebuildNotVerified => f.write_str("a blob rebuild was not verified"),
             Self::FrameFailures { count } => write!(f, "{count} frames failed"),
             Self::OpaqueItems { count } => write!(f, "{count} items are opaque"),
-            Self::ZeroTailAfterTorn { zeros } => {
-                write!(f, "{zeros} zero bytes follow a torn end")
-            }
             Self::ProfileViolations { count } => {
                 write!(f, "{count} stream profile checks failed")
             }

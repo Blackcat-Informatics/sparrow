@@ -199,8 +199,9 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// included, is a segment whose creation was cut: it reads as no pages with all
 /// its bytes trailing.
 ///
-/// A zero-filled tail after the last frame is stripped before PurRDF reads the file
-/// and is reported as trailing bytes. Zero bytes after a torn end are refused.
+/// Zero bytes at the end of the file are stripped before PurRDF reads it and are
+/// reported as trailing bytes together with any torn bytes before them, so a torn
+/// frame that ends in a zero byte reads as torn.
 ///
 /// # Errors
 /// Returns [`SegmentError::Damaged`], naming the page and the fact where there is
@@ -210,7 +211,7 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// no blob, a framing rule that does not hold, page numbers or ordinals that are
 /// not contiguous from zero, a page of another sequence, or a PurRDF finding of
 /// damage, recovery, an unverified rebuild, a failed profile check or an invalid
-/// commit, or zero bytes after a torn end. Returns [`SegmentError::Unreadable`]
+/// commit. Returns [`SegmentError::Unreadable`]
 /// when PurRDF cannot read the file.
 pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, SegmentError> {
     let header = live_header()?;
@@ -250,11 +251,6 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
         }
     };
     let (state, trailing) = check_graph(&graph)?;
-    if zero_tail > 0 && trailing > 0 {
-        return Err(damaged(SegmentDamage::ZeroTailAfterTorn {
-            zeros: zero_tail,
-        }));
-    }
     let trailing_bytes = trailing + zero_tail;
     let pages = pages_of(&graph, sequence)?;
     let named: HashSet<Digest> = pages.iter().map(|(digest, _)| *digest).collect();

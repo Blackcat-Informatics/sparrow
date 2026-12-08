@@ -60,9 +60,8 @@ sequence still yields a higher sequence.
 - A zero-filled tail on that segment is not a torn tail and is not damage. The reader
   strips the zero bytes after the last frame, reads the rest, and reports the zero bytes
   as trailing; `open` leaves the segment as written. A power loss can leave such a tail
-  where the unsynced bytes were. Zero bytes after a torn end are damage: the reader
-  refuses the segment, so `open` refuses it and blocks the store until an operator moves
-  it out of the directory, which also removes its records from the store.
+  where the unsynced bytes were. A torn tail whose last bytes are zero reads as torn: the
+  zero bytes are trailing with the rest of the torn tail.
 - A restart reports no count of records lost to a truncated tail. The unknown-durability
   counters are per process and are not persisted, so a restart does not count the records
   of receipts acknowledged before their sync that a power loss took.
