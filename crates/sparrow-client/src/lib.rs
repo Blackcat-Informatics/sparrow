@@ -557,3 +557,19 @@ impl Client {
         }
     }
 }
+
+/// The schema each released version of this crate speaks. A change to [`SCHEMA_VERSION`]
+/// needs a new row for the version that carries it, so a published version keeps the
+/// schema it declares.
+#[cfg(test)]
+const RELEASED_SCHEMAS: &[(&str, u32)] = &[("0.4.0", 74), ("0.5.0", 76)];
+
+#[cfg(test)]
+#[test]
+fn the_schema_version_is_the_one_released_for_this_crate_version() {
+    let released = RELEASED_SCHEMAS
+        .iter()
+        .find(|(version, _)| *version == env!("CARGO_PKG_VERSION"))
+        .map(|(_, schema)| *schema);
+    assert_eq!(released, Some(SCHEMA_VERSION));
+}
