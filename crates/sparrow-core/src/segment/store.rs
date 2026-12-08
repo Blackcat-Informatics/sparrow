@@ -318,7 +318,10 @@ impl SegmentStore {
     /// line), when a segment cannot be read or synced (the error names the file, which
     /// stays in place and blocks the store until it is moved away), when a side file
     /// holds bytes other than the ones being moved to it (the error names the side file,
-    /// which is not overwritten), and when a thread cannot be started.
+    /// which is not overwritten), when a side file cannot be written, synced, renamed or
+    /// read, when a segment cannot be truncated to its last valid frame, when a truncated
+    /// segment does not read back to a valid end (the error names the file in each case),
+    /// and when a thread cannot be started.
     pub fn open(dir: &Path, config: StoreConfig, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         Self::open_with(dir, config, clock, Box::new(SegmentWriter::create))
     }

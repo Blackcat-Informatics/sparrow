@@ -1636,8 +1636,9 @@ fn a_crash_while_the_side_file_is_written_is_completed_at_open() {
 }
 
 /// INVARIANT: the highest segment of unknown durability, whose close failed and whose
-/// state entry is recorded with durability 0, has its zero tail recovered at open, and
-/// its catalogued size becomes its size after the truncate.
+/// state entry records its file length, has its bytes after the last valid frame moved
+/// aside at open, and its catalogued size becomes its size after the truncate, which is
+/// smaller than the recorded size.
 #[test]
 fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
     let fixture = Fixture::new(config());
@@ -1650,20 +1651,22 @@ fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
     let dir = fixture.dir.path().to_path_buf();
     fixture.store.shutdown().expect("the store shuts down");
     let path = dir.join(failed.file_name());
-    let whole = fs::read(&path).expect("the segment");
-    let mut padded = whole.clone();
-    padded.resize(padded.len() + 9, 0);
-    fs::write(&path, &padded).expect("the padded segment");
+    let recorded = fs::read(&path).expect("the segment");
+    let mut zeroed = recorded.clone();
+    let end = zeroed.len();
+    zeroed[end - 9..].fill(0);
+    fs::write(&path, &zeroed).expect("the segment with a zeroed end");
 
     let store = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens");
-    assert_eq!(
-        store.catalog_bytes(),
-        u64::try_from(whole.len()).expect("a length")
-    );
     store.shutdown().expect("the store shuts down");
-    assert_eq!(fs::read(&path).expect("the segment"), whole);
+    let segment = fs::read(&path).expect("the segment");
+    let side = fs::read(side_file(&dir, failed)).expect("the side file");
+    assert_eq!([segment.clone(), side].concat(), zeroed);
+    assert!(segment.len() < recorded.len());
+    let reopened = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens again");
     assert_eq!(
-        fs::read(side_file(&dir, failed)).expect("the side file"),
-        vec![0; 9]
+        reopened.catalog_bytes(),
+        u64::try_from(segment.len()).expect("a length")
     );
+    reopened.shutdown().expect("the store shuts down");
 }
