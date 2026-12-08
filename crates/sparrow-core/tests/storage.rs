@@ -28550,7 +28550,7 @@ fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
     );
 }
 
-/// Value (#671): an acceptance's segment location is stored with its artifact and read back
+/// Value: an acceptance's segment location is stored with its artifact and read back
 /// after a reopen, so the payload lookup can say which segment holds its records. Protects:
 /// a scratch acceptance's location survives a restart unchanged, and a production acceptance
 /// stores none and reads as absent.
@@ -28587,7 +28587,7 @@ fn a_scratch_acceptance_keeps_its_segment_location_across_a_reopen() {
     assert!(read_back.segment_receipt.is_none());
 }
 
-/// Value (#671): the records of a segment are read back by sequence and ordinal range, in
+/// Value: the records of a segment are read back by sequence and ordinal range, in
 /// order, with their ordinals. Protects: a range read returns exactly the records of the
 /// requested ordinals, and a sequence the store does not hold is refused as `NOT_FOUND`.
 #[test]

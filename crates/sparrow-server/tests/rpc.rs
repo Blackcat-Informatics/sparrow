@@ -19893,7 +19893,7 @@ async fn client_cut_parts_are_accepted_by_the_daemon_and_one_more_unit_is_refuse
         .await;
 }
 
-/// Value (#671): a record accepted by a scratch daemon reads back through `payloadLookup` with
+/// Value: a record accepted by a scratch daemon reads back through `payloadLookup` with
 /// its segment location, and through `sequenceRead` by ordinal range with its bytes. Protects:
 /// the payload entry names the segment and ordinals that hold the accepted records, and a
 /// range read returns exactly those records' bytes in order.
