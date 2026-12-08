@@ -55,8 +55,6 @@ pub struct Discovery {
     pub connection_lease: Option<ConnectionLeaseLimits>,
     /// Import journal admission limits when advertised.
     pub import_journal_limits: Option<ImportJournalLimits>,
-    /// Server limits for tracking producer evidence. These describe the server's windows.
-    pub producer_limits: ProducerLimits,
     /// Largest artifact carried in one inline ingest message. Larger artifacts
     /// stream through the staged import, up to its fixed publication bound.
     pub max_inline_artifact_bytes: u64,
@@ -132,19 +130,6 @@ impl From<wire::import_journal_limits::Reader<'_>> for ImportJournalLimits {
     }
 }
 
-/// Limits on the server's producer-window registry, as advertised at discovery.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProducerLimits {
-    /// Maximum number of tracked producer windows.
-    pub max_streams: u32,
-    /// Maximum retained gap intervals per window.
-    pub max_gap_intervals: u32,
-    /// Maximum encoded registry size.
-    pub max_registry_bytes: u64,
-    /// Retention of producer-window metadata in seconds.
-    pub metadata_retention_seconds: u64,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Contract {
     Query,
@@ -178,7 +163,6 @@ impl Discovery {
             producer_profiles.push(profile.to_owned());
         }
         let durability = value.get_durability_status()?;
-        let limits = value.get_producer_limits()?;
         let role = value.get_instance_role();
         let discovery = Self {
             durability_session: durability.get_session_id()?.to_str()?.to_owned(),
@@ -205,12 +189,6 @@ impl Discovery {
                         .map(ImportJournalLimits::from)
                 })
                 .transpose()?,
-            producer_limits: ProducerLimits {
-                max_streams: limits.get_max_streams(),
-                max_gap_intervals: limits.get_max_gap_intervals(),
-                max_registry_bytes: limits.get_max_registry_bytes(),
-                metadata_retention_seconds: limits.get_metadata_retention_seconds(),
-            },
             max_inline_artifact_bytes: value.get_max_inline_artifact_bytes(),
             max_records_per_artifact: value.get_max_records_per_artifact(),
             text_analyzer: value.get_text_analyzer()?.to_str()?.to_owned(),

@@ -10598,7 +10598,7 @@ async fn disk_free_delivery_reports_gaps_and_rebinds_only_to_the_observed_store(
         config.rpc_timeout = Duration::from_millis(500);
         let handle = Delivery::start_async(config).await.unwrap();
         let timeout = Duration::from_secs(5);
-        let first = queued(&handle, "first observed sequence").await;
+        queued(&handle, "first observed sequence").await;
         let initial = reached_delivery(handle.flush_async(timeout).await);
         let store = initial.last_receipt.unwrap().store_id;
         state.refusals.borrow_mut().push_back(("INVALID_ARGUMENT", false));
@@ -10620,13 +10620,6 @@ async fn disk_free_delivery_reports_gaps_and_rebinds_only_to_the_observed_store(
         let last = queued(&handle, "later valid observation").await;
         let fence = reached_delivery(handle.flush_async(timeout).await);
         assert_eq!(fence.durable_events, 2);
-        let rows = cli(&servers[0].2, &["sources", &store, "--source", source]);
-        let stream = rows["rows"][0]["producer_stream_ids"][0].as_str().unwrap();
-        let window = cli(&servers[0].2, &["producer-stream", &store, stream]);
-        let number = |value: &purrdf_lex::json::Value| value.as_str().unwrap().parse::<u64>().unwrap();
-        assert_eq!(number(&window["unobserved_sequences"]), last-first-1);
-        assert_eq!(number(&window["gaps"][0]["first"]), first+1);
-        assert_eq!(number(&window["gaps"][0]["last"]), last-1);
         assert_eq!(handle.stats().unwrap().dropped_sequences, last-2);
         state.drop_first.set(true);
         queued(&handle, "unknown reply on the original store").await;
@@ -12121,18 +12114,7 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
             _ => panic!("accepted producer record has no typed stream position"),
         };
         assert_eq!(position.get_sequence(), 1);
-        let stream_id = position.get_stream_id().unwrap().to_str().unwrap().to_owned();
-        let initial = cli(&socket, &["producer-stream", &receipt.store_id, &stream_id]);
-        assert_eq!(initial["accepted_events"].as_str(), Some("3"));
-        assert_eq!(initial["unobserved_sequences"].as_str(), Some("1"));
-        assert_eq!(initial["gaps"][0]["first"].as_str(), Some("3"));
-        assert_eq!(initial["continuity_unknown"].as_bool(), Some(true));
         let mut mcp = Mcp::start(&socket); mcp.initialize(1).await;
-        let read = mcp.tool(2, "producer_stream_get", purrdf_lex::json::Object::new()
-            .with("store_id", receipt.store_id.clone()).with("stream_id", stream_id.clone()).into()).await;
-        assert_eq!(read["structuredContent"], initial);
-        let sources = cli(&socket, &["sources", &receipt.store_id, "--source", "structured-sdk"]);
-        assert_eq!(sources["rows"][0]["producer_stream_ids"][0].as_str(), Some(stream_id.as_str()));
         let tracing_query = purrdf_lex::json::Object::new()
             .with("store_id", receipt.store_id.clone())
             .with("source", "structured-sdk")
@@ -12155,14 +12137,6 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         next.events = vec![batch.events[1].clone()]; next.events[0].sequence = 8; next.events[0].event_time += 1000;
         let next_receipt = producer.events(&next).await.unwrap();
         assert_eq!(producer.events(&batch).await.unwrap(), receipt);
-        let after = cli(&socket, &["producer-stream", &receipt.store_id, &stream_id]);
-        assert_eq!(after["accepted_events"].as_str(), Some("4"));
-        assert_eq!(after["unobserved_sequences"].as_str(), Some("4"));
-        assert_eq!(after["gaps"][1]["first"].as_str(), Some("5"));
-        assert_eq!(after["gaps"][1]["last"].as_str(), Some("7"));
-        let mut overlap = batch.clone(); overlap.request_id = "typed-events-overlap".into();
-        assert!(matches!(producer.events(&overlap).await.unwrap_err(), sparrow_client::Error::Domain { ref code, .. } if code == "CONFLICT"));
-        assert_eq!(cli(&socket, &["producer-stream", &receipt.store_id, &stream_id]), after);
         assert_ne!(next_receipt.id, receipt.id);
         let mut read = producer.capability().bytes_read_request();
         let mut input = read.get().init_request();
@@ -12253,41 +12227,9 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         assert_eq!(producer.artifact(&receipt.id).await.unwrap(), receipt);
         let response = producer.capability().status_request().send().promise.await.unwrap();
         assert_eq!(rpc_ok(response.get().unwrap().get_result().unwrap()).get_live_records(), 4);
-        // #215: with every producer window taken, a batch from a new instance is still stored and
-        // status names the stream whose gap evidence was lost. The old daemon refused it with
-        // RESOURCE_LIMIT, so this fails there at the overflow send and at the status fields.
-        for index in 0..63_u8 {
-            let mut fill = batch.clone();
-            fill.request_id = format!("fill-{index}"); fill.source = "fill".into();
-            fill.client_instance = [100 + index; 16]; fill.events = vec![batch.events[0].clone()];
-            producer.events(&fill).await.unwrap();
-        }
-        let mut late = batch.clone();
-        late.request_id = "overflow".into(); late.source = "overflow-source".into();
-        late.client_instance = [200; 16];
-        late.events = vec![batch.events[0].clone(), batch.events[2].clone()];
-        let stored = producer.events(&late).await.unwrap();
-        assert_eq!(stored.record_ids.len(), 2);
         let response = producer.capability().status_request().send().promise.await.unwrap();
         let status = rpc_ok(response.get().unwrap().get_result().unwrap());
-        let loss = status.get_stream_evidence_loss().unwrap();
-        let named = loss.get_named().unwrap();
-        assert_eq!(named.len(), 1);
-        let row = named.get(0);
-        assert_eq!(row.get_kind().unwrap(), wire::LostStreamKind::Producer);
-        assert_eq!(row.get_source().unwrap().to_str().unwrap(), "overflow-source");
-        assert_eq!(row.get_instance().unwrap().to_str().unwrap(), "c8".repeat(16));
-        assert_eq!((row.get_batches(), row.get_events()), (1, 2));
-        assert_eq!((loss.get_total_batches(), loss.get_total_events()), (1, 2));
-        assert_eq!((loss.get_other_streams(), loss.get_other_events()), (0, 0));
         let rendered = cli(&socket, &["status"]);
-        let report = &rendered["stream_evidence_loss"];
-        assert_eq!(report["named"][0]["kind"].as_str(), Some("producer"));
-        assert_eq!(report["named"][0]["source"].as_str(), Some("overflow-source"));
-        assert_eq!(report["named"][0]["instance"].as_str(), Some("c8".repeat(16).as_str()));
-        assert_eq!(report["named"][0]["batches"].as_str(), Some("1"));
-        assert_eq!(report["named"][0]["events"].as_str(), Some("2"));
-        assert_eq!(report["total_events"].as_str(), Some("2"));
         // #224: the tail registry evidence is on the wire and in the rendered status, empty
         // while no file was tailed without a stored checkpoint.
         let tail = status.get_tail_registry_evidence().unwrap();
@@ -12939,7 +12881,7 @@ async fn mcp_exercise(
     mcp.initialize(2).await;
     let tools = mcp.call(3, "tools/list", Object::new().into()).await;
     let definitions = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(definitions.len(), 40);
+    assert_eq!(definitions.len(), 39);
     for (name, read_only) in [
         ("sparql_explain", true),
         ("correlate", true),

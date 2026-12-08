@@ -132,7 +132,7 @@ pub struct ReceiverWindow {
     /// TCP frame deadline failures.
     pub timed_out: u64,
     /// Recent inclusive local discard ranges, in observation order.
-    pub gaps: Vec<super::producer_stream::ProducerGap>,
+    pub gaps: Vec<super::sequence_window::SequenceGap>,
     /// Whether the ranges cover all classified discards.
     pub gaps_complete: bool,
     /// Earliest committed observation timestamp.
@@ -175,7 +175,7 @@ impl Catalog for ReceiverWindow {
         let rows = super::field(value, "gaps")?
             .as_array()
             .ok_or_else(|| Error::new("STORAGE_FAILURE", "receiver gaps must be an array"))?;
-        if rows.len() > super::producer_stream::MAX_PRODUCER_GAPS {
+        if rows.len() > super::sequence_window::MAX_SEQUENCE_GAPS {
             return Err(Error::new(
                 "STORAGE_FAILURE",
                 "receiver gap admission exceeded",
@@ -184,7 +184,7 @@ impl Catalog for ReceiverWindow {
         let gaps = rows
             .iter()
             .map(|row| {
-                Ok(super::producer_stream::ProducerGap {
+                Ok(super::sequence_window::SequenceGap {
                     first: integer(row, "first")?,
                     last: integer(row, "last")?,
                 })

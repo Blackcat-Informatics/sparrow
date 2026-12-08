@@ -166,7 +166,6 @@ decide! {
         artifacts_list: ArtifactsListParams, ArtifactsListResults;
         sources_list: SourcesListParams, SourcesListResults;
         result_next: ResultNextParams, ResultNextResults;
-        producer_stream_get: ProducerStreamGetParams, ProducerStreamGetResults;
         tail_generation_get: TailGenerationGetParams, TailGenerationGetResults;
         tail_finish: TailFinishParams, TailFinishResults;
         tail_finish_get: TailFinishGetParams, TailFinishGetResults;

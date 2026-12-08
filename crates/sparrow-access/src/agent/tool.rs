@@ -184,10 +184,6 @@ impl Operation {
                         .transpose()?
                         .unwrap_or(200),
                 })),
-                "producer_stream_get" => Self::Query(Command::Producer(super::producer::Input {
-                    store: fields.required("store_id")?,
-                    id: fields.required("stream_id")?,
-                })),
                 "receiver_window_get" => Self::Query(Command::Receiver(super::receiver::Input {
                     store: fields.required("store_id")?,
                     id: fields.required("window_id")?,

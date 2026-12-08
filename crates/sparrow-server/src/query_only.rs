@@ -132,7 +132,6 @@ classify! {
         result_next: ResultNextParams, ResultNextResults;
         // Releases an in-memory query capture; it writes nothing to the store.
         result_release: ResultReleaseParams, ResultReleaseResults;
-        producer_stream_get: ProducerStreamGetParams, ProducerStreamGetResults;
         syslog_listener_get: SyslogListenerGetParams, SyslogListenerGetResults;
         receiver_window_get: ReceiverWindowGetParams, ReceiverWindowGetResults;
         ingest_status: IngestStatusParams, IngestStatusResults;

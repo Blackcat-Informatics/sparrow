@@ -101,8 +101,6 @@ pub struct SourceSummary {
     pub continuity_unknown: bool,
     /// Configured watch bindings, including sources with no retained input.
     pub watches: Vec<SourceWatchInfo>,
-    /// Finite currently retained producer-window identities; each has a typed summary.
-    pub producer_stream_ids: Vec<String>,
     /// Unexpired or active descriptor-owned generation checkpoints, including empty inputs.
     pub tail_generation_ids: Vec<String>,
     /// Configured syslog listeners, including those with no retained packets.
@@ -131,7 +129,6 @@ impl SourceSummary {
             diagnostic_profile_id: None,
             continuity_unknown: true,
             watches: Vec::new(),
-            producer_stream_ids: Vec::new(),
             tail_generation_ids: Vec::new(),
             syslog_listener_ids: Vec::new(),
             receiver_window_ids: Vec::new(),
@@ -139,14 +136,12 @@ impl SourceSummary {
     }
     fn capacity(&self) -> usize {
         512 + self.source_id.capacity() * 2
-            + self.producer_stream_ids.capacity() * std::mem::size_of::<String>()
             + self.tail_generation_ids.capacity() * std::mem::size_of::<String>()
             + self.syslog_listener_ids.capacity() * std::mem::size_of::<String>()
             + self.receiver_window_ids.capacity() * std::mem::size_of::<String>()
             + self
-                .producer_stream_ids
+                .tail_generation_ids
                 .iter()
-                .chain(self.tail_generation_ids.iter())
                 .chain(self.syslog_listener_ids.iter())
                 .chain(self.receiver_window_ids.iter())
                 .map(String::capacity)
@@ -522,11 +517,6 @@ impl Store {
         let (registries, view, owed) = loop {
             let writer = self.lock()?;
             cancellation.checkpoint()?;
-            let producer_bytes = writer
-                .db
-                .get(super::producer_stream::KEY)?
-                .map_or(0, |bytes| bytes.len());
-            let streams = super::producer_stream::registry(&writer)?;
             let receiver_bytes = writer
                 .db
                 .get(super::receiver_stream::KEY)?
@@ -574,18 +564,10 @@ impl Store {
                     continue;
                 }
             };
-            let registries = (
-                producer_bytes,
-                streams,
-                receiver_bytes,
-                windows,
-                tail_registry,
-                store_id,
-            );
+            let registries = (receiver_bytes, windows, tail_registry, store_id);
             break (registries, view, owed);
         };
-        let (producer_bytes, streams, receiver_bytes, windows, tail_registry, store_id) =
-            registries;
+        let (receiver_bytes, windows, tail_registry, store_id) = registries;
         // The capture's own admission time runs from here, after the owed pass.
         let started = Instant::now();
         let finished = |source: &str, stored: Option<super::source_summary::Counts>| match &owed {
@@ -727,27 +709,6 @@ impl Store {
                         "allocated syslog listener references exceed source capture capacity",
                     ));
                 }
-            }
-        }
-        admission.entry(producer_bytes)?;
-        for stream in streams {
-            admission.entry(0)?;
-            if stream.expires_at > now
-                && query
-                    .selector
-                    .source
-                    .as_ref()
-                    .is_none_or(|wanted| wanted == &stream.source)
-            {
-                let row = admit_source(&mut rows, &stream.source, &mut capacity)?;
-                capacity += stream.id.capacity() + std::mem::size_of::<String>();
-                if capacity > CAPTURE_BYTES {
-                    return Err(Error::new(
-                        "RESOURCE_LIMIT",
-                        "producer stream references exceed source capture capacity",
-                    ));
-                }
-                row.producer_stream_ids.push(stream.id);
             }
         }
         admission.entry(receiver_bytes)?;

@@ -3,8 +3,21 @@
 
 //! Shared finite sequence-range accounting and bounded catalog registry decoding.
 
-use super::{Catalog, Error, Store, Writer, producer_stream::ProducerGap};
+use super::{Catalog, Error, Store, Writer};
 use std::collections::BTreeSet;
+
+/// Exact recent sequence gap intervals retained per receiver window; aggregate counts remain
+/// exact.
+pub const MAX_SEQUENCE_GAPS: usize = 16;
+
+/// Inclusive unobserved sequence interval, with no inferred cause of loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceGap {
+    /// First unobserved sequence.
+    pub first: u64,
+    /// Last unobserved sequence.
+    pub last: u64,
+}
 
 pub(super) trait Window: Catalog {
     const PREFIX: &'static str;
@@ -40,7 +53,7 @@ pub(super) fn retained<T: Window>(
 
 pub(super) fn record_gap(
     count: &mut u64,
-    gaps: &mut Vec<ProducerGap>,
+    gaps: &mut Vec<SequenceGap>,
     complete: &mut bool,
     first: u64,
     last: u64,
@@ -53,8 +66,8 @@ pub(super) fn record_gap(
     *count = count
         .checked_add(size)
         .ok_or_else(|| Error::new("RESOURCE_LIMIT", "sequence gap count overflow"))?;
-    gaps.push(ProducerGap { first, last });
-    if gaps.len() > super::producer_stream::MAX_PRODUCER_GAPS {
+    gaps.push(SequenceGap { first, last });
+    if gaps.len() > MAX_SEQUENCE_GAPS {
         gaps.remove(0);
         *complete = false;
     }

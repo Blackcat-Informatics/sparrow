@@ -3118,7 +3118,7 @@ present, it must match that HTTP origin.
 | `diagnostic_define`, `diagnostic_get` | Source and optional pointer mappings | Immutable normalized diagnostic interpretation profile. |
 | `retention_metrics` | Store ID and finite catalog/payload/visit limits | Logical retained window and shared payload ownership; no physical reclamation certificate. |
 | `payload_lookup` | Store ID, payload id, optional cursor and page size | The held artifacts of one content digest, from the payload id index; exact once the `payload-index` migration completes, pending before. |
-| `producer_stream_get`, `receiver_window_get` | Store ID and exact stream/window ID | Finite producer/receiver ordering, observed gaps and explicit unknown continuity. |
+| `receiver_window_get` | Store ID and exact window ID | Finite receiver ordering, observed gaps and explicit unknown continuity. |
 | `syslog_listener_get` | Store, source and listener IDs | Actual binding, framing, limits and process-scoped counters. |
 | `file_generation_get` | Store ID and generation ID | Original file declaration, durable checkpoint and terminal/completion evidence. |
 | `file_finish`, `file_finish_get` | Immutable original completion intent | Retained producer-finish admission/progress; no source deletion. |
@@ -3518,8 +3518,7 @@ Unix socket and anonymous TCP endpoint admit these operations. Read `status`
 over the private socket or an authenticated TCP connection.
 
 Read `maxInlineArtifactBytes`, `maxRecordsPerArtifact`, `maxEventBatchBytes`,
-`maxEventBatchEvents` and `producerLimits` from discovery. The last struct
-describes the server's tracking windows and metadata retention. The event
+and `maxEventBatchEvents` from discovery. The event
 worker uses the smallest of the configured, advertised and native limits.
 Discovery requires at least one event per batch and at least 64 KiB of batch
 space. The event and its request envelope must both fit the byte ceiling.
@@ -4338,10 +4337,8 @@ profiles) are charged as before. Immutable time/diagnostic mapping IDs are optio
 use their existing get operations for definitions. Declared mapping and
 configured watch sources remain discoverable with zero retained input.
 Watch IDs, revisions and enabled state are captured and sorted within each row.
-Producer stream continuity remains `continuity_unknown=true`. Schema 35 adds
-`producer_stream_ids` for finite currently retained structured producer windows.
-These identities resolve through `producerStreamGet`, CLI `producer-stream
-STORE_ID STREAM_ID`, or the read-only closed MCP `producer_stream_get` tool.
+Producer stream continuity remains `continuity_unknown=true`; a source row
+carries no producer stream identities.
 Schema 46 adds `tail_generation_ids`, sorted opaque IDs for active or unexpired
 terminal file-generation checkpoints under the exact source key. Empty inputs
 remain discoverable with zero retained records. IDs resolve through
@@ -4452,24 +4449,29 @@ buffered or durable boundary. Ordinary uploads share that record preparation
 path and carry no declared producer position. Each complete artifact here is
 one complete event batch; it does not imply a finished continuous stream.
 
-The exact source and 16-byte producer instance identify an observation window.
-New sequences must increase beyond its last accepted position. Overlapping or
-backward batches fail with `CONFLICT` before publishing records or checkpoint
-changes. An exact committed retry returns the original occurrence IDs without
-advancing the window, even after newer batches or reconnect/reopen. Producer
-instance and sequence declarations are part of the immutable retry receipt;
-they cannot be attached retrospectively to an ordinary accepted upload.
+Producer identities are accepted and validated per request: a batch carries a
+16-byte producer instance and one nonzero, strictly increasing sequence for each
+record. An exact committed retry returns the original occurrence IDs, even after
+newer batches or reconnect/reopen. Producer instance and sequence declarations
+are part of the immutable retry receipt; they cannot be attached retrospectively
+to an ordinary accepted upload.
 
-Records expose an optional typed `ProducerPosition` with opaque stream ID and
+Records expose an optional typed `ProducerPosition` with an opaque stream ID and
 `UInt64` sequence. Native occurrence metadata includes `stream` and
-`producerSequence` triples through PurRDF's dataset builder. `producerStreamGet`
-requires the discovered schema version and matching store identity. Its typed
-summary reports first/last accepted sequence, accepted event count, aggregate
-unobserved sequence count, recent inclusive gap intervals and whether those
-intervals cover all observed gaps. CLI/MCP render `UInt64` values as decimal
-strings. Gaps count positions absent between accepted observations; they do not
-identify a loss cause. Positions before the first event and after the last
-remain unknown, so every summary retains `continuity_unknown=true`.
+`producerSequence` triples through PurRDF's dataset builder. Each record keeps
+its producer sequence and an opaque stream identifier derived from the source
+and the producer instance, so every batch of one instance under one source
+carries the same identifier. The identifier names a producer instance per
+source. No registry, gap evidence or producer continuity is kept, so no reader
+expects continuity evidence: overlapping or repeated sequences from one
+instance are not refused, and an absent sequence is not recorded. The
+`producerStreamGet` method, the `producer_stream_get` tool, the CLI
+`producer-stream` command, `producer_stream_ids` and the producer limits in
+discovery and status are removed; their ordinals are reserved and not reused.
+
+A store written before the registry was removed keeps its `producer-stream-registry`
+row. The row is neither read nor written, opening such a store needs no
+migration, and existing records keep their producer field.
 
 The registry admits at most 64 windows and 128 KiB of native encoded metadata.
 Each window retains at most 16 recent gap intervals while preserving its exact
@@ -4539,7 +4541,6 @@ durability argument so separate invocations can demonstrate ordered batches
 using one instance. Its default sequence remains 1; exact retries keep all
 arguments unchanged, and new events require new request IDs and higher sequences.
 
-Discovery and status advertise these bounds through typed `ProducerLimits`.
 Storage families 17/18/19/20 fence earlier writers while preserving base,
 consumption, watch and handoff authority respectively. Families 13..16 upgrade
 without reinterpreting historical unpositioned records or diagnostic mappings.
@@ -4580,8 +4581,7 @@ check current retention. All counts render as decimal strings in agent output.
 
 Status now carries typed artifact catalog handle/byte counts, limits and lease
 duration. Artifact and pin pages share both their receipt wire codec and agent
-renderer. Producer stream discovery now uses `producerStreamGet` and source
-summaries; corpus-scale operational selection remains unqualified.
+renderer. Corpus-scale operational selection remains unqualified.
 
 Artifact upload metadata accepts `source_name`, an optional existing `source_id`,
 `media_type`, `format`, labels, and requested `durability`. Omitted source identity
@@ -5520,8 +5520,7 @@ or semantic engine. The public surface includes:
     failure, and a refusal about the daemon rather than the batch: `READ_ONLY`,
     `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNSUPPORTED` and `STORAGE_FAILURE`. A hold is visible as
     `retries` and `last_transient_failure`, which clears when a batch is acknowledged or set
-    aside; the queue behind it is bounded as above. A busy refusal is never quarantined and
-    a full producer registry is not a refusal.
+    aside; the queue behind it is bounded as above. A busy refusal is never quarantined.
   - Replaced store. `STORE_MISMATCH` (the store behind the socket changed) is set aside, not
     held: whether the old store holds the pending batch is unknown, and the batch must not
     reach another store unrecorded, so it goes to a quarantine file with the refusal. The

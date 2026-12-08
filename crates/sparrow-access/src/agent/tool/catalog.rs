@@ -63,10 +63,6 @@ const TOOLS: &[(&str, &str)] = &[
         "Read which held artifacts carry one payload id (blake3: and the 64-hex digest of an artifact's bytes), one page by artifact id. answer_certainty is exact once the payload-index migration is complete; while it runs, every listed artifact is held and an unlisted one is unknown, not absent. An artifact leaves the index when it is evicted or its entry is deleted.",
     ),
     (
-        "producer_stream_get",
-        "Read a finite accepted producer window, exact aggregate unobserved positions and bounded recent gaps; prefix and trailing continuity remain unknown.",
-    ),
-    (
         "receiver_window_get",
         "Read durable syslog receiver commit order and known local discard counts/ranges. Sender, kernel/network and pre-commit loss remain unknown; summary retention is independent of pins.",
     ),
@@ -347,12 +343,6 @@ pub(crate) fn definitions_for(allowed: impl Fn(&str) -> bool) -> Value {
                     Object::new().with("type", Value::array(["string", "null"])),
                 );
             required.extend(["store_id", "payload_id"]);
-        }
-        if *name == "producer_stream_get" {
-            properties = properties
-                .with("store_id", string())
-                .with("stream_id", string());
-            required.extend(["store_id", "stream_id"]);
         }
         if *name == "receiver_window_get" {
             properties = properties

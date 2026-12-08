@@ -93,10 +93,7 @@ pub use storage::payload_index::{MAX_LOOKUP_PAGE, PayloadLookup};
 pub use storage::pin_read::PAGE_BYTES as PIN_READ_PAGE_BYTES;
 pub use storage::pin_read::{PinPageBody, PinRead, PinReadPage, PinSelector, PinSummary};
 pub use storage::pressure::{PressurePhase, PressureStatus};
-pub use storage::producer_stream::{
-    MAX_PRODUCER_GAPS, MAX_PRODUCER_REGISTRY_BYTES, MAX_PRODUCER_STREAMS, ProducerBatch,
-    ProducerGap, ProducerPosition, ProducerStream,
-};
+pub use storage::producer_stream::{ProducerBatch, ProducerPosition};
 pub use storage::publication::{ImportPreparation, RawPreparation};
 pub use storage::rdf_view::{
     NativePageBody, RDF_SOURCE_ADMISSION_PROFILE, RdfGraphLayers, RdfReadEvidence, RdfReadLimits,
@@ -122,6 +119,7 @@ pub use storage::result_read::ResultPage;
 pub use storage::retention_metrics::{RetentionMetrics, RetentionReadLimits};
 #[cfg(feature = "test-support")]
 pub use storage::retire_artifact_rdf_for_legacy_fixture;
+pub use storage::sequence_window::{MAX_SEQUENCE_GAPS, SequenceGap};
 pub use storage::source_read::{
     SourcePageBody, SourceRead, SourceReadPage, SourceSelector, SourceSummary, SourceSyslogBinding,
     SourceWatchBinding, SourceWatchInfo,
