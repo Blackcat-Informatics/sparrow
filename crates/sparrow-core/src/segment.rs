@@ -8,6 +8,7 @@
 //! file and [`read`] returns the pages of one file's bytes. The stored format is
 //! in `docs/segment-format.md`.
 
+mod compact;
 mod envelope;
 mod error;
 mod layout;
@@ -22,6 +23,7 @@ mod fault;
 #[cfg(test)]
 mod tests;
 
+pub use compact::{CompactError, CompactionBudget, compact};
 pub use error::{
     CutBack, EndsFault, FramingFault, PageFault, RowFault, SegmentDamage, SegmentError, SyncReport,
 };
