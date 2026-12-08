@@ -375,3 +375,47 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
         "the difference is not claimed durable"
     );
 }
+
+/// INVARIANT: compacting a closed segment yields canonical bytes that read back
+/// as a whole file holding the same number of records, and a segment over the
+/// budget is refused with the original untouched.
+#[test]
+fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
+    use super::{CompactionBudget, compact};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["alpha", "beta", "gamma"]).expect("a flush");
+    append(&mut writer, 2, &["delta", "alpha"]).expect("a flush");
+    writer.close().expect("the segment closes");
+    let original = file_bytes(dir.path());
+    let budget = CompactionBudget {
+        rows: 1_000,
+        bytes: 1 << 24,
+    };
+    let canonical = compact(&original, budget).expect("the segment compacts");
+    assert_ne!(canonical, original);
+    let graph = purrdf::gts::v2::read(&canonical, purrdf::gts::v2::ReadCapacity::default())
+        .expect("the canonical bytes read");
+    let purrdf::gts::v2::ReadGraph::Second(graph) = graph else {
+        panic!("a generation-two file");
+    };
+    assert_eq!(graph.left_out, 0);
+    let before = purrdf::gts::v2::read(&original, purrdf::gts::v2::ReadCapacity::default())
+        .expect("the original reads");
+    let purrdf::gts::v2::ReadGraph::Second(before) = before else {
+        panic!("a generation-two file");
+    };
+    let digests = |graph: &purrdf::gts::v2::RdfGraph<'_>| {
+        let mut all: Vec<_> = graph.blobs.iter().map(|blob| blob.name.digest).collect();
+        all.sort_unstable();
+        all
+    };
+    assert_eq!(digests(&graph), digests(&before), "the same record bytes");
+    assert!(!digests(&graph).is_empty());
+
+    let refused = compact(&original, CompactionBudget { rows: 1, bytes: 1 });
+    assert!(
+        matches!(refused, Err(super::CompactError::Stopped { .. })),
+        "{refused:?}"
+    );
+}
