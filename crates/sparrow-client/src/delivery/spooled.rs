@@ -50,6 +50,24 @@ fn reserve(bytes: usize, token: usize) -> u64 {
     (bytes + token + 128) as u64
 }
 
+/// Work the intake worker does before it writes anything: the hook `Delivery::start_with`
+/// supplies, then the scan of the unconfirmed backlog.
+pub(super) type Recovery = Box<dyn FnOnce() + Send>;
+
+/// Why an offer cannot be admitted.
+enum Denied {
+    Refusal(Refusal),
+    /// The events held while the spool recovers reached this many spool bytes.
+    HeldFull(u64),
+    Failed(Arc<Error>),
+}
+
+impl From<Refusal> for Denied {
+    fn from(reason: Refusal) -> Self {
+        Self::Refusal(reason)
+    }
+}
+
 impl Delivery {
     pub(super) fn refuse(&self, reason: Refusal) -> Admission {
         let shared = &self.shared;
@@ -66,51 +84,67 @@ impl Delivery {
         }
     }
 
+    /// Reserve room for `offer`. The sequence is `None` while the spool recovers: the event
+    /// is held in order and sequenced behind the recovered backlog.
     fn permit(
         &self,
         offer: &Offer,
         exact: bool,
-    ) -> Result<(std::sync::MutexGuard<'_, State>, u64), Refusal> {
+    ) -> Result<(std::sync::MutexGuard<'_, State>, Option<u64>), Denied> {
         let shared = &self.shared;
         let config = shared.config.mode.spool().ok_or(Refusal::Invalid)?;
         let state = shared.state.lock().map_err(|_| Refusal::SpoolFailed)?;
-        if state.failure.is_some() || shared.exhausted.load(Ordering::Acquire) {
-            return Err(Refusal::SpoolFailed);
+        if let Some(cause) = &state.failure {
+            return Err(Denied::Failed(cause.clone()));
+        }
+        if shared.exhausted.load(Ordering::Acquire) {
+            return Err(Refusal::SpoolFailed.into());
         }
         if state.closing || shared.aborted.load(Ordering::Acquire) {
-            return Err(Refusal::Closed);
+            return Err(Refusal::Closed.into());
+        }
+        if state.recovering {
+            // The spool's own usage is unknown until the scan ends, so the held events are
+            // bounded by the whole budget. The scan's end refuses what then no longer fits.
+            if offer.disk > config.max_bytes.saturating_sub(state.reserved_disk) {
+                return Err(Denied::HeldFull(config.max_bytes));
+            }
+            return Ok((state, None));
         }
         let used = state.spool.as_ref().ok_or(Refusal::SpoolFailed)?.bytes;
         let free = config.max_bytes.saturating_sub(used);
         if offer.disk > free {
-            return Err(Refusal::SpoolFull);
+            return Err(Refusal::SpoolFull.into());
         }
         if offer.disk > free.saturating_sub(state.reserved_disk) {
             return Err(if exact {
                 Refusal::Busy
             } else {
                 Refusal::SpoolFull
-            });
+            }
+            .into());
         }
         if state.count >= shared.config.max_queued_events
             || offer.bytes + offer.token.len()
                 > shared.config.max_queued_bytes.saturating_sub(state.bytes)
         {
-            return Err(Refusal::Busy);
+            return Err(Refusal::Busy.into());
         }
         let sequence = state.sequence.checked_add(1).ok_or(Refusal::SpoolFailed)?;
-        Ok((state, sequence))
+        Ok((state, Some(sequence)))
     }
 
     fn enqueue(
         &self,
         mut state: std::sync::MutexGuard<'_, State>,
-        sequence: u64,
+        sequence: Option<u64>,
         mut input: Offer,
     ) {
-        input.event.sequence = sequence;
-        state.sequence = sequence;
-        state.admitted_sequence = sequence;
+        if let Some(sequence) = sequence {
+            input.event.sequence = sequence;
+            state.sequence = sequence;
+            state.admitted_sequence = sequence;
+        }
         state.admitted += 1;
         state.bytes += input.bytes + input.token.len();
         state.count += 1;
@@ -140,7 +174,7 @@ impl Delivery {
             ack: None,
         };
         let mut admission = self.permit(&offer, false);
-        if matches!(admission, Err(Refusal::SpoolFull))
+        if matches!(admission, Err(Denied::Refusal(Refusal::SpoolFull)))
             && matches!(self.shared.config.mode, DeliveryMode::LossySpooled(_))
         {
             offer.disk = Log::frame_bytes(&offer.event, &[]);
@@ -151,32 +185,36 @@ impl Delivery {
                 self.enqueue(state, sequence, offer);
                 Admission::Queued { sequence }
             }
-            Err(reason) => self.refuse(reason),
+            Err(Denied::Refusal(reason)) => self.refuse(reason),
+            Err(Denied::HeldFull(_)) => self.refuse(Refusal::SpoolFull),
+            Err(Denied::Failed(_)) => self.refuse(Refusal::SpoolFailed),
         }
     }
 
     /// Append and synchronize an event on the local spool, independently of remote delivery.
-    pub async fn send(&self, event: ProducerEvent) -> Result<SpoolReceipt, SendError> {
+    /// While the spool recovers the event is held instead and the call returns
+    /// [`Emitted::Queued`] at once.
+    pub async fn send(&self, event: ProducerEvent) -> Result<Emitted, SendError> {
         self.send_with_token(event, &[]).await
     }
 
     /// Confirm local disk ownership of the event and its opaque application cursor together.
     /// Cancellation after memory admission leaves the accepted operation running.
+    /// While the spool recovers the event and cursor are held instead and the call returns
+    /// [`Emitted::Queued`] at once.
     pub async fn send_with_token(
         &self,
         event: ProducerEvent,
         token: &[u8],
-    ) -> Result<SpoolReceipt, SendError> {
+    ) -> Result<Emitted, SendError> {
         self.confirmed_offer(event, token, false).await
     }
 
     /// Wait for bounded intake room in lossy spooled mode. A synchronized event returns
     /// its receipt. Only an actual full on-disk segment budget drops valid input and
     /// returns `Ok(None)`. Setup, closed admission and storage failures remain errors.
-    pub async fn offer_spooled(
-        &self,
-        event: ProducerEvent,
-    ) -> Result<Option<SpoolReceipt>, SendError> {
+    /// While the spool recovers the event is held and the call returns [`Emitted::Queued`].
+    pub async fn offer_spooled(&self, event: ProducerEvent) -> Result<Option<Emitted>, SendError> {
         match self.confirmed_offer(event, &[], true).await {
             Ok(receipt) => Ok(Some(receipt)),
             Err(SendError::Refused {
@@ -195,7 +233,7 @@ impl Delivery {
         event: ProducerEvent,
         token: &[u8],
         backpressure: bool,
-    ) -> Result<SpoolReceipt, SendError> {
+    ) -> Result<Emitted, SendError> {
         let refused = |reason, event| {
             self.shared.bump(&self.shared.refusals[reason as usize]);
             Err(SendError::Refused {
@@ -224,7 +262,7 @@ impl Delivery {
         }
         let deadline = tokio::time::Instant::now() + config.max_wait;
         let (tx, rx) = oneshot::channel();
-        let offer = Offer {
+        let mut offer = Offer {
             disk: if backpressure {
                 Log::frame_bytes(&event, token)
             } else {
@@ -240,11 +278,33 @@ impl Delivery {
             tokio::pin!(room);
             room.as_mut().enable();
             let reason = match self.permit(&offer, backpressure) {
-                Ok((state, seq)) => {
-                    self.enqueue(state, seq, offer);
+                Ok((state, Some(seq))) => {
+                    self.enqueue(state, Some(seq), offer);
                     break seq;
                 }
-                Err(reason) => reason,
+                Ok((state, None)) => {
+                    // Nothing waits on a held event: recovery has not told where it goes.
+                    offer.ack = None;
+                    self.enqueue(state, None, offer);
+                    return Ok(Emitted::Queued);
+                }
+                Err(Denied::Refusal(reason)) => reason,
+                Err(Denied::HeldFull(bound)) => {
+                    self.shared
+                        .bump(&self.shared.refusals[Refusal::SpoolFull as usize]);
+                    return Err(SendError::RecoveryQueueFull {
+                        bound,
+                        event: Box::new(offer.event),
+                    });
+                }
+                Err(Denied::Failed(cause)) => {
+                    self.shared
+                        .bump(&self.shared.refusals[Refusal::SpoolFailed as usize]);
+                    return Err(SendError::Failed {
+                        cause,
+                        event: Box::new(offer.event),
+                    });
+                }
             };
             match reason {
                 Refusal::Busy if backpressure => room.await,
@@ -255,19 +315,25 @@ impl Delivery {
             }
         };
         match rx.await {
-            Ok(()) => Ok(SpoolReceipt {
+            Ok(()) => Ok(Emitted::Spooled(SpoolReceipt {
                 client_instance: self.shared.instance,
                 sequence,
-            }),
+            })),
             Err(_) => Err(SendError::Uncertain { sequence }),
         }
     }
 
     /// Cursor on the latest local spool checkpoint, retained after segment cleanup.
+    /// Fails while the spool is [`ProducerState::Recovering`]: the cursor is known only after
+    /// the scan. Await [`Self::ready`] first.
     pub fn accepted_token(&self) -> Result<Vec<u8>, FlushError> {
-        Ok(self
-            .shared
-            .barrier_state()?
+        let state = self.shared.barrier_state()?;
+        if state.recovering && state.failure.is_none() {
+            return Err(FlushError::Unavailable(
+                "spool recovery has not finished; await ready before reading the accepted cursor",
+            ));
+        }
+        Ok(state
             .spool
             .as_ref()
             .ok_or(FlushError::Unavailable("delivery has no spool"))?
@@ -289,6 +355,11 @@ impl Delivery {
 
     /// Wait for fast offers through the captured sequence to reach local disk, even offline.
     pub async fn flush_local(&self, timeout: Duration) -> Result<u64, FlushError> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(DEADLINE_RANGE)?;
+        // Events held for recovery are sequenced when it ends, so the target waits for that.
+        self.recovered_by(deadline).await?;
         let target = {
             let mut state = self.shared.barrier_state()?;
             let target = state.admitted_sequence;
@@ -296,9 +367,6 @@ impl Delivery {
             target
         };
         self.shared.intake_work.notify_one();
-        let deadline = tokio::time::Instant::now()
-            .checked_add(timeout)
-            .ok_or(DEADLINE_RANGE)?;
         loop {
             let ready = self.shared.intake_room.notified();
             tokio::pin!(ready);
@@ -387,20 +455,27 @@ impl Delivery {
     }
 }
 
-pub(super) fn start_intake(shared: &Arc<Shared>) -> Result<(), Error> {
+pub(super) fn start_intake(shared: &Arc<Shared>, recovery: Option<Recovery>) -> Result<(), Error> {
     let worker = shared.clone();
     let completed =
         Completion::new(shared).ok_or(Error::Protocol("spool intake requires a disk journal"))?;
     std::thread::Builder::new()
         .name("sparrow-spool".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| intake(&worker)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(before_scan) = recovery {
+                    before_scan();
+                    recover(&worker)?;
+                }
+                intake(&worker)
+            }));
             if let Some(error) = match result {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(error),
                 Err(_) => Some(Error::Protocol("spool intake panicked")),
             } {
                 worker.fail(error);
+                worker.recovery_failed();
                 // Intake has stopped. Even a poisoned queue retains its ack
                 // senders; release them so assigned offers learn their outcome
                 // is uncertain. Leave admission closed on the poisoned state.
@@ -434,6 +509,60 @@ fn state(shared: &Shared) -> Result<std::sync::MutexGuard<'_, State>, Error> {
         .state
         .lock()
         .map_err(|_| Error::Protocol("producer queue state poisoned"))
+}
+
+/// Scan the spool, then place the events held meanwhile behind its backlog in arrival order.
+/// Runs once on the intake worker, before it writes anything.
+fn recover(shared: &Shared) -> Result<(), Error> {
+    let budget = shared
+        .config
+        .mode
+        .spool()
+        .ok_or(Error::Protocol("disk intake requires spool limits"))?
+        .max_bytes;
+    let mut log = disk(shared)?;
+    log.finish_open()?;
+    let mut state = state(shared)?;
+    let confirmed = log.head.confirmed;
+    let mut sequence = log.stats.spooled_sequence;
+    // The backlog counts as admitted, as it does for a spool that opened already recovered.
+    state.admitted += sequence - confirmed;
+    state.spool = Some(log.stats.clone());
+    let mut room = budget.saturating_sub(log.stats.bytes);
+    let held = std::mem::take(&mut state.queue);
+    let mut refused = 0_u64;
+    for mut queued in held {
+        let next = sequence
+            .checked_add(1)
+            .ok_or(Error::Protocol("producer sequence counter exhausted"))?;
+        if queued.disk > room {
+            state.count -= 1;
+            state.bytes -= queued.bytes + queued.token.len();
+            state.reserved_disk -= queued.disk;
+            refused += 1;
+            continue;
+        }
+        room -= queued.disk;
+        sequence = next;
+        queued.event.sequence = sequence;
+        state.queue.push_back(queued);
+    }
+    state.sequence = sequence;
+    state.admitted_sequence = sequence;
+    state.recovering = false;
+    drop((state, log));
+    for _ in 0..refused {
+        shared.bump(&shared.refusals[Refusal::SpoolFull as usize]);
+        shared.reject(DropReason::SpoolFull, None);
+    }
+    if refused > 0 {
+        tracing::warn!(
+            refused,
+            "spool recovery found less room than the events held for it; the excess was refused and counted"
+        );
+    }
+    shared.announce_recovery_end();
+    Ok(())
 }
 
 fn intake(shared: &Shared) -> Result<(), Error> {

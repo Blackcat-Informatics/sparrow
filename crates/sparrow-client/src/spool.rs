@@ -350,7 +350,10 @@ impl Log {
         let msg = Self::entry_message(event, token, 0);
         (PREFIX + 8 * capnp::serialize::compute_serialized_size_in_words(&msg)) as u64
     }
-    pub(crate) fn open(
+
+    /// Take ownership of the producer's spool directory and read its checkpoint, without
+    /// reading any segment. Call [`Self::finish_open`] before using the log.
+    pub(crate) fn begin(
         config: &SpoolConfig,
         source: &str,
         instance: [u8; 16],
@@ -358,9 +361,33 @@ impl Log {
         Self::acquire(config, Some((source, instance)))
     }
 
-    /// Acquire an existing spool using its verified source and persistent identity.
+    /// Acquire a spool and recover it completely before returning.
+    #[cfg(test)]
+    pub(crate) fn open(
+        config: &SpoolConfig,
+        source: &str,
+        instance: [u8; 16],
+    ) -> Result<Self, Error> {
+        let mut log = Self::begin(config, source, instance)?;
+        log.finish_open()?;
+        Ok(log)
+    }
+
+    /// Acquire an existing spool using its verified source and persistent identity, and
+    /// recover it completely before returning.
     pub(crate) fn existing(config: &SpoolConfig) -> Result<Self, Error> {
-        Self::acquire(config, None)
+        let mut log = Self::acquire(config, None)?;
+        log.finish_open()?;
+        Ok(log)
+    }
+
+    /// Scan the unconfirmed backlog, publish the recovered checkpoint and reclaim segments
+    /// the checkpoint has confirmed. A failure leaves every segment as found, except that
+    /// an incomplete final append is cut back to its last whole frame.
+    pub(crate) fn finish_open(&mut self) -> Result<(), Error> {
+        self.recover()?;
+        self.checkpoint(&self.head)?;
+        self.cleanup()
     }
 
     fn acquire(config: &SpoolConfig, producer: Option<(&str, [u8; 16])>) -> Result<Self, Error> {
@@ -455,7 +482,7 @@ impl Log {
             confirmed_token: head.token.clone(),
             ..SpoolStats::default()
         };
-        let mut log = Self {
+        Ok(Self {
             config: config.clone(),
             directory,
             _lock: lock,
@@ -464,11 +491,7 @@ impl Log {
             sizes,
             active: None,
             stats,
-        };
-        log.recover()?;
-        log.checkpoint(&log.head)?;
-        log.cleanup()?;
-        Ok(log)
+        })
     }
 
     fn checkpoint(&self, head: &Header) -> Result<(), Error> {
@@ -492,14 +515,23 @@ impl Log {
         let mut expected_segment = self.head.cursor.segment;
         let mut saw_cursor = self.head.cursor.offset == 0;
         for (&index, size) in &mut self.sizes {
-            if index >= self.head.cursor.segment {
-                if index != expected_segment {
-                    return Err(Error::Protocol("gap in producer spool segments"));
-                }
-                expected_segment = index
-                    .checked_add(1)
-                    .ok_or(Error::Protocol("spool segment index exhausted"))?;
+            if index < self.head.cursor.segment {
+                // The checkpoint confirmed this segment. Its frames are read only if it is
+                // ever replayed, and `cleanup` removes it next. Count its bytes, which
+                // `cleanup` subtracts.
+                self.stats.bytes = self
+                    .stats
+                    .bytes
+                    .checked_add(*size)
+                    .ok_or(Error::Protocol("spool length overflow"))?;
+                continue;
             }
+            if index != expected_segment {
+                return Err(Error::Protocol("gap in producer spool segments"));
+            }
+            expected_segment = index
+                .checked_add(1)
+                .ok_or(Error::Protocol("spool segment index exhausted"))?;
             let file = options()
                 .read(true)
                 .write(true)
@@ -552,7 +584,7 @@ impl Log {
                 .bytes
                 .checked_add(*size)
                 .ok_or(Error::Protocol("spool length overflow"))?;
-            if Some(index) == end_segment && index >= self.head.cursor.segment {
+            if Some(index) == end_segment {
                 drop(file);
                 self.active = Some((
                     index,
@@ -871,8 +903,8 @@ impl Log {
 mod tests {
     use super::*;
     use crate::{
-        Delivery, DeliveryConfig, Endpoint, EventField, EventKind, EventLevel, FieldValue, Refusal,
-        SendError,
+        Delivery, DeliveryConfig, Emitted, Endpoint, EventField, EventKind, EventLevel, FieldValue,
+        Refusal, SendError,
     };
 
     /// A cleanup failure after a durable confirmation cannot replay the accepted batch
@@ -940,6 +972,57 @@ mod tests {
         assert_ne!(next.batch.request_id, prepared.batch.request_id);
     }
 
+    /// Recovery scans only the unconfirmed backlog. A confirmed segment is reclaimed without
+    /// reading its frames, so damage in it surfaces only if it is ever replayed.
+    #[test]
+    fn recovery_reclaims_confirmed_segments_without_reading_their_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SpoolConfig::new(dir.path().join("private"));
+        config.segment_bytes = 64 << 10;
+        let mut log = Log::open(&config, "app", [1; 16]).unwrap();
+        let mut event = ProducerEvent {
+            sequence: 0,
+            event_time: 1,
+            kind: EventKind::Log,
+            level: EventLevel::Info,
+            name: "confirmed".into(),
+            target: "app".into(),
+            fields: vec![EventField {
+                name: "message".into(),
+                value: FieldValue::Text("x".repeat(5000)),
+            }],
+            context: vec![],
+            span: None,
+            follows_from: None,
+        };
+        for sequence in 1..=20 {
+            event.sequence = sequence;
+            log.append(&event, b"", sequence).unwrap();
+        }
+        assert!(log.sizes.len() > 1);
+        let prepared = log
+            .prepare(
+                "store:00000000000000000000000000000001",
+                20,
+                crate::events::BatchLimits::NATIVE,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.batch.events.len(), 20);
+        log.confirm(&prepared, "artifact:all").unwrap();
+        drop(log);
+        let first = segment(&config.dir, 0);
+        let mut damaged = options().write(true).open(&first).unwrap();
+        damaged.seek(SeekFrom::Start(12)).unwrap();
+        damaged.write_all(&[0; 32]).unwrap();
+        drop(damaged);
+        let log = Log::open(&config, "app", [2; 16]).unwrap();
+        assert!(!first.exists());
+        assert_eq!(log.stats.segments, 0);
+        assert_eq!(log.stats.bytes, 0);
+        assert_eq!(log.stats.spooled_sequence, 20);
+    }
+
     /// Full disk refuses further confirmed input without consuming its cursor. A crash tear
     /// is repairable only at the tail. A checksum failure inside a complete frame is fatal.
     #[tokio::test]
@@ -954,6 +1037,7 @@ mod tests {
             spool.clone(),
         );
         let delivery = Delivery::start_async(config.clone()).await.unwrap();
+        delivery.ready().await.unwrap();
         assert!(
             matches!(Delivery::start_async(config.clone()).await, Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::WouldBlock)
         );
@@ -978,7 +1062,7 @@ mod tests {
                 .send_with_token(event, &(count + 1).to_le_bytes())
                 .await
             {
-                Ok(receipt) => {
+                Ok(Emitted::Spooled(receipt)) => {
                     count += 1;
                     assert_eq!(count, receipt.sequence);
                 }
@@ -1029,6 +1113,7 @@ mod tests {
             .write_all(&[8, 0])
             .unwrap();
         let recovered = Delivery::start_async(config.clone()).await.unwrap();
+        recovered.ready().await.unwrap();
         assert_eq!(recovered.stats().unwrap().spool.unwrap().torn_tail, 1);
         assert_eq!(recovered.accepted_token().unwrap(), count.to_le_bytes());
         assert_eq!(tail.metadata().unwrap().len(), old);
@@ -1036,9 +1121,10 @@ mod tests {
         let mut file = options().write(true).open(&segments[0]).unwrap();
         file.seek(SeekFrom::Start(12)).unwrap();
         file.write_all(&[0; 32]).unwrap();
+        let corrupt = Delivery::start_async(config).await.unwrap();
         assert!(matches!(
-            Delivery::start_async(config).await,
-            Err(Error::Protocol("corrupt spool frame checksum"))
+            corrupt.ready().await.unwrap_err().as_ref(),
+            Error::Protocol("corrupt spool frame checksum")
         ));
     }
 }

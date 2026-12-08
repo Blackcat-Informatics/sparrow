@@ -110,8 +110,8 @@ mod replay;
 mod spool;
 pub use console::{Console, ConsoleInitError, ConsoleStats, ConsoleStream, ConsoleWriter};
 pub use delivery::{
-    Admission, Delivery, DeliveryConfig, DeliveryStats, DeliveryWatermark, DropReason, FlushError,
-    Refusal, SendError, SpoolReceipt,
+    Admission, Delivery, DeliveryConfig, DeliveryStats, DeliveryWatermark, DropReason, Emitted,
+    FlushError, ProducerState, Refusal, SendError, SpoolReceipt,
 };
 pub use logging::TracingLayer;
 pub use spool::{DeliveryMode, SpoolConfig, SpoolStats};

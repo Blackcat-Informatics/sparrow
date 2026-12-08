@@ -11,8 +11,8 @@
 use crate::journal_export::{ExportParser, MapError, Mapping, ParseError, map_entry};
 use serde::Deserialize;
 use sparrow_client::{
-    Client, Delivery, DeliveryConfig, Endpoint, FlushError, ProducerEvent, Refusal, SendError,
-    SpoolConfig, sparrow_capnp as wire, sparrow_eprintln,
+    Client, Delivery, DeliveryConfig, Emitted, Endpoint, FlushError, ProducerEvent, Refusal,
+    SendError, SpoolConfig, sparrow_capnp as wire, sparrow_eprintln,
 };
 use std::{
     fmt,
@@ -170,6 +170,10 @@ async fn run_in_local_set(config: &Config, instance: Instance) -> Result<(), For
     ))
     .await
     .map_err(ForwardError::Client)?;
+    // The accepted cursor is known only after the spool's backlog has been scanned.
+    delivery.ready().await.map_err(|cause| {
+        ForwardError::State(format!("the spool could not be recovered: {cause}"))
+    })?;
     let cursor_path = dir.join("cursor");
     let resume = resume_cursor(&delivery, &cursor_path)?;
     ensure_mapping(&config.socket, &source).await?;
@@ -360,9 +364,14 @@ impl Forwarder<'_> {
                 .send_with_token(event, cursor.as_bytes())
                 .await
             {
-                Ok(_) => {
+                Ok(Emitted::Spooled(_)) => {
                     self.counters.spooled += 1;
                     return Ok(());
+                }
+                Ok(Emitted::Queued) => {
+                    return Err(ForwardError::State(
+                        "the spool queued an event after it reported ready".to_owned(),
+                    ));
                 }
                 Err(SendError::Refused {
                     reason: Refusal::Busy | Refusal::SpoolFull,
@@ -376,6 +385,9 @@ impl Forwarder<'_> {
                 }
                 Err(SendError::Uncertain { sequence }) => {
                     return Err(ForwardError::Uncertain { sequence });
+                }
+                Err(error @ (SendError::RecoveryQueueFull { .. } | SendError::Failed { .. })) => {
+                    return Err(ForwardError::State(error.to_string()));
                 }
             }
         }

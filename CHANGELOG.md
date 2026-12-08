@@ -9,6 +9,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `sparrow-client` starts a spooled producer once the spool is locked and its
+  checkpoint is read. A background task scans the unconfirmed backlog while the
+  producer is `Recovering`; emits wait in a FIFO bounded by the spool byte budget
+  and report `Emitted::Queued`, and a failed recovery leaves the spool untouched and
+  fails every emit with the cause. Recovery no longer reads confirmed segments.
+  `send`, `send_with_token` and `offer_spooled` return `Emitted`,
+  `Admission::Queued` carries an optional sequence, and `SendError` gains
+  `RecoveryQueueFull` and `Failed`. Await `Delivery::ready` before reading
+  `accepted_token`.
+
 - `sparrow-client` declares `SCHEMA_VERSION` 76 and carries the scratch read-back
   (`payloadLookup` segment locations and `sequenceRead`). Version 0.4.0 declares 74;
   a client on 0.4.0 is refused by a daemon on 76.

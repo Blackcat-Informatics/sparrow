@@ -105,9 +105,20 @@ application needs.
 | --- | --- |
 | `console.flush().await?` | Earlier admitted output reached the local streams. Inspect the returned local refusal counts. |
 | `delivery.try_send(event)` | `Admission::Queued` transfers an event into bounded memory. Inspect the admission result for overload. |
-| `delivery.send(event).await?` | In confirmed spool mode, the event reached synchronized local disk. |
+| `delivery.send(event).await?` | `Emitted::Spooled`: in confirmed spool mode, the event reached synchronized local disk. `Emitted::Queued`: the spool is still recovering and the event is held in memory, not durable. |
+| `delivery.ready().await?` | The spool finished recovery and every event held during it is sequenced. Returns the failure of a spool that could not recover. |
 | `delivery.clone().close_local(timeout).await?` | Spooled delivery flushed admitted events to local disk and stopped. Use this on shutdown when the server may be offline. Reopen the same spool to replay. |
 | `delivery.shutdown_async(timeout).await?` | Sparrow durably acknowledged the admitted prefix and the worker stopped. Use this when shutdown requires remote confirmation. |
+
+Starting a spooled producer returns once the spool is locked; a background task
+scans the unconfirmed backlog while `Delivery::state()` reports `Recovering`. Events
+emitted meanwhile wait in memory, in order, up to the spool byte budget, and are
+written behind the backlog when the state becomes `Ready`. A queued event is not
+durable until then: a crash or a failed recovery loses it, and a full queue fails
+the emit with `SendError::RecoveryQueueFull`. A failed recovery leaves the spool
+untouched, moves the producer to `Failed` with the cause, logs the cause through
+the console and fails every later emit while the process keeps running. Damage to a
+segment the spool already confirmed is found only if that segment is replayed.
 
 The default uses confirmed spooling. Memory-only configurations require a
 remote acknowledgement for durable delivery. Inspect `Delivery::stats` for
