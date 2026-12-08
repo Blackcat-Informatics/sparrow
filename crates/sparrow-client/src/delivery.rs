@@ -765,6 +765,15 @@ impl Delivery {
         }
     }
 
+    /// Close admission before a shutdown waits for recovery, so a timeout or cancellation
+    /// of the wait leaves the producer closed. Events already held are still written.
+    fn close_admission(&self) -> Result<(), FlushError> {
+        self.shared.barrier_state()?.closing = true;
+        self.shared.intake_room.notify_waiters();
+        self.shared.intake_work.notify_all();
+        Ok(())
+    }
+
     /// Blocking form of [`Self::recovered_by`].
     fn recovered_by_blocking(&self, deadline: Instant) -> Result<(), FlushError> {
         let mut state = self.shared.barrier_state()?;
@@ -1048,6 +1057,9 @@ impl Delivery {
 
     fn barrier(&self, timeout: Duration, closing: bool) -> Result<DeliveryWatermark, FlushError> {
         let deadline = Instant::now().checked_add(timeout).ok_or(DEADLINE_RANGE)?;
+        if closing {
+            self.close_admission()?;
+        }
         self.recovered_by_blocking(deadline)?;
         let fence = self.shared.fence(closing)?;
         let mut state = self.shared.barrier_state()?;
@@ -1072,6 +1084,9 @@ impl Delivery {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or(DEADLINE_RANGE)?;
+        if closing {
+            self.close_admission()?;
+        }
         self.recovered_by(deadline).await?;
         let fence = self.shared.fence(closing)?;
         loop {
@@ -1414,11 +1429,31 @@ impl Shared {
         self.wake.notify_one();
     }
 
+    /// Report a recovery failure through the console, before it becomes the producer's state.
+    /// Reporting first means that a caller who sees `Failed` can rely on the report having
+    /// been issued. Does nothing once recovery has ended.
+    fn report_recovery_failure(&self, error: &Error) {
+        let held = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.recovering {
+                return;
+            }
+            state.queue.len()
+        };
+        tracing::error!(
+            %error,
+            held_events = held,
+            "spool recovery failed; the spool was left as found and the producer refuses events"
+        );
+    }
+
     /// Settle a recovery that failed. The failure is already the producer's state and the spool
-    /// is as the failed scan found it. The events held for the scan are counted as dropped and
-    /// the cause is reported through the console.
+    /// is as the failed scan found it. The events held for the scan are counted as dropped.
     fn recovery_failed(&self) {
-        let (held, cause) = {
+        let held = {
             let mut state = self
                 .state
                 .lock()
@@ -1431,17 +1466,10 @@ impl Shared {
             state.count = 0;
             state.bytes = 0;
             state.reserved_disk = 0;
-            (held, state.failure.clone())
+            held
         };
         self.drops[DropReason::Failed as usize].fetch_add(held, Ordering::Relaxed);
         self.announce_recovery_end();
-        if let Some(cause) = cause {
-            tracing::error!(
-                error = %cause,
-                held_events = held,
-                "spool recovery failed; the spool was left as found and the producer refuses events"
-            );
-        }
     }
     fn fail(&self, error: Error) {
         let guard = self.state.lock();
@@ -2711,6 +2739,57 @@ mod tests {
             delivery.flush_async(Duration::from_secs(5)).await,
             Err(FlushError::Delivery(failure)) if Arc::ptr_eq(&failure, &cause)
         ));
+    }
+
+    thread_local! {
+        /// Keeps the recovery thread's subscriber installed until that thread ends.
+        static RECOVERY_SUBSCRIBER: std::cell::RefCell<Option<tracing::subscriber::DefaultGuard>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// INVARIANT: a recovery failure is reported through the console: the line names the
+    /// cause and is issued before the producer reports `Failed`.
+    #[tokio::test]
+    async fn a_failed_recovery_is_reported_through_the_console() {
+        use tracing_subscriber::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let config = lossless_in(dir.path(), 1 << 20);
+        leave_backlog(&config, 2).await;
+        let mut damaged = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("spool").join(format!("seg-{:020}", 0)))
+            .unwrap();
+        std::io::Seek::seek(&mut damaged, std::io::SeekFrom::Start(12)).unwrap();
+        std::io::Write::write_all(&mut damaged, &[0; 32]).unwrap();
+        drop(damaged);
+        let stderr = dir.path().join("stderr");
+        let console = crate::Console::with_writers(
+            None,
+            std::io::sink(),
+            std::fs::File::create(&stderr).unwrap(),
+            false,
+        )
+        .unwrap();
+        let layer = console.layer();
+        let delivery = tokio::task::spawn_blocking(move || {
+            Delivery::start_with(config, move || {
+                let subscriber = tracing_subscriber::registry().with(layer);
+                RECOVERY_SUBSCRIBER.with(|slot| {
+                    *slot.borrow_mut() = Some(tracing::subscriber::set_default(subscriber))
+                });
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        delivery.ready().await.unwrap_err();
+        console.flush().await.unwrap();
+        let reported = std::fs::read_to_string(stderr).unwrap();
+        assert!(reported.contains("spool recovery failed"), "{reported:?}");
+        assert!(
+            reported.contains("corrupt spool frame checksum"),
+            "{reported:?}"
+        );
     }
 
     /// INVARIANT: retries back off from the configured interval, double up to the maximum

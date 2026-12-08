@@ -474,6 +474,7 @@ pub(super) fn start_intake(shared: &Arc<Shared>, recovery: Option<Recovery>) -> 
                 Ok(Err(error)) => Some(error),
                 Err(_) => Some(Error::Protocol("spool intake panicked")),
             } {
+                worker.report_recovery_failure(&error);
                 worker.fail(error);
                 worker.recovery_failed();
                 // Intake has stopped. Even a poisoned queue retains its ack
@@ -654,8 +655,10 @@ pub(super) async fn deliver(shared: &Shared) -> Result<(), Error> {
                 .spool
                 .as_ref()
                 .ok_or(Error::Protocol("missing spool progress"))?;
+            // A shutdown that began during recovery still has the held events to write.
             if state.failure.is_some()
                 || state.closing
+                    && !state.recovering
                     && state.durable_sequence >= state.admitted_sequence
                     && !spool.cleanup_pending
             {

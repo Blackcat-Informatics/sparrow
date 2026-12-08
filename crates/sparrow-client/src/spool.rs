@@ -382,8 +382,8 @@ impl Log {
     }
 
     /// Scan the unconfirmed backlog, publish the recovered checkpoint and reclaim segments
-    /// the checkpoint has confirmed. A failure leaves every segment as found, except that
-    /// an incomplete final append is cut back to its last whole frame.
+    /// the checkpoint has confirmed. A failure in the scan or its checks changes nothing on
+    /// disk. Once they pass, an incomplete final append is cut back to its last whole frame.
     pub(crate) fn finish_open(&mut self) -> Result<(), Error> {
         self.recover()?;
         self.checkpoint(&self.head)?;
@@ -514,6 +514,9 @@ impl Log {
         let end_segment = self.sizes.last_key_value().map(|(index, _)| *index);
         let mut expected_segment = self.head.cursor.segment;
         let mut saw_cursor = self.head.cursor.offset == 0;
+        // The incomplete final append is cut only after every check passes, so a failed
+        // recovery changes nothing on disk.
+        let mut torn = None;
         for (&index, size) in &mut self.sizes {
             if index < self.head.cursor.segment {
                 // The checkpoint confirmed this segment. Its frames are read only if it is
@@ -549,8 +552,7 @@ impl Log {
                 match read_frame(&mut reader)? {
                     Frame::End => break,
                     Frame::Torn if Some(index) == end_segment && pos >= self.head.cursor => {
-                        file.set_len(offset)?;
-                        file.sync_all()?;
+                        torn = Some((index, offset));
                         self.stats.torn_tail += 1;
                         *size = offset;
                         break;
@@ -604,6 +606,13 @@ impl Log {
             return Err(Error::Protocol(
                 "spool checkpoint points past recoverable data",
             ));
+        }
+        if let Some((index, offset)) = torn {
+            let file = options()
+                .write(true)
+                .open(segment(&self.config.dir, index))?;
+            file.set_len(offset)?;
+            file.sync_all()?;
         }
         self.stats.segments = self.sizes.len();
         self.sync()
@@ -1021,6 +1030,62 @@ mod tests {
         assert_eq!(log.stats.segments, 0);
         assert_eq!(log.stats.bytes, 0);
         assert_eq!(log.stats.spooled_sequence, 20);
+    }
+
+    /// A recovery that fails its checkpoint check leaves an incomplete final append in place:
+    /// the bytes stay as found.
+    #[test]
+    fn failed_recovery_does_not_cut_the_incomplete_final_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SpoolConfig::new(dir.path().join("private"));
+        let mut log = Log::open(&config, "app", [1; 16]).unwrap();
+        let mut event = ProducerEvent {
+            sequence: 1,
+            event_time: 1,
+            kind: EventKind::Log,
+            level: EventLevel::Info,
+            name: "kept".into(),
+            target: "app".into(),
+            fields: vec![],
+            context: vec![],
+            span: None,
+            follows_from: None,
+        };
+        log.append(&event, b"", 1).unwrap();
+        let whole = log.sizes[&0];
+        event.sequence = 2;
+        log.append(&event, b"", 2).unwrap();
+        // The seal covers sequence 2, which the damaged segment below no longer holds.
+        log.prepare(
+            "store:00000000000000000000000000000001",
+            20,
+            crate::events::BatchLimits::NATIVE,
+        )
+        .unwrap()
+        .unwrap();
+        drop(log);
+        let path = segment(&config.dir, 0);
+        options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(whole)
+            .unwrap();
+        options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[8, 0])
+            .unwrap();
+        let found = fs::read(&path).unwrap();
+        let mut log = Log::begin(&config, "app", [2; 16]).unwrap();
+        assert!(matches!(
+            log.finish_open(),
+            Err(Error::Protocol(
+                "spool checkpoint points past recoverable data"
+            ))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), found);
     }
 
     /// Full disk refuses further confirmed input without consuming its cursor. A crash tear
