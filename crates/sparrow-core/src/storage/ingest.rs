@@ -585,6 +585,10 @@ impl Writer {
         origin: Origin<'_>,
         now: u64,
     ) -> Result<(), Error> {
+        // A replayed acceptance appends nothing, so its saved receipt names no segment. The
+        // location stays on the artifact row, which payload lookup reads.
+        let mut replayable = artifact.clone();
+        replayable.segment_receipt = None;
         let receipt: Value = Object::new()
             .with(
                 "expires_at",
@@ -592,7 +596,7 @@ impl Writer {
                     .ok_or_else(|| Error::new("INVALID_ARGUMENT", "retry deadline overflow"))?
                     .to_string(),
             )
-            .with("receipt", super::Catalog::encode(artifact))
+            .with("receipt", super::Catalog::encode(&replayable))
             .with(
                 "producer",
                 origin

@@ -338,6 +338,10 @@ fn page_of(db: &DB, limit: usize) -> Result<Option<(WriteBatch, bool)>, Error> {
 pub struct PayloadLookup {
     /// Held artifacts of the digest after the cursor, in artifact id order, at most one page.
     pub artifacts: Vec<String>,
+    /// The segment location of each artifact in `artifacts`, by index. Absent for every
+    /// artifact on an instance with no segment store, and for an artifact whose row holds
+    /// no location.
+    pub segments: Vec<Option<crate::segment::AppendReceipt>>,
     /// The cursor of the next page; absent on the last page.
     pub next: Option<String>,
     /// Whether the index is complete. While it is not, every id returned is held and an
@@ -393,12 +397,35 @@ impl Store {
             },
         )?;
         let next = more.then(|| artifacts.last().cloned()).flatten();
+        // Only a scratch instance holds segments, so only it reads the rows. The locations
+        // come from the same snapshot as the ids, so a row evicted since the scan is not
+        // read as a failure.
+        let segments = artifacts
+            .iter()
+            .map(|id| match self.segments {
+                Some(_) => segment_in(&reader, id),
+                None => Ok(None),
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(PayloadLookup {
             artifacts,
+            segments,
             next,
             complete,
         })
     }
+}
+
+/// The segment location an artifact row stored in `reader`'s snapshot; absent when the row
+/// is absent or holds none.
+fn segment_in(
+    reader: &Reader<'_>,
+    id: &str,
+) -> Result<Option<crate::segment::AppendReceipt>, Error> {
+    let Some(bytes) = reader.get(id.as_bytes())? else {
+        return Ok(None);
+    };
+    Ok(<super::Artifact as super::Catalog>::decode(&super::parse(&bytes)?)?.segment_receipt)
 }
 
 /// The counters' bound of the migration's checkpoint: `None` once complete, else the last

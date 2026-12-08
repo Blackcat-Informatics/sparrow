@@ -514,8 +514,8 @@ pub struct Artifact {
     /// Endpoint and caller identity, present only for evidence accepted on the ingest socket.
     pub intake: Option<intake::Intake>,
     /// Where a scratch-role instance appended this acceptance's records in its segment
-    /// store. Absent on every other instance and on a replayed acceptance, which appends
-    /// nothing. Catalog encoding excludes this ephemeral receipt state.
+    /// store. Absent on every other instance. The artifact row keeps the location; the
+    /// receipt of a replayed acceptance omits it, because a replay appends nothing.
     pub segment_receipt: Option<crate::segment::AppendReceipt>,
     chunks: Vec<String>,
     evicted: bool,
@@ -824,6 +824,38 @@ fn read_field<T: purrdf_lex::json::record::FromJson>(
     Ok(JsonRecord::new(value, "catalog record")?.required(name)?)
 }
 
+/// The stored form of an acceptance's segment location: the segment, its receipt time and
+/// the first ordinal and end of its records. An acceptance that appended no records has none.
+fn segment_member(receipt: &crate::segment::AppendReceipt) -> Option<Value> {
+    let sequence = receipt.sequence?;
+    let range = receipt.ranges.first()?;
+    Some(
+        Object::new()
+            .with("sequence", sequence.get().to_string())
+            .with("received_at_ms", receipt.received_at_ms.to_string())
+            .with("first", range.start.get().to_string())
+            .with("end", range.end.get().to_string())
+            .into(),
+    )
+}
+
+/// Read the segment location an acceptance stored; a row without one decodes as absent.
+fn segment_decode(value: &Value) -> Result<Option<crate::segment::AppendReceipt>, Error> {
+    let Some(segment) = value.get("segment").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::segment::AppendReceipt {
+        sequence: Some(crate::segment::SegmentSequence::new(integer(
+            segment, "sequence",
+        )?)),
+        received_at_ms: integer(segment, "received_at_ms")?,
+        ranges: vec![
+            crate::segment::Ordinal::new(integer(segment, "first")?)
+                ..crate::segment::Ordinal::new(integer(segment, "end")?),
+        ],
+    }))
+}
+
 fn integer(value: &Value, name: &'static str) -> Result<u64, Error> {
     Ok(
         JsonRecord::new(value, "catalog record")?.required_with(name, |value| {
@@ -982,6 +1014,12 @@ impl Catalog for Artifact {
             .with("record_ids", self.record_ids.clone())
             .with("chunks", self.chunks.clone())
             .with("evicted", self.evicted);
+        // A scratch acceptance records where its records sit in the segment store. Absent
+        // keeps the row of every other acceptance, and of every row written before the field.
+        let object = match self.segment_receipt.as_ref().and_then(segment_member) {
+            Some(segment) => object.with("segment", segment),
+            None => object,
+        };
         // Absent intake keeps the catalog row of evidence from every other endpoint unchanged.
         match &self.intake {
             Some(intake) => object.with("intake", intake.encode()).into(),
@@ -1000,7 +1038,7 @@ impl Catalog for Artifact {
             byte_length: integer(v, "byte_length")?,
             payload_id: read_field::<String>(v, "payload_id")?,
             record_ids: read_field::<Vec<String>>(v, "record_ids")?,
-            segment_receipt: None,
+            segment_receipt: segment_decode(v)?,
             intake: intake::decode_member(v)?,
             chunks: read_field::<Vec<String>>(v, "chunks")?,
             evicted: read_field(v, "evicted")?,
@@ -2144,6 +2182,27 @@ impl Store {
         self.segments.as_ref()
     }
 
+    /// The records of one segment whose ordinals lie in `first..end`, read from the segment
+    /// store this scratch instance holds.
+    ///
+    /// # Errors
+    /// Fails with `INVALID_ARGUMENT` when no segment store is open on this instance, and with
+    /// the segment store's error when the segment cannot be read.
+    pub fn segment_records(
+        &self,
+        sequence: crate::segment::SegmentSequence,
+        first: u64,
+        end: u64,
+    ) -> Result<Vec<(crate::segment::Ordinal, Vec<u8>)>, Error> {
+        let segments = self.segments.as_ref().ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "no segment store is open on this instance",
+            )
+        })?;
+        segments.records_between(sequence, first, end)
+    }
+
     /// Append one accepted request to the segment store, split into the records `ends`
     /// marks. Without a segment store, nothing is appended and no receipt is returned.
     fn append_records(
@@ -2591,6 +2650,10 @@ impl Store {
             evicted: false,
         };
         let (mut batch, mut artifact, estimate) = prepared.finish_artifact(artifact)?;
+        // A scratch instance appends before the commit, so every committed artifact has its
+        // records in the segment. A commit that then fails leaves records in the segment that
+        // no artifact names, and a retry appends them again; segment records are at-least-once.
+        artifact.segment_receipt = self.append_records(source, format, bytes, ends)?;
         put(&mut batch, &artifact.id, &artifact);
         recordless::publish(&mut batch, &artifact)?;
         writer.ingest_receipt(&mut batch, request_id, &artifact, origin, now)?;
@@ -2607,10 +2670,6 @@ impl Store {
             receiver.publish(&mut batch);
         }
         check_atomic_batch(origin, batch.size_in_bytes())?;
-        // A scratch instance appends before the commit, so every committed artifact has its
-        // records in the segment. A commit that then fails leaves records in the segment that
-        // no artifact names, and a retry appends them again; segment records are at-least-once.
-        let segment_receipt = self.append_records(source, format, bytes, ends)?;
         writer
             .apply(
                 batch,
@@ -2661,7 +2720,6 @@ impl Store {
                 1,
             );
         }
-        artifact.segment_receipt = segment_receipt;
         writer.receipt(artifact, mode)
     }
 

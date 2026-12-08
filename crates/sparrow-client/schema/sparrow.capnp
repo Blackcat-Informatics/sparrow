@@ -1016,6 +1016,8 @@ struct PayloadLookupQuery {
 struct PayloadLookupPage {
   storeId @0 :Text; payloadId @1 :Text; artifactIds @2 :List(Text);
   next @3 :OptionalText; complete @4 :Bool;
+  # Schema 76 additive: the segment location of each artifact in artifactIds, by index.
+  segmentReceipts @5 :List(OptionalSegmentReceipt);
 }
 
 # Complete logical raw-payload account; physical files and indexes are excluded.
@@ -1122,6 +1124,10 @@ interface Sparrow {
   payloadLookup @56 (query :PayloadLookupQuery) -> (result :Result(PayloadLookupPage));
   # After the deadline, only a previously accepted, exactly matching request can succeed.
   sealedEventsIngest @57 (batch :EventBatch, storeId :Text, deadlineMs :UInt64) -> (result :Result(Artifact));
+  # Schema 76 additive: the records of one scratch segment whose ordinals lie in
+  # firstOrdinal..endOrdinal (end exclusive), in ordinal order. A store with no such segment
+  # answers NOT_FOUND.
+  sequenceRead @58 (query :SequenceReadQuery) -> (result :Result(SequenceReadPage));
 }
 
 struct TcpChallenge { nonce @0 :Data; }
@@ -1276,3 +1282,12 @@ struct NativeDiagnostic {
   capacity @8 :NativeCapacity;
 }
 struct OptionalNativeDiagnostic { union { absent @0 :Void; value @1 :NativeDiagnostic; } }
+
+# Schema 76 additive: a range of one scratch segment.
+struct SequenceReadQuery {
+  storeId @0 :Text; sequence @1 :UInt64; firstOrdinal @2 :UInt64; endOrdinal @3 :UInt64;
+}
+struct SequenceRecord { ordinal @0 :UInt64; bytes @1 :Data; }
+struct SequenceReadPage {
+  storeId @0 :Text; sequence @1 :UInt64; records @2 :List(SequenceRecord);
+}

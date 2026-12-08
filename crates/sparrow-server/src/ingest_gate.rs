@@ -176,6 +176,7 @@ decide! {
         ingest_status: IngestStatusParams, IngestStatusResults;
         ingest_part_receipt: IngestPartReceiptParams, IngestPartReceiptResults;
         payload_lookup: PayloadLookupParams, PayloadLookupResults;
+        sequence_read: SequenceReadParams, SequenceReadResults;
         retention_metrics: RetentionMetricsParams, RetentionMetricsResults;
         sparql_query: SparqlQueryParams, SparqlQueryResults;
         correlate: CorrelateParams, CorrelateResults;

@@ -161,7 +161,7 @@ fn legacy_header(
                 chunks = Some(legacy_strings(&mut reader, remaining, skip, take, None)?);
                 json::Value::array(Vec::<String>::new())
             }
-            "intake" => {
+            "intake" | "segment" => {
                 let slice = &bytes[reader.skip_value()?];
                 reserve(
                     remaining,

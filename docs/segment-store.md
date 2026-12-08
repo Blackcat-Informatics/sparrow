@@ -18,9 +18,9 @@ allocation by reference to this document.
 ## 1. Status
 
 The stored format is fixed. A scratch-role daemon configured with `segment_store_path`
-appends its inline intake to this store; no other daemon path reaches it, and a
+appends its inline intake to this store, and its `sequenceRead` method reads from it; a
 production daemon never opens it. The scratch contract, including its at-least-once
-acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-schema-75). The
+acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
 default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
 retention (section 4). It enforces no disk budget: the catalogue reports the bytes.
@@ -290,8 +290,8 @@ of unknown durability.
 - It does not gather records of quiet sources across flushes. A flush takes what is
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
 - It does not archive segments or verify an archive copy; the caller verifies a copy
-  before it marks one. It enforces no disk budget. Its one daemon path is the scratch
-  inline intake in section 1.
+  before it marks one. It enforces no disk budget. Its daemon paths are the scratch
+  inline intake in section 1 and the `sequenceRead` method, which reads its segments.
 
 ## 12. Compatibility, migration and rollback
 
@@ -300,5 +300,7 @@ of unknown durability.
   format to the segments: its directory holds `<sequence>.gts`, the lock file `lock` and
   the state file `state`, which is a store file and not part of the segment format.
 - Migration: none. Scratch segments are disposable and are not migrated.
-- Rollback: remove the store module and delete the state file. No stored data depends
-  on them, and the segment writer and reader stay as they are.
+- Rollback: remove the store module and delete the state file. An artifact row that names
+  a segment location carries the `segment` member, which a binary before schema 76 rejects,
+  so rolling back discards the scratch store with those rows. The segment writer and
+  reader stay as they are.

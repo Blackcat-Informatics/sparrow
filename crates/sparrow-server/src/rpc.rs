@@ -2634,9 +2634,74 @@ impl wire::sparrow::Server for Rpc {
                 for (index, id) in page.artifacts.iter().enumerate() {
                     ids.set(index as u32, id);
                 }
+                let mut segments = out
+                    .reborrow()
+                    .init_segment_receipts(page.segments.len() as u32);
+                for (index, location) in page.segments.iter().enumerate() {
+                    segment_receipt(segments.reborrow().get(index as u32), location.as_ref())?;
+                }
                 match page.next {
                     Some(next) => out.init_next().set_value(&next),
                     None => out.init_next().set_absent(()),
+                }
+            }
+            Err(error) => failure(results.get().init_result(), error),
+        }
+        Ok(())
+    }
+
+    async fn sequence_read(
+        self: Rc<Self>,
+        params: wire::sparrow::SequenceReadParams,
+        mut results: wire::sparrow::SequenceReadResults,
+    ) -> capnp::Result<()> {
+        let query = params.get()?.get_query()?;
+        let input = || -> Result<(String, u64, u64, u64), Error> {
+            let store_id = query
+                .get_store_id()
+                .map_err(invalid)?
+                .to_str()
+                .map_err(invalid)?
+                .to_owned();
+            Ok((
+                store_id,
+                query.get_sequence(),
+                query.get_first_ordinal(),
+                query.get_end_ordinal(),
+            ))
+        };
+        let (store_id, sequence, first, end) = match input() {
+            Ok(input) => input,
+            Err(error) => {
+                failure(results.get().init_result(), error);
+                return Ok(());
+            }
+        };
+        if let Err(error) = self.check_store(&store_id) {
+            failure(results.get().init_result(), error);
+            return Ok(());
+        }
+        let sequence = sparrow_core::SegmentSequence::new(sequence);
+        let current = match self.store.store_id() {
+            Ok(id) => id,
+            Err(error) => {
+                failure(results.get().init_result(), error);
+                return Ok(());
+            }
+        };
+        match self
+            .lookup(move |store, _| store.segment_records(sequence, first, end))
+            .await
+        {
+            Ok(records) => {
+                let mut out = results.get().init_result().init_ok();
+                out.set_store_id(&current);
+                out.set_sequence(sequence.get());
+                let mut list = out.init_records(records.len() as u32);
+                for (index, (ordinal, bytes)) in records.iter().enumerate() {
+                    let mut record = list.reborrow().get(index as u32);
+                    record.set_ordinal(ordinal.get());
+                    record.set_bytes(bytes);
                 }
             }
             Err(error) => failure(results.get().init_result(), error),

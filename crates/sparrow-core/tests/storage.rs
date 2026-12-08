@@ -28549,3 +28549,112 @@ fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
         "a refused publish appends nothing"
     );
 }
+
+/// Value: an acceptance's segment location is stored with its artifact and read back
+/// after a reopen, so the payload lookup can say which segment holds its records. Protects:
+/// a scratch acceptance's location survives a restart unchanged, and a production acceptance
+/// stores none and reads as absent.
+#[test]
+fn a_scratch_acceptance_keeps_its_segment_location_across_a_reopen() {
+    use sparrow_core::InstanceRole;
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let accepted = store
+        .ingest("loc-1", "source", "log", b"a\nb\n", 1)
+        .unwrap();
+    let location = accepted
+        .segment_receipt
+        .clone()
+        .expect("a scratch acceptance carries its location");
+    drop(store);
+
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let stored = store.artifact(&accepted.id).unwrap();
+    assert_eq!(stored.segment_receipt, Some(location));
+
+    let production = tempfile::tempdir().unwrap();
+    let plain = Store::open(production.path(), with(None)).unwrap();
+    let unlocated = plain.ingest("loc-2", "source", "log", b"c\n", 2).unwrap();
+    assert!(unlocated.segment_receipt.is_none());
+    let read_back = plain.artifact(&unlocated.id).unwrap();
+    assert!(read_back.segment_receipt.is_none());
+}
+
+/// Value: a scratch acceptance whose artifact row names a segment location expires with
+/// the rest of the store. Protects: retirement accepts the `segment` member of an artifact
+/// row, so expiry reads and deletes it without a storage failure.
+#[test]
+fn a_scratch_acceptance_with_a_segment_location_expires_without_refusal() {
+    use sparrow_core::{EvictionLimits, InstanceRole};
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let accepted = store
+        .ingest("expiry-located", "source", "log", b"old\n", 0)
+        .unwrap();
+    assert!(accepted.segment_receipt.is_some());
+    let limits = EvictionLimits::default();
+    loop {
+        let report = store.expire_bounded(31 * DAY, limits).unwrap();
+        if !report.continuation {
+            break;
+        }
+    }
+    assert_eq!(store.artifact(&accepted.id).unwrap_err().code, "NOT_FOUND");
+}
+
+/// Value: the records of a segment are read back by sequence and ordinal range, in
+/// order, with their ordinals. Protects: a range read returns exactly the records of the
+/// requested ordinals, and a sequence the store does not hold is refused as `NOT_FOUND`.
+#[test]
+fn a_scratch_segment_reads_back_by_ordinal_range() {
+    use sparrow_core::InstanceRole;
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let first = store
+        .ingest("range-1", "source", "log", b"alpha\nbeta\n", 1)
+        .unwrap();
+    let location = first.segment_receipt.clone().expect("located");
+    store
+        .ingest("range-2", "source", "log", b"gamma\n", 2)
+        .unwrap();
+    let sequence = location.sequence.expect("a sequence");
+    let all = store.segment_records(sequence, 0, 3).unwrap();
+    let texts: Vec<(u64, &[u8])> = all
+        .iter()
+        .map(|(ordinal, bytes)| (ordinal.get(), bytes.as_slice()))
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            (0, b"alpha\n".as_slice()),
+            (1, b"beta\n".as_slice()),
+            (2, b"gamma\n".as_slice()),
+        ]
+    );
+    let middle = store.segment_records(sequence, 1, 2).unwrap();
+    assert_eq!(middle.len(), 1);
+    assert_eq!(middle[0].0.get(), 1);
+    let absent = store
+        .segment_records(sparrow_core::SegmentSequence::new(9999), 0, 1)
+        .unwrap_err();
+    assert_eq!(absent.code, "NOT_FOUND", "{absent}");
+}
