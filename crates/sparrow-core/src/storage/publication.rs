@@ -696,6 +696,7 @@ impl ImportOperation<'_> {
             payload_id: manifest.payload_id.clone(),
             record_ids,
             intake: manifest.intake,
+            segment_receipt: None,
             chunks,
             evicted: false,
         };

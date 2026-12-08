@@ -55,6 +55,22 @@ pub trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
 }
 
+/// The wall clock of the running process. A reading before the Unix epoch is zero; the
+/// store still takes the greater of its clock and its highest sequence, so sequences
+/// keep rising.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
+    }
+}
+
 /// The bounds of a store.
 ///
 /// The defaults are provisional. Every bound must be positive.

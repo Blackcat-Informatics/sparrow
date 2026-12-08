@@ -26,7 +26,8 @@ pub use segment::{
     RowFault, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd,
     SegmentEndState, SegmentError, SegmentPage, SegmentPosition, SegmentRead, SegmentRecords,
     SegmentSequence, SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender,
-    StoreBatch, StoreConfig, StoreShutdown, StoreStats, SyncReport, read as read_segment,
+    StoreBatch, StoreConfig, StoreShutdown, StoreStats, SyncReport, SystemClock,
+    read as read_segment,
 };
 pub use storage::archive::{
     ARCHIVE_MAX_SEGMENT_BYTES, ARCHIVE_MIN_SEGMENT_BYTES, ARCHIVE_SEGMENT_BYTES,

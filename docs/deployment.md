@@ -96,6 +96,12 @@ the store as a separate administrative step (see [Stamp the role](#stamp-the-rol
 role never changes after creation, and the daemon does not stamp an existing store.
 Leave the key out of a configuration for a store that has no role row.
 
+`segment_store_path` (a directory, optional) names the segment store a
+scratch daemon appends accepted records to, in addition to its store. Only a
+daemon whose role is `scratch` takes it: with any other role the daemon refuses to
+open the store and stops, saying that only a scratch instance opens one. The directory must exist and
+hold only segment files. A production daemon never opens a segment store.
+
 #### Stamp the role
 
 `bin/sparrow-stamp-schemaN-REV DATA_DIR production|scratch`, installed by
