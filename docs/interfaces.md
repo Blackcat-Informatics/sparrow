@@ -3433,7 +3433,11 @@ its first and last record. A scratch-role instance (`instance_role = "scratch"` 
 `segment_store_path`) appends each new acceptance to its segment store before the
 commit and sets the field; a replayed acceptance appends nothing and leaves it absent.
 A production instance never opens a segment store, refuses `segment_store_path`, and
-leaves the field absent, so production results are unchanged. `SCHEMA_VERSION` is 75; a client on an earlier
+leaves the field absent, so production results are unchanged.
+A scratch instance accepts inline requests only: a staged import, including the
+`import` route the CLI uses for a file, is refused at publication with
+`INVALID_ARGUMENT`, and a replay of an import published before the refusal returns
+its receipt. Scratch intake therefore appends every record it stores. `SCHEMA_VERSION` is 75; a client on an earlier
 schema is refused by a daemon on 75, as for every additive schema change.
 
 ### Producer contract `sparrow-producer/1`
