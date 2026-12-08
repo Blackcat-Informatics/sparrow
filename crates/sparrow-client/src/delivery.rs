@@ -2774,21 +2774,35 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
+    /// A spool whose first frame fails its checksum, so that recovery fails.
+    async fn damaged_spool(dir: &std::path::Path) -> DeliveryConfig {
+        let config = lossless_in(dir, 1 << 20);
+        leave_backlog(&config, 2).await;
+        let mut damaged = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("spool").join(format!("seg-{:020}", 0)))
+            .unwrap();
+        std::io::Seek::seek(&mut damaged, std::io::SeekFrom::Start(12)).unwrap();
+        std::io::Write::write_all(&mut damaged, &[0; 32]).unwrap();
+        config
+    }
+
     /// INVARIANT: a recovery failure is reported through the console: the line names the
     /// cause and is issued before the producer reports `Failed`.
     #[tokio::test]
     async fn a_failed_recovery_is_reported_through_the_console() {
         use tracing_subscriber::prelude::*;
-        let dir = tempfile::tempdir().unwrap();
-        let config = lossless_in(dir.path(), 1 << 20);
-        leave_backlog(&config, 2).await;
-        let mut damaged = std::fs::OpenOptions::new()
-            .write(true)
-            .open(dir.path().join("spool").join(format!("seg-{:020}", 0)))
+        // Tracing caches, per callsite, which subscribers want it. A callsite first reached
+        // while this test's subscriber is being created can cache a stale refusal, which makes
+        // the report below depend on test scheduling. Reach the callsite once beforehand so
+        // that creating the subscriber re-evaluates it.
+        let warmup = tempfile::tempdir().unwrap();
+        let first = Delivery::start_async(damaged_spool(warmup.path()).await)
+            .await
             .unwrap();
-        std::io::Seek::seek(&mut damaged, std::io::SeekFrom::Start(12)).unwrap();
-        std::io::Write::write_all(&mut damaged, &[0; 32]).unwrap();
-        drop(damaged);
+        first.ready().await.unwrap_err();
+        let dir = tempfile::tempdir().unwrap();
+        let config = damaged_spool(dir.path()).await;
         let stderr = dir.path().join("stderr");
         let console = crate::Console::with_writers(
             None,
@@ -2802,7 +2816,7 @@ mod tests {
             Delivery::start_with(config, move || {
                 let subscriber = tracing_subscriber::registry().with(layer);
                 RECOVERY_SUBSCRIBER.with(|slot| {
-                    *slot.borrow_mut() = Some(tracing::subscriber::set_default(subscriber))
+                    *slot.borrow_mut() = Some(tracing::subscriber::set_default(subscriber));
                 });
             })
         })
