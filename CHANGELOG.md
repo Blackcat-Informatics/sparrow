@@ -5,6 +5,14 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
+## 0.5.0 - unreleased
+
+### Changed
+
+- `sparrow-client` declares `SCHEMA_VERSION` 76 and carries the scratch read-back
+  (`payloadLookup` segment locations and `sequenceRead`). Version 0.4.0 declares 74;
+  a client on 0.4.0 is refused by a daemon on 76.
+
 ## Unreleased
 
 ### Added

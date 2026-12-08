@@ -167,7 +167,8 @@ To release, merge the version change and the changelog section, then push a tag
 named `vVERSION` on that merge. The `Release` workflow runs the compile and test
 lanes, checks that the tag names the declared version and a changelog section,
 publishes `sparrow-limits` and then `sparrow-client`, and creates the GitHub
-release from the changelog section.
+release from the changelog section. The tag is the only publish path: a crate
+is published to crates.io only by this workflow, never by a direct `cargo publish`.
 
 The workflow authenticates to crates.io with trusted publishing and holds no
 registry token. Each published crate needs a trusted publisher on crates.io for
