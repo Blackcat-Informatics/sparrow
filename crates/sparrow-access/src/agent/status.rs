@@ -393,7 +393,7 @@ pub(super) async fn execute(client: &wire::sparrow::Client) -> Result<Value> {
     Ok(output.into())
 }
 
-/// Gap evidence lost to a full receiver-window registry (#215).
+/// Stream evidence lost since the daemon started.
 fn stream_evidence_loss(value: wire::stream_evidence_loss::Reader<'_>) -> Result<Value> {
     let mut named = Vec::new();
     for stream in value.get_named()? {

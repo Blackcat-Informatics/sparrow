@@ -1547,8 +1547,8 @@ fn cancelled_catalogue_reads_preserve_original_cursors_and_evidence() {
 }
 
 #[test]
-fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins() {
-    use sparrow_core::{ReceiverDiscard, SourceRead, SyslogReceiver};
+fn receiver_observations_commit_with_packets_and_keep_their_position_under_pins() {
+    use sparrow_core::SyslogReceiver;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let receiver = SyslogReceiver::new("udp", "udp").unwrap();
@@ -1562,19 +1562,17 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
         .receiver
         .unwrap();
     assert_eq!(position.sequence, 1);
-    let discard = store
-        .discard_syslog("receiver", &receiver, ReceiverDiscard::Truncated, 9)
-        .unwrap()
-        .unwrap();
-    assert_eq!(discard.window_id, position.window_id);
-    assert_eq!(discard.sequence, 2);
     let second = store
         .ingest_received_syslog("receiver", &receiver, raw, 11)
         .unwrap();
     let record = store.record(&second.record_ids[0]).unwrap();
     assert_ne!(first.id, second.id);
     assert_eq!(first.payload_id, second.payload_id);
-    assert_eq!(record.receiver.as_ref().unwrap().sequence, 3);
+    assert_eq!(record.receiver.as_ref().unwrap().sequence, 2);
+    assert_eq!(
+        record.receiver.as_ref().unwrap().window_id,
+        position.window_id
+    );
     store.with_rdf_record_layers(&[first.record_ids[0].clone(), second.record_ids[0].clone()], sparrow_core::RdfGraphLayers { metadata: true, diagnostic: false, content: false }, 11, sparrow_core::RdfReadLimits::default(), |view| {
         let result = purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
             purrdf::SparqlRequest { query: "PREFIX sp: <urn:sparrow:vocab:> SELECT ?record ?window ?sequence WHERE { ?record sp:receiverWindow ?window ; sp:stream ?window ; sp:receiverSequence ?sequence . ?window a sp:Stream ; sp:streamKind \"receiver-window\" ; sp:source ?source . ?source a sp:Source }", base_iri: None, substitutions: &[] },
@@ -1584,29 +1582,6 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
     }).unwrap();
     assert!(record.producer.is_none());
     assert!(record.syslog.unwrap().diagnostic.is_some());
-    let history = store.receiver_window(&position.window_id, 11).unwrap();
-    assert_eq!(
-        (
-            history.observations,
-            history.accepted,
-            history.discarded,
-            history.truncated
-        ),
-        (3, 2, 1, 1)
-    );
-    assert_eq!((history.gaps[0].first, history.gaps[0].last), (2, 2));
-    assert_eq!(
-        (history.first_received_at, history.last_received_at),
-        (9, 11)
-    );
-    let captured = store.source_read(&SourceRead::default(), 11, &[]).unwrap();
-    assert_eq!(
-        captured.body.sources[0].receiver_window_ids,
-        std::slice::from_ref(&position.window_id)
-    );
-    store
-        .result_release(&captured.store_id, &captured.snapshot_id, 11)
-        .unwrap();
     store
         .watch_registry_replace(None, b"receiver-watch")
         .unwrap();
@@ -1623,31 +1598,17 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
     let store = Store::open(dir.path(), config()).unwrap();
     assert_eq!(
         store.status(12).unwrap()["store_format"].as_str(),
-        Some("sparrow.store/580")
+        Some("sparrow.store/574")
     );
     assert_eq!(
         store.watch_registry().unwrap().as_deref(),
         Some(b"receiver-watch".as_slice())
     );
     assert_eq!(
-        store
-            .receiver_window(&position.window_id, 12)
-            .unwrap()
-            .observations,
-        3
-    );
-    assert_eq!(
         store.bytes(&first.record_ids[0], 0, raw.len(), 12).unwrap(),
         raw
     );
     let deadline = 30 * DAY + 11;
-    assert_eq!(
-        store
-            .receiver_window(&position.window_id, deadline)
-            .unwrap_err()
-            .code,
-        "NOT_FOUND"
-    );
     store.expire(deadline).unwrap();
     assert_eq!(
         store.record(&first.record_ids[0]).unwrap().receiver,
@@ -1659,8 +1620,10 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
             .unwrap(),
         raw
     );
+    // A restarted listener is a new instance: it names a new window and counts from one.
+    let restarted = SyslogReceiver::new("udp", "udp").unwrap();
     let resumed = store
-        .ingest_received_syslog("receiver", &receiver, raw, deadline)
+        .ingest_received_syslog("receiver", &restarted, raw, deadline)
         .unwrap();
     let fresh = store
         .record(&resumed.record_ids[0])
@@ -1675,8 +1638,8 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
 }
 
 #[test]
-fn receiver_concurrent_commits_have_unique_positions_and_finite_discard_history() {
-    use sparrow_core::{ReceiverDiscard, SyslogReceiver};
+fn receiver_concurrent_commits_have_unique_positions_in_one_window() {
+    use sparrow_core::SyslogReceiver;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let receiver = SyslogReceiver::new("tcp", "tcp_lf").unwrap();
@@ -1717,142 +1680,8 @@ fn receiver_concurrent_commits_have_unique_positions_and_finite_discard_history(
             .iter()
             .all(|position| position.window_id == positions[0].window_id)
     );
-    for _ in 0..20 {
-        store
-            .discard_syslog("concurrent", &receiver, ReceiverDiscard::FramingFailure, 21)
-            .unwrap();
-    }
-    let state = store.receiver_window(&positions[0].window_id, 21).unwrap();
-    assert_eq!(
-        (
-            state.observations,
-            state.accepted,
-            state.discarded,
-            state.framing_failures
-        ),
-        (28, 8, 20, 20)
-    );
-    assert_eq!(state.gaps.len(), sparrow_core::MAX_SEQUENCE_GAPS);
-    assert!(!state.gaps_complete);
-    assert_eq!(
-        (state.gaps[0].first, state.gaps.last().unwrap().last),
-        (13, 28)
-    );
-    assert_eq!((state.first_received_at, state.last_received_at), (13, 21));
-    let restarted = SyslogReceiver::new("tcp", "tcp_lf").unwrap();
-    let restart = store
-        .discard_syslog("concurrent", &restarted, ReceiverDiscard::TimedOut, 22)
-        .unwrap()
-        .unwrap();
-    assert_ne!(restart.window_id, state.id);
-    drop(store);
-    let store = Store::open(dir.path(), config()).unwrap();
-    assert_eq!(
-        store.receiver_window(&state.id, 22).unwrap().observations,
-        28
-    );
-    assert_eq!(
-        store
-            .receiver_window(&restart.window_id, 22)
-            .unwrap()
-            .timed_out,
-        1
-    );
 }
 
-#[test]
-fn receiver_registry_admission_and_fence_corruption_are_hard_failures() {
-    use sparrow_core::{MAX_RECEIVER_WINDOWS, ReceiverDiscard, SyslogReceiver};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    for _ in 0..MAX_RECEIVER_WINDOWS {
-        store
-            .discard_syslog(
-                "only-discards",
-                &SyslogReceiver::new("udp", "udp").unwrap(),
-                ReceiverDiscard::Refused,
-                1,
-            )
-            .unwrap();
-    }
-    // A full registry takes the observation without a window; the loss is counted (#215).
-    assert!(
-        store
-            .discard_syslog(
-                "only-discards",
-                &SyslogReceiver::new("udp", "udp").unwrap(),
-                ReceiverDiscard::Refused,
-                2
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(store.status(2).unwrap()["live_records"].as_str(), Some("0"));
-    let sources = store
-        .source_read(&sparrow_core::SourceRead::default(), 2, &[])
-        .unwrap();
-    assert_eq!(sources.body.sources[0].source_id, "only-discards");
-    assert_eq!(sources.body.sources[0].retained_records, 0);
-    assert_eq!(
-        sources.body.sources[0].receiver_window_ids.len(),
-        MAX_RECEIVER_WINDOWS
-    );
-    store
-        .result_release(&sources.store_id, &sources.snapshot_id, 2)
-        .unwrap();
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    let intact = db.get("syslog-receiver-registry").unwrap().unwrap();
-    assert_eq!(
-        db.get("store_format").unwrap().as_deref(),
-        Some(b"sparrow.store/579".as_slice())
-    );
-    db.delete("syslog-receiver-registry").unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put("syslog-receiver-registry", &intact).unwrap();
-    db.put("store_format", b"sparrow.store/135").unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put("store_format", b"sparrow.store/139").unwrap();
-    let value = purrdf_lex::json::read_slice(&intact, purrdf_lex::json::Limits::DEFAULT).unwrap();
-    let mut rows = value.as_array().unwrap().clone();
-    rows[1] = rows[0].clone();
-    db.put(
-        "syslog-receiver-registry",
-        purrdf_lex::json::write_compact(&purrdf_lex::json::Value::array(rows)),
-    )
-    .unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put(
-        "syslog-receiver-registry",
-        vec![b' '; sparrow_core::MAX_RECEIVER_REGISTRY_BYTES + 1],
-    )
-    .unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-}
-
-/// INVARIANT (#447): a latched source-context rebuild clears in the running store once its
-/// corrupt record metadata is repaired, not only when a reopen resets the cache. While the
-/// metadata is corrupt each retry re-verifies, commits nothing and fails; once the row is
-/// repaired the next page clears the latch in its own batch and the rebuild completes.
 #[test]
 fn a_latched_source_context_rebuild_clears_once_its_corrupt_record_is_retired() {
     use sparrow_core::Migration;
@@ -3600,76 +3429,6 @@ fn producer_positions_retries_and_retention_share_atomic_publication() {
     store
         .release_retry("producer-release", &pin.id, deadline)
         .unwrap();
-}
-
-/// #215: a full receiver-window registry must still take the packet. The packet is stored
-/// with no receiver position, a window that exists keeps its normal positions, and the lost
-/// gap evidence is counted against the named stream. The old behaviour answered
-/// RESOURCE_LIMIT and the listener discarded the packet.
-#[test]
-fn full_receiver_registry_takes_the_packet_and_counts_the_lost_window() {
-    use sparrow_core::{LostStreamKind, MAX_RECEIVER_WINDOWS, ReceiverDiscard, SyslogReceiver};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let packet = b"<13>Nov 12 00:00:00 host app: hello";
-    let held = SyslogReceiver::new("udp", "udp").unwrap();
-    store
-        .ingest_received_syslog("rx", &held, packet, 1)
-        .unwrap();
-    for _ in 1..MAX_RECEIVER_WINDOWS {
-        store
-            .discard_syslog(
-                "rx",
-                &SyslogReceiver::new("udp", "udp").unwrap(),
-                ReceiverDiscard::Refused,
-                1,
-            )
-            .unwrap();
-    }
-    assert_eq!(store.stream_evidence_loss().total_events, 0);
-    let late = SyslogReceiver::new("udp", "udp").unwrap();
-    let artifact = store
-        .ingest_received_syslog("rx", &late, packet, 2)
-        .unwrap();
-    assert!(
-        store
-            .record(&artifact.record_ids[0])
-            .unwrap()
-            .receiver
-            .is_none()
-    );
-    store
-        .ingest_received_syslog("rx", &late, packet, 3)
-        .unwrap();
-    assert!(
-        store
-            .discard_syslog("rx", &late, ReceiverDiscard::Truncated, 4)
-            .unwrap()
-            .is_none()
-    );
-    let loss = store.stream_evidence_loss();
-    assert_eq!(loss.named.len(), 1);
-    let named = &loss.named[0];
-    assert_eq!(
-        (named.kind, named.source.as_str(), named.instance.as_str()),
-        (LostStreamKind::Receiver, "rx", late.instance())
-    );
-    assert_eq!((named.batches, named.events), (3, 3));
-    assert_eq!((loss.total_batches, loss.total_events), (3, 3));
-    // A stream that did get a window is unchanged: it still records its next position.
-    let next = store
-        .ingest_received_syslog("rx", &held, packet, 5)
-        .unwrap();
-    assert_eq!(
-        store
-            .record(&next.record_ids[0])
-            .unwrap()
-            .receiver
-            .unwrap()
-            .sequence,
-        2
-    );
-    assert_eq!(store.stream_evidence_loss().total_events, 3);
 }
 
 /// A store written before the producer registry was removed keeps its row. The row is neither
@@ -5481,7 +5240,7 @@ fn manifest_retirement_survives_reopen_without_rewriting_original_catalog_or_rec
 
 #[test]
 fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
-    use sparrow_core::{EvictionLimits, ReceiverDiscard, SyslogReceiver};
+    use sparrow_core::EvictionLimits;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let artifact = store
@@ -5497,10 +5256,6 @@ fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
         )
         .unwrap();
     store.watch_registry_replace(None, b"watch-state").unwrap();
-    let receiver = SyslogReceiver::new("udp", "udp").unwrap();
-    store
-        .discard_syslog("receiver", &receiver, ReceiverDiscard::Truncated, 2)
-        .unwrap();
     store
         .ingest("later-write", "source", "log", b"later", 3)
         .unwrap();
@@ -5512,10 +5267,9 @@ fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
     let db = catalog_db(dir.path()).unwrap();
     let key = format!("artifact-retirement:{}", artifact.id);
     let intact = db.get(&key).unwrap().unwrap();
-    let registry = db.get("syslog-receiver-registry").unwrap().unwrap();
     assert_eq!(
         db.get("manifest-retirement-features").unwrap().as_deref(),
-        Some([1].as_slice())
+        Some([0].as_slice())
     );
     drop(db);
     // Width, count, offset and flag corruption are never accepted as empty ownership.
@@ -5556,14 +5310,6 @@ fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
     }
     let db = catalog_db(dir.path()).unwrap();
     db.put(&key, &intact).unwrap();
-    db.delete("syslog-receiver-registry").unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put("syslog-receiver-registry", registry).unwrap();
     db.put("manifest-retirement-features", [2]).unwrap();
     drop(db);
     assert_eq!(
@@ -14717,6 +14463,10 @@ fn source_discovery_refuses_corrupt_tail_registry_and_small_scan_budget_without_
     use sparrow_core::SourceRead;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
+    // One counter row beside the tail registry exceeds a budget of one entry.
+    store
+        .ingest("scan-budget", "source", "log", b"one\n", 0)
+        .unwrap();
     let tiny = SourceRead {
         scan_budget: 1,
         ..Default::default()
@@ -24484,9 +24234,9 @@ fn source_listing_cost_is_independent_of_store_size() {
             .collect::<Vec<_>>(),
         [("cost-a", 10_000), ("cost-b", 9_000), ("cost-c", 1_000)]
     );
-    // One entry per counter row, whatever the record catalog holds, beside the two
-    // bounded receiver and file-generation registries every listing reads.
-    assert_eq!(all.scanned, 3 + 2, "read {} entries", all.scanned);
+    // One entry per counter row, whatever the record catalog holds, beside the bounded
+    // file-generation registry every listing reads.
+    assert_eq!(all.scanned, 3 + 1, "read {} entries", all.scanned);
     let one = store
         .source_read(
             &SourceRead {
@@ -24508,7 +24258,7 @@ fn source_listing_cost_is_independent_of_store_size() {
         ),
         (9_000, 9)
     );
-    assert_eq!(one.scanned, 1 + 2, "read {} entries", one.scanned);
+    assert_eq!(one.scanned, 1 + 1, "read {} entries", one.scanned);
     drop(store);
     // The record catalog the listing did not read holds at least 4 MiB.
     let db = catalog_db(dir.path()).unwrap();

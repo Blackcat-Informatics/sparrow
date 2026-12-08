@@ -77,7 +77,6 @@ mod recordless;
 pub(crate) mod result_read;
 pub(crate) mod retention_metrics;
 mod retire;
-pub(crate) mod sequence_window;
 mod source_context;
 pub(crate) mod source_read;
 mod source_summary;
@@ -2075,7 +2074,6 @@ impl Store {
             archive_cap: Arc::new(Mutex::new(None)),
         };
         let writer = store.lock()?;
-        receiver_stream::registry(&writer)?;
         tail::registry(&writer)?;
         drop(writer);
         timer.lap("registries");
@@ -2561,11 +2559,9 @@ impl Store {
                         "receiver observation requires one durably published syslog packet",
                     ));
                 }
-                receiver_stream::prepare(&writer, source, input, None, now)
+                input.next_position(source)
             })
-            .transpose()?
-            .flatten();
-        let receiver_lost = origin.receiver().is_some() && receiver.is_none();
+            .transpose()?;
         let mut tail_checkpoint = origin
             .tail()
             .map(|input| tail::prepare(&writer, source, format, input, record_count, now))
@@ -2592,7 +2588,7 @@ impl Store {
                         sequence: input.sequences[ordinal],
                     }
                 }),
-                receiver: receiver.as_ref().map(|prepared| prepared.position.clone()),
+                receiver: receiver.clone(),
                 tail: tail_checkpoint
                     .as_ref()
                     .map(|checkpoint| tail::TailPosition {
@@ -2640,9 +2636,6 @@ impl Store {
         {
             batch.put(tail::KEY, encoded);
         }
-        if let Some(receiver) = receiver {
-            receiver.publish(&mut batch);
-        }
         check_atomic_batch(origin, batch.size_in_bytes())?;
         writer
             .apply(
@@ -2678,19 +2671,11 @@ impl Store {
                 record_count as u64,
             );
         }
-        if let Some(input) = origin.receiver().filter(|_| receiver_lost) {
-            self.unlocked.stream_evidence.record(
-                stream_evidence::LostStreamKind::Receiver,
-                source,
-                input.instance(),
-                1,
-            );
-        }
         writer.receipt(artifact, mode)
     }
 
-    /// Gap evidence lost to a full receiver-window registry since the
-    /// store opened, per stream and bounded; it takes no writer lock (#215).
+    /// Stream evidence lost since the store opened, per stream and bounded; it takes no
+    /// writer lock. No producer or receiver registry exists, so nothing is recorded.
     #[must_use]
     pub fn stream_evidence_loss(&self) -> stream_evidence::StreamEvidenceLoss {
         self.unlocked.stream_evidence.report()

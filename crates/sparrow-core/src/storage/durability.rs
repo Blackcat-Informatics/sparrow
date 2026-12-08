@@ -222,19 +222,7 @@ impl Writer {
         super::store_counters::apply(&self.db, &mut batch)?;
         let manifest_features = super::manifest_retire::features(&self.db)?;
         if publication.manifest_retirement || manifest_features.is_some() {
-            let receiver_present = self.db.get(super::receiver_stream::KEY)?.is_some();
-            if manifest_features == Some(true)
-                && !receiver_present
-                && !publication.receiver_registry
-            {
-                return Err(Error::new(
-                    "STORAGE_FAILURE",
-                    "manifest store lost its required receiver registry",
-                )
-                .into());
-            }
-            let receiver = publication.receiver_registry
-                || receiver_present
+            let receiver = self.db.get(super::receiver_stream::KEY)?.is_some()
                 || manifest_features == Some(true);
             let watch = publication.watch_registry || self.db.get("watch_registry")?.is_some();
             batch.put(super::manifest_retire::FEATURES, [u8::from(receiver)]);
@@ -247,9 +235,7 @@ impl Writer {
                     super::manifest_retire::FORMAT
                 },
             )?;
-        } else if publication.receiver_registry
-            || self.db.get(super::receiver_stream::KEY)?.is_some()
-        {
+        } else if self.db.get(super::receiver_stream::KEY)?.is_some() {
             let watch = publication.watch_registry || self.db.get("watch_registry")?.is_some();
             super::writer_format::stage(
                 &self.db,

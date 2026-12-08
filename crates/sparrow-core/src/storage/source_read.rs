@@ -105,8 +105,6 @@ pub struct SourceSummary {
     pub tail_generation_ids: Vec<String>,
     /// Configured syslog listeners, including those with no retained packets.
     pub syslog_listener_ids: Vec<String>,
-    /// Retained durable receiver observation windows, including discard-only sources.
-    pub receiver_window_ids: Vec<String>,
 }
 
 /// The native occurrence metadata IRI for an exact intake key.
@@ -131,19 +129,16 @@ impl SourceSummary {
             watches: Vec::new(),
             tail_generation_ids: Vec::new(),
             syslog_listener_ids: Vec::new(),
-            receiver_window_ids: Vec::new(),
         }
     }
     fn capacity(&self) -> usize {
         512 + self.source_id.capacity() * 2
             + self.tail_generation_ids.capacity() * std::mem::size_of::<String>()
             + self.syslog_listener_ids.capacity() * std::mem::size_of::<String>()
-            + self.receiver_window_ids.capacity() * std::mem::size_of::<String>()
             + self
                 .tail_generation_ids
                 .iter()
                 .chain(self.syslog_listener_ids.iter())
-                .chain(self.receiver_window_ids.iter())
                 .map(String::capacity)
                 .sum::<usize>()
             + self.rdf_iri.capacity()
@@ -517,11 +512,6 @@ impl Store {
         let (registries, view, owed) = loop {
             let writer = self.lock()?;
             cancellation.checkpoint()?;
-            let receiver_bytes = writer
-                .db
-                .get(super::receiver_stream::KEY)?
-                .map_or(0, |bytes| bytes.len());
-            let windows = super::receiver_stream::registry(&writer)?;
             let tail_registry = writer.db.get(super::tail::KEY)?.ok_or_else(|| {
                 Error::new(
                     "STORAGE_FAILURE",
@@ -564,10 +554,10 @@ impl Store {
                     continue;
                 }
             };
-            let registries = (receiver_bytes, windows, tail_registry, store_id);
+            let registries = (tail_registry, store_id);
             break (registries, view, owed);
         };
-        let (receiver_bytes, windows, tail_registry, store_id) = registries;
+        let (tail_registry, store_id) = registries;
         // The capture's own admission time runs from here, after the owed pass.
         let started = Instant::now();
         let finished = |source: &str, stored: Option<super::source_summary::Counts>| match &owed {
@@ -709,27 +699,6 @@ impl Store {
                         "allocated syslog listener references exceed source capture capacity",
                     ));
                 }
-            }
-        }
-        admission.entry(receiver_bytes)?;
-        for window in windows {
-            admission.entry(0)?;
-            if window.expires_at > now
-                && query
-                    .selector
-                    .source
-                    .as_ref()
-                    .is_none_or(|wanted| wanted == &window.source)
-            {
-                let row = admit_source(&mut rows, &window.source, &mut capacity)?;
-                capacity += window.id.capacity() + std::mem::size_of::<String>();
-                if capacity > CAPTURE_BYTES {
-                    return Err(Error::new(
-                        "RESOURCE_LIMIT",
-                        "receiver window references exceed source capture capacity",
-                    ));
-                }
-                row.receiver_window_ids.push(window.id);
             }
         }
         admission.entry(tail_registry.len())?;
@@ -890,7 +859,6 @@ impl Store {
             cancellation.checkpoint()?;
             row.tail_generation_ids.sort();
             row.syslog_listener_ids.sort();
-            row.receiver_window_ids.sort();
             row.watches.sort_by(|a, b| a.watch_id.cmp(&b.watch_id));
         }
         let snapshot = catalog_lease::Snapshot {

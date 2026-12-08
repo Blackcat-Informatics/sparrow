@@ -612,9 +612,8 @@ configured RFC 6587 framing mode; octet counting is preferred. UDP ingestion is
 optional and reports drops, truncation, and malformed messages without promising
 acknowledged delivery. Preserve raw messages. Do not silently invent a year or
 time zone for an ambiguous legacy timestamp. Durable receiver positions describe
-commit order and classified local discards separately from sender sequences;
-sender/network/kernel and pre-commit continuity remain unknown. Finite receiver
-summaries never extend raw retention and are not renewed by evidence pins.
+commit order separately from sender sequences; no receiver registry or continuity
+is kept, and sender/network/kernel and pre-commit loss remain unknown.
 [Syslog messages](https://www.rfc-editor.org/rfc/rfc5424.html),
 [TCP framing](https://www.rfc-editor.org/rfc/rfc6587.html).
 

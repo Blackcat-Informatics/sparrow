@@ -104,10 +104,7 @@ pub use storage::rdf_view::{
     SparqlTextRelations, StoredRdfView, TEXT_RELATION_IRI_BYTES, sparql_term_node_bytes,
     sparql_term_wire_bytes,
 };
-pub use storage::receiver_stream::{
-    MAX_RECEIVER_REGISTRY_BYTES, MAX_RECEIVER_WINDOWS, ReceiverDiscard, ReceiverPosition,
-    ReceiverWindow, SyslogReceiver,
-};
+pub use storage::receiver_stream::{ReceiverDiscard, ReceiverPosition, SyslogReceiver};
 pub use storage::recompression::{
     RECOMPRESSION_SETTLE_SECONDS, RecompressionPhase, RecompressionStatus,
 };
@@ -119,7 +116,6 @@ pub use storage::result_read::ResultPage;
 pub use storage::retention_metrics::{RetentionMetrics, RetentionReadLimits};
 #[cfg(feature = "test-support")]
 pub use storage::retire_artifact_rdf_for_legacy_fixture;
-pub use storage::sequence_window::{MAX_SEQUENCE_GAPS, SequenceGap};
 pub use storage::source_read::{
     SourcePageBody, SourceRead, SourceReadPage, SourceSelector, SourceSummary, SourceSyslogBinding,
     SourceWatchBinding, SourceWatchInfo,

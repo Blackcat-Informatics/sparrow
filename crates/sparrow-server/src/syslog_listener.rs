@@ -963,7 +963,7 @@ async fn publish(
 ) -> io::Result<Published> {
     enum Attempt {
         Stored { failed: bool, stamped: Stamped },
-        Refused { durable: bool },
+        Refused,
         Pressured,
         Failed(String),
     }
@@ -1011,18 +1011,7 @@ async fn publish(
             Err(error) if error.code == "STORAGE_PRESSURE" => {
                 return Ok(Attempt::Pressured);
             }
-            // A full receiver-window registry no longer refuses (#215): the packet is stored
-            // without a window and the store counts the lost evidence.
-            Err(error) if error.code == "RESOURCE_LIMIT" => {
-                return record_discard(
-                    &store,
-                    &source,
-                    &receiver,
-                    sparrow_core::ReceiverDiscard::Refused,
-                    now,
-                )
-                .map(|durable| Attempt::Refused { durable });
-            }
+            Err(error) if error.code == "RESOURCE_LIMIT" => return Ok(Attempt::Refused),
             Err(error) if store_wide(error.code) => return Ok(Attempt::Failed(error.to_string())),
             Err(error) => return Err(error),
         };
@@ -1089,14 +1078,10 @@ async fn publish(
             }
             Ok(Published::Stored)
         }
-        Attempt::Refused { durable } => {
+        Attempt::Refused => {
             metrics.update(|status| {
                 increment(&mut status.counts.refused)?;
-                status.failure = Some(if durable {
-                    "packet refused by storage admission".into()
-                } else {
-                    NOT_DURABLE.into()
-                });
+                status.failure = Some("packet refused by storage admission".into());
                 Ok(())
             })?;
             Ok(Published::Refused)
@@ -1263,56 +1248,9 @@ fn note_store_failure(metrics: &Metrics, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-const NOT_DURABLE: &str = "storage pressure refused the discard count; discards are counted in memory only until writes resume";
-
-/// Count a discard durably, or report `false` when storage pressure (including the
-/// free-space floor) refuses the count. Intake keeps running and the in-memory
-/// counters still advance.
-fn record_discard(
-    store: &sparrow_core::Store,
-    source: &str,
-    receiver: &sparrow_core::SyslogReceiver,
-    reason: sparrow_core::ReceiverDiscard,
-    now: u64,
-) -> Result<bool, sparrow_core::Error> {
-    match store.discard_syslog(source, receiver, reason, now) {
-        Ok(_) => Ok(true),
-        Err(error) if error.code == "STORAGE_PRESSURE" => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// One bounded waiter per admitted listener/connection; shutdown joins the control write.
-async fn discard(
-    store: &sparrow_core::Store,
-    metrics: &Metrics,
-    operations: &Arc<Semaphore>,
-    reason: sparrow_core::ReceiverDiscard,
-) -> io::Result<()> {
-    let permit = operations
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(io::Error::other)?;
-    let status = metrics.snapshot()?;
-    let store = store.clone();
-    let durable = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        record_discard(
-            &store,
-            &status.definition.source,
-            &status.receiver,
-            reason,
-            crate::now()?,
-        )
-    })
-    .await
-    .map_err(io::Error::other)?
-    .map_err(io::Error::other)?;
+/// Count one local discard in the listener's counters.
+fn discard(metrics: &Metrics, reason: sparrow_core::ReceiverDiscard) -> io::Result<()> {
     metrics.update(|status| {
-        if !durable {
-            status.failure = Some(NOT_DURABLE.into());
-        }
         increment(match reason {
             sparrow_core::ReceiverDiscard::Refused => &mut status.counts.refused,
             sparrow_core::ReceiverDiscard::Truncated => &mut status.counts.truncated,
@@ -1714,13 +1652,7 @@ async fn receive_tcp<R: AsyncRead + Unpin>(
             Ok(Some(first)) => first,
             Ok(None) => return Ok(()),
             Err(error) => {
-                discard(
-                    &store,
-                    metrics,
-                    &operations,
-                    sparrow_core::ReceiverDiscard::FramingFailure,
-                )
-                .await?;
+                discard(metrics, sparrow_core::ReceiverDiscard::FramingFailure)?;
                 metrics.update(|status| {
                     status.failure = Some(error.to_string());
                     Ok(())
@@ -1770,13 +1702,7 @@ async fn receive_tcp<R: AsyncRead + Unpin>(
         }
         let accepted = published == Published::Stored;
         if frame.truncated {
-            discard(
-                &store,
-                metrics,
-                &operations,
-                sparrow_core::ReceiverDiscard::Truncated,
-            )
-            .await?;
+            discard(metrics, sparrow_core::ReceiverDiscard::Truncated)?;
         }
         let closing = match frame.fault {
             None => closing,
@@ -1790,7 +1716,7 @@ async fn receive_tcp<R: AsyncRead + Unpin>(
                         "TCP frame deadline expired; continuity unknown".into(),
                     ),
                 };
-                discard(&store, metrics, &operations, reason).await?;
+                discard(metrics, reason)?;
                 metrics.update(|status| {
                     status.failure = Some(message);
                     Ok(())

@@ -3118,7 +3118,6 @@ present, it must match that HTTP origin.
 | `diagnostic_define`, `diagnostic_get` | Source and optional pointer mappings | Immutable normalized diagnostic interpretation profile. |
 | `retention_metrics` | Store ID and finite catalog/payload/visit limits | Logical retained window and shared payload ownership; no physical reclamation certificate. |
 | `payload_lookup` | Store ID, payload id, optional cursor and page size | The held artifacts of one content digest, from the payload id index; exact once the `payload-index` migration completes, pending before. |
-| `receiver_window_get` | Store ID and exact window ID | Finite receiver ordering, observed gaps and explicit unknown continuity. |
 | `syslog_listener_get` | Store, source and listener IDs | Actual binding, framing, limits and process-scoped counters. |
 | `file_generation_get` | Store ID and generation ID | Original file declaration, durable checkpoint and terminal/completion evidence. |
 | `file_finish`, `file_finish_get` | Immutable original completion intent | Retained producer-finish admission/progress; no source deletion. |
@@ -3304,9 +3303,9 @@ metadata layer. The Source IRI is the same identity exposed by `sources_list`.
 Records with a declared producer position, tail generation, or receiver window
 link through `stream` to that identity; existing `fileGeneration` and
 `receiverWindow` links remain available. Ordinary file imports do not invent a
-Stream. A receiver window denotes bounded observed intake, not certified sender
-continuity. Mutable registry counters, gap history and current stream state
-remain available through their typed endpoints rather than immutable RDF facts.
+Stream. A receiver window identifier names one listener instance under one
+source and carries no sender continuity. Mutable stream state is not an
+immutable RDF fact.
 
 These facts belong to the occurrence's metadata graph. Identical facts collapse
 in the default union; named graphs preserve their occurrence contexts. A pinned
@@ -4033,8 +4032,7 @@ stream or discards a frame:
   `refused_writes`) count attempts and rise by one per offer; the listener's
   held counters count frames.
   Refusals that no retry can change (`RESOURCE_LIMIT`) are not held; they keep
-  their counted discard. A full receiver-window registry is not a refusal at all: the packet is stored without a window update and the store counts the lost
-  evidence.
+  their counted discard.
 
 UDP has no sender to hold, so a UDP listener holds differently. It runs a
 reader and a publisher joined by a first-in first-out queue bounded in bytes:
@@ -4332,7 +4330,7 @@ with `source`, one row per source without. A selected or bound source without a
 counter row costs one more entry, a probe of its artifact index that proves it
 has no counted entries; finding one is a `STORAGE_FAILURE` naming the source.
 It never reads the record catalog.
-Bindings (watches, producer and receiver windows, tail generations, mapping
+Bindings (watches, tail generations, mapping
 profiles) are charged as before. Immutable time/diagnostic mapping IDs are optional;
 use their existing get operations for definitions. Declared mapping and
 configured watch sources remain discoverable with zero retained input.
@@ -4388,58 +4386,36 @@ unknown. Durable observations are separate from these process-lifetime counters.
 
 ### Durable syslog receiver observations (schema 48)
 
-Configured listeners publish each accepted packet, its immutable `receiver`
-position and its receiver window in one synchronized WAL batch. The position's
-`window_id` and one-based `sequence` name **durable observation commit order**,
-not network arrival order or a sender sequence. Concurrent TCP connections may
-commit in a different order than their read timestamps. Failed protocol
-interpretation still accepts the complete raw packet and a position. Ordinary
-typed syslog uploads have no fabricated receiver position.
+Configured listeners publish each accepted packet and its immutable `receiver`
+position in one synchronized WAL batch. Receiver identities are accepted and
+validated per request; each record keeps its receiver position, an opaque
+window identifier derived from the listener and source plus the observation
+fields. The position's `window_id` and one-based `sequence` order observations of
+one listener instance under one source; they are not network arrival order or a
+sender sequence. Concurrent TCP connections may commit in a different order than
+their read timestamps. Failed protocol interpretation still accepts the complete
+raw packet and a position. Ordinary typed syslog uploads have no fabricated
+receiver position.
 Use full typed record/context metadata, including CLI `context STORE_ID
 RECORD_ID --before 0 --after 0`, to resolve a search result's receiver position.
 
-A full receiver-window registry never refuses a packet: the packet is stored
-without a receiver position, a classified discard is not recorded, and either is
-counted per stream in status `stream_evidence_loss` (kind `receiver`, with the source
-and receiver instance) instead of counting a pressure discard.
+No receiver registry, gap evidence or receiver continuity is kept: sender,
+network, kernel and pre-commit loss are not recorded, and an absent ordinal is
+not evidence of loss. The `receiverWindowGet` method, the `receiver_window_get`
+tool, the CLI `receiver-window` command and source-row `receiver_window_ids` are
+removed; their ordinals are reserved and not reused. Native occurrence RDF adds
+`receiverWindow` and typed `receiverSequence` through PurRDF's builder.
 
-Known local refused packets publish a classified observation without a packet
-occurrence. A UDP datagram is kept whole. A TCP frame that is oversize, cut by
-end of stream, broken or stalled publishes the bytes read as a packet and also
-records its classified observation.
-The listener waits for the same bounded global operation admission before these
-control writes; there is at most one waiter per admitted listener/connection.
-Shutdown joins admitted control writes. Storage admission refusals may be
-classified; an uncertain storage failure stops the intake group without claiming
-a known discarded packet. Failed history publication is a visible intake
-failure, never a successful counter update. A TCP connection at the ceiling is
-not rejected, so no connection count exists.
+A UDP datagram is kept whole. A TCP frame that is oversize, cut by end of stream,
+broken or stalled publishes the bytes read as a packet; the listener counts the
+cut, the framing failure or the timeout in its process-lifetime counters. Local
+discards are counted there and not stored. Storage admission refusals may be
+classified; an uncertain storage failure stops the intake group. A TCP
+connection at the ceiling is not rejected, so no connection count exists.
 
-`ReceiverWindow` exposes exact observations, accepted/discarded totals, counts
-for the four local discard classes, at most 16 recent inclusive discard ordinal
-ranges and `gaps_complete`. Trimming older ranges preserves aggregate counts.
-Every reply has `continuity_unknown=true` and `pre_commit_loss_unknown=true`:
-there is no sender receipt, and sender/network/kernel or observations lost before
-their durable commit cannot be reconstructed. These ranges identify known local
-discard observations, not unobserved sender sequence gaps.
-
-Each listener startup creates a fresh opaque instance. The registry admits 64
-windows and 128 KiB of encoded metadata, with a deadline 30 days after its latest
-observation timestamp. Pins protect record positions and bytes but never renew
-receiver summaries. A still-running instance after summary expiry receives a
-new window ID and starts at ordinal one. Empty listeners remain discoverable
-through current bindings without creating invented durable observations.
-
-Sources freeze sorted `receiver_window_ids`, including discard-only sources.
-Resolve them with typed `receiverWindowGet`, CLI `receiver-window STORE_ID
-WINDOW_ID`, or closed read-only MCP `receiver_window_get` using `store_id` and
-`window_id`. Current schema and exact store identity are required; stale schemas,
-wrong stores, wrong ID kinds and absent/expired windows refuse explicitly.
-References are not pins and do not guarantee a later lookup. Native occurrence
-RDF adds `receiverWindow` and typed `receiverSequence` through PurRDF's builder.
-The first receiver publication fences the store at format 40, or 41 with watch
-state; older writers refuse. Stores without receiver observations keep their
-existing fence. Subsequent writes preserve this fence and existing pressure state.
+A store written before the registry was removed keeps its
+`syslog-receiver-registry` row. The row is neither read nor written, opening such
+a store needs no migration, and existing records keep their receiver position.
 
 ### Structured producer sequence windows (schema 35)
 
@@ -4503,7 +4479,7 @@ sheds that window's oldest exact gap intervals (`gaps_complete=false`, counts ex
 rather than refusing. A new window that cannot fit is treated as full, and an
 existing window with nothing left to shed takes the batch without a window update
 and counts it as lost; a later batch of that stream may then show those positions
-as a gap. The same holds for receiver windows.
+as a gap.
 
 Source time mapping on the event route. The daemon binds each event source's
 `/event_time` (Unix milliseconds) mapping on its first batch. The mapping registry holds at

@@ -133,7 +133,6 @@ classify! {
         // Releases an in-memory query capture; it writes nothing to the store.
         result_release: ResultReleaseParams, ResultReleaseResults;
         syslog_listener_get: SyslogListenerGetParams, SyslogListenerGetResults;
-        receiver_window_get: ReceiverWindowGetParams, ReceiverWindowGetResults;
         ingest_status: IngestStatusParams, IngestStatusResults;
         ingest_part_receipt: IngestPartReceiptParams, IngestPartReceiptResults;
         payload_lookup: PayloadLookupParams, PayloadLookupResults;

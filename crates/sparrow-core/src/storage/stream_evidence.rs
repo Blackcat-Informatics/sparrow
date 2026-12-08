@@ -3,13 +3,10 @@
 
 //! Count of evidence lost because a bookkeeping registry could not hold a row (#215, #227).
 //!
-//! A full receiver-window registry never refuses a log: the log is stored
-//! without a window position. What is lost is that stream's gap evidence for those positions.
-//! The loss is counted here, per stream, in memory for the life of the process, and shown in
-//! status. Nothing here is a stored format.
-//!
-//! The same ledger type counts source-time mappings that a full source registry could not
-//! hold (#227); the store keeps that one separate, so status can show it in its own field.
+//! The ledger type counts source-time mappings that a full source registry could not hold
+//! (#227), per source, in memory for the life of the process, and shown in status. Nothing
+//! here is a stored format. The producer and receiver kinds are never recorded: neither keeps
+//! a registry, so there is no window to fill.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};

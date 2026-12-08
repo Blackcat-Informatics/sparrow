@@ -46,7 +46,6 @@ pub(super) struct Publication {
     pub(super) earliest: Option<Vec<u8>>,
     pub(super) pressure_wait: bool,
     pub(super) watch_registry: bool,
-    pub(super) receiver_registry: bool,
     pub(super) manifest_retirement: bool,
     pub(super) owned_rdf_metadata: bool,
     invalid: bool,
@@ -72,7 +71,6 @@ impl WriteBatchIteratorCf for Publication {
                 key.starts_with(b"artifact-rdf:") || key.starts_with(b"provenance-rdf:");
             self.pressure_wait |= key == super::pressure::WAIT_KEY.as_bytes();
             self.watch_registry |= key == b"watch_registry";
-            self.receiver_registry |= key == super::receiver_stream::KEY.as_bytes();
             self.manifest_retirement |= key.starts_with(super::manifest_retire::PREFIX);
         }
         if cf_id == 0

@@ -164,9 +164,7 @@ fn the_migration_indexes_artifacts_ingested_before_it_existed_and_new_ingest_sta
 /// restages the manifest family, and a second open changes nothing.
 #[test]
 fn a_340_intake_manifest_store_is_lifted_to_395_at_open_and_stays_there() {
-    use sparrow_core::{
-        Durability, EvictionLimits, Intake, PeerCredential, ReceiverDiscard, SyslogReceiver,
-    };
+    use sparrow_core::{Durability, EvictionLimits, Intake, PeerCredential};
     let config = || sparrow_test_support::storage_config!(Config);
     let format = |store: &Store, now| store.status(now).unwrap()["store_format"].clone();
     let dir = tempfile::tempdir().unwrap();
@@ -198,10 +196,6 @@ fn a_340_intake_manifest_store_is_lifted_to_395_at_open_and_stays_there() {
         )
         .unwrap();
     store.watch_registry_replace(None, b"watch-state").unwrap();
-    let receiver = SyslogReceiver::new("udp", "udp").unwrap();
-    store
-        .discard_syslog("receiver", &receiver, ReceiverDiscard::Truncated, 2)
-        .unwrap();
     drop(store);
     let db = catalog_db(dir.path()).unwrap();
     sparrow_core::remove_payload_index_for_legacy_fixture(&db).unwrap();
