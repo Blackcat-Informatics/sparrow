@@ -235,7 +235,7 @@ impl Catalog {
     /// Fails when no closed segment has `sequence`, when its durability is unknown, when
     /// the digest is not a valid digest token (see [`valid_digest`]), and when the state
     /// cannot be saved.
-    pub(super) fn mark_archived(
+    pub(super) fn record_archive_copy(
         &mut self,
         sequence: SegmentSequence,
         copy: ArchiveCopy,

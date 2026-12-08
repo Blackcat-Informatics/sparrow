@@ -106,10 +106,10 @@ sequence still yields a higher sequence.
   next open reads it. A state save that fails is
   logged and the catalogue stays dirty: the next save retries it, and the next open reads
   any segment the state file misses. The writer keeps appending through a failed save.
-- `pin` and `unpin` take a sequence of a closed segment. `mark_archived` records the
+- `pin` and `unpin` take a sequence of a closed segment. `record_archive_copy` records the
   length and digest of an archive copy that the caller has verified; the store does not
   verify the archive itself. The digest is one non-empty ASCII token without whitespace,
-  and it is not `-`, which a state line reserves for an absent value. `mark_archived`
+  and it is not `-`, which a state line reserves for an absent value. `record_archive_copy`
   refuses a segment of unknown durability.
 
 ### 4.2 Retention

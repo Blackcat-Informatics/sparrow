@@ -1012,7 +1012,7 @@ fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
     let path = dir.join(older.file_name());
     fixture
         .store
-        .mark_archived(
+        .record_archive_copy(
             older,
             ArchiveCopy {
                 bytes: older_bytes,
@@ -1053,13 +1053,13 @@ fn retention_keeps_a_segment_that_is_pinned_unarchived_mismatched_or_unexpired()
     };
     fixture
         .store
-        .mark_archived(sequence, copy(bytes + 1))
+        .record_archive_copy(sequence, copy(bytes + 1))
         .expect("marked");
     assert!(fixture.store.retain().expect("retains").is_empty());
 
     fixture
         .store
-        .mark_archived(sequence, copy(bytes))
+        .record_archive_copy(sequence, copy(bytes))
         .expect("marked");
     fixture.store.pin(sequence).expect("pinned");
     assert!(fixture.store.retain().expect("retains").is_empty());
@@ -1089,7 +1089,7 @@ fn the_catalogue_survives_a_restart_with_its_marks_and_receipt_range() {
     let bytes = file_len(dir.path(), sequence);
     wait_for_catalog(&store, bytes + file_len(dir.path(), newer));
     store
-        .mark_archived(
+        .record_archive_copy(
             sequence,
             ArchiveCopy {
                 bytes,
@@ -1131,12 +1131,14 @@ fn retention_never_deletes_or_marks_the_open_segment() {
         bytes: file_len(dir.path(), older),
         digest: "sha256-test".to_owned(),
     };
-    store.mark_archived(older, copy.clone()).expect("marked");
+    store
+        .record_archive_copy(older, copy.clone())
+        .expect("marked");
     assert_eq!(store.retain().expect("retains"), vec![older]);
     assert!(dir.path().join(newer.file_name()).exists());
     assert!(dir.path().join(open.file_name()).exists());
     let error = store
-        .mark_archived(open, copy)
+        .record_archive_copy(open, copy)
         .expect_err("the open segment has no entry");
     assert_eq!(error.code, "INVALID_ARGUMENT");
     let error = store.pin(open).expect_err("the open segment has no entry");
@@ -1218,7 +1220,7 @@ fn a_close_whose_sync_fails_is_counted_with_unknown_durability_and_never_archive
     let store = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens");
     assert_eq!(store.catalog_bytes(), bytes);
     let error = store
-        .mark_archived(
+        .record_archive_copy(
             failed,
             ArchiveCopy {
                 bytes,
@@ -1243,7 +1245,7 @@ fn the_highest_closed_segment_is_kept_when_it_is_expired_and_archived() {
     for sequence in [older, newer] {
         fixture
             .store
-            .mark_archived(
+            .record_archive_copy(
                 sequence,
                 ArchiveCopy {
                     bytes: file_len(dir, sequence),
@@ -1331,7 +1333,7 @@ fn an_archive_digest_that_is_not_a_token_is_refused_and_the_state_still_opens() 
         SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("reopens");
     for digest in ["-", "", "a b", "sha\t256"] {
         let error = store
-            .mark_archived(
+            .record_archive_copy(
                 sequence,
                 ArchiveCopy {
                     bytes,

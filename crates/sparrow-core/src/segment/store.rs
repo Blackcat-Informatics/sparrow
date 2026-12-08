@@ -415,8 +415,12 @@ impl SegmentStore {
     /// Fails when no closed segment has `sequence`, when the segment's durability is
     /// unknown (its close failed a sync), when the digest is not one token without
     /// whitespace, and when the state cannot be saved.
-    pub fn mark_archived(&self, sequence: SegmentSequence, copy: ArchiveCopy) -> Result<(), Error> {
-        self.lock_catalog().mark_archived(sequence, copy)
+    pub fn record_archive_copy(
+        &self,
+        sequence: SegmentSequence,
+        copy: ArchiveCopy,
+    ) -> Result<(), Error> {
+        self.lock_catalog().record_archive_copy(sequence, copy)
     }
 
     /// Delete each closed segment that is unpinned, archived at its current length and
