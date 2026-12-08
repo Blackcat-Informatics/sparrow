@@ -93,7 +93,7 @@ pub fn compact(
     budget: CompactionBudget,
 ) -> Result<Vec<u8>, CompactError> {
     let segment = read(bytes, sequence).map_err(|source| CompactError::Read { source })?;
-    if segment.end.state != SegmentEndState::AtValidCommit {
+    if segment.end.state != SegmentEndState::AtValidCommit || segment.end.trailing_bytes != 0 {
         return Err(CompactError::NotClosed {
             state: segment.end.state,
         });

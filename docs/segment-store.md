@@ -57,11 +57,11 @@ sequence still yields a higher sequence.
   segment that was open when the last store stopped. It is left as written: a header
   prefix or a torn tail stays in place and is never appended to. The next flush creates
   a new segment of a higher sequence.
-- A zero-filled tail on that segment is not a torn tail. The reader refuses it, so `open`
-  refuses the segment and blocks the store until an operator moves it out of the
-  directory, which also removes its records from the store. A power loss can leave such a
-  tail where the unsynced bytes were. This is a limit of the store's reader; it is not
-  handled by a repair.
+- A zero-filled tail on that segment is not a torn tail and is not damage. The reader
+  strips the zero bytes after the last frame, reads the rest, and reports the zero bytes
+  as trailing; `open` leaves the segment as written. A power loss can leave such a tail
+  where the unsynced bytes were. A torn tail whose last bytes are zero reads as torn: the
+  zero bytes are trailing with the rest of the torn tail.
 - A restart reports no count of records lost to a truncated tail. The unknown-durability
   counters are per process and are not persisted, so a restart does not count the records
   of receipts acknowledged before their sync that a power loss took.

@@ -597,6 +597,27 @@ fn a_highest_segment_with_a_torn_end_opens_and_stays_as_written() {
     }
 }
 
+/// INVARIANT: a highest segment followed by zero bytes, as a filesystem leaves a
+/// file whose size grew before its data reached disk, opens like a torn end: the
+/// store leaves the file as written and starts a higher sequence.
+#[test]
+fn a_highest_segment_with_a_zero_tail_opens_and_stays_as_written() {
+    for zeros in [1, 7, 4096] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let sequence = SegmentSequence::new(T0 - 5);
+        let path = written_segment(dir.path(), sequence);
+        let mut padded = fs::read(&path).expect("the file");
+        padded.resize(padded.len() + zeros, 0);
+        fs::write(&path, &padded).expect("the padded file");
+
+        let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
+        let receipt = store.appender().append(request(&["a"])).expect("appended");
+        assert!(seq(&receipt) > sequence);
+        store.shutdown().expect("the store shuts down");
+        assert_eq!(fs::read(&path).expect("the file"), padded);
+    }
+}
+
 /// INVARIANT: a highest segment the reader refuses fails the open, with the file
 /// named, and the store neither removes nor rewrites it.
 #[test]
