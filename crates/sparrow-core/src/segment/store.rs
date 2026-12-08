@@ -412,8 +412,9 @@ impl SegmentStore {
     /// verified it. Retention deletes the segment only after this.
     ///
     /// # Errors
-    /// Fails when no closed segment has `sequence`, when the digest is not one token
-    /// without whitespace, and when the state cannot be saved.
+    /// Fails when no closed segment has `sequence`, when the segment's durability is
+    /// unknown (its close failed a sync), when the digest is not one token without
+    /// whitespace, and when the state cannot be saved.
     pub fn mark_archived(&self, sequence: SegmentSequence, copy: ArchiveCopy) -> Result<(), Error> {
         self.lock_catalog().mark_archived(sequence, copy)
     }

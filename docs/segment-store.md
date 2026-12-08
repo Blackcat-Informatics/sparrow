@@ -85,14 +85,22 @@ sequence still yields a higher sequence.
   removed at open.
 - `open` refuses a state file it cannot parse, naming the file and the line. It drops an
   entry whose file is gone. It reads and records each closed segment that has no entry.
-  Before it records a segment read at open, it syncs the segment's file, so an entry
-  never describes bytes that a power loss could still remove. `open` is refused when that
-  sync fails; the error names the file, and the segment stays in place.
-- A close that fails is recorded from its segment file. When the close's own sync failed,
-  the entry records unknown durability: the file is read but not synced, because a failed
-  fsync leaves no later sync that establishes the segment's bytes. Such a segment counts
-  in `catalog_bytes`, has no archive mark, and is never eligible for archive; retention
-  never deletes it. The store has no operation that clears unknown durability. Otherwise
+  Before it records a segment read at open, it syncs the segment's file. A sync that
+  succeeds at open does not prove the bytes survived an earlier failed sync (section 4.1),
+  so an entry recorded this way is durable only if its segment's own close did not fail.
+  `open` is refused when that sync fails; the error names the file, and the segment stays
+  in place.
+- A close that fails is recorded from its segment file. When the close reports a failed
+  sync, or covers fewer records than it wrote, the entry records unknown durability: the
+  file is read but not synced, because a failed fsync leaves no later sync that
+  establishes the segment's bytes. Such a segment counts in `catalog_bytes`, has no archive
+  mark, and is never eligible for archive; retention never deletes it. The store has no
+  operation that clears unknown durability.
+- The unknown mark reaches the state file only through the save that follows the close. If
+  that save fails, or the process stops before it, the next open cannot tell the segment
+  from one whose close succeeded, and records it as durable. The failed save is logged.
+  A close that reports another failure with every record covered is recorded as durable.
+  Otherwise
   the file is synced before it is recorded; a segment whose sync fails is not recorded,
   and the next open reads it and syncs it again. A close that panics is not recorded; the
   next open reads it. A state save that fails is
@@ -197,8 +205,9 @@ sequence still yields a higher sequence.
   its unlinks and their directory sync. The writer thread does not take the lock, but it
   waits for the seal thread at the pending bound, so a long save or retention can hold
   intake there.
-- A close whose own sync fails is recorded with unknown durability (section 4.1). It is
-  never eligible for archive, however the close reports its records.
+- A close that reports a failed sync, or covers fewer records than it wrote, is recorded
+  with unknown durability (section 4.1). It is never eligible for archive, however the
+  close reports its records.
 - The seal thread closes each rolled segment, in the order the segments were rolled.
   Closing a segment syncs it and waits for any sync in flight on its handle. A rolled
   segment is not reported sealed, durable or eligible for archive until that close
