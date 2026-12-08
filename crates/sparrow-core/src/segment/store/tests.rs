@@ -862,3 +862,38 @@ fn a_failed_deferred_fsync_is_counted_and_the_next_segment_takes_the_appends() {
     assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
 }
+
+/// INVARIANT: a close that panics on the seal thread does not stop the seal thread.
+/// The panicking segment is counted as a failed sync with all its records of unknown
+/// durability, and the segments after it are still sealed, so a later roll does not
+/// wait for a seal that can never finish.
+#[test]
+fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_seal() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    fixture.append(&["a"]).expect("appended");
+    fixture
+        .plan
+        .faults(0)
+        .on_sync_all
+        .set(|| panic!("the close panics"));
+    let first = fixture
+        .append(&["b"])
+        .expect("the roll is acknowledged before its close");
+    let second = fixture
+        .append(&["c"])
+        .expect("appended into the next segment");
+    let third = fixture
+        .append(&["d"])
+        .expect("the next segment rolls and its seal runs after the panic");
+    assert_eq!(seq(&third), seq(&second));
+
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.failed_syncs, 1);
+    assert_eq!(shutdown.stats.unknown_durability_records, 2);
+    assert_eq!(shutdown.stats.rolls.records, 2);
+    assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&second)), ["c", "d"]);
+}

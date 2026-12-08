@@ -101,7 +101,7 @@ sequence still yields a higher sequence.
   thread. A roll only hands over: the next flush creates the next segment. The answers
   to a flush go out before the roll's fsync. The writer thread waits only while
   `MAX_PENDING_SEALS` rolled segments await their seal; it then takes intake again.
-  The time spent handing over a rolled segment and creating the next one is counted.
+  `roll_time` counts the time the seal thread spends closing each rolled segment.
 - A segment whose counter would pass its range returns `Exhausted`. The store closes
   the segment and appends the flush to the next one. Any other refusal of a gathered
   flush breaks an invariant of the store: its requests receive the error and the
@@ -116,7 +116,8 @@ sequence still yields a higher sequence.
 - A second thread owns the sync handle of the open segment. Every `sync_interval` (two
   seconds by default) it syncs the segment through the handle. On a roll, the writer
   thread hands it the next segment's handle when that segment is created, and the
-  thread drops the old handle only then, after the old segment is closed.
+  thread drops the old handle then. The old segment may still await its seal; the seal
+  closes it through the segment's own file, so dropping the handle does not end the seal.
 - A sync that fails is reported to the writer thread as a failure of that segment. The
   sync thread makes no further call on that segment's handle. A report about a segment
   that is not the open one is ignored: that segment is already closed.
@@ -137,14 +138,18 @@ sequence still yields a higher sequence.
 
 - A failed write or encoding fails the open segment. The writer cuts the flush back
   out of the file. The requests of that flush receive `STORAGE_PRESSURE`, which is
-  retryable. The writer thread closes the segment and logs the close report before it
-  takes another request; the next flush creates a new segment.
+  retryable. The writer thread hands the segment to the seal thread and takes its next
+  request; the seal thread closes the segment and logs the close report. The next flush
+  creates a new segment.
 - A failed fsync of a rolled segment, made by the seal thread, fails that segment and no
   request. The failure is counted and logged on the seal thread, as a failed sync, with
-  the segment's records of unknown durability. It is not retried, and the sync thread
-  makes no further call on that handle.
+  the segment's records of unknown durability. It is not retried: the seal thread makes
+  one close, and no fsync of that segment's file is made after it.
+- A close that panics on the seal thread is caught. The segment is counted as a failed
+  sync, all of its written records are counted as unknown durability, and the panic is
+  logged. The seal thread continues with the next rolled segment.
 - A failed sync fails the open segment and no request. On the report, the writer
-  thread closes the segment before it takes another request. A flush that the failed
+  thread hands the segment to the seal thread before it takes another request. A flush that the failed
   segment refuses with the standing sync failure wrote nothing, so the writer thread
   appends it to the next segment, and its request succeeds. A flush moves once: a
   second refusal fails its requests with `STORAGE_PRESSURE`.

@@ -292,9 +292,18 @@ impl SegmentStore {
         let gate = Arc::new(Gate::default());
         let sealer = {
             let (stats, gate) = (Arc::clone(&stats), Arc::clone(&gate));
-            spawn("sparrow-segment-seal", move || {
+            match spawn("sparrow-segment-seal", move || {
                 seal::run(sealed, stats, gate);
-            })?
+            }) {
+                Ok(sealer) => sealer,
+                Err(error) => {
+                    // No segment exists yet; stop the sync thread the way a failed
+                    // writer spawn does.
+                    drop(sync.send(SyncCommand::Stop));
+                    drop(syncer.join());
+                    return Err(error);
+                }
+            }
         };
         let wiring = Wiring {
             queue: Arc::clone(&queue),
@@ -346,7 +355,7 @@ impl SegmentStore {
     /// A request that arrives after this call starts returns `SHUTTING_DOWN`.
     ///
     /// # Errors
-    /// Fails when the writer thread or the sync thread panicked. A segment that
+    /// Fails when the writer, sync or seal thread panicked. A segment that
     /// fails to close is not an error here: the final counters and the failure are
     /// returned in [`StoreShutdown`].
     pub fn shutdown(mut self) -> Result<StoreShutdown, Error> {

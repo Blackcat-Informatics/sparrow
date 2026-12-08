@@ -300,14 +300,10 @@ fn close_claims_nothing_past_a_failed_sync_hidden_by_a_write_failure() {
     let (give, take) = mpsc::channel();
     faults.write.store(WRITE_REFUSED, Ordering::SeqCst);
     faults.sync_data.store(true, Ordering::SeqCst);
-    // The hook runs on every sync, so the writer leaves its slot only on the first.
-    let mut slot = Some(writer);
     faults.on_sync_data.set(move || {
-        if let Some(mut writer) = slot.take() {
-            let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
-            assert!(matches!(error, SegmentError::Write { .. }));
-            give.send(writer).expect("the writer returns");
-        }
+        let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
+        assert!(matches!(error, SegmentError::Write { .. }));
+        give.send(writer).expect("the writer returns");
     });
     let error = handle.sync().expect_err("the sync fails");
     assert!(
