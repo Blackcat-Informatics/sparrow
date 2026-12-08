@@ -31,9 +31,11 @@ retention (section 4). It enforces no disk budget: the catalogue reports the byt
   `<sequence>.gts`, the sequence as exactly 20 decimal digits, one lock file named
   `lock`, and the state file `state` of section 4. A save writes the temporary file
   `state.tmp` and renames it over `state`; `open` removes a `state.tmp` a crash left.
-  `open` refuses a directory that holds any other entry, naming the entry, before it
-  creates anything in it. A directory, or a file whose name is not exactly
-  `<20 digits>.gts` and is not `lock`, `state` or `state.tmp`, is another entry.
+  A recovered tail is kept in a side file `<20 digits>.tail` (section 4), and a copy
+  being written is `<20 digits>.tail.tmp`. `open` refuses a directory that holds any
+  other entry, naming the entry, before it creates anything in it. A directory, or a
+  file whose name is not exactly `<20 digits>.gts`, `<20 digits>.tail`, or
+  `<20 digits>.tail.tmp`, and is not `lock`, `state` or `state.tmp`, is another entry.
 - `open` creates the lock file if it is missing and takes an exclusive, non-blocking
   lock on it. A second store on the same directory is refused with an error naming
   the directory. The store holds the lock until shutdown, which closes the segment
@@ -54,22 +56,40 @@ sequence still yields a higher sequence.
 ## 4. Recovery at open
 
 - `open` reads the segment of the highest sequence with the segment reader. It is the
-  segment that was open when the last store stopped. It is left as written: a header
-  prefix or a torn tail stays in place and is never appended to. The next flush creates
-  a new segment of a higher sequence.
-- A zero-filled tail on that segment is not a torn tail and is not damage. The reader
-  strips the zero bytes after the last frame, reads the rest, and reports the zero bytes
-  as trailing; `open` leaves the segment as written. A power loss can leave such a tail
-  where the unsynced bytes were. A torn tail whose last bytes are zero reads as torn: the
-  zero bytes are trailing with the rest of the torn tail.
-- A restart reports no count of records lost to a truncated tail. The unknown-durability
-  counters are per process and are not persisted, so a restart does not count the records
-  of receipts acknowledged before their sync that a power loss took.
+  segment that was open when the last store stopped. The next flush creates a new
+  segment of a higher sequence.
 - `open` reads each other segment only when the state file does not describe it (section
   4.1). A segment that the state file describes is not read at open.
-- A segment the reader refuses fails `open` with the reader's error and the file's path.
-  The store neither removes nor rewrites it. A damaged segment is evidence, so it blocks
-  intake until an operator moves it out of the directory.
+- A segment with bytes after its last valid frame is recovered at open. Those bytes are
+  a torn frame, a header prefix, or a zero-filled tail; a zero-filled tail is the bytes a
+  filesystem leaves when its size grew before its data reached disk. The reader strips
+  the zero bytes after the last frame and reports them with the rest as trailing bytes.
+  The recovery moves them to a side file named `<sequence>.tail` in the store directory:
+  - the bytes are written to `<sequence>.tail.tmp`, synced, renamed to `<sequence>.tail`,
+    and the directory is synced; a crash before the rename leaves the segment intact, and
+    the next open overwrites the temporary copy;
+  - the segment is then truncated to its last valid frame and read back to confirm it
+    ends at a valid frame; a crash between the rename and the truncate leaves the bytes in
+    both places, and the next open reuses the side file after syncing it, then truncates;
+  - a side file that holds other bytes fails the open with its path and is not
+    overwritten;
+  - the bytes are never deleted.
+- The highest segment is recovered whether or not the state file describes it; its
+  catalogued length becomes its length after the truncate. A segment that the state file
+  describes and that is not the highest is not read at open, so its tail is not moved.
+  A failed close recorded at seal time does not move a tail; the segment is recovered
+  only if it is the highest segment at a later open.
+- A torn tail whose last bytes are zero reads as torn: the zero bytes are trailing with
+  the rest of the torn tail, and the whole of it moves to the side file.
+- `open` logs the records read from complete frames and the bytes moved to a side file.
+  It does not count the records the moved bytes held: a torn frame carries no record
+  count, and the unknown-durability counters are per process and are not persisted. A
+  restart therefore does not count the records of receipts acknowledged before their
+  sync that a power loss took. Section 5 defines the receipt contract: a receipt
+  acknowledges the write, and durability follows the next sync.
+- A segment the reader refuses for any other reason fails `open` with the reader's error
+  and the file's path. The store neither removes nor rewrites it. A damaged segment is
+  evidence, so it blocks intake until an operator moves it out of the directory.
 
 ### 4.1 Catalogue and state file
 
@@ -316,9 +336,12 @@ of unknown durability.
 - Compatibility: the segments are the live segment format of
   [Segment format](segment-format.md), which is fixed. The store adds no stored
   format to the segments: its directory holds `<sequence>.gts`, the lock file `lock` and
-  the state file `state`, which is a store file and not part of the segment format.
+  the state file `state`, and the side files `<sequence>.tail` of recovered tails, which
+  are store files and not part of the segment format.
 - Migration: none. Scratch segments are disposable and are not migrated.
-- Rollback: remove the store module and delete the state file. An artifact row that names
+- Rollback: a binary from before the side-file recovery refuses a directory that holds a
+  `<sequence>.tail` file, so the side files are moved out of the directory before it
+  opens. Remove the store module and delete the state file. An artifact row that names
   a segment location carries the `segment` member, which a binary before schema 76 rejects,
   so rolling back discards the scratch store with those rows. The segment writer and
   reader stay as they are.
