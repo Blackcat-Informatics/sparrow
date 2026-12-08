@@ -12,8 +12,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - `sparrow-core` writes and reads live segments: GTS v2 stream-profile files that
   hold the exact bytes of accepted records in pages, with one envelope per page.
   A file cut at any byte reads back every page whose rows are complete. The
-  [segment format](docs/segment-format.md) is provisional and no daemon path
-  writes it.
+  [segment format](docs/segment-format.md) is fixed; only scratch-role intake writes it.
 - `sparrow-core` has a segment store: a directory of live segments written by one
   thread behind a bounded queue, with sequence allocation, a lock, recovery of the
   highest segment at open, roll on records, bytes or age, a timed sync thread, and
@@ -21,7 +20,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   `store_bench` example measures sustained paced append. A rolled segment is closed
   on a seal thread, so the writer thread does not wait for its fsync; at most two
   rolled segments await their seal before intake is held. The
-  [segment store](docs/segment-store.md) is provisional and no daemon path uses it.
+  [segment store](docs/segment-store.md) has provisional bounds; only scratch-role
+  intake uses it.
 - `sparrow-core` store catalogue: closed segments carry their size, receipt
   range, pin and archive mark in a `state` file replaced atomically. Retention
   deletes an expired, archived, unpinned segment whole. The

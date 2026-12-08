@@ -361,6 +361,7 @@ mod tests {
             ),
             record_ids: Vec::new(),
             intake: None,
+            segment_receipt: None,
             chunks: Vec::new(),
             evicted: false,
         }

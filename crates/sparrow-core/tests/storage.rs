@@ -28441,3 +28441,111 @@ fn eviction_clears_a_records_chunk_list_in_the_write_that_marks_it_evicted() {
         assert!(stored.contains("\"chunks\":[]"), "{stored}");
     }
 }
+
+/// Value: only a scratch instance holds a segment store, and only its new acceptances reach
+/// it. Protects: a production instance and an instance with no role refuse to open one, so
+/// their acceptances carry no segment receipt; a scratch instance opens one once, appends
+/// each new acceptance with the record ordinals the artifact stores, and appends nothing for
+/// a replayed request.
+#[test]
+fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
+    use sparrow_core::InstanceRole;
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    for role in [None, Some(InstanceRole::Production)] {
+        let dir = tempfile::tempdir().unwrap();
+        let segments = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), with(role)).unwrap();
+        let refused = store.open_segment_store(segments.path()).unwrap_err();
+        assert_eq!(refused.code, "INVALID_ARGUMENT", "{refused}");
+        assert!(store.segment_store().is_none());
+        let artifact = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
+        assert!(artifact.segment_receipt.is_none());
+        assert_eq!(
+            std::fs::read_dir(segments.path()).unwrap().count(),
+            0,
+            "a refused instance must leave the segment directory untouched"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let twice = store.open_segment_store(segments.path()).unwrap_err();
+    assert_eq!(twice.code, "INVALID_ARGUMENT", "{twice}");
+
+    let first = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
+    let receipt = first
+        .segment_receipt
+        .expect("a scratch acceptance is appended");
+    assert_eq!(receipt.ranges.len(), 1);
+    assert_eq!(
+        receipt.ranges[0].end.get() - receipt.ranges[0].start.get(),
+        first.record_ids.len() as u64
+    );
+    let next = store.ingest("r2", "source", "log", b"c\n", 2).unwrap();
+    let next = next
+        .segment_receipt
+        .expect("the next acceptance is appended");
+    assert_eq!(next.sequence, receipt.sequence);
+    assert_eq!(next.ranges[0].start, receipt.ranges[0].end);
+
+    let replay = store.ingest("r1", "source", "log", b"a\nb\n", 3).unwrap();
+    assert!(replay.segment_receipt.is_none(), "a replay appends nothing");
+    assert_eq!(store.segment_store().unwrap().stats().records, 3);
+}
+
+/// Value: a scratch store with a segment store refuses to publish a staged import, and
+/// a replay of an import published before the segment store opened still returns its
+/// receipt. Protects: a staged publish never stores records that no segment holds, and the
+/// refusal leaves the segment store empty; a retry of an earlier publish is not refused.
+#[test]
+fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
+    use sparrow_core::InstanceRole;
+    let with = |role| Config {
+        instance_role: role,
+        ..config()
+    };
+    let stage_bytes = |store: &Store, request: &str| {
+        let bytes: &[u8] = b"{\"a\":1}\n";
+        let payload = format!(
+            "blake3:{}",
+            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        );
+        let stage = store
+            .import_begin(request, "events", "jsonl", bytes.len() as u64, &payload, 0)
+            .unwrap();
+        store.import_append(&stage.id, 0, bytes, 0).unwrap();
+        store.import_seal(&stage.id, 0).unwrap();
+        store.import_prepare_layout(&stage.id, 0).unwrap();
+        store.import_prepare_record(&stage.id, 0, 1).unwrap();
+        stage.id
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    let earlier = stage_bytes(&store, "staged-before-segments");
+    let published = store.import_publish(&earlier, 1).unwrap();
+    drop(store);
+
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let replay = store.import_publish(&earlier, 1).unwrap();
+    assert_eq!(
+        replay.id, published.id,
+        "a replay returns the earlier receipt"
+    );
+
+    let fresh = stage_bytes(&store, "staged-after-segments");
+    let refused = store.import_publish(&fresh, 2).unwrap_err();
+    assert_eq!(refused.code, "INVALID_ARGUMENT", "{refused}");
+    assert_eq!(
+        store.segment_store().unwrap().stats().records,
+        0,
+        "a refused publish appends nothing"
+    );
+}

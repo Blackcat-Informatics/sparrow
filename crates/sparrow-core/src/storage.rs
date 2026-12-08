@@ -513,6 +513,10 @@ pub struct Artifact {
     pub record_ids: Vec<String>,
     /// Endpoint and caller identity, present only for evidence accepted on the ingest socket.
     pub intake: Option<intake::Intake>,
+    /// Where a scratch-role instance appended this acceptance's records in its segment
+    /// store. Absent on every other instance and on a replayed acceptance, which appends
+    /// nothing. Catalog encoding excludes this ephemeral receipt state.
+    pub segment_receipt: Option<crate::segment::AppendReceipt>,
     chunks: Vec<String>,
     evicted: bool,
 }
@@ -660,6 +664,8 @@ pub type RetentionWaker = Arc<dyn Fn() + Send + Sync>;
 pub struct Store {
     id: Arc<str>,
     role: Option<instance_role::InstanceRole>,
+    /// The segment store a scratch-role instance appends to. Absent on every other instance.
+    segments: Option<Arc<crate::segment::SegmentStore>>,
     open_files: open_files::OpenFiles,
     space: space::SpaceFloor,
     inner: Arc<Mutex<Writer>>,
@@ -994,6 +1000,7 @@ impl Catalog for Artifact {
             byte_length: integer(v, "byte_length")?,
             payload_id: read_field::<String>(v, "payload_id")?,
             record_ids: read_field::<Vec<String>>(v, "record_ids")?,
+            segment_receipt: None,
             intake: intake::decode_member(v)?,
             chunks: read_field::<Vec<String>>(v, "chunks")?,
             evicted: read_field(v, "evicted")?,
@@ -1977,6 +1984,7 @@ impl Store {
         let mut store = Self {
             id: Arc::from(id.as_str()),
             role,
+            segments: None,
             open_files,
             space: space.clone(),
             unlocked: Arc::new(Unlocked {
@@ -2100,6 +2108,63 @@ impl Store {
     #[must_use]
     pub fn instance_role(&self) -> Option<instance_role::InstanceRole> {
         self.role
+    }
+
+    /// Open the segment store in `dir`. Only a scratch-role instance opens one: a store of
+    /// any other role refuses, so production never holds a segment store.
+    ///
+    /// # Errors
+    /// Fails when this instance is not a scratch instance, when a segment store is already
+    /// open, and when the directory cannot be opened as a segment store.
+    pub fn open_segment_store(&mut self, dir: &std::path::Path) -> Result<(), Error> {
+        if self.role != Some(instance_role::InstanceRole::Scratch) {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a segment store is opened only by a scratch-role instance",
+            ));
+        }
+        if self.segments.is_some() {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a segment store is already open on this instance",
+            ));
+        }
+        let store = crate::segment::SegmentStore::open(
+            dir,
+            crate::segment::StoreConfig::default(),
+            Arc::new(crate::segment::SystemClock),
+        )?;
+        self.segments = Some(Arc::new(store));
+        Ok(())
+    }
+
+    /// The segment store this scratch instance appends to, if one is open.
+    #[must_use]
+    pub fn segment_store(&self) -> Option<&Arc<crate::segment::SegmentStore>> {
+        self.segments.as_ref()
+    }
+
+    /// Append one accepted request to the segment store, split into the records `ends`
+    /// marks. Without a segment store, nothing is appended and no receipt is returned.
+    fn append_records(
+        &self,
+        source: &str,
+        format: &str,
+        bytes: &[u8],
+        ends: Vec<usize>,
+    ) -> Result<Option<crate::segment::AppendReceipt>, Error> {
+        let Some(segments) = &self.segments else {
+            return Ok(None);
+        };
+        let format = format.parse::<crate::format::Format>().map_err(|_| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "the format is not one the store accepts",
+            )
+        })?;
+        let source = crate::segment::SegmentSource::new(source)?;
+        let batch = crate::segment::StoreBatch::new(source, format, bytes.to_vec(), ends);
+        Ok(Some(segments.appender().append(vec![batch])?))
     }
 
     /// The descriptor limit at open and the table cache bound derived from it.
@@ -2403,7 +2468,8 @@ impl Store {
         }
         // Refusals that depend only on the input come before the mapping bind: a batch that is
         // refused must not leave a mapping row behind that spends one of the 1024 slots.
-        let record_count = record_ends(format, bytes, true).count();
+        let ends: Vec<usize> = record_ends(format, bytes, true).collect();
+        let record_count = ends.len();
         let producer = origin.producer();
         if producer.is_some_and(|input| input.sequences.len() != record_count) {
             return Err(Error::new(
@@ -2472,7 +2538,7 @@ impl Store {
         let mut prepared = ingest::RecordBatch::new(&writer)?;
         let mut records = Vec::new();
         let mut start = 0;
-        for (ordinal, end) in record_ends(format, bytes, true).enumerate() {
+        for (ordinal, end) in ends.iter().copied().enumerate() {
             let record = prepared.record(ingest::RecordInput {
                 id: random_id("record")?,
                 artifact_id: &id,
@@ -2520,10 +2586,11 @@ impl Store {
             payload_id,
             record_ids: records,
             intake,
+            segment_receipt: None,
             chunks: Vec::new(),
             evicted: false,
         };
-        let (mut batch, artifact, estimate) = prepared.finish_artifact(artifact)?;
+        let (mut batch, mut artifact, estimate) = prepared.finish_artifact(artifact)?;
         put(&mut batch, &artifact.id, &artifact);
         recordless::publish(&mut batch, &artifact)?;
         writer.ingest_receipt(&mut batch, request_id, &artifact, origin, now)?;
@@ -2540,6 +2607,10 @@ impl Store {
             receiver.publish(&mut batch);
         }
         check_atomic_batch(origin, batch.size_in_bytes())?;
+        // A scratch instance appends before the commit, so every committed artifact has its
+        // records in the segment. A commit that then fails leaves records in the segment that
+        // no artifact names, and a retry appends them again; segment records are at-least-once.
+        let segment_receipt = self.append_records(source, format, bytes, ends)?;
         writer
             .apply(
                 batch,
@@ -2590,6 +2661,7 @@ impl Store {
                 1,
             );
         }
+        artifact.segment_receipt = segment_receipt;
         writer.receipt(artifact, mode)
     }
 

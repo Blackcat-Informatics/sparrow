@@ -446,6 +446,7 @@ async fn publish_file_set(
             payload_id: saved.digest,
             record_ids: saved.records,
             durability: Durability::Durable,
+            segment_receipt: None,
         };
         receipt.validate()?;
         expected.certify(receipt)?

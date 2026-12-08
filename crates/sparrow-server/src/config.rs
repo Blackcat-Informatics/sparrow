@@ -85,6 +85,10 @@ pub struct ServerConfig {
     /// `production` or `scratch`. Absent records nothing and accepts any store.
     #[serde(default, deserialize_with = "deserialize_instance_role")]
     pub instance_role: Option<sparrow_core::InstanceRole>,
+    /// Directory of the segment store that intake appends to. Only a scratch instance
+    /// (`instance_role = "scratch"`) takes it; any other role refuses to start with it set.
+    #[serde(default)]
+    pub segment_store_path: Option<PathBuf>,
 }
 
 fn deserialize_instance_role<'de, D>(
@@ -670,10 +674,13 @@ impl ServerConfig {
             retire_without_archive: sparrow_core::UnarchivedRetirement::HOLD,
             instance_role: self.instance_role,
         };
-        let store = match expected_id {
+        let mut store = match expected_id {
             Some(id) => Store::reopen(&self.data_dir, config, id)?,
             None => Store::open(&self.data_dir, config)?,
         };
+        if let Some(dir) = &self.segment_store_path {
+            store.open_segment_store(dir)?;
+        }
         // The daemon's group may traverse to the socket it binds here (mode 0660); it can
         // neither list nor read the store, whose files the unit's umask keeps owner-only.
         std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o710))?;
@@ -953,6 +960,38 @@ mod tests {
         let unconfigured = with("").unwrap();
         let held = unconfigured.open_store().unwrap();
         assert!(held.archive_state().unwrap().is_some());
+    }
+
+    /// INVARIANT: `segment_store_path` opens a segment store only for a scratch daemon; a
+    /// production daemon, or one with no role, refuses to open its store with the key set.
+    #[test]
+    fn a_segment_store_path_is_taken_only_by_a_scratch_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("store");
+        let config =
+            sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let base = std::fs::read_to_string(&config).unwrap();
+        let segments = dir.path().join("segments");
+        std::fs::create_dir(&segments).unwrap();
+        let with = |role: &str| {
+            std::fs::write(
+                &config,
+                format!(
+                    "{base}{role}segment_store_path = \"{}\"\n",
+                    segments.display()
+                ),
+            )
+            .unwrap();
+            ServerConfig::read(&config).unwrap()
+        };
+        // Each case opens a fresh store: a store keeps the role it was created with.
+        for role in ["", "instance_role = \"production\"\n"] {
+            let _ = std::fs::remove_dir_all(&data);
+            assert!(with(role).open_store().is_err(), "{role}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+        let scratch = with("instance_role = \"scratch\"\n").open_store().unwrap();
+        assert!(scratch.segment_store().is_some());
     }
 
     #[test]

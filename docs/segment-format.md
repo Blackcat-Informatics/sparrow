@@ -16,9 +16,9 @@ format; see [Archive format](archive-format.md).
 ## 1. Status
 
 The format is fixed. The envelope per page is the part that is costly to change
-once data exists. No segment exists outside tests and the
-measurement examples, and no daemon path reaches the store, the writer or the reader. Nothing
-stored depends on the format. The only shared piece is the closed set of format
+once data exists. Only a scratch-role daemon writes segments in this format, through
+the segment store; a production daemon writes none. Nothing stored depends on the format
+outside scratch segments. The only shared piece is the closed set of format
 labels in `sparrow_core::format`, which the ingestion path parses through.
 
 ## 2. File
@@ -227,7 +227,7 @@ the page key.
 ## 13. Compatibility, migration and rollback
 
 - Compatibility: PurRDF GTS v2, registry version 1, stream profile.
-- Migration: none. No segment exists outside tests.
+- Migration: none. Scratch segments are disposable and are not migrated.
 - Rollback: remove the `segment` module. No stored data depends on it. The
   `format` module stays as the home of the label set.
 

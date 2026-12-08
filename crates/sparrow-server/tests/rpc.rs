@@ -17729,6 +17729,49 @@ async fn discover_and_status_report_the_configured_instance_role() {
         .await;
 }
 
+/// INVARIANT: an inline ingest on a scratch daemon with `segment_store_path` appends
+/// its records to that segment store and returns where they went as `segmentReceipt`. The
+/// handler and the store it reaches are the daemon's own, so the receipt names the segment
+/// holding the acceptance's records in order.
+#[tokio::test(flavor = "current_thread")]
+async fn a_scratch_daemon_returns_the_segment_receipt_of_an_inline_ingest() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let segments = dir.path().join("segments");
+            std::fs::create_dir(&segments).unwrap();
+            let config = write_server_config(dir.path(), &data, &socket);
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "instance_role = \"scratch\"\nsegment_store_path = \"{}\"\n",
+                segments.display()
+            ));
+            std::fs::write(&config, text).unwrap();
+            let _daemon = start(&config, &socket).await;
+            let connection = connect(&socket).await.unwrap();
+            let client = connection.client.clone();
+            let mut request = client.ingest_request();
+            let mut input = request.get().init_request();
+            input.set_request_id("segment-receipt-1");
+            input.set_source("segment-receipt");
+            input.set_format(wire::Format::Log);
+            input.set_bytes(b"alpha\nbeta\n");
+            let response = request.send().promise.await.unwrap();
+            let artifact = rpc_ok(response.get().unwrap().get_result().unwrap());
+            let receipt = match artifact.get_segment_receipt().unwrap().which().unwrap() {
+                wire::optional_segment_receipt::Value(value) => value.unwrap(),
+                wire::optional_segment_receipt::Absent(()) => {
+                    panic!("a scratch acceptance carries its segment receipt")
+                }
+            };
+            assert_eq!(receipt.get_first_ordinal(), 0);
+            assert_eq!(receipt.get_last_ordinal(), 1);
+        })
+        .await;
+}
+
 /// Value (#377): `discover` answers on the ingest socket with the store id and the instance role,
 /// the one guard a sender has against sending test cruft to the live store. A store created with
 /// `instance_role = "scratch"` reads `scratch` there; a store with no role reads `unspecified`,

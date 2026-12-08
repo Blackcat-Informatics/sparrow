@@ -41,7 +41,16 @@ struct Artifact {
   bufferedThrough @10 :OptionalDurabilityWatermark;
   # Schema 68: endpoint and caller identity, present only for ingest-socket evidence.
   intake @11 :OptionalIntake;
+  # Schema 75 additive: the segment receipt of a batch the scratch-role instance appended to
+  # its segment store. Absent on every production result.
+  segmentReceipt @12 :OptionalSegmentReceipt;
 }
+# The segment store's receipt of one accepted batch: its sequence, its receipt time and the
+# ordinal range of its records. Written only by a scratch-role instance.
+struct SegmentReceipt {
+  sequence @0 :UInt64; receivedAtMs @1 :UInt64; firstOrdinal @2 :UInt64; lastOrdinal @3 :UInt64;
+}
+struct OptionalSegmentReceipt { union { absent @0 :Void; value @1 :SegmentReceipt; } }
 enum IntakeEndpoint { ingestSocket @0; }
 # The SO_PEERCRED identity the ingest socket read when it accepted the connection.
 struct Intake { endpoint @0 :IntakeEndpoint; uid @1 :UInt32; gid @2 :UInt32; pid @3 :UInt32; }

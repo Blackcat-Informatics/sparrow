@@ -454,6 +454,7 @@ mod tests {
             payload_id: format!("blake3:{}", hex::encode(blake3::hash(bytes).as_bytes())),
             record_ids: Vec::new(),
             intake: None,
+            segment_receipt: None,
             chunks: Vec::new(),
             evicted: false,
         }

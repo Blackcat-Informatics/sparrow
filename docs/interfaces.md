@@ -3423,6 +3423,27 @@ checks also apply. A refusal returns nonretryable `PERMISSION_DENIED`
 with the source label and producer class. No evidence is staged or
 published by the refused operation.
 
+### Scratch segment receipt (schema 75)
+
+The `Artifact` result of `ingest`, `eventsIngest` and `sealedEventsIngest` gains the
+field `segmentReceipt @12 :OptionalSegmentReceipt`, after `intake @11`. Its value is a
+`SegmentReceipt`: `sequence`, `receivedAtMs`, `firstOrdinal` and `lastOrdinal`, which
+give the segment that holds an accepted batch, its receipt time, and the ordinals of
+its first and last record. A scratch-role instance (`instance_role = "scratch"` with
+`segment_store_path`) appends each new acceptance to its segment store before the
+commit and sets the field; a replayed acceptance appends nothing and leaves it absent.
+A production instance never opens a segment store, refuses `segment_store_path`, and
+leaves the field absent, so production results are unchanged.
+A scratch instance with `segment_store_path` accepts inline requests only: a staged
+import, including the `import` route the CLI uses for a file, is refused at publication
+with `INVALID_ARGUMENT`, and a replay of an import published before the segment store
+opened returns its receipt. Each acceptance is also appended; a request whose
+commit later fails after the append keeps its records in the segment, and a retry of
+that request appends them again. Segment records are therefore at-least-once: a segment
+may hold records that no artifact in the store names. The segment is a disposable intake
+copy, not the record of acceptance; the artifact catalogue is. `SCHEMA_VERSION` is 75; a client on an earlier
+schema is refused by a daemon on 75, as for every additive schema change.
+
 ### Producer contract `sparrow-producer/1`
 
 `Discovery.producerProfiles` names the ingestion contracts the daemon serves.

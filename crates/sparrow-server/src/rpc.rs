@@ -1120,6 +1120,10 @@ fn artifact(
     out.set_byte_length(value.byte_length);
     out.set_payload_id(&value.payload_id);
     intake(out.reborrow().init_intake(), value.intake.as_ref());
+    segment_receipt(
+        out.reborrow().init_segment_receipt(),
+        value.segment_receipt.as_ref(),
+    )?;
     let mut records = out.init_record_ids(
         value
             .record_ids
@@ -1130,6 +1134,40 @@ fn artifact(
     for (index, id) in value.record_ids.iter().enumerate() {
         records.set(index as u32, id);
     }
+    Ok(())
+}
+
+/// The typed form of the segment a scratch instance appended an acceptance to. A request
+/// that held no record has no sequence and its receipt is absent. A sequence with no
+/// record range is an impossible state, so it is refused rather than sent.
+fn segment_receipt(
+    mut out: wire::optional_segment_receipt::Builder<'_>,
+    value: Option<&sparrow_core::AppendReceipt>,
+) -> capnp::Result<()> {
+    let Some(receipt) = value else {
+        out.set_absent(());
+        return Ok(());
+    };
+    let Some(sequence) = receipt.sequence else {
+        out.set_absent(());
+        return Ok(());
+    };
+    // One batch is appended per request, so its range is the request's only range. The
+    // range is half open; the wire carries the first and the last record's ordinal.
+    let Some(range) = receipt
+        .ranges
+        .first()
+        .filter(|range| range.start < range.end)
+    else {
+        return Err(capnp::Error::failed(
+            "a segment receipt names a sequence with no record range".into(),
+        ));
+    };
+    let mut out = out.init_value();
+    out.set_sequence(sequence.get());
+    out.set_received_at_ms(receipt.received_at_ms);
+    out.set_first_ordinal(range.start.get());
+    out.set_last_ordinal(range.end.get() - 1);
     Ok(())
 }
 
