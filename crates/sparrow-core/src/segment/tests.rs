@@ -399,10 +399,7 @@ fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
     append(&mut writer, 2, &["delta", "alpha"]).expect("a flush");
     writer.close().expect("the segment closes");
     let original = file_bytes(dir.path());
-    let budget = CompactionBudget {
-        rows: 1_000,
-        bytes: 1 << 24,
-    };
+    let budget = CompactionBudget::for_segment_roll(5);
     let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
     assert_ne!(canonical, original);
     assert_eq!(records_of(&canonical), records_of(&original));
@@ -430,5 +427,94 @@ fn a_closed_segment_compacts_to_canonical_bytes_with_the_same_records() {
             Err(CompactError::NotClosed { .. } | CompactError::Read { .. })
         ),
         "a zero tail is refused: {zero_result:?}"
+    );
+}
+
+/// The content digest of the single segment in `bytes`, from its own fold.
+fn segment_content_digest(bytes: &[u8], budget: super::CompactionBudget) -> [u8; 32] {
+    use purrdf::gts::v2::{ReadCapacity, ReadGraph, read as read_gts};
+    use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
+
+    let ReadGraph::Second(graph) = read_gts(bytes, ReadCapacity::default()).expect("a read") else {
+        panic!("a generation-two file");
+    };
+    let labelling = graph
+        .label_read(
+            Limit::ENGINE,
+            &mut LabellingCapacity::new(budget.rows, budget.bytes),
+        )
+        .expect("the fold labels");
+    let [segment] = &labelling.segments[..] else {
+        panic!("one segment");
+    };
+    segment
+        .content_digest
+        .as_ref()
+        .expect("the fold is admitted")
+        .expect("the fold has a digest")
+}
+
+/// INVARIANT: a closed segment holding exactly the roll's record count compacts
+/// under the roll's budget, reads back at the same record count, and its content
+/// digest equals the live segment's fold. A different segment digests differently.
+#[test]
+fn a_closed_segment_at_the_roll_record_count_compacts_with_the_live_content_digest() {
+    use super::{CompactionBudget, compact};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["alpha", "beta", "gamma"]).expect("a flush");
+    append(&mut writer, 2, &["delta", "alpha"]).expect("a flush");
+    writer.close().expect("the segment closes");
+    let original = file_bytes(dir.path());
+    let roll_records = records_of(&original).len() as u64;
+    assert_eq!(roll_records, 5, "the fixture is at the roll's record count");
+    let budget = CompactionBudget::for_segment_roll(roll_records);
+
+    let canonical = compact(&original, SEQUENCE, budget).expect("the segment compacts");
+    assert_eq!(records_of(&canonical).len() as u64, roll_records);
+    let live = segment_content_digest(&original, budget);
+    assert_eq!(
+        segment_content_digest(&canonical, budget),
+        live,
+        "the content digest is the live fold's"
+    );
+
+    let other_dir = tempfile::tempdir().expect("a directory");
+    let (mut other, _faults) = writer_in(other_dir.path());
+    append(&mut other, 1, &["alpha", "beta", "omega"]).expect("a flush");
+    other.close().expect("the segment closes");
+    assert_ne!(
+        segment_content_digest(&file_bytes(other_dir.path()), budget),
+        live,
+        "a different segment has a different digest"
+    );
+}
+
+/// INVARIANT: a segment above the roll's record bound is refused with the
+/// labelling size reason, not a generic failure.
+#[test]
+fn a_closed_segment_above_the_roll_record_bound_is_refused_for_labelling_size() {
+    use super::{CompactError, CompactionBudget, compact};
+    use purrdf::gts::v2::{CompactionStop, ContentLabellingRefusal};
+    use purrdf_core::canonical_labelling::LoweringRefusal;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["alpha", "beta", "gamma"]).expect("a flush");
+    append(&mut writer, 2, &["delta", "alpha"]).expect("a flush");
+    writer.close().expect("the segment closes");
+    let original = file_bytes(dir.path());
+
+    let refused = compact(&original, SEQUENCE, CompactionBudget::for_segment_roll(1));
+    assert!(
+        matches!(
+            refused,
+            Err(CompactError::Stopped {
+                stop: CompactionStop::Labelling(ContentLabellingRefusal::Lowering(
+                    LoweringRefusal::Size { .. }
+                ))
+            })
+        ),
+        "{refused:?}"
     );
 }

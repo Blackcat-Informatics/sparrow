@@ -12,6 +12,21 @@ use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
 
 use super::{SegmentEndState, SegmentError, SegmentSequence, error::Cause, read};
 
+/// The labelling lines one record of a closed segment may take, as a bound.
+///
+/// Canonical labelling counts terms, rows, references and blob declarations
+/// together, which measures 4.4 lines per record on a small closed segment. The
+/// factor of 8 sits above that measurement so that no segment the roll can
+/// produce is refused by size. A segment refused at this factor is a defect.
+const LABELLING_LINES_PER_RECORD: u64 = 8;
+
+/// The bound on the summed weight of one compaction's labelling inputs.
+///
+/// This is a placeholder, not a measured limit: the first measured run on the
+/// archive worker's memory limit sets it. Until then it is the largest weight the
+/// labelling can account, so the line bound alone limits a compaction.
+const COMPACTION_BYTES: u64 = u64::MAX;
+
 /// The bounds one compaction runs under.
 ///
 /// Canonical labelling holds an expanded copy of the segment's rows, so these
@@ -23,6 +38,20 @@ pub struct CompactionBudget {
     pub rows: u64,
     /// The bound on the summed weight of the labelling's inputs.
     pub bytes: u64,
+}
+
+impl CompactionBudget {
+    /// The budget under which no segment the store can roll is refused by size:
+    /// the line bound is `segment_records`, the roll's record bound, times the
+    /// labelling lines one record may take, and the weight bound is
+    /// [`COMPACTION_BYTES`].
+    #[must_use]
+    pub const fn for_segment_roll(segment_records: u64) -> Self {
+        Self {
+            rows: segment_records.saturating_mul(LABELLING_LINES_PER_RECORD),
+            bytes: COMPACTION_BYTES,
+        }
+    }
 }
 
 /// Why a segment was not compacted. The segment is unchanged in every case.
