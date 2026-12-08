@@ -29,8 +29,8 @@ pub use error::{
 };
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
 pub use store::{
-    AppendReceipt, Clock, RollCounts, SegmentStore, StoreAppender, StoreBatch, StoreConfig,
-    StoreShutdown, StoreStats, SystemClock,
+    AppendReceipt, Clock, Delivery, RollCounts, SegmentStore, StoreAppender, StoreBatch,
+    StoreConfig, StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush, TailRecord,
 };
 pub use types::{Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource};
 pub use writer::{SegmentCloseFailure, SegmentClosed, SegmentSyncHandle, SegmentWriter};

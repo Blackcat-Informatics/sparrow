@@ -189,6 +189,23 @@ sequence still yields a higher sequence.
   close. The counters, with the count of records of unknown durability, are returned
   whether or not the close succeeds.
 
+### 6.1 Live tail
+
+`SegmentStore::subscribe(capacity)` returns a `Subscription` that receives each flush
+the writer appends after the subscription exists, in ordinal order, with the bytes
+accepted. The writer hands a flush to every live subscriber before it answers the
+flush's requests; it never waits for a subscriber. Records are copied only while a
+subscriber is present.
+
+A subscriber holds at most `capacity` records, at least one. When a flush would exceed
+that, the subscriber drops its oldest flushes first. A flush larger than the whole
+capacity drops everything held and itself. The records dropped since the last delivery
+arrive as one `Delivery::Gap { dropped }` before the flushes that remain. Shutdown ends
+every subscription after it has delivered what it holds. A dropped `Subscription`
+stops being offered flushes.
+
+The tail does not replay records from an earlier position and is not served over RPC.
+
 ## 7. Sync and seal threads
 
 - The sync thread owns the sync handle of the open segment. Every `sync_interval` (two
@@ -289,6 +306,7 @@ of unknown durability.
 - It does not make a receipt wait for durability.
 - It does not gather records of quiet sources across flushes. A flush takes what is
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
+- It does not replay the live tail from a record identity or serve it over RPC.
 - It does not archive segments or verify an archive copy; the caller verifies a copy
   before it marks one. It enforces no disk budget. Its daemon paths are the scratch
   inline intake in section 1 and the `sequenceRead` method, which reads its segments.

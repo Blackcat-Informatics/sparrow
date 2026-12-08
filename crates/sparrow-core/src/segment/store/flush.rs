@@ -21,6 +21,7 @@ use super::{
     seal::{Gate, Seal, finish},
     stats::{RollCause, SharedStats},
     syncer::SyncCommand,
+    tail::{self, Tail, TailFlush},
 };
 use crate::{
     Error,
@@ -91,6 +92,8 @@ pub(super) struct Wiring {
     pub(super) gate: Arc<Gate>,
     /// The closed segments, recorded by the seal thread as each one closes.
     pub(super) catalog: Arc<Mutex<Catalog>>,
+    /// The subscribers that follow the appended flushes.
+    pub(super) tail: Arc<Tail>,
 }
 
 /// What the writer thread owns.
@@ -109,6 +112,7 @@ pub(super) struct Core {
     gate: Arc<Gate>,
     /// The closed segments, recorded by the seal thread as each one closes.
     catalog: Arc<Mutex<Catalog>>,
+    tail: Arc<Tail>,
     /// The highest sequence allocated, including one whose create failed, or
     /// found in the directory.
     highest: Option<u64>,
@@ -131,6 +135,7 @@ impl Core {
             seals,
             gate,
             catalog,
+            tail,
         } = wiring;
         Self {
             dir,
@@ -145,6 +150,7 @@ impl Core {
             seals,
             gate,
             catalog,
+            tail,
             highest: highest.map(SegmentSequence::get),
             open: None,
         }
@@ -317,6 +323,7 @@ impl Core {
         let appended = outcome.is_ok();
         match outcome {
             Ok(placed) => {
+                self.publish(&requests, &placed, now);
                 let mut ranges = placed.ranges.into_iter();
                 for request in requests {
                     let own = ranges.by_ref().take(request.batches.len()).collect();
@@ -337,6 +344,31 @@ impl Core {
         // The roll follows the answers: its sync does not delay an acknowledgement.
         if appended {
             self.roll_if_full();
+        }
+    }
+
+    /// Hand the appended flush to the subscribers. Records are copied only while
+    /// someone is subscribed. A subscriber never delays the writer: it is offered
+    /// the flush and drops old flushes itself when it is behind.
+    fn publish(&self, requests: &[Request], placed: &Placed, now: u64) {
+        if !self.tail.has_subscribers() {
+            return;
+        }
+        let mut batches = Vec::new();
+        let mut ranges = placed.ranges.iter();
+        for batch in requests.iter().flat_map(|request| &request.batches) {
+            let Some(range) = ranges.next() else {
+                // INVARIANT: `place` returns one range per batch of every request.
+                break;
+            };
+            batches.push((batch, range.start.get()));
+        }
+        let records = tail::records_in_order(&batches, now);
+        if !records.is_empty() {
+            self.tail.publish(TailFlush {
+                sequence: placed.sequence,
+                records,
+            });
         }
     }
 
