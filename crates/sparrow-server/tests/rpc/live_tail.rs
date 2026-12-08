@@ -276,3 +276,42 @@ async fn ending_a_follow_with_a_stalled_callback_releases_it() {
         })
         .await;
 }
+
+/// INVARIANT: the records a stalled follow loses reach `status` as the store drops them, not
+/// when the follow takes its gap, and stay in the total after the follow ends without ever
+/// taking it.
+///
+/// The callback holds the first delivery and the follow's room is two records, so a burst of
+/// five is dropped while the forwarder cannot take the gap. The count is at least five: more
+/// when the forwarder had not yet taken a held flush, which only adds to what was dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_follows_losses_reach_status_before_and_after_it_ends() {
+    LocalSet::new()
+        .run_until(async {
+            let daemon = scratch().await;
+            let hold = Rc::new(Semaphore::new(0));
+            let (follow, mut deliveries) = daemon.follow(2, |_| {}, &hold).await;
+            for (index, line) in [b"a\n", b"b\n", b"c\n"].into_iter().enumerate() {
+                daemon.ingest(&format!("held-{index}"), "app", line).await;
+            }
+            assert!(matches!(next(&mut deliveries).await, Seen::Batch(_)));
+            daemon.ingest("burst", "app", b"1\n2\n3\n4\n5\n").await;
+            let (_, stalled) = daemon.follow_status().await;
+            assert!(
+                stalled >= 5,
+                "status is current during the stall: {stalled}"
+            );
+
+            follow.end_request().send().promise.await.unwrap();
+            let released = async {
+                while daemon.follow_status().await.0 != 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(HANG_GUARD, released)
+                .await
+                .expect("the ended follow leaves the count within the hang guard");
+            assert!(daemon.follow_status().await.1 >= stalled);
+        })
+        .await;
+}

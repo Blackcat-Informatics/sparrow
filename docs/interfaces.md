@@ -3467,13 +3467,15 @@ does not keep the follow. An instance with no segment store answers `UNSUPPORTED
 the producer-only endpoints refuse the method. The daemon subscribes once per follow.
 
 The follow's buffer is the store's subscription, bounded by `capacity` records and by
-64 MiB of record bytes, the default bound on the record bytes in the writer's queue. When a flush would pass either bound the follow
-drops its oldest flushes first. A flush larger than either bound drops everything held
-and itself. A flush has at most 65,536 records and 16 MiB unless one request is larger,
-in which case that request is a flush of its own and drops itself if it passes a bound.
-Up to two flushes sit outside the buffer and are never counted as dropped: one in the
-hand-off to the callback task and one in the forwarding thread. A stalled callback
-therefore pins at most the buffer plus two flushes.
+64 MiB of queued record bytes, the default bound on the record bytes in the writer's queue.
+When a flush would pass either bound the follow drops its oldest flushes first. A flush
+larger than either bound drops everything held and itself. A flush has at most 65,536
+records and 16 MiB unless one request is larger, in which case that request is a flush of
+its own and drops itself if it passes a bound. Three flushes sit outside the buffer and are
+never counted as dropped: the one being delivered to the callback, the one in the one-slot
+hand-off and the one in the forwarding thread's hand. The byte bound applies to the queued
+bytes only; the three outside flushes are additional, and each is bounded by the flush
+limit. A stalled callback therefore pins at most the buffer plus three flushes.
 
 The filter's members are optional and all must hold. `source` is an exact source.
 `host` is a list of alternatives matched against the record's diagnostic host by exact
@@ -3499,8 +3501,9 @@ callback is busy the subscription fills and the store drops the follow's oldest 
 so a stalled callback never slows intake or another subscriber. `ended` is the last
 delivery when the follow cannot continue, with the failure that ended it; a store that
 shuts down ends the follow with no delivery. `status.tailFollow` reports the follows
-running and the records they have lost since the daemon started; the loss is counted when
-the follow takes its gap, which can follow the loss while the callback is busy.
+running and the records they have lost since the daemon started. The store adds a record
+to the total as it drops it, so the total is current while a callback is stalled and keeps
+the records of a follow that ends before it takes its gap.
 
 ### Producer contract `sparrow-producer/1`
 

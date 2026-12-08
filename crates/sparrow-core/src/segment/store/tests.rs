@@ -1683,6 +1683,42 @@ fn a_subscriber_that_holds_too_many_bytes_loses_its_oldest_flush() {
     assert_eq!(ordinals, vec![1, 2]);
 }
 
+/// INVARIANT: a counted subscription adds each record it drops to the caller's counter
+/// as it is dropped, so records still pending as a gap when the subscription is closed
+/// are in the count. The count is read after the close, which discards the gap.
+#[test]
+fn a_counted_subscription_keeps_the_records_it_dropped_after_it_is_closed() {
+    let tail = super::tail::Tail::default();
+    let lost = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let subscription = tail
+        .subscribe_counting(1, Arc::clone(&lost))
+        .expect("subscribes");
+    let record = |ordinal: u64| super::TailRecord {
+        ordinal: crate::segment::Ordinal::new(ordinal),
+        source: source(),
+        format: Format::Log,
+        received_at_ms: T0,
+        bytes: b"r\n".to_vec(),
+    };
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(0), record(1)],
+    });
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(2)],
+    });
+    tail.publish(super::TailFlush {
+        sequence: SegmentSequence::new(1),
+        records: vec![record(3)],
+    });
+    // The first flush dropped itself (2) and the third displaced the second (1).
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
+    subscription.close();
+    assert_eq!(subscription.recv(), None, "the pending gap is discarded");
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
 /// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
 /// and no side file; the segment still holds its tail, so the next open writes the side
 /// file in full, removes the copy and truncates the segment.

@@ -5,16 +5,20 @@
 //! flush on its own thread and hands what matches to the caller's callback.
 //!
 //! The store's subscription is the follow's bounded buffer, bounded in records by the
-//! follow's capacity and in bytes by the store's per-subscriber byte bound. Up to two
-//! flushes sit outside that buffer: one in the one-slot channel to the callback task and
-//! one in the forwarding thread's hand, so a stalled callback pins the capacity plus two
-//! flushes. The forwarding thread waits for room in the channel, so a callback that
-//! stalls leaves the thread waiting and the subscription's queue fills. The store then
-//! drops the follow's oldest flushes and counts the records, which reach the callback
-//! in-band as a gap and `status` as a cumulative count. Publishing only appends to the
-//! subscription's queue under its own lock, so a stalled callback slows neither intake
-//! nor any other subscriber. Ending the follow cancels the callback task even while a
-//! delivery is outstanding.
+//! follow's capacity and in bytes by the store's per-subscriber byte bound. Three
+//! flushes sit outside that buffer: the one being delivered to the callback, the one in
+//! the one-slot hand-off channel and the one in the forwarding thread's hand while it
+//! waits for the channel. The byte bound applies to the queued bytes only; the three
+//! outside flushes are additional, and each is bounded by the flush limit, which is
+//! 65,536 records and 16 MiB unless one request is larger and is a flush of its own. The
+//! forwarding thread waits for room in the channel, so a callback that stalls leaves the
+//! thread waiting and the subscription's queue fills. The store then drops the follow's
+//! oldest flushes and adds the records to the `status` total as it drops them, so the
+//! total is current during a stall and keeps losses a follow never takes as a gap. The
+//! records also reach the callback in-band as a gap while the follow runs. Publishing
+//! only appends to the subscription's queue under its own lock, so a stalled callback
+//! slows neither intake nor any other subscriber. Ending the follow cancels the callback
+//! task even while a delivery is outstanding.
 
 use std::{
     rc::Rc,
@@ -46,7 +50,8 @@ const MAX_CAPACITY: usize = 1_048_576;
 #[derive(Default)]
 struct Counters {
     active: AtomicU32,
-    dropped: AtomicU64,
+    /// Records any follow lost, added by the store as each is dropped.
+    dropped: Arc<AtomicU64>,
 }
 
 /// What `status` reports of the follows since the daemon started; clones share it.
@@ -199,14 +204,14 @@ pub(crate) fn follow(
     capacity: usize,
     callback: wire::tail_callback::Client,
 ) -> Result<wire::tail_follow::Client, Error> {
-    let subscription = Arc::new(segments.subscribe(capacity)?);
+    let subscription =
+        Arc::new(segments.subscribe_counting(capacity, Arc::clone(&stats.0.dropped))?);
     let (events, mut inbox) = mpsc::channel(1);
     let forwarder = std::thread::Builder::new()
         .name("tail-follow".into())
         .spawn({
             let subscription = Arc::clone(&subscription);
-            let stats = stats.clone();
-            move || forward(&subscription, matcher, &events, &stats)
+            move || forward(&subscription, matcher, &events)
         });
     if let Err(error) = forwarder {
         subscription.close();
@@ -258,18 +263,12 @@ pub(crate) fn follow(
 
 /// Take the store's deliveries until the follow or the store ends, passing each flush's
 /// matching records and each gap to the callback task.
-fn forward(
-    subscription: &Subscription,
-    mut matcher: TailMatcher,
-    events: &mpsc::Sender<Event>,
-    stats: &FollowStats,
-) {
+fn forward(subscription: &Subscription, mut matcher: TailMatcher, events: &mpsc::Sender<Event>) {
     let mut total = 0_u64;
     while let Some(delivery) = subscription.recv() {
         let event = match delivery {
             Delivery::Gap { dropped } => {
                 total = total.saturating_add(dropped);
-                stats.0.dropped.fetch_add(dropped, Ordering::Relaxed);
                 Event::Gap { dropped, total }
             }
             Delivery::Flush(flush) => match select(&mut matcher, &flush) {

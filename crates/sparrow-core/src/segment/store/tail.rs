@@ -11,7 +11,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::StoreBatch;
@@ -67,6 +70,8 @@ pub const SUBSCRIBER_HELD_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug)]
 struct Shared {
     capacity: usize,
+    /// Told each record the subscriber drops, when the subscriber is counted.
+    lost: Option<Arc<AtomicU64>>,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -96,6 +101,16 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Add `records` to the counter of lost records, if the subscriber has one, as they
+    /// are dropped, and return them as a count.
+    fn count_lost(&self, records: usize) -> u64 {
+        let records = u64::try_from(records).unwrap_or(u64::MAX);
+        if let Some(lost) = &self.lost {
+            lost.fetch_add(records, Ordering::Relaxed);
+        }
+        records
+    }
+
     /// Queue one flush, dropping the oldest flushes until it fits within the capacity
     /// in records and [`SUBSCRIBER_HELD_BYTES`] in bytes. A flush larger than either
     /// bound drops everything held and itself.
@@ -110,7 +125,7 @@ impl Shared {
             state.queue.clear();
             state.held = 0;
             state.held_bytes = 0;
-            state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+            state.dropped += self.count_lost(lost);
             self.ready.notify_one();
             return;
         }
@@ -125,7 +140,7 @@ impl Shared {
             let lost = oldest.flush.records.len();
             state.held -= lost;
             state.held_bytes -= oldest.bytes;
-            state.dropped += u64::try_from(lost).unwrap_or(u64::MAX);
+            state.dropped += self.count_lost(lost);
         }
         state.queue.push_back(Queued {
             flush: Arc::clone(flush),
@@ -244,6 +259,24 @@ impl Tail {
     /// # Errors
     /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
     pub(super) fn subscribe(&self, capacity: usize) -> Result<Subscription, Error> {
+        self.open(capacity, None)
+    }
+
+    /// Subscribe with room for `capacity` records, adding every record the subscriber
+    /// drops to `lost` at the moment it is dropped, whether or not the subscriber ever
+    /// takes the gap.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` when `capacity` is zero.
+    pub(super) fn subscribe_counting(
+        &self,
+        capacity: usize,
+        lost: Arc<AtomicU64>,
+    ) -> Result<Subscription, Error> {
+        self.open(capacity, Some(lost))
+    }
+
+    fn open(&self, capacity: usize, lost: Option<Arc<AtomicU64>>) -> Result<Subscription, Error> {
         if capacity == 0 {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
@@ -252,6 +285,7 @@ impl Tail {
         }
         let shared = Arc::new(Shared {
             capacity,
+            lost,
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
         });

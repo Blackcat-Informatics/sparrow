@@ -225,7 +225,9 @@ the last delivery arrive as one `Delivery::Gap { dropped }` before the flushes t
 every subscription after it has delivered what it holds. A dropped `Subscription`
 stops being offered flushes. `Subscription::close` ends a subscription from another
 thread at once: it discards what it holds, takes no more flushes and releases a thread
-waiting in `recv`.
+waiting in `recv`. `subscribe_counting` adds each record a subscription drops to a
+caller's counter at the moment it is dropped, so the count includes records the
+subscriber ends without taking as a gap.
 
 The tail does not replay records from an earlier position. The `tailFollow` method
 serves it over RPC (see the interfaces document): the daemon subscribes once per follow

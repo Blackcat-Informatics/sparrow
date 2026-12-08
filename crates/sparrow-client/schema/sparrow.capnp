@@ -1312,9 +1312,11 @@ struct TailFilter {
   text @3 :OptionalText; field @4 :OptionalJsonPredicate;
 }
 # `capacity` is the records the follow may hold while its callback is busy, beside a byte bound
-# of 64 MiB, and up to two more flushes sit in the hand-off; zero selects the server's default.
-# A follow that falls behind loses its oldest flushes and is told how many records in a `gap`
-# delivery.
+# of 64 MiB on the queued bytes; zero selects the server's default. Three flushes sit outside
+# that buffer: the one being delivered, the one in the hand-off and the one in the forwarder's
+# hand. They are additional to the byte bound, and each is bounded by the flush limit of 65,536
+# records and 16 MiB unless one request is larger. A follow that falls behind loses its oldest
+# flushes and is told how many records in a `gap` delivery.
 struct TailQuery { storeId @0 :Text; filter @1 :TailFilter; capacity @2 :UInt32; }
 struct TailRecord {
   ordinal @0 :UInt64; source @1 :Text; format @2 :Format; receivedAt @3 :Instant; bytes @4 :Data;
@@ -1330,5 +1332,6 @@ struct TailDelivery { union { batch @0 :TailBatch; gap @1 :TailGap; ended @2 :Fa
 interface TailCallback { deliver @0 (delivery :TailDelivery) -> (); }
 interface TailFollow { end @0 () -> (); }
 struct TailStarted { storeId @0 :Text; follow @1 :TailFollow; }
-# Follows since the daemon started: how many run now, and the records they lost.
+# Follows since the daemon started: how many run now, and the records they lost, counted as the
+# store drops them, including those a follow ended without taking as a gap.
 struct TailFollowStatus { active @0 :UInt32; droppedRecords @1 :UInt64; }
