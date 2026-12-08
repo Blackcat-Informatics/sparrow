@@ -17,9 +17,9 @@ allocation by reference to this document.
 
 ## 1. Status
 
-The store is provisional until the stored format is agreed. It has no daemon
-caller: only its tests and the `store_bench` example write through it, and no daemon
-data is written in this format. The default bounds in section 10 are provisional.
+The stored format is fixed. The store has no daemon caller: only its tests and the
+`store_bench` example write through it, and no daemon data is written in this format.
+The default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
 retention (section 4). It enforces no disk budget: the catalogue reports the bytes.
 
@@ -294,7 +294,7 @@ of unknown durability.
 ## 12. Compatibility, migration and rollback
 
 - Compatibility: the segments are the live segment format of
-  [Segment format](segment-format.md), which is provisional. The store adds no stored
+  [Segment format](segment-format.md), which is fixed. The store adds no stored
   format to the segments: its directory holds `<sequence>.gts`, the lock file `lock` and
   the state file `state`, which is a store file and not part of the segment format.
 - Migration: none. No daemon data exists in this format.
