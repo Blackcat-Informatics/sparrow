@@ -128,6 +128,15 @@ impl Console {
         let subscriber = tracing_subscriber::registry().with(console.layer());
         tracing::subscriber::set_global_default(subscriber)
             .map_err(|error| io::Error::new(io::ErrorKind::AlreadyExists, error))?;
+        // A spool can fail its recovery before this subscriber exists to hear the report.
+        if let Some(delivery) = &console.delivery
+            && let crate::ProducerState::Failed(cause) = delivery.state()
+        {
+            tracing::error!(
+                error = %cause,
+                "producer spool recovery failed; the spool was left as found and the producer refuses events"
+            );
+        }
         Ok(console)
     }
 
