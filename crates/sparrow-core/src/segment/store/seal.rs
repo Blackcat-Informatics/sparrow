@@ -160,6 +160,11 @@ pub(super) fn finish(
         .is_some_and(|failure| matches!(failure.error, SegmentError::Sync { .. }))
         || covered < written;
     if let Err(failure) = &result {
+        let outcome = if matches!(failure.error, SegmentError::Sync { .. }) {
+            "with a failed sync"
+        } else {
+            "after a failed write"
+        };
         tracing::error!(
             sequence = %failure.written.sequence,
             written_records = written,
@@ -167,7 +172,8 @@ pub(super) fn finish(
             covered_bytes = failure.covered.bytes,
             unknown_durability_records = unknown,
             error = %failure.error,
-            "the segment closed with a failed sync"
+            "the segment closed {}",
+            outcome
         );
     }
     stats.update(|stats| {

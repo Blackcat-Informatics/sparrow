@@ -332,6 +332,7 @@ fn stats_json(stats: &StoreStats) -> Object {
                 .with("failure", stats.rolls.failure),
         )
         .with("roll_seconds", seconds(stats.roll_time))
+        .with("seal_wait_seconds", seconds(stats.seal_wait))
         .with("syncs", stats.syncs)
         .with("sync_seconds", seconds(stats.sync_time))
         .with("failed_writes", stats.failed_writes)

@@ -18,11 +18,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   thread behind a bounded queue, with sequence allocation, a lock, recovery of the
   highest segment at open, roll on records, bytes or age, a timed sync thread, and
   counters, including records of unknown durability after a failed sync. The
-  `store_bench` example measures sustained paced append. The
+  `store_bench` example measures sustained paced append. A rolled segment is closed
+  on a seal thread, so the writer thread does not wait for its fsync; at most two
+  rolled segments await their seal before intake is held. The
   [segment store](docs/segment-store.md) is provisional and no daemon path uses it.
-- The segment store closes each rolled segment on a seal thread, so the writer thread
-  does not wait for its fsync. A rolled segment is sealed only after its fsync completes;
-  at most two rolled segments await their seal before intake is held.
 
 ### Changed
 

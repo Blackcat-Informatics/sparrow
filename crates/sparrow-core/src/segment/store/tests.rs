@@ -897,3 +897,65 @@ fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_se
     assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(fixture.dir.path(), seq(&second)), ["c", "d"]);
 }
+/// INVARIANT: with `MAX_PENDING_SEALS` rolled segments awaiting their seal, the writer
+/// thread waits before it hands over another. Intake behind it waits, and once a seal
+/// completes the writer resumes and every record is stored in its segment.
+#[test]
+fn the_writer_waits_at_the_pending_seal_bound_and_resumes_with_every_record() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let appender = fixture.store.appender();
+    let queue = Arc::clone(&appender.queue);
+    fixture.append(&["a"]).expect("appended");
+    let (held, wait_held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    fixture.plan.faults(0).on_sync_all.set(move || {
+        held.send(()).expect("the test waits for the seal");
+        gate.recv().expect("the test releases the seal");
+    });
+
+    // Seal 1 of segment 0 blocks; segment 1 rolls behind it, filling the bound.
+    let second = fixture
+        .append(&["b"])
+        .expect("the first roll is acknowledged");
+    wait_held.recv().expect("the first seal is held");
+    fixture
+        .append(&["c", "d"])
+        .expect("the second segment rolls");
+    // Segment 2 rolls a third time: its roll waits at the bound, after its answer.
+    fixture.append(&["e"]).expect("appended");
+    let third_roll = fixture
+        .append(&["f"])
+        .expect("the third roll is acknowledged");
+
+    // The writer is at the bound and takes no further request.
+    let blocked = thread::scope(|scope| {
+        let next = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["g"])))
+        };
+        wait_for("the next request to queue", || queue.queued() == 1);
+        assert_eq!(
+            fixture.store.stats().requests,
+            5,
+            "no request past the bound is taken"
+        );
+        release.send(()).expect("the seal resumes");
+        next.join().expect("the append thread ends")
+    });
+    let fourth = blocked.expect("the request behind the bound is appended after the seal");
+    assert!(seq(&fourth) > seq(&third_roll));
+
+    let shutdown = fixture.store.shutdown().expect("the store shuts down");
+    assert_eq!(shutdown.stats.rolls.records, 3);
+    assert_eq!(shutdown.stats.requests, 6);
+    assert!(
+        shutdown.stats.seal_wait > Duration::ZERO,
+        "the writer's wait at the bound is counted"
+    );
+    assert_eq!(stored(fixture.dir.path(), seq(&second)), ["a", "b"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&third_roll)), ["e", "f"]);
+    assert_eq!(stored(fixture.dir.path(), seq(&fourth)), ["g"]);
+}

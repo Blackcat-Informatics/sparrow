@@ -5,14 +5,15 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Segment store
 
-The segment store is a directory of live segments written by one thread.
+The segment store is a directory of live segments written by one writer thread.
 `SegmentStore` in `sparrow-core` takes requests from any number of
 `StoreAppender` handles through a bounded queue, appends them to the one open
-segment with `SegmentWriter`, rolls the segment on records, bytes or age, and
-syncs it on a timer from a second thread. This document is the contract of the
-store. The stored format of each segment is in [Segment format](segment-format.md);
-the [glossary](glossary.md) defines the terms segment store, queue, sync thread and
-sequence allocation by reference to this document.
+segment with `SegmentWriter`, and rolls the segment on records, bytes or age. A sync
+thread syncs the open segment on a timer, and a seal thread closes each rolled
+segment. This document is the contract of the store. The stored format of each
+segment is in [Segment format](segment-format.md); the [glossary](glossary.md)
+defines the terms segment store, queue, sync thread, seal thread and sequence
+allocation by reference to this document.
 
 ## 1. Status
 
@@ -76,8 +77,9 @@ sequence still yields a higher sequence.
   refuses a request. A request larger than the byte bound joins an empty queue.
   Requests are admitted in arrival order, so a smaller request does not pass a waiting
   larger one.
-- Control messages between the threads are not held behind these bounds, so neither
-  thread waits on the other at a roll or at shutdown.
+- Control messages between the threads are not held behind these bounds. The writer
+  thread waits on the seal thread only at the bound of pending seals, described in
+  section 7, and at shutdown.
 - A request after shutdown returns `SHUTTING_DOWN`, which is retryable. A request
   that is queued when the writer thread stops for any reason receives an error.
 
@@ -111,16 +113,17 @@ sequence still yields a higher sequence.
   close. The counters, with the count of records of unknown durability, are returned
   whether or not the close succeeds.
 
-## 7. Sync thread
+## 7. Sync and seal threads
 
-- A second thread owns the sync handle of the open segment. Every `sync_interval` (two
+- The sync thread owns the sync handle of the open segment. Every `sync_interval` (two
   seconds by default) it syncs the segment through the handle. On a roll, the writer
   thread hands it the next segment's handle when that segment is created, and the
   thread drops the old handle then. The old segment may still await its seal; the seal
   closes it through the segment's own file, so dropping the handle does not end the seal.
 - A sync that fails is reported to the writer thread as a failure of that segment. The
-  sync thread makes no further call on that segment's handle. A report about a segment
-  that is not the open one is ignored: that segment is already closed.
+  sync thread makes no further fsync of that segment's file. A report about a segment
+  that is not the open one is ignored: that segment has rolled and is awaiting or has
+  completed its seal.
 - The syncs of one segment, through the handle and in `close`, run one at a time;
   an append never waits for a sync.
 - The seal thread closes each rolled segment, in the order the segments were rolled.

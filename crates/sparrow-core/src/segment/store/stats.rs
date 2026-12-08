@@ -69,6 +69,9 @@ pub struct StoreStats {
     /// The time spent closing segments that rolled: on the seal thread, or on the
     /// writer thread for a segment that could not be handed over.
     pub roll_time: Duration,
+    /// The time the writer thread waited for a rolled segment's seal before it could
+    /// hand over the next one: the wait at the bound of pending seals.
+    pub seal_wait: Duration,
     /// Syncs the sync thread ran.
     pub syncs: u64,
     /// The time spent in those syncs.
@@ -83,7 +86,7 @@ pub struct StoreStats {
     pub unknown_durability_records: u64,
 }
 
-/// The counters the two threads update and the store reads.
+/// The counters the store's threads update and the store reads.
 #[derive(Debug, Default)]
 pub(super) struct SharedStats(Mutex<StoreStats>);
 

@@ -108,8 +108,6 @@ pub(super) struct Core {
     /// found in the directory.
     highest: Option<u64>,
     open: Option<Open>,
-    /// A segment closed for a roll and the next create has not yet run.
-    rolled: bool,
 }
 
 impl Core {
@@ -142,7 +140,6 @@ impl Core {
             gate,
             highest: highest.map(SegmentSequence::get),
             open: None,
-            rolled: false,
         }
     }
 
@@ -243,7 +240,6 @@ impl Core {
     /// segment.
     fn retire(&mut self, cause: RollCause) {
         if let Some(open) = self.open.take() {
-            self.rolled = true;
             self.hand_off(open.writer, cause);
         }
     }
@@ -252,7 +248,10 @@ impl Core {
     /// fsync. This thread waits here only while [`super::seal::MAX_PENDING_SEALS`]
     /// segments await their seal.
     fn hand_off(&mut self, writer: SegmentWriter, cause: RollCause) {
+        let began = Instant::now();
         self.gate.admit();
+        let waited = began.elapsed();
+        self.stats.update(|stats| stats.seal_wait += waited);
         if let Err(SendError(Seal { writer, cause })) = self.seals.send(Seal { writer, cause }) {
             // The seal thread has ended, so the segment is closed here instead: it is
             // not left open, and its outcome is counted the same way.
@@ -421,13 +420,8 @@ impl Core {
     /// The open segment, created first when none is open.
     fn open_segment(&mut self) -> Result<&mut Open, Error> {
         if self.open.is_none() {
-            let began = Instant::now();
-            let created = self.create_segment();
-            if std::mem::take(&mut self.rolled) {
-                let took = began.elapsed();
-                self.stats.update(|stats| stats.roll_time += took);
-            }
-            self.open = Some(created?);
+            let created = self.create_segment()?;
+            self.open = Some(created);
         }
         self.open.as_mut().ok_or_else(|| {
             Error::new(

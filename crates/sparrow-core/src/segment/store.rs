@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The segment store: a directory of live segments written by one thread.
+//! The segment store: a directory of live segments written by one writer thread.
 //!
 //! [`SegmentStore`] owns a directory, appends the requests of every
-//! [`StoreAppender`] through a bounded queue to one open segment, rolls the
-//! segment on records, bytes or age, and syncs it on a timer from a second thread.
-//! The contract is in `docs/segment-store.md`.
+//! [`StoreAppender`] through a bounded queue to one open segment, and rolls the
+//! segment on records, bytes or age. A sync thread syncs the open segment on a
+//! timer, and a seal thread closes each rolled segment. The contract is in
+//! `docs/segment-store.md`.
 
 mod directory;
 mod flush;
