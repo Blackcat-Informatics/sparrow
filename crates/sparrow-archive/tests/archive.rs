@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use sparrow_core::{ArchivePolicy, Config, Store};
+use sparrow_core::{ArchivePolicy, Config, RETENTION_MS, Store};
 
 const T1: u64 = 1_700_000_000_000;
 const T2: u64 = 1_700_000_500_000;
@@ -1016,4 +1016,61 @@ fn building_the_index_refuses_a_damaged_segment_and_writes_nothing() {
     assert!(error.contains(&path.display().to_string()), "{error}");
     assert!(!archive_dir.path().join("payload.index").exists());
     assert!(!archive_dir.path().join("payload.index.tmp").exists());
+}
+
+/// Whether `find` on the archive names `artifact` for `payload`.
+fn find_names(root: &Path, payload: &str, artifact: &str) -> bool {
+    let found = run(&["find", root.to_str().unwrap(), payload]);
+    let text = String::from_utf8(found.stdout).unwrap();
+    assert_eq!(found.status.code(), Some(0), "{text}");
+    text.contains(&format!("\"artifact_id\":\"{artifact}\""))
+}
+
+/// The live store's page for a payload id: the artifacts it holds, and whether the answer is
+/// complete.
+fn live(store: &Store, payload: &str) -> (Vec<String>, bool) {
+    let page = store.payload_lookup(payload, None, 200).unwrap();
+    (page.artifacts, page.complete)
+}
+
+/// INVARIANT (#711): one payload id reads an item's fate in two steps, in the same order at
+/// each stage. The live store answers first: it holds the item while it keeps the bytes, and
+/// once expiry has released them it answers an exact empty page. On an empty page the reader
+/// asks the archive with `find`, which still names the segment that holds the item. A digest
+/// never received is an exact empty page in the live store and `found:false` in the archive,
+/// at every stage.
+#[test]
+fn a_payload_id_reads_an_item_live_then_archived_then_retired() {
+    let archive_dir = tempfile::tempdir().unwrap();
+    let root = archive_dir.path();
+    let root_text = root.to_str().unwrap();
+    let origin_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        archive: Some(ArchivePolicy::default()),
+        ..sparrow_test_support::storage_config!(Config)
+    };
+    let origin = Store::open(origin_dir.path(), config).unwrap();
+    let item = origin.ingest("sent", "source", "log", FIRST, T1).unwrap();
+    let payload = item.payload_id.clone();
+    let never = format!("blake3:{}", "0".repeat(64));
+
+    // Live: held, and the archive has nothing yet.
+    assert_eq!(live(&origin, &payload), (vec![item.id.clone()], true));
+    assert_eq!(live(&origin, &never), (vec![], true));
+
+    // Archived: the segment is written and committed, and the store still holds the bytes.
+    drain(&origin, root);
+    assert_eq!(live(&origin, &payload), (vec![item.id.clone()], true));
+    assert!(find_names(root, &payload, &item.id));
+    assert_eq!(live(&origin, &never), (vec![], true));
+    let absent = run(&["find", root_text, &never]);
+    let text = String::from_utf8(absent.stdout).unwrap();
+    assert!(text.contains("\"found\":false"), "{text}");
+
+    // Retired: expiry releases the bytes. The live answer is empty, and the archive still
+    // names the item.
+    origin.expire(T1 + RETENTION_MS).unwrap();
+    assert_eq!(live(&origin, &payload), (vec![], true));
+    assert!(find_names(root, &payload, &item.id));
+    assert_eq!(live(&origin, &never), (vec![], true));
 }
