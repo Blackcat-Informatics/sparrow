@@ -102,8 +102,9 @@ ranges to size from, not as the figure for any one producer.
 
 Right after an ingest the figure is higher because of the WAL: 2.7 MB of random
 `jsonl` read 44 times its size before the restart. Small records are the worst
-case for `jsonl`. Every measured ingest used the CLI `ingest`, which always goes
-through the staged import; the inline path under 16 MiB is not measured.
+case for `jsonl`. The figures above are for the staged import. The CLI `ingest` sends a
+one-part file up to the inline bound through the inline route, which writes one log batch
+and synchronizes once per ingest.
 
 **Refused ingests.** Two bounds on a `jsonl` or `log` artifact refuse it with a
 non-retryable `RESOURCE_LIMIT` that names the bound: more than 32,768 records in one

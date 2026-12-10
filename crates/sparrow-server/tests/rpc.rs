@@ -12322,7 +12322,8 @@ async fn exercise(endpoint: impl AsRef<std::ffi::OsStr>) -> (String, String, Str
     );
     assert_eq!(std::fs::read(copied.path()).unwrap(), bytes);
     copied.as_file().set_len(0).unwrap();
-    copied.as_file().set_len(8388609).unwrap();
+    // Above the 16 MiB inline bound, so the CLI takes the staged route.
+    copied.as_file().set_len(16777217).unwrap();
     let streamed = cli(
         endpoint,
         &[
@@ -12333,7 +12334,7 @@ async fn exercise(endpoint: impl AsRef<std::ffi::OsStr>) -> (String, String, Str
             copied.path().to_str().unwrap(),
         ],
     );
-    assert_eq!(streamed["byte_length"].as_str(), Some("8388609"));
+    assert_eq!(streamed["byte_length"].as_str(), Some("16777217"));
     assert_eq!(streamed["durability"].as_str(), Some("durable"));
     let retried = cli(
         endpoint,
