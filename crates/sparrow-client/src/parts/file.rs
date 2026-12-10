@@ -97,8 +97,10 @@ pub async fn import_file_or_set(
             .await
         {
             Ok(receipt) => return Ok(FileImport::Single(receipt)),
-            // A journal left under this request ID is resumed by the staged route below.
+            // The staged route below resumes a journal left under this request ID, and a
+            // connection lost during the inline request, which the daemon may have taken.
             Err(Error::Domain { code, .. }) if code == "CONFLICT" => {}
+            Err(Error::Transport(lost)) if lost.kind == capnp::ErrorKind::Disconnected => {}
             Err(error) => return Err(error),
         }
     }
@@ -110,7 +112,9 @@ pub async fn import_file_or_set(
             source,
             format,
             &input,
-            Some(client),
+            // Inputs under the inline bound may have used this connection already, and it
+            // was cut: the staged route then opens its own.
+            (length > discovery.max_inline_artifact_bytes).then_some(client),
         )
         .await?;
         return Ok(FileImport::Single(receipt));
