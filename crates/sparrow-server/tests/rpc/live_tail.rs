@@ -294,7 +294,20 @@ async fn a_stalled_follows_losses_reach_status_before_and_after_it_ends() {
             for (index, line) in [b"a\n", b"b\n", b"c\n"].into_iter().enumerate() {
                 daemon.ingest(&format!("held-{index}"), "app", line).await;
             }
-            assert!(matches!(next(&mut deliveries).await, Seen::Batch(_)));
+            // A held flush the forwarder had not taken before the next one landed is dropped and
+            // reported as a gap ahead of the batch; the batch then carries what remained.
+            let mut gapped = 0;
+            loop {
+                match next(&mut deliveries).await {
+                    Seen::Gap { dropped, .. } => gapped += dropped,
+                    Seen::Batch(_) => break,
+                    Seen::Ended(error) => panic!("the follow ended before a batch: {error}"),
+                }
+            }
+            assert!(
+                gapped <= 2,
+                "at most the two held flushes outside the room: {gapped}"
+            );
             daemon.ingest("burst", "app", b"1\n2\n3\n4\n5\n").await;
             let (_, stalled) = daemon.follow_status().await;
             assert!(
