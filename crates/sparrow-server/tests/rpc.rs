@@ -12070,7 +12070,7 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         assert_eq!(receipt.record_ids.len(), 3);
         assert_eq!(receipt.durability, wire::Durability::Buffered);
         let retried = producer.events(&batch).await.unwrap();
-        same_artifact_after_upgrade(&receipt, &retried);
+        same_artifact_on_retry(&receipt, &retried);
         let mut request = producer.capability().record_get_request();
         let mut reference = request.get().init_record(); reference.set_store_id(&receipt.store_id); reference.set_id(&receipt.record_ids[0]);
         let response = request.send().promise.await.unwrap();
@@ -12102,7 +12102,7 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         let mut next = batch.clone(); next.request_id = "typed-events-next".into();
         next.events = vec![batch.events[1].clone()]; next.events[0].sequence = 8; next.events[0].event_time += 1000;
         let next_receipt = producer.events(&next).await.unwrap();
-        same_artifact_after_upgrade(&receipt, &producer.events(&batch).await.unwrap());
+        same_artifact_on_retry(&receipt, &producer.events(&batch).await.unwrap());
         assert_ne!(next_receipt.id, receipt.id);
         let mut read = producer.capability().bytes_read_request();
         let mut input = read.get().init_request();
@@ -19934,4 +19934,18 @@ fn same_artifact_after_upgrade(
     expected.buffered_through = None;
     expected.durability = wire::Durability::Durable;
     assert_eq!(upgraded, &expected);
+}
+
+/// Asserts that a retry issued in the same session returns the receipt it repeats. The flush
+/// timer may cover the write between the two calls, so the retry is either the buffered receipt
+/// unchanged or the upgraded receipt that `same_artifact_after_upgrade` checks.
+fn same_artifact_on_retry(
+    buffered: &sparrow_client::ArtifactReceipt,
+    retried: &sparrow_client::ArtifactReceipt,
+) {
+    if retried.durability == wire::Durability::Buffered {
+        assert_eq!(retried, buffered);
+    } else {
+        same_artifact_after_upgrade(buffered, retried);
+    }
 }
