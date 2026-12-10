@@ -711,12 +711,6 @@ pub(super) fn fence_format(db: &DB) -> Result<(), Error> {
                 "legacy store has unfenced diagnostic mappings",
             ));
         }
-        if db.get(super::producer_stream::KEY)?.is_some() != legacy.producer_registry {
-            return Err(Error::new(
-                "STORAGE_FAILURE",
-                "legacy producer registry presence contradicts its writer fence",
-            ));
-        }
         let mut batch = WriteBatch::default();
         batch.put("store_format", legacy.target);
         if db.get(super::tail::KEY)?.is_some() != legacy.tail_registry {
@@ -741,9 +735,6 @@ pub(super) fn fence_format(db: &DB) -> Result<(), Error> {
             }
         } else {
             batch.put(super::tail::KEY, b"[]");
-        }
-        if !legacy.producer_registry {
-            batch.put(super::producer_stream::KEY, b"[]");
         }
         super::tail_ranges::seed(db, &mut batch)?;
         let mut options = WriteOptions::default();

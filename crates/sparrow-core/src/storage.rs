@@ -77,7 +77,6 @@ mod recordless;
 pub(crate) mod result_read;
 pub(crate) mod retention_metrics;
 mod retire;
-mod sequence_window;
 mod source_context;
 pub(crate) mod source_read;
 mod source_summary;
@@ -1235,22 +1234,6 @@ fn store_properties(
         .with("text_profile", crate::text::PROFILE)
         .with("retry_window_seconds", (RETRY_WINDOW / 1000).to_string())
         .with("retention_seconds", (RETENTION_MS / 1000).to_string())
-        .with(
-            "max_producer_streams",
-            producer_stream::MAX_PRODUCER_STREAMS.to_string(),
-        )
-        .with(
-            "max_producer_gap_intervals",
-            producer_stream::MAX_PRODUCER_GAPS.to_string(),
-        )
-        .with(
-            "max_producer_registry_bytes",
-            producer_stream::MAX_PRODUCER_REGISTRY_BYTES.to_string(),
-        )
-        .with(
-            "producer_metadata_retention_seconds",
-            (30 * DAY / 1000).to_string(),
-        )
         .with("disk_budget", config.disk_budget.to_string())
         .with(
             "max_inline_artifact_bytes",
@@ -1983,12 +1966,6 @@ impl Store {
         let retry_gc = writer_format::retry_watermark(&db)?;
         timer.lap("migration_fence");
         let archive = archive.finish(&db)?;
-        if db.get(producer_stream::KEY)?.is_none() {
-            return Err(Error::new(
-                "STORAGE_FAILURE",
-                "producer registry missing from fenced store",
-            ));
-        }
         if advance_rdf_profile {
             // After the upgrades and fences, so their refusals leave the profile unchanged; the
             // synchronization below makes it durable.
@@ -2097,8 +2074,6 @@ impl Store {
             archive_cap: Arc::new(Mutex::new(None)),
         };
         let writer = store.lock()?;
-        producer_stream::registry(&writer)?;
-        receiver_stream::registry(&writer)?;
         tail::registry(&writer)?;
         drop(writer);
         timer.lap("registries");
@@ -2566,12 +2541,12 @@ impl Store {
                 "acceptance timestamp overflows retention deadline",
             )
         })?;
-        // A full registry never refuses a log (#215): the batch is stored without a window
-        // position and the lost gap evidence is counted once the batch commits.
-        let stream = producer
-            .map(|input| producer_stream::prepare(&writer, source, input, now))
-            .transpose()?
-            .flatten();
+        let stream_id = producer
+            .map(|input| {
+                input.validate()?;
+                Ok::<_, Error>(input.stream_id(source))
+            })
+            .transpose()?;
         let receiver = origin
             .receiver()
             .map(|input| {
@@ -2584,12 +2559,9 @@ impl Store {
                         "receiver observation requires one durably published syslog packet",
                     ));
                 }
-                receiver_stream::prepare(&writer, source, input, None, now)
+                input.next_position(source)
             })
-            .transpose()?
-            .flatten();
-        let stream_lost = producer.is_some() && stream.is_none();
-        let receiver_lost = origin.receiver().is_some() && receiver.is_none();
+            .transpose()?;
         let mut tail_checkpoint = origin
             .tail()
             .map(|input| tail::prepare(&writer, source, format, input, record_count, now))
@@ -2610,13 +2582,13 @@ impl Store {
                 expires_at,
                 source_time_profile: &source_time_profile,
                 diagnostic_profile: diagnostic_profile.as_ref(),
-                producer: producer.zip(stream.as_ref()).map(|(input, stream)| {
+                producer: producer.zip(stream_id.as_ref()).map(|(input, stream_id)| {
                     producer_stream::ProducerPosition {
-                        stream_id: stream.id.clone(),
+                        stream_id: stream_id.clone(),
                         sequence: input.sequences[ordinal],
                     }
                 }),
-                receiver: receiver.as_ref().map(|prepared| prepared.position.clone()),
+                receiver: receiver.clone(),
                 tail: tail_checkpoint
                     .as_ref()
                     .map(|checkpoint| tail::TailPosition {
@@ -2664,12 +2636,6 @@ impl Store {
         {
             batch.put(tail::KEY, encoded);
         }
-        if let Some(stream) = stream {
-            stream.publish(&mut batch);
-        }
-        if let Some(receiver) = receiver {
-            receiver.publish(&mut batch);
-        }
         check_atomic_batch(origin, batch.size_in_bytes())?;
         writer
             .apply(
@@ -2697,14 +2663,6 @@ impl Store {
             );
             writer.keep_unrecorded(row);
         }
-        if let Some(input) = producer.filter(|_| stream_lost) {
-            self.unlocked.stream_evidence.record(
-                stream_evidence::LostStreamKind::Producer,
-                source,
-                &hex::encode(&input.instance),
-                record_count as u64,
-            );
-        }
         if source_time_lost {
             self.unlocked.source_time_evidence.record(
                 stream_evidence::LostStreamKind::SourceTime,
@@ -2713,19 +2671,11 @@ impl Store {
                 record_count as u64,
             );
         }
-        if let Some(input) = origin.receiver().filter(|_| receiver_lost) {
-            self.unlocked.stream_evidence.record(
-                stream_evidence::LostStreamKind::Receiver,
-                source,
-                input.instance(),
-                1,
-            );
-        }
         writer.receipt(artifact, mode)
     }
 
-    /// Gap evidence lost to a full producer-stream or receiver-window registry since the
-    /// store opened, per stream and bounded; it takes no writer lock (#215).
+    /// Stream evidence lost since the store opened, per stream and bounded; it takes no
+    /// writer lock. No producer or receiver registry exists, so nothing is recorded.
     #[must_use]
     pub fn stream_evidence_loss(&self) -> stream_evidence::StreamEvidenceLoss {
         self.unlocked.stream_evidence.report()

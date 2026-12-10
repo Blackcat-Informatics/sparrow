@@ -63,7 +63,7 @@ mod receipt;
 pub use bytes::{decode_evidence, encode_evidence, read_bytes};
 pub use receipt::{
     ArtifactReceipt, ConnectionLeaseLimits, Discovery, DurabilityWatermark, ImportJournalLimits,
-    ProducerLimits, flush_through,
+    flush_through,
 };
 mod expect;
 pub use expect::{Expect, RequiredRole, instance_role_label};

@@ -93,10 +93,7 @@ pub use storage::payload_index::{MAX_LOOKUP_PAGE, PayloadLookup};
 pub use storage::pin_read::PAGE_BYTES as PIN_READ_PAGE_BYTES;
 pub use storage::pin_read::{PinPageBody, PinRead, PinReadPage, PinSelector, PinSummary};
 pub use storage::pressure::{PressurePhase, PressureStatus};
-pub use storage::producer_stream::{
-    MAX_PRODUCER_GAPS, MAX_PRODUCER_REGISTRY_BYTES, MAX_PRODUCER_STREAMS, ProducerBatch,
-    ProducerGap, ProducerPosition, ProducerStream,
-};
+pub use storage::producer_stream::{ProducerBatch, ProducerPosition};
 pub use storage::publication::{ImportPreparation, RawPreparation};
 pub use storage::rdf_view::{
     NativePageBody, RDF_SOURCE_ADMISSION_PROFILE, RdfGraphLayers, RdfReadEvidence, RdfReadLimits,
@@ -107,10 +104,7 @@ pub use storage::rdf_view::{
     SparqlTextRelations, StoredRdfView, TEXT_RELATION_IRI_BYTES, sparql_term_node_bytes,
     sparql_term_wire_bytes,
 };
-pub use storage::receiver_stream::{
-    MAX_RECEIVER_REGISTRY_BYTES, MAX_RECEIVER_WINDOWS, ReceiverDiscard, ReceiverPosition,
-    ReceiverWindow, SyslogReceiver,
-};
+pub use storage::receiver_stream::{ReceiverDiscard, ReceiverPosition, SyslogReceiver};
 pub use storage::recompression::{
     RECOMPRESSION_SETTLE_SECONDS, RecompressionPhase, RecompressionStatus,
 };

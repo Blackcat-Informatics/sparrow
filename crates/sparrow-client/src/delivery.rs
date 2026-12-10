@@ -477,7 +477,7 @@ impl std::error::Error for FlushError {
 /// Queue and delivery diagnostics. These counters are not an RSS measurement.
 #[derive(Debug, Clone)]
 pub struct DeliveryStats {
-    /// Stable instance for joining local progress and the server's producer window.
+    /// Stable instance for joining local progress and the server's producer stream identity.
     pub client_instance: [u8; 16],
     /// Whether the spool is recovering, ready or failed. A producer without a spool is ready.
     pub producer: ProducerState,

@@ -814,13 +814,6 @@ fn source_stream_rdf_deduplicates_union_and_follows_pinned_occurrence_lifetimes(
     );
     store.expire(31 * DAY).unwrap();
     assert_eq!(
-        store
-            .producer_stream(&position.stream_id, 31 * DAY)
-            .unwrap_err()
-            .code,
-        "NOT_FOUND"
-    );
-    assert_eq!(
         run(&store, &scope, query, RdfGraphLayers::ALL, 31 * DAY).len(),
         1,
         "record pin preserves Source and Stream after parent and registry expiry"
@@ -1554,8 +1547,8 @@ fn cancelled_catalogue_reads_preserve_original_cursors_and_evidence() {
 }
 
 #[test]
-fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins() {
-    use sparrow_core::{ReceiverDiscard, SourceRead, SyslogReceiver};
+fn receiver_observations_commit_with_packets_and_keep_their_position_under_pins() {
+    use sparrow_core::SyslogReceiver;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let receiver = SyslogReceiver::new("udp", "udp").unwrap();
@@ -1569,19 +1562,17 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
         .receiver
         .unwrap();
     assert_eq!(position.sequence, 1);
-    let discard = store
-        .discard_syslog("receiver", &receiver, ReceiverDiscard::Truncated, 9)
-        .unwrap()
-        .unwrap();
-    assert_eq!(discard.window_id, position.window_id);
-    assert_eq!(discard.sequence, 2);
     let second = store
         .ingest_received_syslog("receiver", &receiver, raw, 11)
         .unwrap();
     let record = store.record(&second.record_ids[0]).unwrap();
     assert_ne!(first.id, second.id);
     assert_eq!(first.payload_id, second.payload_id);
-    assert_eq!(record.receiver.as_ref().unwrap().sequence, 3);
+    assert_eq!(record.receiver.as_ref().unwrap().sequence, 2);
+    assert_eq!(
+        record.receiver.as_ref().unwrap().window_id,
+        position.window_id
+    );
     store.with_rdf_record_layers(&[first.record_ids[0].clone(), second.record_ids[0].clone()], sparrow_core::RdfGraphLayers { metadata: true, diagnostic: false, content: false }, 11, sparrow_core::RdfReadLimits::default(), |view| {
         let result = purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
             purrdf::SparqlRequest { query: "PREFIX sp: <urn:sparrow:vocab:> SELECT ?record ?window ?sequence WHERE { ?record sp:receiverWindow ?window ; sp:stream ?window ; sp:receiverSequence ?sequence . ?window a sp:Stream ; sp:streamKind \"receiver-window\" ; sp:source ?source . ?source a sp:Source }", base_iri: None, substitutions: &[] },
@@ -1591,29 +1582,6 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
     }).unwrap();
     assert!(record.producer.is_none());
     assert!(record.syslog.unwrap().diagnostic.is_some());
-    let history = store.receiver_window(&position.window_id, 11).unwrap();
-    assert_eq!(
-        (
-            history.observations,
-            history.accepted,
-            history.discarded,
-            history.truncated
-        ),
-        (3, 2, 1, 1)
-    );
-    assert_eq!((history.gaps[0].first, history.gaps[0].last), (2, 2));
-    assert_eq!(
-        (history.first_received_at, history.last_received_at),
-        (9, 11)
-    );
-    let captured = store.source_read(&SourceRead::default(), 11, &[]).unwrap();
-    assert_eq!(
-        captured.body.sources[0].receiver_window_ids,
-        std::slice::from_ref(&position.window_id)
-    );
-    store
-        .result_release(&captured.store_id, &captured.snapshot_id, 11)
-        .unwrap();
     store
         .watch_registry_replace(None, b"receiver-watch")
         .unwrap();
@@ -1630,31 +1598,17 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
     let store = Store::open(dir.path(), config()).unwrap();
     assert_eq!(
         store.status(12).unwrap()["store_format"].as_str(),
-        Some("sparrow.store/580")
+        Some("sparrow.store/574")
     );
     assert_eq!(
         store.watch_registry().unwrap().as_deref(),
         Some(b"receiver-watch".as_slice())
     );
     assert_eq!(
-        store
-            .receiver_window(&position.window_id, 12)
-            .unwrap()
-            .observations,
-        3
-    );
-    assert_eq!(
         store.bytes(&first.record_ids[0], 0, raw.len(), 12).unwrap(),
         raw
     );
     let deadline = 30 * DAY + 11;
-    assert_eq!(
-        store
-            .receiver_window(&position.window_id, deadline)
-            .unwrap_err()
-            .code,
-        "NOT_FOUND"
-    );
     store.expire(deadline).unwrap();
     assert_eq!(
         store.record(&first.record_ids[0]).unwrap().receiver,
@@ -1666,8 +1620,10 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
             .unwrap(),
         raw
     );
+    // A restarted listener is a new instance: it names a new window and counts from one.
+    let restarted = SyslogReceiver::new("udp", "udp").unwrap();
     let resumed = store
-        .ingest_received_syslog("receiver", &receiver, raw, deadline)
+        .ingest_received_syslog("receiver", &restarted, raw, deadline)
         .unwrap();
     let fresh = store
         .record(&resumed.record_ids[0])
@@ -1682,8 +1638,8 @@ fn receiver_observations_commit_with_packets_and_outlive_summary_only_under_pins
 }
 
 #[test]
-fn receiver_concurrent_commits_have_unique_positions_and_finite_discard_history() {
-    use sparrow_core::{ReceiverDiscard, SyslogReceiver};
+fn receiver_concurrent_commits_have_unique_positions_in_one_window() {
+    use sparrow_core::SyslogReceiver;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let receiver = SyslogReceiver::new("tcp", "tcp_lf").unwrap();
@@ -1724,142 +1680,8 @@ fn receiver_concurrent_commits_have_unique_positions_and_finite_discard_history(
             .iter()
             .all(|position| position.window_id == positions[0].window_id)
     );
-    for _ in 0..20 {
-        store
-            .discard_syslog("concurrent", &receiver, ReceiverDiscard::FramingFailure, 21)
-            .unwrap();
-    }
-    let state = store.receiver_window(&positions[0].window_id, 21).unwrap();
-    assert_eq!(
-        (
-            state.observations,
-            state.accepted,
-            state.discarded,
-            state.framing_failures
-        ),
-        (28, 8, 20, 20)
-    );
-    assert_eq!(state.gaps.len(), sparrow_core::MAX_PRODUCER_GAPS);
-    assert!(!state.gaps_complete);
-    assert_eq!(
-        (state.gaps[0].first, state.gaps.last().unwrap().last),
-        (13, 28)
-    );
-    assert_eq!((state.first_received_at, state.last_received_at), (13, 21));
-    let restarted = SyslogReceiver::new("tcp", "tcp_lf").unwrap();
-    let restart = store
-        .discard_syslog("concurrent", &restarted, ReceiverDiscard::TimedOut, 22)
-        .unwrap()
-        .unwrap();
-    assert_ne!(restart.window_id, state.id);
-    drop(store);
-    let store = Store::open(dir.path(), config()).unwrap();
-    assert_eq!(
-        store.receiver_window(&state.id, 22).unwrap().observations,
-        28
-    );
-    assert_eq!(
-        store
-            .receiver_window(&restart.window_id, 22)
-            .unwrap()
-            .timed_out,
-        1
-    );
 }
 
-#[test]
-fn receiver_registry_admission_and_fence_corruption_are_hard_failures() {
-    use sparrow_core::{MAX_RECEIVER_WINDOWS, ReceiverDiscard, SyslogReceiver};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    for _ in 0..MAX_RECEIVER_WINDOWS {
-        store
-            .discard_syslog(
-                "only-discards",
-                &SyslogReceiver::new("udp", "udp").unwrap(),
-                ReceiverDiscard::Refused,
-                1,
-            )
-            .unwrap();
-    }
-    // A full registry takes the observation without a window; the loss is counted (#215).
-    assert!(
-        store
-            .discard_syslog(
-                "only-discards",
-                &SyslogReceiver::new("udp", "udp").unwrap(),
-                ReceiverDiscard::Refused,
-                2
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(store.status(2).unwrap()["live_records"].as_str(), Some("0"));
-    let sources = store
-        .source_read(&sparrow_core::SourceRead::default(), 2, &[])
-        .unwrap();
-    assert_eq!(sources.body.sources[0].source_id, "only-discards");
-    assert_eq!(sources.body.sources[0].retained_records, 0);
-    assert_eq!(
-        sources.body.sources[0].receiver_window_ids.len(),
-        MAX_RECEIVER_WINDOWS
-    );
-    store
-        .result_release(&sources.store_id, &sources.snapshot_id, 2)
-        .unwrap();
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    let intact = db.get("syslog-receiver-registry").unwrap().unwrap();
-    assert_eq!(
-        db.get("store_format").unwrap().as_deref(),
-        Some(b"sparrow.store/579".as_slice())
-    );
-    db.delete("syslog-receiver-registry").unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put("syslog-receiver-registry", &intact).unwrap();
-    db.put("store_format", b"sparrow.store/135").unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put("store_format", b"sparrow.store/139").unwrap();
-    let value = purrdf_lex::json::read_slice(&intact, purrdf_lex::json::Limits::DEFAULT).unwrap();
-    let mut rows = value.as_array().unwrap().clone();
-    rows[1] = rows[0].clone();
-    db.put(
-        "syslog-receiver-registry",
-        purrdf_lex::json::write_compact(&purrdf_lex::json::Value::array(rows)),
-    )
-    .unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put(
-        "syslog-receiver-registry",
-        vec![b' '; sparrow_core::MAX_RECEIVER_REGISTRY_BYTES + 1],
-    )
-    .unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-}
-
-/// INVARIANT (#447): a latched source-context rebuild clears in the running store once its
-/// corrupt record metadata is repaired, not only when a reopen resets the cache. While the
-/// metadata is corrupt each retry re-verifies, commits nothing and fails; once the row is
-/// repaired the next page clears the latch in its own batch and the rebuild completes.
 #[test]
 fn a_latched_source_context_rebuild_clears_once_its_corrupt_record_is_retired() {
     use sparrow_core::Migration;
@@ -3401,9 +3223,15 @@ fn syslog_format_upgrade_preserves_existing_producer_windows_and_watch_fences() 
             store.status(2).unwrap()["store_format"].as_str(),
             Some(format!("sparrow.store/{}", current + 539).as_str())
         );
-        let state = store.producer_stream(&id, 2).unwrap();
-        assert_eq!(state.accepted_events, 2);
-        assert_eq!(state.unobserved_sequences, 2);
+        assert_eq!(
+            store
+                .record(&a.record_ids[0])
+                .unwrap()
+                .producer
+                .unwrap()
+                .stream_id,
+            id
+        );
         assert!(store.record(&a.record_ids[0]).unwrap().syslog.is_none());
         if watch {
             assert_eq!(
@@ -3415,8 +3243,8 @@ fn syslog_format_upgrade_preserves_existing_producer_windows_and_watch_fences() 
 }
 
 #[test]
-fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
-    use sparrow_core::{Durability, ProducerBatch, ProducerGap};
+fn producer_positions_retries_and_retention_share_atomic_publication() {
+    use sparrow_core::{Durability, ProducerBatch};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let first = ProducerBatch {
@@ -3445,10 +3273,6 @@ fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
             .sequence,
         7
     );
-    let state = store.producer_stream(&position.stream_id, 2).unwrap();
-    assert_eq!(state.first_sequence, 5); // No invented missing prefix 1..4.
-    assert_eq!(state.unobserved_sequences, 1);
-    assert_eq!(state.gaps, vec![ProducerGap { first: 6, last: 6 }]);
     let fence = a.buffered.as_ref().unwrap();
     store.flush_through(fence).unwrap();
     let native = store.with_rdf_records(&a.record_ids, 2, Default::default(), |view| {
@@ -3485,12 +3309,7 @@ fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
             .stream_id,
         position.stream_id
     );
-    let state = store.producer_stream(&position.stream_id, 4).unwrap();
-    assert_eq!(state.accepted_events, 3);
-    assert_eq!(state.unobserved_sequences, 3);
-    assert_eq!(state.gaps.last(), Some(&ProducerGap { first: 8, last: 9 }));
     for (request, input, expected) in [
-        ("producer-overlap", first.clone(), "CONFLICT"),
         (
             "producer-a",
             ProducerBatch {
@@ -3524,13 +3343,6 @@ fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
             expected
         );
     }
-    assert_eq!(
-        store
-            .producer_stream(&position.stream_id, 4)
-            .unwrap()
-            .last_sequence,
-        10
-    );
     assert_eq!(store.status(4).unwrap()["live_records"].as_str(), Some("3"));
     assert_eq!(
         store
@@ -3573,21 +3385,7 @@ fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
             .record_ids,
         a.record_ids
     );
-    assert_eq!(
-        store
-            .producer_stream(&position.stream_id, 6)
-            .unwrap()
-            .accepted_events,
-        3
-    );
     let deadline = 30 * DAY + 4;
-    assert_eq!(
-        store
-            .producer_stream(&position.stream_id, deadline)
-            .unwrap_err()
-            .code,
-        "NOT_FOUND"
-    );
     store.expire(deadline).unwrap();
     assert_eq!(
         store.record(&a.record_ids[0]).unwrap().producer,
@@ -3595,7 +3393,7 @@ fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
     );
     let c = store
         .ingest_producer(
-            "producer-new-window",
+            "producer-after-expiry",
             "producer",
             b"{}\n{}\n",
             &first,
@@ -3604,319 +3402,75 @@ fn producer_positions_gaps_retries_and_retention_share_atomic_publication() {
             Durability::Durable,
         )
         .unwrap();
+    // The identifier names the producer instance per source: it is the same after the
+    // earlier records expire, and a different source gives a different one.
     let new = store.record(&c.record_ids[0]).unwrap().producer.unwrap();
-    assert_ne!(new.stream_id, position.stream_id);
-    assert_eq!(
+    assert_eq!(new.stream_id, position.stream_id);
+    let other = store
+        .ingest_producer(
+            "producer-other-source",
+            "producer-other",
+            b"{}\n{}\n",
+            &first,
+            None,
+            deadline,
+            Durability::Durable,
+        )
+        .unwrap();
+    assert_ne!(
         store
-            .producer_stream(&new.stream_id, deadline)
+            .record(&other.record_ids[0])
             .unwrap()
-            .accepted_events,
-        2
+            .producer
+            .unwrap()
+            .stream_id,
+        position.stream_id
     );
     store
         .release_retry("producer-release", &pin.id, deadline)
         .unwrap();
 }
 
-/// #215: a full receiver-window registry must still take the packet. The packet is stored
-/// with no receiver position, a window that exists keeps its normal positions, and the lost
-/// gap evidence is counted against the named stream. The old behaviour answered
-/// RESOURCE_LIMIT and the listener discarded the packet.
+/// A store written before the producer registry was removed keeps its row. The row is neither
+/// read nor written: opening needs no migration, a batch is accepted whatever the row holds,
+/// and the row stays byte for byte.
 #[test]
-fn full_receiver_registry_takes_the_packet_and_counts_the_lost_window() {
-    use sparrow_core::{LostStreamKind, MAX_RECEIVER_WINDOWS, ReceiverDiscard, SyslogReceiver};
+fn legacy_producer_registry_row_is_neither_read_nor_written() {
+    use sparrow_core::{Durability, ProducerBatch};
     let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path(), config()).unwrap());
+    let db = catalog_db(dir.path()).unwrap();
+    db.put("producer-stream-registry", b"[{}]").unwrap();
+    drop(db);
     let store = Store::open(dir.path(), config()).unwrap();
-    let packet = b"<13>Nov 12 00:00:00 host app: hello";
-    let held = SyslogReceiver::new("udp", "udp").unwrap();
-    store
-        .ingest_received_syslog("rx", &held, packet, 1)
-        .unwrap();
-    for _ in 1..MAX_RECEIVER_WINDOWS {
-        store
-            .discard_syslog(
-                "rx",
-                &SyslogReceiver::new("udp", "udp").unwrap(),
-                ReceiverDiscard::Refused,
-                1,
-            )
-            .unwrap();
-    }
-    assert_eq!(store.stream_evidence_loss().total_events, 0);
-    let late = SyslogReceiver::new("udp", "udp").unwrap();
     let artifact = store
-        .ingest_received_syslog("rx", &late, packet, 2)
-        .unwrap();
-    assert!(
-        store
-            .record(&artifact.record_ids[0])
-            .unwrap()
-            .receiver
-            .is_none()
-    );
-    store
-        .ingest_received_syslog("rx", &late, packet, 3)
-        .unwrap();
-    assert!(
-        store
-            .discard_syslog("rx", &late, ReceiverDiscard::Truncated, 4)
-            .unwrap()
-            .is_none()
-    );
-    let loss = store.stream_evidence_loss();
-    assert_eq!(loss.named.len(), 1);
-    let named = &loss.named[0];
-    assert_eq!(
-        (named.kind, named.source.as_str(), named.instance.as_str()),
-        (LostStreamKind::Receiver, "rx", late.instance())
-    );
-    assert_eq!((named.batches, named.events), (3, 3));
-    assert_eq!((loss.total_batches, loss.total_events), (3, 3));
-    // A stream that did get a window is unchanged: it still records its next position.
-    let next = store
-        .ingest_received_syslog("rx", &held, packet, 5)
-        .unwrap();
-    assert_eq!(
-        store
-            .record(&next.record_ids[0])
-            .unwrap()
-            .receiver
-            .unwrap()
-            .sequence,
-        2
-    );
-    assert_eq!(store.stream_evidence_loss().total_events, 3);
-}
-
-fn full_producer_registry(store: &Store) {
-    use sparrow_core::{Durability, MAX_PRODUCER_STREAMS, ProducerBatch};
-    for index in 0..MAX_PRODUCER_STREAMS {
-        store
-            .ingest_producer(
-                &format!("fill-{index}"),
-                "producer",
-                b"{}\n",
-                &ProducerBatch {
-                    instance: [index as u8 + 1; 16],
-                    sequences: vec![1],
-                },
-                None,
-                1,
-                Durability::Durable,
-            )
-            .unwrap();
-    }
-}
-
-/// #215: a full producer-stream registry must still take the batch. It is stored without
-/// stream positions and the lost gap evidence is counted for the named stream. A retry of the
-/// same request is idempotent (one artifact, loss counted once); a stream with a window keeps
-/// its overlap conflict. The old behaviour answered RESOURCE_LIMIT and the client held the batch.
-#[test]
-fn full_producer_registry_takes_the_batch_counts_the_loss_and_keeps_retries_idempotent() {
-    use sparrow_core::{Durability, LostStreamKind, ProducerBatch};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    full_producer_registry(&store);
-    let overflow = ProducerBatch {
-        instance: [255; 16],
-        sequences: vec![5, 6, 9],
-    };
-    let bytes = b"{}\n".repeat(3);
-    let first = store
         .ingest_producer(
-            "late",
+            "legacy-row",
             "producer",
-            &bytes,
-            &overflow,
-            None,
-            2,
-            Durability::Durable,
-        )
-        .unwrap();
-    assert_eq!(first.record_ids.len(), 3);
-    for id in &first.record_ids {
-        assert!(store.record(id).unwrap().producer.is_none());
-    }
-    let retry = store
-        .ingest_producer(
-            "late",
-            "producer",
-            &bytes,
-            &overflow,
-            None,
-            3,
-            Durability::Durable,
-        )
-        .unwrap();
-    assert_eq!(retry.id, first.id);
-    assert_eq!(
-        store.status(3).unwrap()["live_records"].as_str(),
-        Some("67")
-    );
-    let loss = store.stream_evidence_loss();
-    let named = &loss.named[0];
-    assert_eq!(
-        (named.kind, named.source.as_str(), named.instance.as_str()),
-        (
-            LostStreamKind::Producer,
-            "producer",
-            "ff".repeat(16).as_str()
-        )
-    );
-    assert_eq!((named.batches, named.events), (1, 3));
-    // A stream that has a window still conflicts on overlapping sequences.
-    let held = ProducerBatch {
-        instance: [1; 16],
-        sequences: vec![1],
-    };
-    assert_eq!(
-        store
-            .ingest_producer(
-                "overlap",
-                "producer",
-                b"{}\n",
-                &held,
-                None,
-                4,
-                Durability::Durable
-            )
-            .unwrap_err()
-            .code,
-        "CONFLICT"
-    );
-    assert_eq!(store.stream_evidence_loss().total_events, 3);
-}
-
-/// #215: status names a bounded number of lost streams and folds the rest into counters, with
-/// every stream still counted in the totals. The most-lost streams are the ones named.
-#[test]
-fn lost_stream_report_names_the_top_streams_and_counts_the_overflow() {
-    use sparrow_core::{Durability, MAX_NAMED_LOST_STREAMS, ProducerBatch};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    full_producer_registry(&store);
-    let extra = 4;
-    let streams = MAX_NAMED_LOST_STREAMS + extra;
-    let mut total = 0_u64;
-    for index in 0..streams {
-        let events = index as u64 + 1;
-        total += events;
-        store
-            .ingest_producer(
-                &format!("lost-{index}"),
-                "producer",
-                &b"{}\n".repeat(events as usize),
-                &ProducerBatch {
-                    instance: [200 + index as u8; 16],
-                    sequences: (1..=events).collect(),
-                },
-                None,
-                2,
-                Durability::Durable,
-            )
-            .unwrap();
-    }
-    let loss = store.stream_evidence_loss();
-    assert_eq!(loss.named.len(), MAX_NAMED_LOST_STREAMS);
-    assert_eq!(loss.named[0].events, streams as u64);
-    assert_eq!(loss.other_streams, extra as u64);
-    assert_eq!(loss.other_events, (1..=extra as u64).sum::<u64>());
-    assert_eq!(loss.other_batches, extra as u64);
-    assert!(loss.other_streams_exact);
-    assert_eq!(loss.total_events, total);
-    assert_eq!(loss.total_batches, streams as u64);
-}
-
-#[test]
-fn producer_registry_has_finite_windows_gap_suffix_and_hard_corruption_failures() {
-    use sparrow_core::{Durability, MAX_PRODUCER_GAPS, MAX_PRODUCER_STREAMS, ProducerBatch};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let sequence = ProducerBatch {
-        instance: [1; 16],
-        sequences: (1..=40).map(|n| n * 2).collect(),
-    };
-    let bytes = b"{}\n".repeat(sequence.sequences.len());
-    let first = store
-        .ingest_producer(
-            "producer-gaps",
-            "producer",
-            &bytes,
-            &sequence,
+            b"{}\n",
+            &ProducerBatch {
+                instance: [9; 16],
+                sequences: vec![3],
+            },
             None,
             1,
             Durability::Durable,
         )
         .unwrap();
-    let id = store
-        .record(&first.record_ids[0])
-        .unwrap()
-        .producer
-        .unwrap()
-        .stream_id;
-    let state = store.producer_stream(&id, 1).unwrap();
-    assert_eq!(state.first_sequence, 2);
-    assert_eq!(state.accepted_events, 40);
-    assert_eq!(state.unobserved_sequences, 39);
-    assert_eq!(state.gaps.len(), MAX_PRODUCER_GAPS);
-    assert!(!state.gaps_complete);
-    assert_eq!(state.gaps[0].first, 49);
-    for index in 1..MAX_PRODUCER_STREAMS {
+    assert_eq!(
         store
-            .ingest_producer(
-                &format!("producer-{index}"),
-                "producer",
-                b"{}\n",
-                &ProducerBatch {
-                    instance: [index as u8 + 1; 16],
-                    sequences: vec![1],
-                },
-                None,
-                2,
-                Durability::Durable,
-            )
-            .unwrap();
-    }
-    // Full capacity takes the batch without a window (#215); the new tests cover the counts.
-    let overflow = ProducerBatch {
-        instance: [255; 16],
-        sequences: vec![1],
-    };
-    let late = store
-        .ingest_producer(
-            "producer-overflow",
-            "producer",
-            b"{}\n",
-            &overflow,
-            None,
-            2,
-            Durability::Durable,
-        )
-        .unwrap();
-    assert!(
-        store
-            .record(&late.record_ids[0])
+            .record(&artifact.record_ids[0])
             .unwrap()
             .producer
-            .is_none()
-    );
-    assert_eq!(
-        store.status(2).unwrap()["live_records"].as_str(),
-        Some("104")
+            .unwrap()
+            .sequence,
+        3
     );
     drop(store);
     let db = catalog_db(dir.path()).unwrap();
-    db.put("producer-stream-registry", b"[{}]").unwrap();
-    drop(db);
-    assert!(
-        matches!(Store::open(dir.path(), config()), Err(error) if error.code == "STORAGE_FAILURE")
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.delete("producer-stream-registry").unwrap();
-    drop(db);
-    assert!(
-        matches!(Store::open(dir.path(), config()), Err(error) if error.code == "STORAGE_FAILURE")
+    assert_eq!(
+        db.get("producer-stream-registry").unwrap().as_deref(),
+        Some(b"[{}]".as_slice())
     );
 }
 
@@ -3959,7 +3513,6 @@ fn producer_writer_upgrade_preserves_diagnostic_and_watch_authority_without_anno
         db.put("store_format", format!("sparrow.store/{legacy}"))
             .unwrap();
         db.delete("tail-generation-registry").unwrap();
-        db.delete("producer-stream-registry").unwrap();
         drop(db);
         let store = Store::open(dir.path(), config()).unwrap();
         assert_eq!(store.store_id().unwrap(), identity);
@@ -4608,7 +4161,6 @@ fn staged_diagnostics_capture_absence_once_and_format_upgrade_preserves_fences()
         db.put("store_format", format!("sparrow.store/{version}"))
             .unwrap();
         db.delete("tail-generation-registry").unwrap();
-        db.delete("producer-stream-registry").unwrap();
         if version >= 11 {
             db.put("watch_registry", b"preserved").unwrap();
         }
@@ -5146,7 +4698,6 @@ fn legacy_recordless_upgrade_preserves_each_existing_writer_fence_and_identity()
         db.put("store_format", format!("sparrow.store/{legacy}"))
             .unwrap();
         db.delete("tail-generation-registry").unwrap();
-        db.delete("producer-stream-registry").unwrap();
         drop(db);
         let store = Store::open(dir.path(), config()).unwrap();
         assert_eq!(store.store_id().unwrap(), identity);
@@ -5689,7 +5240,7 @@ fn manifest_retirement_survives_reopen_without_rewriting_original_catalog_or_rec
 
 #[test]
 fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
-    use sparrow_core::{EvictionLimits, ReceiverDiscard, SyslogReceiver};
+    use sparrow_core::EvictionLimits;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let artifact = store
@@ -5705,10 +5256,6 @@ fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
         )
         .unwrap();
     store.watch_registry_replace(None, b"watch-state").unwrap();
-    let receiver = SyslogReceiver::new("udp", "udp").unwrap();
-    store
-        .discard_syslog("receiver", &receiver, ReceiverDiscard::Truncated, 2)
-        .unwrap();
     store
         .ingest("later-write", "source", "log", b"later", 3)
         .unwrap();
@@ -5720,10 +5267,9 @@ fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
     let db = catalog_db(dir.path()).unwrap();
     let key = format!("artifact-retirement:{}", artifact.id);
     let intact = db.get(&key).unwrap().unwrap();
-    let registry = db.get("syslog-receiver-registry").unwrap().unwrap();
     assert_eq!(
         db.get("manifest-retirement-features").unwrap().as_deref(),
-        Some([1].as_slice())
+        Some([0].as_slice())
     );
     drop(db);
     // Width, count, offset and flag corruption are never accepted as empty ownership.
@@ -5764,14 +5310,6 @@ fn manifest_retirement_fences_later_writers_and_rejects_corrupt_state() {
     }
     let db = catalog_db(dir.path()).unwrap();
     db.put(&key, &intact).unwrap();
-    db.delete("syslog-receiver-registry").unwrap();
-    drop(db);
-    assert_eq!(
-        Store::open(dir.path(), config()).err().unwrap().code,
-        "STORAGE_FAILURE"
-    );
-    let db = catalog_db(dir.path()).unwrap();
-    db.put("syslog-receiver-registry", registry).unwrap();
     db.put("manifest-retirement-features", [2]).unwrap();
     drop(db);
     assert_eq!(
@@ -14925,6 +14463,10 @@ fn source_discovery_refuses_corrupt_tail_registry_and_small_scan_budget_without_
     use sparrow_core::SourceRead;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
+    // One counter row beside the tail registry exceeds a budget of one entry.
+    store
+        .ingest("scan-budget", "source", "log", b"one\n", 0)
+        .unwrap();
     let tiny = SourceRead {
         scan_budget: 1,
         ..Default::default()
@@ -24692,9 +24234,9 @@ fn source_listing_cost_is_independent_of_store_size() {
             .collect::<Vec<_>>(),
         [("cost-a", 10_000), ("cost-b", 9_000), ("cost-c", 1_000)]
     );
-    // One entry per counter row, whatever the record catalog holds, beside the three
-    // bounded producer, receiver and file-generation registries every listing reads.
-    assert_eq!(all.scanned, 3 + 3, "read {} entries", all.scanned);
+    // One entry per counter row, whatever the record catalog holds, beside the bounded
+    // file-generation registry every listing reads.
+    assert_eq!(all.scanned, 3 + 1, "read {} entries", all.scanned);
     let one = store
         .source_read(
             &SourceRead {
@@ -24716,7 +24258,7 @@ fn source_listing_cost_is_independent_of_store_size() {
         ),
         (9_000, 9)
     );
-    assert_eq!(one.scanned, 1 + 3, "read {} entries", one.scanned);
+    assert_eq!(one.scanned, 1 + 1, "read {} entries", one.scanned);
     drop(store);
     // The record catalog the listing did not read holds at least 4 MiB.
     let db = catalog_db(dir.path()).unwrap();

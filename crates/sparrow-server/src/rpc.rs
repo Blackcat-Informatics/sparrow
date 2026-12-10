@@ -119,6 +119,11 @@ pub struct Rpc {
     tail: crate::live_tail::FollowStats,
 }
 
+/// The exception a reserved, removed method returns. Its schema method has no result to carry a code.
+pub(crate) fn removed_operation(what: &str) -> capnp::Error {
+    capnp::Error::failed(format!("UNSUPPORTED: {what} was removed"))
+}
+
 /// The full typed service and the ingest socket run no CHAP; only anonymous TCP does.
 pub(crate) fn chap_unsupported() -> Error {
     Error::new(
@@ -920,12 +925,6 @@ fn sources_page(
             |mut out, value| out.set_value(value),
             |mut out| out.set_absent(()),
         );
-        let mut streams = row
-            .reborrow()
-            .init_producer_stream_ids(summary.producer_stream_ids.len() as u32);
-        for (index, id) in summary.producer_stream_ids.iter().enumerate() {
-            streams.set(index as u32, id);
-        }
         let mut generations = row
             .reborrow()
             .init_tail_generation_ids(summary.tail_generation_ids.len() as u32);
@@ -937,12 +936,6 @@ fn sources_page(
             .init_syslog_listener_ids(summary.syslog_listener_ids.len() as u32);
         for (index, id) in summary.syslog_listener_ids.iter().enumerate() {
             listeners.set(index as u32, id);
-        }
-        let mut receivers = row
-            .reborrow()
-            .init_receiver_window_ids(summary.receiver_window_ids.len() as u32);
-        for (index, id) in summary.receiver_window_ids.iter().enumerate() {
-            receivers.set(index as u32, id);
         }
         let mut watches = row.init_watches(summary.watches.len() as u32);
         for (index, binding) in summary.watches.iter().enumerate() {
@@ -1323,23 +1316,6 @@ fn encode_tail_registry_evidence(
 fn encode_import_journal_limits(mut out: wire::import_journal_limits::Builder<'_>, store: &Store) {
     out.set_total(store.max_import_journals() as u32);
     out.set_anonymous_threshold(sparrow_core::DEFAULT_IMPORT_JOURNALS as u32);
-}
-
-fn producer_limits(
-    mut out: wire::producer_limits::Builder<'_>,
-    value: &purrdf_lex::json::Value,
-) -> capnp::Result<()> {
-    out.set_max_streams(
-        u32::try_from(number(value, "max_producer_streams")?)
-            .map_err(|error| capnp::Error::failed(error.to_string()))?,
-    );
-    out.set_max_gap_intervals(
-        u32::try_from(number(value, "max_producer_gap_intervals")?)
-            .map_err(|error| capnp::Error::failed(error.to_string()))?,
-    );
-    out.set_max_registry_bytes(number(value, "max_producer_registry_bytes")?);
-    out.set_metadata_retention_seconds(number(value, "producer_metadata_retention_seconds")?);
-    Ok(())
 }
 
 fn record(mut out: wire::record::Builder<'_>, value: Record, store: &str) -> capnp::Result<()> {
@@ -2148,6 +2124,24 @@ impl wire::sparrow::Server for Rpc {
             ),
         );
         Ok(())
+    }
+
+    /// The producer continuity query was removed; its reserved ordinal answers with an exception.
+    async fn removed_producer_stream_get(
+        self: Rc<Self>,
+        _params: wire::sparrow::RemovedProducerStreamGetParams,
+        _results: wire::sparrow::RemovedProducerStreamGetResults,
+    ) -> capnp::Result<()> {
+        Err(removed_operation("the producer continuity query"))
+    }
+
+    /// The receiver continuity query was removed; its reserved ordinal answers with an exception.
+    async fn removed_receiver_window_get(
+        self: Rc<Self>,
+        _params: wire::sparrow::RemovedReceiverWindowGetParams,
+        _results: wire::sparrow::RemovedReceiverWindowGetResults,
+    ) -> capnp::Result<()> {
+        Err(removed_operation("the receiver continuity query"))
     }
 
     async fn watch_claims(
@@ -3435,7 +3429,6 @@ impl wire::sparrow::Server for Rpc {
                 out.set_rdf_profile(field::<String>(&value, "rdf_profile")?);
                 out.set_max_event_batch_bytes(sparrow_client::MAX_EVENT_BATCH_BYTES as u32);
                 out.set_max_event_batch_events(sparrow_client::MAX_EVENT_BATCH_EVENTS as u32);
-                producer_limits(out.reborrow().init_producer_limits(), &value)?;
                 out.set_instance_role(instance_role(self.store.instance_role()));
                 encode_durability(out.init_durability_status(), &durability);
             }
@@ -3593,7 +3586,6 @@ impl wire::sparrow::Server for Rpc {
                     status.encode(syslog_rows.reborrow().get(index as u32));
                 }
                 out.set_max_event_batch_bytes(sparrow_client::MAX_EVENT_BATCH_BYTES as u32);
-                producer_limits(out.reborrow().init_producer_limits(), &value)?;
                 out.reborrow()
                     .init_producer_profiles(1)
                     .set(0, sparrow_client::PRODUCER_PROFILE);
@@ -4053,166 +4045,6 @@ impl wire::sparrow::Server for Rpc {
                     ),
                 ),
             },
-        }
-        Ok(())
-    }
-
-    async fn receiver_window_get(
-        self: Rc<Self>,
-        params: wire::sparrow::ReceiverWindowGetParams,
-        mut results: wire::sparrow::ReceiverWindowGetResults,
-    ) -> capnp::Result<()> {
-        let query = params.get()?.get_query()?;
-        if let Err(error) = self.check_store(query.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
-            return Ok(());
-        }
-        if query.get_schema_version() != sparrow_client::SCHEMA_VERSION {
-            failure(
-                results.get().init_result(),
-                Error::new(
-                    "UNSUPPORTED",
-                    "receiver window reads require the current discovered schema",
-                ),
-            );
-            return Ok(());
-        }
-        let id = query.get_id()?;
-        if id.len() > 128 {
-            failure(
-                results.get().init_result(),
-                invalid("receiver window ID exceeds 128 bytes"),
-            );
-            return Ok(());
-        }
-        let id = id.to_str()?.to_owned();
-        match self
-            .lookup(move |store, now| store.receiver_window(&id, now))
-            .await
-        {
-            Err(error) => failure(results.get().init_result(), error),
-            Ok(window) => {
-                let mut out = results.get().init_result().init_ok();
-                out.set_store_id(
-                    &self
-                        .store
-                        .store_id()
-                        .map_err(|error| capnp::Error::failed(error.to_string()))?,
-                );
-                out.set_id(&window.id);
-                out.set_source(&window.source);
-                out.set_listener(&window.listener);
-                out.set_instance(&window.instance);
-                out.set_transport(match window.transport.as_str() {
-                    "udp" => wire::ReceiverTransport::Udp,
-                    "tcp_octet_counting" => wire::ReceiverTransport::TcpOctetCounting,
-                    "tcp_lf" => wire::ReceiverTransport::TcpLf,
-                    "tcp_cr_lf" => wire::ReceiverTransport::TcpCrLf,
-                    _ => {
-                        return Err(capnp::Error::failed(
-                            "validated receiver transport changed".into(),
-                        ));
-                    }
-                });
-                out.set_observations(window.observations);
-                out.set_accepted(window.accepted);
-                out.set_discarded(window.discarded);
-                out.set_refused(window.refused);
-                out.set_truncated(window.truncated);
-                out.set_framing_failures(window.framing_failures);
-                out.set_timed_out(window.timed_out);
-                out.set_gaps_complete(window.gaps_complete);
-                out.set_continuity_unknown(true);
-                out.set_pre_commit_loss_unknown(true);
-                out.reborrow()
-                    .init_first_received_at()
-                    .set_unix_millis(window.first_received_at);
-                out.reborrow()
-                    .init_last_received_at()
-                    .set_unix_millis(window.last_received_at);
-                out.reborrow()
-                    .init_expires_at()
-                    .set_unix_millis(window.expires_at);
-                let mut gaps = out.init_gaps(window.gaps.len() as u32);
-                for (index, gap) in window.gaps.iter().enumerate() {
-                    let mut row = gaps.reborrow().get(index as u32);
-                    row.set_first(gap.first);
-                    row.set_last(gap.last);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn producer_stream_get(
-        self: Rc<Self>,
-        params: wire::sparrow::ProducerStreamGetParams,
-        mut results: wire::sparrow::ProducerStreamGetResults,
-    ) -> capnp::Result<()> {
-        let query = params.get()?.get_query()?;
-        if let Err(error) = self.check_store(query.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
-            return Ok(());
-        }
-        if query.get_schema_version() != sparrow_client::SCHEMA_VERSION {
-            failure(
-                results.get().init_result(),
-                Error::new(
-                    "UNSUPPORTED",
-                    "producer stream reads require the current discovered schema",
-                ),
-            );
-            return Ok(());
-        }
-        let id = query.get_id()?;
-        if id.len() > 128 {
-            failure(
-                results.get().init_result(),
-                invalid("producer stream ID exceeds 128 bytes"),
-            );
-            return Ok(());
-        }
-        let id = id.to_str()?.to_owned();
-        match self
-            .lookup(move |store, now| store.producer_stream(&id, now))
-            .await
-        {
-            Err(error) => failure(results.get().init_result(), error),
-            Ok(stream) => {
-                let mut out = results.get().init_result().init_ok();
-                out.set_store_id(
-                    &self
-                        .store
-                        .store_id()
-                        .map_err(|error| capnp::Error::failed(error.to_string()))?,
-                );
-                out.set_id(&stream.id);
-                out.set_source(&stream.source);
-                let instance = purrdf_hash::hex::decode(&stream.instance)
-                    .map_err(|error| capnp::Error::failed(error.to_string()))?;
-                out.set_instance(&instance);
-                out.set_first_sequence(stream.first_sequence);
-                out.set_last_sequence(stream.last_sequence);
-                out.set_accepted_events(stream.accepted_events);
-                out.set_unobserved_sequences(stream.unobserved_sequences);
-                out.set_gaps_complete(stream.gaps_complete);
-                out.set_continuity_unknown(true);
-                out.reborrow()
-                    .init_first_received_at()
-                    .set_unix_millis(stream.first_received_at);
-                out.reborrow()
-                    .init_last_received_at()
-                    .set_unix_millis(stream.last_received_at);
-                out.reborrow()
-                    .init_expires_at()
-                    .set_unix_millis(stream.expires_at);
-                let mut gaps = out.init_gaps(stream.gaps.len() as u32);
-                for (index, gap) in stream.gaps.iter().enumerate() {
-                    let mut row = gaps.reborrow().get(index as u32);
-                    row.set_first(gap.first);
-                    row.set_last(gap.last);
-                }
-            }
         }
         Ok(())
     }

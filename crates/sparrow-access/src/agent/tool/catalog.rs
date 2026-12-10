@@ -63,20 +63,12 @@ const TOOLS: &[(&str, &str)] = &[
         "Read which held artifacts carry one payload id (blake3: and the 64-hex digest of an artifact's bytes), one page by artifact id. answer_certainty is exact once the payload-index migration is complete; while it runs, every listed artifact is held and an unlisted one is unknown, not absent. An artifact leaves the index when it is evicted or its entry is deleted.",
     ),
     (
-        "producer_stream_get",
-        "Read a finite accepted producer window, exact aggregate unobserved positions and bounded recent gaps; prefix and trailing continuity remain unknown.",
-    ),
-    (
-        "receiver_window_get",
-        "Read durable syslog receiver commit order and known local discard counts/ranges. Sender, kernel/network and pre-commit loss remain unknown; summary retention is independent of pins.",
-    ),
-    (
         "result_next",
         "Resume the captured operation, scope and limits from a cursor; reading never renews its lease or evidence retention. A live artifact listing reads its next page of the per-source index under a new lease.",
     ),
     (
         "sources_list",
-        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, producer and receiver windows, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, a page may have no rows and a build object (read and total entries): the capture is still being built, and next_cursor resumes it.",
+        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, a page may have no rows and a build object (read and total entries): the capture is still being built, and next_cursor resumes it.",
     ),
     (
         "artifacts_list",
@@ -347,18 +339,6 @@ pub(crate) fn definitions_for(allowed: impl Fn(&str) -> bool) -> Value {
                     Object::new().with("type", Value::array(["string", "null"])),
                 );
             required.extend(["store_id", "payload_id"]);
-        }
-        if *name == "producer_stream_get" {
-            properties = properties
-                .with("store_id", string())
-                .with("stream_id", string());
-            required.extend(["store_id", "stream_id"]);
-        }
-        if *name == "receiver_window_get" {
-            properties = properties
-                .with("store_id", string())
-                .with("window_id", string());
-            required.extend(["store_id", "window_id"]);
         }
         if *name == "result_next" {
             properties = properties

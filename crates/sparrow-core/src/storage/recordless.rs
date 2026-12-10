@@ -47,7 +47,6 @@ pub(super) struct LegacyFormat {
     pub target: &'static [u8],
     pub needs_recordless_index: bool,
     pub diagnostic_mappings: bool,
-    pub producer_registry: bool,
     pub tail_registry: bool,
     pub finish_authority: bool,
 }
@@ -82,25 +81,6 @@ pub(super) fn legacy_format(format: &[u8]) -> Option<LegacyFormat> {
                 | b"sparrow.store/15"
                 | b"sparrow.store/16"
                 | b"sparrow.store/17"
-                | b"sparrow.store/18"
-                | b"sparrow.store/19"
-                | b"sparrow.store/20"
-                | b"sparrow.store/21"
-                | b"sparrow.store/22"
-                | b"sparrow.store/23"
-                | b"sparrow.store/24"
-                | b"sparrow.store/25"
-                | b"sparrow.store/26"
-                | b"sparrow.store/27"
-                | b"sparrow.store/28"
-                | b"sparrow.store/29"
-                | b"sparrow.store/30"
-                | b"sparrow.store/31"
-                | b"sparrow.store/32"
-        ),
-        producer_registry: matches!(
-            format,
-            b"sparrow.store/17"
                 | b"sparrow.store/18"
                 | b"sparrow.store/19"
                 | b"sparrow.store/20"
@@ -176,13 +156,6 @@ fn fence(db: &DB) -> Result<(), Error> {
     if let Some(legacy) = legacy_format(&format).filter(|legacy| legacy.needs_recordless_index) {
         let mut batch = WriteBatch::default();
         batch.put("store_format", legacy.target);
-        if db.get(super::producer_stream::KEY)?.is_some() {
-            return Err(Error::new(
-                "STORAGE_FAILURE",
-                "legacy store has unfenced producer stream registry",
-            ));
-        }
-        batch.put(super::producer_stream::KEY, b"[]");
         if db.get(super::tail::KEY)?.is_some() {
             return Err(Error::new(
                 "STORAGE_FAILURE",
