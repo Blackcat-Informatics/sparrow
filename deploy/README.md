@@ -173,7 +173,9 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
 Sparrow runs at nice -20, best-effort IO priority 0 and OOM score adjustment -900, with
 real-time scheduling refused, so under contention other work slows and Sparrow does not;
 when Sparrow is idle nothing is taken from other work. It keeps `IOWeight=20` and
-`CPUQuota=100%`, so an ingest backlog cannot crowd out the host's other services. To place it
+`CPUQuota=100%`, so an ingest backlog cannot crowd out the host's other services; a user unit
+has `CPUQuota=300%` from the drop-in `systemd/user/sparrow.service.d/cpu.conf`, which the stopped
+window installs. To place it
 in a slice with its own weights, add `Slice=` in a drop-in; the unit sets none. The timer's
 service runs at the same nice and IO priority, but with OOM score adjustment -500: a helper is
 less protected than the service it serves, so a host OOM caused by a copy job kills the job. It

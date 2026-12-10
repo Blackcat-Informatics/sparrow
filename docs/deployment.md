@@ -434,7 +434,9 @@ a leak cannot deepen host-wide memory pressure. The daemon runs at nice
 contention. `CPUQuota=100%` holds the daemon to one core and
 `IOWeight=20` makes it yield disk to the host's other services: a
 sustained deep-JSON backlog can saturate a host's CPU and disk, and under
-these limits ingest slows instead.
+these limits ingest slows instead. A user unit runs at `CPUQuota=300%` (three
+cores) from the drop-in `deploy/systemd/user/sparrow.service.d/cpu.conf`, which
+the stopped window installs; the system unit keeps `CPUQuota=100%`.
 
 `LimitNOFILE=65536` gives the store its descriptors. At open the store reads
 its soft `RLIMIT_NOFILE`, keeps 1024 descriptors for sockets, connections,
