@@ -10133,8 +10133,10 @@ async fn buffered_rpc_flush_sdk_cli_mcp_and_recovery_preserve_occurrence_identit
         assert_eq!(buffered_event.durability, wire::Durability::Buffered);
         let replayed_event = client.events_with_durability(&batch, wire::Durability::Buffered).await.unwrap();
         assert_replay(&buffered_event, &replayed_event);
+        // The retry is the buffered receipt unchanged, or the upgraded receipt with its fence
+        // cleared: a synchronized write may durably certify a pending buffered write at any
+        // time, so `assert_replay` checks each outcome exactly rather than asserting one.
         let durable_event = client.events(&batch).await.unwrap();
-        assert_eq!(durable_event.durability, wire::Durability::Buffered);
         assert_replay(&replayed_event, &durable_event);
         let second = client.ingest_with_durability("buffered-cli", "buffered-sdk", wire::Format::Log,
             b"CLI flush evidence\n", wire::Durability::Buffered).await.unwrap();
