@@ -28129,6 +28129,49 @@ fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
     );
 }
 
+/// Value: a scratch acceptance is appended to its segment store and its records read back by
+/// receipt time. Protects: the receipt names the ordinals and time of the stored records, a
+/// read over the receipt's time returns exactly those records with their bytes, and a read
+/// over the time before the receipt returns none.
+#[test]
+fn a_scratch_acceptance_is_appended_and_read_back_by_receipt_time() {
+    use sparrow_core::InstanceRole;
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let accepted = store.ingest("s-1", "source", "log", b"a\nb\n", 1).unwrap();
+    let receipt = accepted
+        .segment_receipt
+        .clone()
+        .expect("a scratch acceptance is appended");
+
+    let segment = store.segment_store().expect("the segment store is open");
+    let read = segment
+        .records_received_between(receipt.received_at_ms, receipt.received_at_ms + 1)
+        .unwrap();
+    assert_eq!(read.len(), accepted.record_ids.len());
+    assert_eq!(read[0].sequence, receipt.sequence.unwrap());
+    assert_eq!(read[0].ordinal, receipt.ranges[0].start);
+    assert!(
+        read.iter()
+            .all(|record| record.received_at_ms == receipt.received_at_ms)
+    );
+    let bytes: Vec<&[u8]> = read.iter().map(|record| record.bytes.as_slice()).collect();
+    assert_eq!(bytes, [b"a\n".as_slice(), b"b\n".as_slice()]);
+    let before = segment
+        .records_received_between(0, receipt.received_at_ms)
+        .unwrap();
+    assert!(before.is_empty());
+}
+
 /// Value: an acceptance's segment location is stored with its artifact and read back
 /// after a reopen, so the payload lookup can say which segment holds its records. Protects:
 /// a scratch acceptance's location survives a restart unchanged, and a production acceptance
