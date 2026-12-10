@@ -7,6 +7,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-10
+
+`sparrow-client` takes its state root from the systemd state directory when the
+process has no home directory, so a producer run as a service finds its state
+without one. The other workspace crates move to 0.3.1 with no code change.
+
 ## 0.3.0 - 2026-12-05
 
 All workspace crates move to 0.3.0. `sparrow-client` and `sparrow-limits` are the

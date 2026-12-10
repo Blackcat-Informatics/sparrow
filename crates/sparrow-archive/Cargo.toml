@@ -3,7 +3,7 @@
 
 [package]
 name = "sparrow-archive"
-version = "0.3.0"
+version = "0.3.1"
 description = "Offline verification and exact-byte extraction of Sparrow GTS archives"
 repository.workspace = true
 edition.workspace = true

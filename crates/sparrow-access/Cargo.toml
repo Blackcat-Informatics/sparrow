@@ -3,7 +3,7 @@
 
 [package]
 name = "sparrow-access"
-version = "0.3.0"
+version = "0.3.1"
 description = "Command-line and MCP access to the Sparrow log store"
 edition.workspace = true
 rust-version.workspace = true

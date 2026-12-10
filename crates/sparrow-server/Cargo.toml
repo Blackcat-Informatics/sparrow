@@ -4,7 +4,7 @@
 [package]
 name = "sparrow-server"
 autotests = false
-version = "0.3.0"
+version = "0.3.1"
 description = "Cap'n Proto daemon and intake workers for the Sparrow log store"
 repository.workspace = true
 readme.workspace = true

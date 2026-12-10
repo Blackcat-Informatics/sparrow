@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow-access"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "capnp",
  "futures",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow-archive"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "purrdf",
  "purrdf-hash",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.3.4",
  "purrdf",
@@ -1462,11 +1462,11 @@ dependencies = [
 
 [[package]]
 name = "sparrow-limits"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "sparrow-rpc-tests"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow-test-support"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "purrdf",
  "purrdf-lex",
