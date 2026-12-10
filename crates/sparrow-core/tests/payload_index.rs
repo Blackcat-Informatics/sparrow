@@ -4,7 +4,7 @@
 //! The payload id index (#323): lookups, age-out and the online migration, through the
 //! public store API.
 
-use sparrow_core::{Config, EvictionLimits, RETENTION_MS, Store};
+use sparrow_core::{ArchivePolicy, Config, EvictionLimits, RETENTION_MS, Store};
 use sparrow_test_support::catalog_db;
 
 const DAY: u64 = 86_400_000;
@@ -231,4 +231,48 @@ fn a_340_intake_manifest_store_is_lifted_to_395_at_open_and_stays_there() {
     let store = Store::open(dir.path(), config()).unwrap();
     assert_eq!(format(&store, 5), "sparrow.store/615");
     assert!(store.migrate_step().unwrap().is_none());
+}
+
+/// INVARIANT: the payload id finds an item's fate in each of its three states. A live
+/// artifact is found; an artifact whose segment is committed (the archive watermark has moved
+/// past it) is still found while the store holds its bytes, and once expiry has released them
+/// the live answer is an exact empty page, so the archive's own lookup is the one that answers;
+/// a digest that was never received is an exact empty page throughout.
+#[test]
+fn payload_lookup_answers_live_archived_and_never_received() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        archive: Some(ArchivePolicy::default()),
+        ..sparrow_test_support::storage_config!(Config)
+    };
+    let store = Store::open(dir.path(), config).unwrap();
+    migrate(&store);
+    let item = store
+        .ingest("kept", "src", "log", b"alpha\nbeta\n", 1)
+        .unwrap();
+    let never = format!("blake3:{}", "0".repeat(64));
+    // Live: found, with no archive watermark yet.
+    assert_eq!(
+        held(&store, &item.payload_id),
+        (vec![item.id.clone()], true)
+    );
+    assert_eq!(held(&store, &never), (vec![], true));
+    assert!(store.archive_state().unwrap().unwrap().through.is_none());
+    // Archived: the watermark has moved past the item, and the store still holds its bytes.
+    let segment = store
+        .archive_prepare(1 + RETENTION_MS)
+        .unwrap()
+        .expect("due at the end of the window");
+    store.archive_commit(&segment.segment_id).unwrap();
+    assert!(store.archive_state().unwrap().unwrap().through.is_some());
+    assert_eq!(
+        held(&store, &item.payload_id),
+        (vec![item.id.clone()], true)
+    );
+    assert_eq!(held(&store, &never), (vec![], true));
+    // Expiry releases the archived bytes: the live answer is exactly empty, and the digest is
+    // no longer distinguishable from one never received without the archive's lookup.
+    store.expire(1 + RETENTION_MS).unwrap();
+    assert_eq!(held(&store, &item.payload_id), (vec![], true));
+    assert_eq!(held(&store, &never), (vec![], true));
 }
