@@ -12069,7 +12069,8 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         let receipt = producer.events(&batch).await.unwrap();
         assert_eq!(receipt.record_ids.len(), 3);
         assert_eq!(receipt.durability, wire::Durability::Buffered);
-        assert_eq!(producer.events(&batch).await.unwrap(), receipt);
+        let retried = producer.events(&batch).await.unwrap();
+        same_artifact_after_upgrade(&receipt, &retried);
         let mut request = producer.capability().record_get_request();
         let mut reference = request.get().init_record(); reference.set_store_id(&receipt.store_id); reference.set_id(&receipt.record_ids[0]);
         let response = request.send().promise.await.unwrap();
