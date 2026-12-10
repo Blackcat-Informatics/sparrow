@@ -60,6 +60,12 @@ mod state_directory_tests {
     use super::state_directory_from;
     use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
+    /// One state-root case: the environment and the expected root.
+    type Case = (
+        &'static [(&'static str, &'static str)],
+        Option<&'static str>,
+    );
+
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let map: BTreeMap<String, OsString> = pairs
             .iter()
@@ -68,42 +74,39 @@ mod state_directory_tests {
         move |name| map.get(name).cloned()
     }
 
-    /// INVARIANT: a service whose user has no home still spools under the state directory
-    /// systemd gives it, so discovery does not refuse an empty spool path.
+    /// INVARIANT: the state root is the absolute XDG state directory, else the first absolute
+    /// entry of `STATE_DIRECTORY` (a service with no home gets this from systemd), else
+    /// `$HOME/.local/state`. Relative entries and unusable variables never yield a root, so
+    /// discovery refuses the default instead of spooling somewhere unplanned.
     #[test]
-    fn a_unit_state_directory_is_used_when_there_is_no_home() {
-        let state = state_directory_from(env(&[("STATE_DIRECTORY", "/var/lib/svc")]));
-        assert_eq!(state, Some(PathBuf::from("/var/lib/svc/sparrow-client")));
-    }
-
-    /// Negative fixture: a relative entry is never a state root.
-    #[test]
-    fn a_relative_state_directory_entry_is_ignored_for_home() {
-        let state = state_directory_from(env(&[
-            ("STATE_DIRECTORY", "relative/svc"),
-            ("HOME", "/home/user"),
-        ]));
-        assert_eq!(
-            state,
-            Some(PathBuf::from("/home/user/.local/state/sparrow-client"))
-        );
-    }
-
-    /// The explicit XDG directory still wins over the unit's state directory.
-    #[test]
-    fn xdg_state_home_wins_over_the_unit_state_directory() {
-        let state = state_directory_from(env(&[
-            ("XDG_STATE_HOME", "/xdg/state"),
-            ("STATE_DIRECTORY", "/var/lib/svc"),
-        ]));
-        assert_eq!(state, Some(PathBuf::from("/xdg/state/sparrow-client")));
-    }
-
-    /// Negative fixture: with no usable variable there is no state root, so validation
-    /// refuses the default instead of spooling somewhere unplanned.
-    #[test]
-    fn no_usable_variable_gives_no_state_root() {
-        assert_eq!(state_directory_from(env(&[("HOME", "relative")])), None);
+    fn the_state_root_follows_xdg_then_the_unit_directory_then_home() {
+        let cases: [Case; 5] = [
+            (
+                &[("STATE_DIRECTORY", "/var/lib/svc")],
+                Some("/var/lib/svc/sparrow-client"),
+            ),
+            (
+                &[("STATE_DIRECTORY", "relative/svc"), ("HOME", "/home/user")],
+                Some("/home/user/.local/state/sparrow-client"),
+            ),
+            (
+                &[
+                    ("XDG_STATE_HOME", "/xdg/state"),
+                    ("STATE_DIRECTORY", "/var/lib/svc"),
+                ],
+                Some("/xdg/state/sparrow-client"),
+            ),
+            (&[("HOME", "relative")], None),
+            (&[], None),
+        ];
+        for (index, (pairs, expected)) in cases.iter().enumerate() {
+            let state = state_directory_from(env(pairs));
+            assert_eq!(
+                state,
+                expected.map(PathBuf::from),
+                "state root case {index}"
+            );
+        }
     }
 }
 
