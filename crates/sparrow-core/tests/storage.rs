@@ -10095,6 +10095,17 @@ fn durable_retries_import_receipts_and_empty_control_batches_cover_buffered_inta
     assert!(store.artifact(&third.id).unwrap().buffered.is_none());
 }
 
+#[test]
+fn idle_reclaim_passes_do_not_synchronize_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    let before = store.wal_synchronizations_for_tests().unwrap();
+    for now in 0..3 {
+        assert_eq!(store.import_reclaim(now).unwrap(), 0);
+    }
+    assert_eq!(store.wal_synchronizations_for_tests().unwrap(), before);
+}
+
 fn oversized_jsonl_fixture() -> Vec<u8> {
     let mut input = b"{}\n{\"message\":\"".to_vec();
     let start = input.len();

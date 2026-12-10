@@ -1097,7 +1097,9 @@ impl Store {
                 put(&mut batch, &manifest.id, &manifest);
             }
         }
-        if batch.size_in_bytes() != 0 {
+        // An empty batch writes nothing, but a commit also synchronizes the WAL and certifies
+        // buffered intake. Commit only when the pass changed something or intake is waiting.
+        if !batch.is_empty() || writer.durability.borrow().has_pending() {
             writer.commit(batch)?;
         }
         drop(writer);

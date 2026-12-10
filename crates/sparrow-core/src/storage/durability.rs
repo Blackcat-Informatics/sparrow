@@ -81,6 +81,8 @@ pub(super) struct State {
     failure: Option<String>,
     latches: u64,
     recoveries: u64,
+    #[cfg(feature = "test-support")]
+    synchronizations: u64,
 }
 /// What durability status reads (#146): the ledger's counts and oldest acceptance, not the
 /// ledger itself.
@@ -137,6 +139,8 @@ impl State {
             failure: None,
             latches: 0,
             recoveries: 0,
+            #[cfg(feature = "test-support")]
+            synchronizations: 0,
         }
     }
     /// Refuse while durability is latched uncertain (see [`uncertain`]).
@@ -163,6 +167,11 @@ impl State {
 
     pub(super) fn pending_occurrences(&self) -> Vec<String> {
         self.pending.keys().cloned().collect()
+    }
+
+    /// Whether any accepted buffered write is still waiting for a WAL synchronization.
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 }
 
@@ -329,7 +338,14 @@ impl Writer {
             return Err(self.durability.borrow_mut().latch(error.to_string()));
         }
         let sequence = self.db.latest_sequence_number();
-        self.durability.borrow_mut().reached(sequence);
+        {
+            let mut durability = self.durability.borrow_mut();
+            #[cfg(feature = "test-support")]
+            {
+                durability.synchronizations += 1;
+            }
+            durability.reached(sequence);
+        }
         Ok(self.watermark(sequence))
     }
 
@@ -457,6 +473,15 @@ impl Store {
         let writer = self.lock()?;
         drop(writer.durability.borrow_mut().latch(cause.to_owned()));
         Ok(())
+    }
+
+    /// Count explicit WAL synchronizations this handle has performed, for tests that assert
+    /// a path performs none. Synchronized batch writes are not counted.
+    #[cfg(feature = "test-support")]
+    pub fn wal_synchronizations_for_tests(&self) -> Result<u64, Error> {
+        let writer = self.lock()?;
+        let count = writer.durability.borrow().synchronizations;
+        Ok(count)
     }
 
     /// Intended periodic boundary; does no I/O when there is no pending buffered intake.
