@@ -209,12 +209,18 @@ it holds and asks.
   artifacts, possibly under several sources, and the lookup returns every one,
   so the caller counts rows. One artifact read gives each hit's source. See
   [Payload id index](#payload-id-index-store-format).
+- **Fate.** The payload id gives an item's fate in two steps, in this order. The live
+  store answers first: it holds the item while it keeps the bytes, and an exact empty
+  page once expiry has released them. An empty live page is not a verdict on an item
+  that was archived. The reader then runs `sparrow-archive find` (below) on the archive:
+  it names the item if an archived segment holds it, and reports `found:false` if none
+  does. A production store does not record which segment holds an archived item, so
+  the archive is the only answer to where it went.
 - **Archive.** `sparrow-archive list DIR` prints one JSON line per segment with an
   `entries` array; each entry gives the artifact `id`, `source`, `received_at`,
   `byte_length` and `payload_id` (`blake3:` form, the same string `payloadLookup`
   takes). The reader runs `sparrow-archive find DIR PAYLOAD_ID`, which names the
-  artifact and the segment file holding the payload, or matches the artifact id from
-  the ingest receipt as the second route; then it runs `sparrow-archive extract DIR ARTIFACT_ID`,
+  artifact and the segment file holding the payload; then it runs `sparrow-archive extract DIR ARTIFACT_ID`,
   which writes the artifact's verified bytes to stdout. The reader hashes the
   output and compares it with the payload id, since `extract` checks each record
   and the total length, not the whole-file hash. `sparrow-archive verify DIR`
