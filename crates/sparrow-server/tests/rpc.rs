@@ -2733,6 +2733,14 @@ async fn public_tcp_uses_the_same_typed_service_store_and_retry_receipts_as_unix
                 .await
                 .unwrap();
             assert_eq!(receipt.durability, wire::Durability::Buffered);
+            // The retry below must observe the durable boundary, so the buffered fence is
+            // flushed explicitly instead of waiting on the flush timer.
+            let fence = receipt
+                .buffered_through
+                .clone()
+                .expect("a buffered receipt carries its fence");
+            let reached = unix.flush(&fence).await.unwrap();
+            assert!(reached.sequence >= fence.sequence);
             same_artifact_after_upgrade(
                 &receipt,
                 &unix
