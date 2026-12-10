@@ -252,6 +252,12 @@ derived or operational state. Readers rebuild indexes from the archived graphs.
 Pins do not affect archiving. A pinned entry is archived in order like any
 other entry; its pin only delays deletion.
 
+**Request receipts are not archive records.** A request receipt (`request:ingest:<id>`)
+lives for the retry window (`retry_window_seconds`, two days) after its acceptance and is
+then deleted by expiry, without an archive copy. It serves retry and resend of that request
+only. The payload id, the BLAKE3 digest of an artifact's bytes, is the key by which fate is
+found: `payloadLookup` in the live store and `sparrow-archive find` in the archive (section 10).
+
 ## 6. Held entries
 
 Nothing is quarantined: the format has no quarantine files and no quarantine records.
