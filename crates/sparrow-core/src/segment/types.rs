@@ -38,17 +38,6 @@ impl SegmentSequence {
     pub fn file_name(self) -> String {
         format!("{self}.gts")
     }
-
-    /// The sequence a segment file name carries, or `None` when `name` is not one of
-    /// [`SegmentSequence::file_name`]'s names.
-    #[must_use]
-    pub fn from_file_name(name: &str) -> Option<Self> {
-        let digits = name.strip_suffix(".gts")?;
-        if digits.len() != 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse().ok().map(Self::new)
-    }
 }
 
 impl fmt::Display for SegmentSequence {

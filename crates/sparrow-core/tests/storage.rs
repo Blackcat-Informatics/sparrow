@@ -28021,32 +28021,33 @@ fn eviction_clears_a_records_chunk_list_in_the_write_that_marks_it_evicted() {
     }
 }
 
-/// Value: only an instance with a declared role holds a segment store, and only its new
-/// acceptances reach it. Protects: an instance with no role refuses to open one, so its
-/// acceptances carry no segment receipt; a scratch instance opens one once, appends each new
-/// acceptance with the record ordinals the artifact stores, and appends nothing for a
-/// replayed request.
+/// Value: only a scratch instance holds a segment store, and only its new acceptances reach
+/// it. Protects: a production instance and an instance with no role refuse to open one, so
+/// their acceptances carry no segment receipt; a scratch instance opens one once, appends
+/// each new acceptance with the record ordinals the artifact stores, and appends nothing for
+/// a replayed request.
 #[test]
-fn only_a_declared_role_opens_a_segment_store_and_appends_new_acceptances() {
+fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
     use sparrow_core::InstanceRole;
     let with = |role| Config {
         instance_role: role,
         ..config()
     };
-    let role = None;
-    let dir = tempfile::tempdir().unwrap();
-    let segments = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path(), with(role)).unwrap();
-    let refused = store.open_segment_store(segments.path()).unwrap_err();
-    assert_eq!(refused.code, "INVALID_ARGUMENT", "{refused}");
-    assert!(store.segment_store().is_none());
-    let artifact = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
-    assert!(artifact.segment_receipt.is_none());
-    assert_eq!(
-        std::fs::read_dir(segments.path()).unwrap().count(),
-        0,
-        "a refused instance must leave the segment directory untouched"
-    );
+    for role in [None, Some(InstanceRole::Production)] {
+        let dir = tempfile::tempdir().unwrap();
+        let segments = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), with(role)).unwrap();
+        let refused = store.open_segment_store(segments.path()).unwrap_err();
+        assert_eq!(refused.code, "INVALID_ARGUMENT", "{refused}");
+        assert!(store.segment_store().is_none());
+        let artifact = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
+        assert!(artifact.segment_receipt.is_none());
+        assert_eq!(
+            std::fs::read_dir(segments.path()).unwrap().count(),
+            0,
+            "a refused instance must leave the segment directory untouched"
+        );
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let segments = tempfile::tempdir().unwrap();
@@ -28128,29 +28129,29 @@ fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
     );
 }
 
-/// Value: a production acceptance is appended to a configured segment store and its records
-/// read back by receipt time. Protects: the receipt names the ordinals and time of the stored
-/// records, a read over the receipt's time returns exactly those records with their bytes, and
-/// a read over the time before the receipt returns none.
+/// Value: a scratch acceptance is appended to its segment store and its records read back by
+/// receipt time. Protects: the receipt names the ordinals and time of the stored records, a
+/// read over the receipt's time returns exactly those records with their bytes, and a read
+/// over the time before the receipt returns none.
 #[test]
-fn a_production_acceptance_is_appended_and_read_back_by_receipt_time() {
+fn a_scratch_acceptance_is_appended_and_read_back_by_receipt_time() {
     use sparrow_core::InstanceRole;
     let dir = tempfile::tempdir().unwrap();
     let segments = tempfile::tempdir().unwrap();
     let mut store = Store::open(
         dir.path(),
         Config {
-            instance_role: Some(InstanceRole::Production),
+            instance_role: Some(InstanceRole::Scratch),
             ..config()
         },
     )
     .unwrap();
     store.open_segment_store(segments.path()).unwrap();
-    let accepted = store.ingest("p-1", "source", "log", b"a\nb\n", 1).unwrap();
+    let accepted = store.ingest("s-1", "source", "log", b"a\nb\n", 1).unwrap();
     let receipt = accepted
         .segment_receipt
         .clone()
-        .expect("a production acceptance is appended");
+        .expect("a scratch acceptance is appended");
 
     let segment = store.segment_store().expect("the segment store is open");
     let read = segment

@@ -962,11 +962,10 @@ mod tests {
         assert!(held.archive_state().unwrap().is_some());
     }
 
-    /// INVARIANT: `segment_store_path` opens a segment store for a daemon with a declared
-    /// role, production or scratch; a daemon with no role refuses to open its store with the
-    /// key set.
+    /// INVARIANT: `segment_store_path` opens a segment store only for a scratch daemon; a
+    /// production daemon, or one with no role, refuses to open its store with the key set.
     #[test]
-    fn a_segment_store_path_is_taken_by_a_daemon_with_a_declared_role() {
+    fn a_segment_store_path_is_taken_only_by_a_scratch_daemon() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("store");
         let config =
@@ -986,15 +985,13 @@ mod tests {
             ServerConfig::read(&config).unwrap()
         };
         // Each case opens a fresh store: a store keeps the role it was created with.
-        let _ = std::fs::remove_dir_all(&data);
-        assert!(with("").open_store().is_err());
-        for role in ["production", "scratch"] {
+        for role in ["", "instance_role = \"production\"\n"] {
             let _ = std::fs::remove_dir_all(&data);
-            let store = with(&format!("instance_role = \"{role}\"\n"))
-                .open_store()
-                .unwrap();
-            assert!(store.segment_store().is_some(), "{role}");
+            assert!(with(role).open_store().is_err(), "{role}");
         }
+        let _ = std::fs::remove_dir_all(&data);
+        let scratch = with("instance_role = \"scratch\"\n").open_store().unwrap();
+        assert!(scratch.segment_store().is_some());
     }
 
     #[test]

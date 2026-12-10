@@ -2124,18 +2124,17 @@ impl Store {
         self.role
     }
 
-    /// Open the segment store in `dir`. A store opens for an instance with a declared role,
-    /// production or scratch; an instance with no role refuses, so every segment store has
-    /// a role that says what it holds.
+    /// Open the segment store in `dir`. Only a scratch-role instance opens one: a store of
+    /// any other role refuses, so production never holds a segment store.
     ///
     /// # Errors
-    /// Fails when this instance has no declared role, when a segment store is already open,
-    /// and when the directory cannot be opened as a segment store.
+    /// Fails when this instance is not a scratch instance, when a segment store is already
+    /// open, and when the directory cannot be opened as a segment store.
     pub fn open_segment_store(&mut self, dir: &std::path::Path) -> Result<(), Error> {
-        if self.role.is_none() {
+        if self.role != Some(instance_role::InstanceRole::Scratch) {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
-                "a segment store needs an instance with a declared role",
+                "a segment store is opened only by a scratch-role instance",
             ));
         }
         if self.segments.is_some() {

@@ -588,29 +588,7 @@ impl SegmentStore {
         from_ms: u64,
         to_ms: u64,
     ) -> Result<Vec<ReceivedRecord>, Error> {
-        let listing = std::fs::read_dir(&self.dir).map_err(|source| {
-            Error::new(
-                "STORAGE_FAILURE",
-                format!("could not list the segment directory: {source}"),
-            )
-        })?;
-        let mut sequences = Vec::new();
-        for entry in listing {
-            let entry = entry.map_err(|source| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    format!("could not list the segment directory: {source}"),
-                )
-            })?;
-            if let Some(sequence) = entry
-                .file_name()
-                .to_str()
-                .and_then(SegmentSequence::from_file_name)
-            {
-                sequences.push(sequence);
-            }
-        }
-        sequences.sort();
+        let sequences = directory::segment_sequences(&self.dir)?;
         let mut records = Vec::new();
         for sequence in sequences {
             let path = self.dir.join(sequence.file_name());
