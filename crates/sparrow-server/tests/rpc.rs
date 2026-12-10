@@ -8841,6 +8841,111 @@ fn lease_cutting_relay(
     })
 }
 
+/// Relays connections normally, except that the first one drops its reply once it has
+/// forwarded at least 2 KiB of request: the request that carries the artifact, not the small
+/// discovery exchange that shares that connection. The daemon has taken the request by then.
+fn reply_cutting_relay(
+    socket: &Path,
+    daemon: std::path::PathBuf,
+    connections: std::rc::Rc<std::cell::Cell<u32>>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::task::spawn_local(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            connections.set(connections.get() + 1);
+            let first = connections.get() == 1;
+            let daemon = tokio::net::UnixStream::connect(&daemon).await.unwrap();
+            tokio::task::spawn_local(async move {
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut daemon_read, mut daemon_write) = daemon.into_split();
+                let forwarded = std::rc::Rc::new(std::cell::Cell::new(0u64));
+                let counted = forwarded.clone();
+                let requests = async move {
+                    let mut buffer = [0u8; 8192];
+                    loop {
+                        let count =
+                            tokio::io::AsyncReadExt::read(&mut client_read, &mut buffer).await?;
+                        if count == 0 {
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        tokio::io::AsyncWriteExt::write_all(&mut daemon_write, &buffer[..count])
+                            .await?;
+                        counted.set(counted.get() + count as u64);
+                    }
+                };
+                let replies = async move {
+                    let mut buffer = [0u8; 8192];
+                    loop {
+                        let count =
+                            tokio::io::AsyncReadExt::read(&mut daemon_read, &mut buffer).await?;
+                        if count == 0 {
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        if first && forwarded.get() >= 2048 {
+                            return Ok(());
+                        }
+                        tokio::io::AsyncWriteExt::write_all(&mut client_write, &buffer[..count])
+                            .await?;
+                    }
+                };
+                tokio::select! {
+                    _ = requests => {}
+                    _ = replies => {}
+                }
+            });
+        }
+    })
+}
+
+/// A small inline ingest whose reply is lost after the daemon accepted it: the CLI falls
+/// through to the staged route under the same request ID, and the receipt it returns is the
+/// one the daemon stored, not a second artifact.
+#[tokio::test(flavor = "current_thread")]
+async fn inline_ingest_whose_reply_is_lost_is_stored_once_by_the_staged_resume() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store_path = dir.path().join("store");
+            let socket = store_path.join("rpc.sock");
+            let config = write_server_config(dir.path(), &store_path, &socket);
+            let _daemon = start(&config, &socket).await;
+            let input = dir.path().join("small.log");
+            let mut bytes = vec![b'a'; 4095];
+            bytes.push(b'\n');
+            std::fs::write(&input, &bytes).unwrap();
+            let relayed = dir.path().join("relayed.sock");
+            let connections = std::rc::Rc::new(std::cell::Cell::new(0));
+            let relay = reply_cutting_relay(&relayed, socket.clone(), connections.clone());
+            let args: Vec<String> = [
+                "ingest",
+                "reply-lost",
+                "lease",
+                "log",
+                input.to_str().unwrap(),
+            ]
+            .map(str::to_owned)
+            .into();
+            let receipt = tokio::task::spawn_blocking(move || {
+                cli(
+                    &relayed,
+                    &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .await
+            .unwrap();
+            relay.abort();
+            assert!(connections.get() >= 2, "{} connections", connections.get());
+            let genuine = sparrow_client::Client::connect(&socket).await.unwrap();
+            let stored = genuine
+                .ingest("reply-lost", "lease", wire::Format::Log, &bytes)
+                .await
+                .unwrap();
+            assert_eq!(receipt["artifact_id"].as_str(), Some(stored.id.as_str()));
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cli_ingest_resumes_across_lost_connections_and_cancels_a_stalled_import() {
     tokio::task::LocalSet::new()
@@ -12322,7 +12427,8 @@ async fn exercise(endpoint: impl AsRef<std::ffi::OsStr>) -> (String, String, Str
     );
     assert_eq!(std::fs::read(copied.path()).unwrap(), bytes);
     copied.as_file().set_len(0).unwrap();
-    copied.as_file().set_len(8388609).unwrap();
+    // Above the 16 MiB inline bound, so the CLI takes the staged route.
+    copied.as_file().set_len(16777217).unwrap();
     let streamed = cli(
         endpoint,
         &[
@@ -12333,7 +12439,7 @@ async fn exercise(endpoint: impl AsRef<std::ffi::OsStr>) -> (String, String, Str
             copied.path().to_str().unwrap(),
         ],
     );
-    assert_eq!(streamed["byte_length"].as_str(), Some("8388609"));
+    assert_eq!(streamed["byte_length"].as_str(), Some("16777217"));
     assert_eq!(streamed["durability"].as_str(), Some("durable"));
     let retried = cli(
         endpoint,

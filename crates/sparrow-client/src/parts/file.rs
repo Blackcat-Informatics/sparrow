@@ -69,6 +69,41 @@ pub async fn import_file_or_set(
         }
     };
     input.unchanged()?;
+    if !split && length <= discovery.max_inline_artifact_bytes {
+        // One inline request is one write and one synchronization. The staged route below
+        // handles inputs above the inline bound and a request that already has a journal.
+        let size = usize::try_from(length).map_err(|_| {
+            Error::InvalidArgument("inline artifact length exceeds the address space")
+        })?;
+        let mut bytes = vec![0; size];
+        input.read_at(&mut bytes, 0)?;
+        input.unchanged()?;
+        let mut hasher = purrdf_hash::blake3::Hasher::new();
+        hasher.update(&bytes);
+        let digest = format!(
+            "blake3:{}",
+            purrdf_hash::hex::encode(hasher.finalize().as_bytes())
+        );
+        if input
+            .payload_hint()
+            .is_some_and(|expected| expected != digest.as_str())
+        {
+            return Err(Error::InvalidArgument(
+                "completed file changed while it was read",
+            ));
+        }
+        match client
+            .ingest_with_durability(request, source, format, &bytes, Durability::Durable)
+            .await
+        {
+            Ok(receipt) => return Ok(FileImport::Single(receipt)),
+            // The staged route below resumes a journal left under this request ID, and a
+            // connection lost during the inline request, which the daemon may have taken.
+            Err(Error::Domain { code, .. }) if code == "CONFLICT" => {}
+            Err(Error::Transport(lost)) if lost.kind == capnp::ErrorKind::Disconnected => {}
+            Err(error) => return Err(error),
+        }
+    }
     if !split {
         let receipt = imports::import_open_checked(
             endpoint,
@@ -77,7 +112,9 @@ pub async fn import_file_or_set(
             source,
             format,
             &input,
-            Some(client),
+            // Inputs under the inline bound may have used this connection already, and it
+            // was cut: the staged route then opens its own.
+            (length > discovery.max_inline_artifact_bytes).then_some(client),
         )
         .await?;
         return Ok(FileImport::Single(receipt));
