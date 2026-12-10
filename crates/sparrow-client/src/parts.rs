@@ -14,8 +14,8 @@ pub use file::{FILE_SET_MANIFEST_BYTES, FileImport, import_file_or_set};
 use crate::imports::{Checkpoint, StagedInput, payload_id, upload};
 use crate::ingest_status::PartGate;
 use crate::{
-    ArtifactReceipt, Client, CompletedFileIdentity, Discovery, Error, Format, PartDraft, PartRead,
-    PartRecord,
+    ArtifactReceipt, Client, CompletedFileIdentity, Discovery, Durability, Error, Format,
+    PartDraft, PartRead, PartRecord,
 };
 use purrdf_lex::json::{self, Object, Value};
 use std::fs::File;
@@ -1178,7 +1178,13 @@ pub async fn ingest_manifest(
     let set = set_request(claim_request)?;
     let body = manifest_body(&set, source, format, byte_length, parts);
     client
-        .ingest(&manifest_request(&set), source, Format::Json, &body)
+        .ingest_with_durability(
+            &manifest_request(&set),
+            source,
+            Format::Json,
+            &body,
+            Durability::Durable,
+        )
         .await
 }
 

@@ -220,7 +220,7 @@ impl Client {
     /// Accept an atomic typed event batch using the caller's stable retry identity.
     /// A transport failure requires retrying this same immutable batch.
     pub async fn events(&self, batch: &EventBatch) -> Result<ArtifactReceipt, Error> {
-        self.events_with_durability(batch, Durability::Durable)
+        self.events_with_durability(batch, Durability::Buffered)
             .await
     }
 
@@ -378,7 +378,7 @@ impl Client {
     }
 
     /// Accept one complete artifact with the caller's stable retry identity.
-    /// Default acceptance is durable; use `ingest_with_durability` for a buffered fence.
+    /// Default acceptance is buffered: the server has taken the bytes. Use `ingest_with_durability` for a durable fence.
     pub async fn ingest(
         &self,
         request_id: &str,
@@ -386,7 +386,7 @@ impl Client {
         format: Format,
         bytes: &[u8],
     ) -> Result<ArtifactReceipt, Error> {
-        self.ingest_with_durability(request_id, source, format, bytes, Durability::Durable)
+        self.ingest_with_durability(request_id, source, format, bytes, Durability::Buffered)
             .await
     }
 

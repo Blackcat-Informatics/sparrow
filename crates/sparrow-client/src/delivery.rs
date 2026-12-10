@@ -4,8 +4,8 @@
 //! Bounded producer delivery; only the owned worker performs socket I/O.
 
 use crate::{
-    ArtifactReceipt, Client, Error, EventBatch, MAX_EVENT_BATCH_BYTES, MAX_EVENT_BATCH_EVENTS,
-    MAX_EVENT_BYTES, ProducerEvent,
+    ArtifactReceipt, Client, Durability, Error, EventBatch, MAX_EVENT_BATCH_BYTES,
+    MAX_EVENT_BATCH_EVENTS, MAX_EVENT_BYTES, ProducerEvent,
 };
 use std::{
     collections::VecDeque,
@@ -2090,7 +2090,10 @@ async fn run(shared: &Shared) -> Result<(), Error> {
                         crate::quarantine::Original::Submitted
                     );
                     may_have_sent = true;
-                    let receipt = match client.events(&batch).await {
+                    let receipt = match client
+                        .events_with_durability(&batch, Durability::Durable)
+                        .await
+                    {
                         Err(error @ Error::InvalidArgument(_)) => {
                             may_have_sent = previous_attempt;
                             if !already_uncertain {

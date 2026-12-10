@@ -1815,7 +1815,10 @@ async fn tcp_logging_worker_retains_pending_identity_across_outage_and_daemon_re
             assert_eq!(first.durable_events, 1);
             let client = sparrow_client::Client::connect(&socket).await.unwrap();
             assert_eq!(
-                client.events(&first_pending).await.unwrap(),
+                client
+                    .events_with_durability(&first_pending, wire::Durability::Durable)
+                    .await
+                    .unwrap(),
                 first.last_receipt.clone().unwrap()
             );
             drop(client);
@@ -1847,7 +1850,10 @@ async fn tcp_logging_worker_retains_pending_identity_across_outage_and_daemon_re
                 second.last_receipt.unwrap()
             );
             assert_eq!(
-                client.events(&first_pending).await.unwrap(),
+                client
+                    .events_with_durability(&first_pending, wire::Durability::Durable)
+                    .await
+                    .unwrap(),
                 first.last_receipt.unwrap()
             );
             let response = client
@@ -2726,19 +2732,20 @@ async fn public_tcp_uses_the_same_typed_service_store_and_retry_receipts_as_unix
                 )
                 .await
                 .unwrap();
-            assert_eq!(receipt.durability, wire::Durability::Durable);
-            assert_eq!(
-                unix.ingest(
-                    "tcp-retry",
-                    "public-tcp",
-                    wire::Format::Jsonl,
-                    b"{\"message\":\"typed public TCP\"}\n"
-                )
-                .await
-                .unwrap(),
-                receipt
+            assert_eq!(receipt.durability, wire::Durability::Buffered);
+            same_artifact_after_upgrade(
+                &receipt,
+                &unix
+                    .ingest(
+                        "tcp-retry",
+                        "public-tcp",
+                        wire::Format::Jsonl,
+                        b"{\"message\":\"typed public TCP\"}\n",
+                    )
+                    .await
+                    .unwrap(),
             );
-            assert_eq!(unix.artifact(&receipt.id).await.unwrap(), receipt);
+            same_artifact_after_upgrade(&receipt, &unix.artifact(&receipt.id).await.unwrap());
             assert_eq!(
                 rpc_ok(
                     tcp.capability()
@@ -2761,16 +2768,16 @@ async fn public_tcp_uses_the_same_typed_service_store_and_retry_receipts_as_unix
             std::fs::remove_file(&socket).unwrap();
             let daemon = start(&config, &socket).await;
             let tcp = tcp_client(address).await.unwrap();
-            assert_eq!(
-                tcp.ingest(
+            same_artifact_after_upgrade(
+                &receipt,
+                &tcp.ingest(
                     "tcp-retry",
                     "public-tcp",
                     wire::Format::Jsonl,
-                    b"{\"message\":\"typed public TCP\"}\n"
+                    b"{\"message\":\"typed public TCP\"}\n",
                 )
                 .await
                 .unwrap(),
-                receipt
             );
             drop(tcp);
             drop(daemon);
@@ -4473,7 +4480,7 @@ async fn daemon_pressure_worker_holds_unarchived_evidence_and_shares_typed_cli_m
         std::fs::write(&config, text).unwrap();
         let daemon = start(&config, &socket).await;
         let producer = sparrow_client::Client::connect(&socket).await.unwrap();
-        let empty = producer.ingest("pressure-empty-old", "source", wire::Format::Log, b"").await.unwrap();
+        let empty = producer.ingest_with_durability("pressure-empty-old", "source", wire::Format::Log, b"", wire::Durability::Durable).await.unwrap();
         let old = producer.ingest("pressure-old", "source", wire::Format::Log, b"old\n").await.unwrap();
         let protected = producer.ingest("pressure-pinned", "source", wire::Format::Log, b"pinned\n").await.unwrap();
         let mut mcp = Mcp::start(&socket);
@@ -4485,7 +4492,7 @@ async fn daemon_pressure_worker_holds_unarchived_evidence_and_shares_typed_cli_m
         let pin_id = pin["structuredContent"]["pin_id"].as_str().unwrap().to_owned();
         let ballast = data.join("test-owned-pressure-ballast");
         std::fs::write(&ballast, vec![0_u8; 13 * 1024 * 1024]).unwrap();
-        let error = producer.ingest("pressure-retry", "source", wire::Format::Log, b"later\n").await.unwrap_err();
+        let error = producer.ingest_with_durability("pressure-retry", "source", wire::Format::Log, b"later\n", wire::Durability::Durable).await.unwrap_err();
         assert!(matches!(error, sparrow_client::Error::Domain { ref code, retryable: true, .. } if code == "STORAGE_PRESSURE"));
         let connection = connect(&socket).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4534,15 +4541,15 @@ async fn daemon_pressure_worker_holds_unarchived_evidence_and_shares_typed_cli_m
         let held = mcp.tool(5, "bytes_read", Object::new().with("store_id", &old.store_id)
             .with("id", &old.id).with("offset", "0").with("length", 1_u64).into()).await;
         assert_eq!(held["isError"].as_bool(), Some(false));
-        let refused = producer.ingest("pressure-retry", "source", wire::Format::Log, b"later\n").await.unwrap_err();
+        let refused = producer.ingest_with_durability("pressure-retry", "source", wire::Format::Log, b"later\n", wire::Durability::Durable).await.unwrap_err();
         assert!(matches!(refused, sparrow_client::Error::Domain { ref code, retryable: true, .. } if code == "STORAGE_PRESSURE"));
         let released = mcp.tool(6, "pin_release", Object::new().with("store_id", &protected.store_id)
             .with("request_id", "pressure-release").with("pin_id", &pin_id).into()).await;
         assert_eq!(released["isError"].as_bool(), Some(false));
         std::fs::remove_file(ballast).unwrap();
-        let accepted = producer.ingest("pressure-retry", "source", wire::Format::Log, b"later\n").await.unwrap();
-        assert_eq!(producer.ingest("pressure-empty-old", "source", wire::Format::Log, b"").await.unwrap(), empty);
-        assert_eq!(producer.ingest("pressure-retry", "source", wire::Format::Log, b"later\n").await.unwrap(), accepted);
+        let accepted = producer.ingest_with_durability("pressure-retry", "source", wire::Format::Log, b"later\n", wire::Durability::Durable).await.unwrap();
+        assert_eq!(producer.ingest_with_durability("pressure-empty-old", "source", wire::Format::Log, b"", wire::Durability::Durable).await.unwrap(), empty);
+        assert_eq!(producer.ingest_with_durability("pressure-retry", "source", wire::Format::Log, b"later\n", wire::Durability::Durable).await.unwrap(), accepted);
         mcp.close(true).await;
         drop(connection);
         drop(producer);
@@ -8633,6 +8640,7 @@ impl wire::sparrow::Server for EventRelay {
         }
         let backend = self.0.backend.borrow().clone();
         let mut request = backend.events_ingest_request();
+        request.get().set_durability(wire::Durability::Durable);
         request.get().set_batch(input)?;
         let response = request.send().promise.await?;
         self.0.accepted_event(response.get()?.get_result()?).await?;
@@ -10118,7 +10126,7 @@ async fn buffered_rpc_flush_sdk_cli_mcp_and_recovery_preserve_occurrence_identit
         let replayed_event = client.events_with_durability(&batch, wire::Durability::Buffered).await.unwrap();
         assert_replay(&buffered_event, &replayed_event);
         let durable_event = client.events(&batch).await.unwrap();
-        assert_eq!(durable_event.durability, wire::Durability::Durable);
+        assert_eq!(durable_event.durability, wire::Durability::Buffered);
         assert_replay(&replayed_event, &durable_event);
         let second = client.ingest_with_durability("buffered-cli", "buffered-sdk", wire::Format::Log,
             b"CLI flush evidence\n", wire::Durability::Buffered).await.unwrap();
@@ -12060,7 +12068,7 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         assert_eq!(EventBatch::decode(message.get_root_as_reader().unwrap()).unwrap(), batch);
         let receipt = producer.events(&batch).await.unwrap();
         assert_eq!(receipt.record_ids.len(), 3);
-        assert_eq!(receipt.durability, wire::Durability::Durable);
+        assert_eq!(receipt.durability, wire::Durability::Buffered);
         assert_eq!(producer.events(&batch).await.unwrap(), receipt);
         let mut request = producer.capability().record_get_request();
         let mut reference = request.get().init_record(); reference.set_store_id(&receipt.store_id); reference.set_id(&receipt.record_ids[0]);
@@ -12093,7 +12101,7 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         let mut next = batch.clone(); next.request_id = "typed-events-next".into();
         next.events = vec![batch.events[1].clone()]; next.events[0].sequence = 8; next.events[0].event_time += 1000;
         let next_receipt = producer.events(&next).await.unwrap();
-        assert_eq!(producer.events(&batch).await.unwrap(), receipt);
+        same_artifact_after_upgrade(&receipt, &producer.events(&batch).await.unwrap());
         assert_ne!(next_receipt.id, receipt.id);
         let mut read = producer.capability().bytes_read_request();
         let mut input = read.get().init_request();
@@ -12180,8 +12188,8 @@ async fn typed_events_keep_rust_values_context_source_time_and_retry_receipts() 
         drop(producer); drop(daemon); std::fs::remove_file(&socket).unwrap();
         let daemon = start(&config, &socket).await;
         let producer = sparrow_client::Client::connect(&socket).await.unwrap();
-        assert_eq!(producer.events(&batch).await.unwrap(), receipt);
-        assert_eq!(producer.artifact(&receipt.id).await.unwrap(), receipt);
+        same_artifact_after_upgrade(&receipt, &producer.events(&batch).await.unwrap());
+        same_artifact_after_upgrade(&receipt, &producer.artifact(&receipt.id).await.unwrap());
         let response = producer.capability().status_request().send().promise.await.unwrap();
         assert_eq!(rpc_ok(response.get().unwrap().get_result().unwrap()).get_live_records(), 4);
         let response = producer.capability().status_request().send().promise.await.unwrap();
@@ -12234,6 +12242,7 @@ async fn exercise(endpoint: impl AsRef<std::ffi::OsStr>) -> (String, String, Str
     ingest.set_source("synthetic-rpc");
     ingest.set_format(wire::Format::Jsonl);
     ingest.set_bytes(bytes);
+    ingest.set_durability(wire::Durability::Durable);
     let response = request.send().promise.await.unwrap();
     let artifact = match response
         .get()
@@ -19900,4 +19909,28 @@ async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
             assert_eq!(records.get(1).get_bytes().unwrap(), b"beta\n");
         })
         .await;
+}
+
+/// Asserts that a buffered receipt and the receipt a retry returns after its durable boundary
+/// describe the same artifact. The fence and the durability fields change by design, and they
+/// are asserted at their expected values; every other field must match exactly.
+fn same_artifact_after_upgrade(
+    buffered: &sparrow_client::ArtifactReceipt,
+    upgraded: &sparrow_client::ArtifactReceipt,
+) {
+    let fence = buffered
+        .buffered_through
+        .as_ref()
+        .expect("a buffered receipt carries its fence");
+    assert_eq!(buffered.durability, wire::Durability::Buffered);
+    assert_eq!(fence.store_id, buffered.store_id);
+    assert!(
+        upgraded.buffered_through.is_none(),
+        "a durable boundary clears the fence"
+    );
+    assert_eq!(upgraded.durability, wire::Durability::Durable);
+    let mut expected = buffered.clone();
+    expected.buffered_through = None;
+    expected.durability = wire::Durability::Durable;
+    assert_eq!(upgraded, &expected);
 }

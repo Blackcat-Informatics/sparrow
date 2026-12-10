@@ -5757,7 +5757,7 @@ whole-artifact protection of empty inputs. Reclaimed empty artifacts return
 `NOT_FOUND` on metadata/byte reads; accepted request/import retries still return
 their original receipt identities and cannot recreate the retired catalog.
 
-`Ingest.durability` and `eventsIngest`'s durability argument default to `durable`.
+`Ingest.durability` and `eventsIngest`'s durability argument default to `buffered`; a caller requests `durable` explicitly for a durable receipt.
 Buffered mode publishes the same atomic catalog/payload/index batch with WAL
 enabled, without promising synchronization. Its artifact receipt carries
 `bufferedThrough` with persistent store ID, fresh opened-session ID and native
