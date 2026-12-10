@@ -8946,6 +8946,64 @@ async fn inline_ingest_whose_reply_is_lost_is_stored_once_by_the_staged_resume()
         .await;
 }
 
+/// A small inline ingest whose request ID already has a staged journal: the daemon answers
+/// CONFLICT, the CLI falls through to the staged route, and that route resumes the journal.
+/// The journal is gone afterwards and the payload is stored under the request ID once.
+#[tokio::test(flavor = "current_thread")]
+async fn inline_ingest_refused_by_a_staged_journal_resumes_it_once() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store_path = dir.path().join("store");
+            let socket = store_path.join("rpc.sock");
+            let config = write_server_config(dir.path(), &store_path, &socket);
+            let _daemon = start(&config, &socket).await;
+            // `begin_import` derives the staged payload from the request name, so the file holds
+            // exactly those bytes.
+            let request = "conflict-fallthrough";
+            let input = dir.path().join("conflict.log");
+            std::fs::write(&input, request.as_bytes()).unwrap();
+            let client = sparrow_client::Client::connect(&socket).await.unwrap();
+            begin_import(client.capability(), request, "conflict-source")
+                .await
+                .unwrap();
+            let staged = cli(&socket, &["status"]);
+            assert_eq!(staged["import_journals"]["active"].as_u64(), Some(1));
+            let args: Vec<String> = [
+                "ingest",
+                request,
+                "conflict-source",
+                "log",
+                input.to_str().unwrap(),
+            ]
+            .map(str::to_owned)
+            .into();
+            let cli_socket = socket.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                cli(
+                    &cli_socket,
+                    &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .await
+            .unwrap();
+            // The staged resume completed the journal the inline route refused.
+            let after = cli(&socket, &["status"]);
+            assert_eq!(after["import_journals"]["active"].as_u64(), Some(0));
+            let stored = client
+                .ingest(
+                    request,
+                    "conflict-source",
+                    wire::Format::Log,
+                    request.as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt["artifact_id"].as_str(), Some(stored.id.as_str()));
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cli_ingest_resumes_across_lost_connections_and_cancels_a_stalled_import() {
     tokio::task::LocalSet::new()
