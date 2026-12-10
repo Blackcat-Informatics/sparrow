@@ -15,14 +15,23 @@ pub(super) enum Origin<'a> {
     /// A producer batch from the daemon's event route: like `Producer`, and the source's
     /// `/event_time` mapping is bound on first use, or counted lost when the registry is full.
     Event(&'a super::producer_stream::ProducerBatch, Option<u64>),
-    Receiver(&'a super::receiver_stream::SyslogReceiver),
+    Receiver(
+        &'a super::receiver_stream::SyslogReceiver,
+        &'a super::receiver_stream::Layout,
+    ),
     Tail(super::tail::Append<'a>),
 }
 
 impl<'a> Origin<'a> {
     pub(super) fn receiver(self) -> Option<&'a super::receiver_stream::SyslogReceiver> {
         match self {
-            Self::Receiver(value) => Some(value),
+            Self::Receiver(value, _) => Some(value),
+            _ => None,
+        }
+    }
+    pub(super) fn layout(self) -> Option<&'a super::receiver_stream::Layout> {
+        match self {
+            Self::Receiver(_, layout) => Some(layout),
             _ => None,
         }
     }

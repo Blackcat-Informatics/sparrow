@@ -698,7 +698,7 @@ struct EventBatch {
 }
 struct Ingest {
   requestId @0 :Text; source @1 :Text; format @2 :Format; bytes @3 :Data;
-  durability @4 :Durability = durable;
+  durability @4 :Durability = buffered;
 }
 struct ReadBytes {
   union { evidence @0 :Evidence; fileGeneration @3 :TailGenerationQuery; }
@@ -1062,7 +1062,7 @@ interface Sparrow {
   importPrepare @22 (request :ImportPrepare) -> (result :Result(ImportPreparation));
   importPublish @23 (import :ImportRef) -> (result :Result(Artifact));
   importCancel @24 (import :ImportRef) -> (result :Result(ImportCanceled));
-  eventsIngest @25 (batch :EventBatch, durability :Durability = durable) -> (result :Result(Artifact));
+  eventsIngest @25 (batch :EventBatch, durability :Durability = buffered) -> (result :Result(Artifact));
   flush @26 (through :DurabilityWatermark) -> (result :Result(DurabilityWatermark));
   watchList @27 () -> (result :Result(WatchList));
   watchPut @28 (request :WatchPut) -> (result :Result(WatchMutation));

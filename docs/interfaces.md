@@ -4045,13 +4045,18 @@ reader and a publisher joined by a first-in first-out queue bounded in bytes:
   length plus 128 bytes against `hold_bytes`, so a flood of tiny datagrams is bounded in
   count as well as in bytes. The memory a listener can use is `hold_bytes` plus the
   one datagram, at most 65536 bytes, that the reader holds while it waits for room.
-- The publisher offers the head of the queue to the store through the same hold as a
-  TCP frame: a fair wait for an operation permit, and on `STORAGE_PRESSURE` a wait for
-  the wake and the stop and nothing else, governed by the table above. The head stays
-  the head until it is stored, so the order of the store is the order of arrival.
+- The publisher takes a drain from the head of the queue: the datagrams already queued, at
+  most 256 datagrams, 1 MiB of datagram bytes and a 1000 ms spread of read instants (the
+  first datagram is always taken). It offers the drain to the store as one batch through the
+  same hold as a TCP frame: a fair wait for an operation permit, and on `STORAGE_PRESSURE`
+  a wait for the wake and the stop and nothing else, governed by the table above. A drain is
+  one artifact and one synchronized commit with one record per datagram, in arrival order;
+  the datagrams of a drain share the earliest read instant among them as `received_at`, so no
+  datagram is stamped more than the spread before it was read. The head drain stays the head
+  until it is stored, so the order of the store is the order of arrival.
   For a UDP listener `held_frames`, `holds_storage_pressure`, `holds_no_permit` and
-  `longest_hold_ms` describe the head datagram. A queue behind a healthy store is
-  burst absorption and is not a hold.
+  `longest_hold_ms` describe the head drain. A queue behind a healthy store is
+  burst absorption and is not a hold. A TCP frame is a drain of one.
 - When the queue is full the reader stops reading, and the kernel socket buffer takes
   the arrivals. Nothing is dropped in the daemon. When the kernel buffer fills too, the
   kernel drops the newest datagrams and counts them in `kernel_drops`, so what is
@@ -5757,7 +5762,7 @@ whole-artifact protection of empty inputs. Reclaimed empty artifacts return
 `NOT_FOUND` on metadata/byte reads; accepted request/import retries still return
 their original receipt identities and cannot recreate the retired catalog.
 
-`Ingest.durability` and `eventsIngest`'s durability argument default to `durable`.
+`Ingest.durability` and `eventsIngest`'s durability argument default to `buffered`; a caller requests `durable` explicitly for a durable receipt.
 Buffered mode publishes the same atomic catalog/payload/index batch with WAL
 enabled, without promising synchronization. Its artifact receipt carries
 `bufferedThrough` with persistent store ID, fresh opened-session ID and native

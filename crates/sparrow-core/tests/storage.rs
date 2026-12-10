@@ -1546,6 +1546,38 @@ fn cancelled_catalogue_reads_preserve_original_cursors_and_evidence() {
     assert_eq!(store.bytes(&members[0], 0, 2, 5).unwrap(), b"{}");
 }
 
+/// One packet as a drain of one.
+fn received(
+    store: &Store,
+    source: &str,
+    receiver: &sparrow_core::SyslogReceiver,
+    bytes: &[u8],
+    stamp: u64,
+) -> Result<sparrow_core::Artifact, sparrow_core::Error> {
+    store.ingest_received_syslog_batch(source, receiver, &[bytes], stamp)
+}
+
+#[test]
+fn a_drain_of_packets_is_one_artifact_with_one_record_per_packet() {
+    use sparrow_core::SyslogReceiver;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    let receiver = SyslogReceiver::new("udp", "udp").unwrap();
+    let packets: [&[u8]; 3] = [b"<34>first", b"<34>second packet", b"<34>third"];
+    let artifact = store
+        .ingest_received_syslog_batch("receiver", &receiver, &packets, 10)
+        .unwrap();
+    assert_eq!(artifact.record_ids.len(), 3);
+    for (index, (id, packet)) in artifact.record_ids.iter().zip(packets).enumerate() {
+        let record = store.record(id).unwrap();
+        assert_eq!(record.received_at, 10);
+        assert_eq!(record.receiver.unwrap().sequence, index as u64 + 1);
+        assert_eq!(store.bytes(id, 0, packet.len(), 20).unwrap(), packet);
+    }
+    let empty = store.ingest_received_syslog_batch("receiver", &receiver, &[], 10);
+    assert_eq!(empty.unwrap_err().code, "INVALID_ARGUMENT");
+}
+
 #[test]
 fn receiver_observations_commit_with_packets_and_keep_their_position_under_pins() {
     use sparrow_core::SyslogReceiver;
@@ -1553,18 +1585,14 @@ fn receiver_observations_commit_with_packets_and_keep_their_position_under_pins(
     let store = Store::open(dir.path(), config()).unwrap();
     let receiver = SyslogReceiver::new("udp", "udp").unwrap();
     let raw = b"<999>uninterpretable packet";
-    let first = store
-        .ingest_received_syslog("receiver", &receiver, raw, 10)
-        .unwrap();
+    let first = received(&store, "receiver", &receiver, raw, 10).unwrap();
     let position = store
         .record(&first.record_ids[0])
         .unwrap()
         .receiver
         .unwrap();
     assert_eq!(position.sequence, 1);
-    let second = store
-        .ingest_received_syslog("receiver", &receiver, raw, 11)
-        .unwrap();
+    let second = received(&store, "receiver", &receiver, raw, 11).unwrap();
     let record = store.record(&second.record_ids[0]).unwrap();
     assert_ne!(first.id, second.id);
     assert_eq!(first.payload_id, second.payload_id);
@@ -1622,9 +1650,7 @@ fn receiver_observations_commit_with_packets_and_keep_their_position_under_pins(
     );
     // A restarted listener is a new instance: it names a new window and counts from one.
     let restarted = SyslogReceiver::new("udp", "udp").unwrap();
-    let resumed = store
-        .ingest_received_syslog("receiver", &restarted, raw, deadline)
-        .unwrap();
+    let resumed = received(&store, "receiver", &restarted, raw, deadline).unwrap();
     let fresh = store
         .record(&resumed.record_ids[0])
         .unwrap()
@@ -1648,14 +1674,14 @@ fn receiver_concurrent_commits_have_unique_positions_in_one_window() {
         let store = store.clone();
         let receiver = receiver.clone();
         threads.push(std::thread::spawn(move || {
-            let receipt = store
-                .ingest_received_syslog(
-                    "concurrent",
-                    &receiver,
-                    b"<13>1 - host app - - - same",
-                    20 - index,
-                )
-                .unwrap();
+            let receipt = received(
+                &store,
+                "concurrent",
+                &receiver,
+                b"<13>1 - host app - - - same",
+                20 - index,
+            )
+            .unwrap();
             store
                 .record(&receipt.record_ids[0])
                 .unwrap()
