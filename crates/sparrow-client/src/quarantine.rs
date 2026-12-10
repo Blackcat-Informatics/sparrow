@@ -25,18 +25,89 @@ pub(crate) fn default_dir() -> PathBuf {
     state_directory().map_or_else(PathBuf::new, |dir| dir.join("quarantine"))
 }
 
-/// The SDK state root under the user's absolute XDG state directory or home.
+/// The SDK state root: the absolute XDG state directory, else the first absolute entry of
+/// systemd's `STATE_DIRECTORY` (set for a unit that declares a state directory and has no
+/// home), else `$HOME/.local/state`.
 pub(crate) fn state_directory() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
+    state_directory_from(|name| std::env::var_os(name))
+}
+
+/// [`state_directory`] with the environment passed in, so the lookup order is testable.
+fn state_directory_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
+            var("STATE_DIRECTORY").and_then(|value| {
+                value
+                    .to_string_lossy()
+                    .split(':')
+                    .map(PathBuf::from)
+                    .find(|path| path.is_absolute())
+            })
+        })
+        .or_else(|| {
+            var("HOME")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .map(|home| home.join(".local/state"))
         })
         .map(|state| state.join("sparrow-client"))
+}
+
+#[cfg(test)]
+mod state_directory_tests {
+    use super::state_directory_from;
+    use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
+
+    /// One state-root case: the environment and the expected root.
+    type Case = (
+        &'static [(&'static str, &'static str)],
+        Option<&'static str>,
+    );
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: BTreeMap<String, OsString> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    /// INVARIANT: the state root is the absolute XDG state directory, else the first absolute
+    /// entry of `STATE_DIRECTORY` (a service with no home gets this from systemd), else
+    /// `$HOME/.local/state`. Relative entries and unusable variables never yield a root, so
+    /// discovery refuses the default instead of spooling somewhere unplanned.
+    #[test]
+    fn the_state_root_follows_xdg_then_the_unit_directory_then_home() {
+        let cases: [Case; 5] = [
+            (
+                &[("STATE_DIRECTORY", "/var/lib/svc")],
+                Some("/var/lib/svc/sparrow-client"),
+            ),
+            (
+                &[("STATE_DIRECTORY", "relative/svc"), ("HOME", "/home/user")],
+                Some("/home/user/.local/state/sparrow-client"),
+            ),
+            (
+                &[
+                    ("XDG_STATE_HOME", "/xdg/state"),
+                    ("STATE_DIRECTORY", "/var/lib/svc"),
+                ],
+                Some("/xdg/state/sparrow-client"),
+            ),
+            (&[("HOME", "relative")], None),
+            (&[], None),
+        ];
+        for (index, (pairs, expected)) in cases.iter().enumerate() {
+            let state = state_directory_from(env(pairs));
+            assert_eq!(
+                state,
+                expected.map(PathBuf::from),
+                "state root case {index}"
+            );
+        }
+    }
 }
 
 /// A save that did not complete. `created` names the quarantine file this call had already
