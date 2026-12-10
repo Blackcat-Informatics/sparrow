@@ -25,18 +25,86 @@ pub(crate) fn default_dir() -> PathBuf {
     state_directory().map_or_else(PathBuf::new, |dir| dir.join("quarantine"))
 }
 
-/// The SDK state root under the user's absolute XDG state directory or home.
+/// The SDK state root: the absolute XDG state directory, else the first absolute entry of
+/// systemd's `STATE_DIRECTORY` (set for a unit that declares a state directory and has no
+/// home), else `$HOME/.local/state`.
 pub(crate) fn state_directory() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
+    state_directory_from(|name| std::env::var_os(name))
+}
+
+/// [`state_directory`] with the environment passed in, so the lookup order is testable.
+fn state_directory_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
+            var("STATE_DIRECTORY").and_then(|value| {
+                value
+                    .to_string_lossy()
+                    .split(':')
+                    .map(PathBuf::from)
+                    .find(|path| path.is_absolute())
+            })
+        })
+        .or_else(|| {
+            var("HOME")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .map(|home| home.join(".local/state"))
         })
         .map(|state| state.join("sparrow-client"))
+}
+
+#[cfg(test)]
+mod state_directory_tests {
+    use super::state_directory_from;
+    use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: BTreeMap<String, OsString> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    /// INVARIANT: a service whose user has no home still spools under the state directory
+    /// systemd gives it, so discovery does not refuse an empty spool path.
+    #[test]
+    fn a_unit_state_directory_is_used_when_there_is_no_home() {
+        let state = state_directory_from(env(&[("STATE_DIRECTORY", "/var/lib/svc")]));
+        assert_eq!(state, Some(PathBuf::from("/var/lib/svc/sparrow-client")));
+    }
+
+    /// Negative fixture: a relative entry is never a state root.
+    #[test]
+    fn a_relative_state_directory_entry_is_ignored_for_home() {
+        let state = state_directory_from(env(&[
+            ("STATE_DIRECTORY", "relative/svc"),
+            ("HOME", "/home/user"),
+        ]));
+        assert_eq!(
+            state,
+            Some(PathBuf::from("/home/user/.local/state/sparrow-client"))
+        );
+    }
+
+    /// The explicit XDG directory still wins over the unit's state directory.
+    #[test]
+    fn xdg_state_home_wins_over_the_unit_state_directory() {
+        let state = state_directory_from(env(&[
+            ("XDG_STATE_HOME", "/xdg/state"),
+            ("STATE_DIRECTORY", "/var/lib/svc"),
+        ]));
+        assert_eq!(state, Some(PathBuf::from("/xdg/state/sparrow-client")));
+    }
+
+    /// Negative fixture: with no usable variable there is no state root, so validation
+    /// refuses the default instead of spooling somewhere unplanned.
+    #[test]
+    fn no_usable_variable_gives_no_state_root() {
+        assert_eq!(state_directory_from(env(&[("HOME", "relative")])), None);
+    }
 }
 
 /// A save that did not complete. `created` names the quarantine file this call had already
