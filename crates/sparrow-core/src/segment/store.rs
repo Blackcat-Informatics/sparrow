@@ -218,6 +218,19 @@ pub struct AppendReceipt {
     pub ranges: Vec<Range<Ordinal>>,
 }
 
+/// One stored record with the segment and ordinal that hold it and its receipt time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedRecord {
+    /// The segment that holds the record.
+    pub sequence: SegmentSequence,
+    /// The record's ordinal within its segment.
+    pub ordinal: Ordinal,
+    /// The receipt time of the record's page in Unix milliseconds.
+    pub received_at_ms: u64,
+    /// The record's bytes, exactly as accepted.
+    pub bytes: Vec<u8>,
+}
+
 /// A cloneable handle that appends requests to a store.
 #[derive(Clone, Debug)]
 pub struct StoreAppender {
@@ -554,6 +567,76 @@ impl SegmentStore {
                 let ordinal = page.first.get() + index as u64;
                 if (first..end).contains(&ordinal) {
                     records.push((Ordinal::new(ordinal), record.to_vec()));
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// The records whose receipt time lies in `from_ms..to_ms`, across every segment file in
+    /// the directory, in segment order and then ordinal order. The range is half-open.
+    ///
+    /// Each segment is read whole through the segment reader, which returns only complete
+    /// pages, and its pages are filtered by receipt time. No index is consulted, so the cost
+    /// is the size of the directory.
+    ///
+    /// # Errors
+    /// Fails with `STORAGE_FAILURE` when the directory cannot be listed, when a segment file
+    /// cannot be read, and when a segment file does not parse as a segment.
+    pub fn records_received_between(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<ReceivedRecord>, Error> {
+        let listing = std::fs::read_dir(&self.dir).map_err(|source| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("could not list the segment directory: {source}"),
+            )
+        })?;
+        let mut sequences = Vec::new();
+        for entry in listing {
+            let entry = entry.map_err(|source| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("could not list the segment directory: {source}"),
+                )
+            })?;
+            if let Some(sequence) = entry
+                .file_name()
+                .to_str()
+                .and_then(SegmentSequence::from_file_name)
+            {
+                sequences.push(sequence);
+            }
+        }
+        sequences.sort();
+        let mut records = Vec::new();
+        for sequence in sequences {
+            let path = self.dir.join(sequence.file_name());
+            let bytes = std::fs::read(&path).map_err(|source| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("could not read segment {sequence}: {source}"),
+                )
+            })?;
+            let read = crate::segment::read(&bytes, sequence).map_err(|error| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("segment {sequence} does not parse: {error}"),
+                )
+            })?;
+            for page in &read.pages {
+                if !(from_ms..to_ms).contains(&page.received_at_ms) {
+                    continue;
+                }
+                for (index, record) in page.records().enumerate() {
+                    records.push(ReceivedRecord {
+                        sequence,
+                        ordinal: Ordinal::new(page.first.get() + index as u64),
+                        received_at_ms: page.received_at_ms,
+                        bytes: record.to_vec(),
+                    });
                 }
             }
         }

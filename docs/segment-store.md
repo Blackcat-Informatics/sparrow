@@ -17,10 +17,12 @@ allocation by reference to this document.
 
 ## 1. Status
 
-The stored format is fixed. A scratch-role daemon configured with `segment_store_path`
-appends its inline intake to this store, and its `sequenceRead` method reads from it; a
-production daemon never opens it. The scratch contract, including its at-least-once
-acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
+The stored format is fixed. A daemon with a declared role (`production` or `scratch`) and
+`segment_store_path` configured appends its accepted records to this store. A daemon with no
+role refuses to open it. The scratch daemon's `sequenceRead` method reads from it, and the
+store reads records by receipt time from its segment files, with no time index.
+The scratch contract, including its at-least-once acceptance, is in
+[Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
 default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
 retention (section 4). It enforces no disk budget: the catalogue reports the bytes.

@@ -1778,3 +1778,44 @@ fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
     );
     reopened.shutdown().expect("the store shuts down");
 }
+
+/// Value: an accepted request is one flush, several flushes share one sync, and a read over a
+/// receipt-time range returns exactly the records received in it. Protects: the sync count
+/// does not grow with the flushes it covers, a record's bytes read back exactly, and a
+/// record received after the range's end is absent from it.
+#[test]
+fn flushes_share_one_sync_and_read_back_by_receipt_time() {
+    let fixture = Fixture::new(config());
+    let first = fixture.append(&["a", "b"]).expect("appended");
+    fixture.clock.set(T0 + 1_000);
+    let second = fixture.append(&["c"]).expect("appended");
+    fixture.store.sync_now();
+
+    let stats = fixture.store.stats();
+    assert_eq!((stats.flushes, stats.syncs), (2, 1));
+
+    let early = fixture
+        .store
+        .records_received_between(T0, T0 + 500)
+        .expect("the early range reads");
+    let early_text: Vec<&[u8]> = early.iter().map(|record| record.bytes.as_slice()).collect();
+    assert_eq!(early_text, [b"a\n".as_slice(), b"b\n".as_slice()]);
+    assert_eq!(early[0].ordinal, first.ranges[0].start);
+    assert!(early.iter().all(|record| record.received_at_ms == T0));
+
+    let late = fixture
+        .store
+        .records_received_between(T0 + 500, T0 + 2_000)
+        .expect("the late range reads");
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0].bytes, b"c\n");
+    assert_eq!(late[0].ordinal, second.ranges[0].start);
+    assert_eq!(late[0].received_at_ms, T0 + 1_000);
+
+    let all = fixture
+        .store
+        .records_received_between(0, u64::MAX)
+        .expect("the whole range reads");
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|record| record.sequence == seq(&first)));
+}
