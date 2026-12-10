@@ -517,12 +517,21 @@ impl Rpc {
 
     /// Run a write on the intake path. It waits for an operation permit, up to the writer wait
     /// bound, then answers the retryable `RESOURCE_LIMIT`.
-    async fn work<T: Send + 'static>(
+    #[track_caller]
+    fn work<T: Send + 'static>(
         &self,
+        operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T, Error>> + '_ {
+        self.work_at(std::panic::Location::caller(), operation)
+    }
+
+    async fn work_at<T: Send + 'static>(
+        &self,
+        site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let permit = self.admission.writer().await?;
-        let result = self.run(permit, operation).await;
+        let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
         }
@@ -530,13 +539,23 @@ impl Rpc {
     }
 
     /// As [`Rpc::work`], waiting for a permit no later than `deadline`.
-    async fn work_until<T: Send + 'static>(
+    #[track_caller]
+    fn work_until<T: Send + 'static>(
         &self,
+        deadline: tokio::time::Instant,
+        operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T, Error>> + '_ {
+        self.work_until_at(std::panic::Location::caller(), deadline, operation)
+    }
+
+    async fn work_until_at<T: Send + 'static>(
+        &self,
+        site: &'static std::panic::Location<'static>,
         deadline: tokio::time::Instant,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let permit = self.admission.writer_until(deadline).await?;
-        let result = self.run(permit, operation).await;
+        let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
         }
@@ -544,25 +563,43 @@ impl Rpc {
     }
 
     /// Run a `status` read, which takes no operation permit (see `Admission::diagnostic`).
-    async fn diagnostic<T: Send + 'static>(
+    #[track_caller]
+    fn diagnostic<T: Send + 'static>(
         &self,
+        operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T, Error>> + '_ {
+        self.diagnostic_at(std::panic::Location::caller(), operation)
+    }
+
+    async fn diagnostic_at<T: Send + 'static>(
+        &self,
+        site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let permit = self.admission.diagnostic()?;
         let paused = self.pause.paused();
-        let result = self.run(permit, operation).await;
+        let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
         result
     }
 
     /// Run a read: it takes a reader slot and a permit only if both are free now.
-    async fn lookup<T: Send + 'static>(
+    #[track_caller]
+    fn lookup<T: Send + 'static>(
         &self,
+        operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T, Error>> + '_ {
+        self.lookup_at(std::panic::Location::caller(), operation)
+    }
+
+    async fn lookup_at<T: Send + 'static>(
+        &self,
+        site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let permit = self.admission.reader()?;
         let paused = self.pause.paused();
-        let result = self.run(permit, operation).await;
+        let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
         result
     }
@@ -570,12 +607,23 @@ impl Rpc {
     async fn run<T: Send + 'static>(
         &self,
         permit: crate::admission::Admitted,
+        site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            operation(store, now()?)
+            let held = std::time::Instant::now();
+            let result = operation(store, now()?);
+            let held_ms = held.elapsed();
+            if held_ms >= std::time::Duration::from_secs(1) {
+                tracing::warn!(
+                    hold_ms = held_ms.as_millis() as u64,
+                    operation = %site,
+                    "operation permit held past 1 s"
+                );
+            }
+            result
         })
         .await
         .map_err(|e| Error::new("STORAGE_FAILURE", format!("storage task failed: {e}")))?
