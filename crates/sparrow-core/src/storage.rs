@@ -2503,7 +2503,10 @@ impl Store {
         }
         // Refusals that depend only on the input come before the mapping bind: a batch that is
         // refused must not leave a mapping row behind that spends one of the 1024 slots.
-        let ends: Vec<usize> = record_ends(format, bytes, true).collect();
+        let ends: Vec<usize> = origin.layout().map_or_else(
+            || record_ends(format, bytes, true).collect(),
+            |layout| layout.ends.clone(),
+        );
         let record_count = ends.len();
         let producer = origin.producer();
         if producer.is_some_and(|input| input.sequences.len() != record_count) {
@@ -2547,19 +2550,18 @@ impl Store {
                 Ok::<_, Error>(input.stream_id(source))
             })
             .transpose()?;
-        let receiver = origin
+        let receivers = origin
             .receiver()
             .map(|input| {
-                if format != "syslog"
-                    || record_count != 1
-                    || mode != durability::Durability::Durable
-                {
+                if format != "syslog" || mode != durability::Durability::Durable {
                     return Err(Error::new(
                         "INVALID_ARGUMENT",
-                        "receiver observation requires one durably published syslog packet",
+                        "receiver observation requires durably published syslog packets",
                     ));
                 }
-                input.next_position(source)
+                (0..record_count)
+                    .map(|_| input.next_position(source))
+                    .collect::<Result<Vec<_>, Error>>()
             })
             .transpose()?;
         let mut tail_checkpoint = origin
@@ -2588,7 +2590,7 @@ impl Store {
                         sequence: input.sequences[ordinal],
                     }
                 }),
-                receiver: receiver.clone(),
+                receiver: receivers.as_ref().map(|all| all[ordinal].clone()),
                 tail: tail_checkpoint
                     .as_ref()
                     .map(|checkpoint| tail::TailPosition {

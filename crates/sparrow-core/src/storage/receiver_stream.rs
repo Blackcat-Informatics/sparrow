@@ -134,23 +134,53 @@ impl Catalog for ReceiverPosition {
     }
 }
 
+/// Where each packet of one received batch ends in the artifact's bytes.
+#[derive(Debug)]
+pub(super) struct Layout {
+    pub ends: Vec<usize>,
+}
+
 impl Store {
-    /// Accept one packet and its receiver observation in the same synchronized batch.
-    pub fn ingest_received_syslog(
+    /// Accept a drain of packets as one artifact with one record per packet, and their receiver
+    /// observations, in one synchronized batch.
+    ///
+    /// The artifact's bytes are the packets in order. Every record of an artifact carries the
+    /// artifact's one receipt instant, `stamp`, so the packets of one drain share it. Each record
+    /// keeps its own observation position, in packet order.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` when `packets` is empty, and the errors of an ordinary ingest
+    /// (`ARCHIVE_WATERMARK`, `STORAGE_PRESSURE`, `RESOURCE_LIMIT`) for the whole batch: nothing
+    /// is stored when any is returned.
+    pub fn ingest_received_syslog_batch(
         &self,
         source: &str,
         receiver: &SyslogReceiver,
-        bytes: &[u8],
-        now: u64,
+        packets: &[&[u8]],
+        stamp: u64,
     ) -> Result<super::Artifact, Error> {
+        if packets.is_empty() {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a received syslog batch carries at least one packet",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(packets.iter().map(|packet| packet.len()).sum());
+        let mut ends = Vec::with_capacity(packets.len());
+        for packet in packets {
+            bytes.extend_from_slice(packet);
+            ends.push(bytes.len());
+        }
+        let layout = Layout { ends };
         self.ingest_input(
             &random_id("syslog-intake")?,
             source,
             "syslog",
-            bytes,
-            super::ingest::Origin::Receiver(receiver),
+            &bytes,
+            super::ingest::Origin::Receiver(receiver, &layout),
             None,
-            now,
+            stamp,
             super::durability::Durability::Durable,
         )
     }

@@ -454,11 +454,25 @@ impl Reader<'_> {
     }
 }
 
-/// Publish the queue in order, one datagram at a time, each through [`publish_held`].
+/// The most datagrams one drain of the queue publishes as a batch.
+const DRAIN_DATAGRAMS: usize = 256;
+/// The most datagram bytes one drain of the queue publishes as a batch.
+const DRAIN_BYTES: usize = 1 << 20;
+/// The widest spread of read instants inside one drain, in milliseconds. A drain is stamped with
+/// its earliest read instant, so no datagram is stamped more than this far before it was read.
+const DRAIN_SPAN_MS: u64 = 1000;
+
+/// Publish the queue in order, one drain at a time, each through [`publish_held`].
+///
+/// A drain is the datagrams already queued, up to [`DRAIN_DATAGRAMS`], [`DRAIN_BYTES`] and a
+/// [`DRAIN_SPAN_MS`] spread of read instants, and it is one batch: one artifact and one
+/// synchronized commit however many datagrams it holds, so the store's sync cost does not scale
+/// with the datagram rate. The first datagram is always taken, whatever its size, and a datagram
+/// that would pass a bound starts the next drain.
 ///
 /// An error from the store returns at once, which stops the reader and the daemon: the datagrams
 /// still queued cannot be published, and they are counted and named in the error. On a stop under
-/// pressure the first refused datagram and everything after it are counted once, as
+/// pressure the first refused drain and everything after it are counted once, as
 /// `lost_at_shutdown`, not as one durable discard each.
 async fn publish_queue(
     mut entries: mpsc::UnboundedReceiver<Entry>,
@@ -471,17 +485,44 @@ async fn publish_queue(
 ) -> io::Result<()> {
     let mut abandoned = false;
     let mut lost = (0_u64, 0_u64);
-    while let Some(entry) = entries.recv().await {
+    // A datagram taken off the queue that did not fit the drain before it.
+    let mut carried: Option<Entry> = None;
+    loop {
+        let first = match carried.take() {
+            Some(entry) => entry,
+            None => match entries.recv().await {
+                Some(entry) => entry,
+                None => break,
+            },
+        };
+        let mut bytes = first.bytes.len();
+        let mut drain = vec![first];
+        while drain.len() < DRAIN_DATAGRAMS {
+            let Ok(entry) = entries.try_recv() else {
+                break;
+            };
+            if bytes + entry.bytes.len() > DRAIN_BYTES
+                || entry.read_at.saturating_sub(drain[0].read_at) >= DRAIN_SPAN_MS
+            {
+                carried = Some(entry);
+                break;
+            }
+            bytes += entry.bytes.len();
+            drain.push(entry);
+        }
         if !abandoned {
             let published = publish_held(
                 store,
                 source,
-                Packet {
-                    bytes: entry.bytes.clone(),
-                    intake: Intake::Udp {
-                        read_at: entry.read_at,
-                    },
-                },
+                drain
+                    .iter()
+                    .map(|entry| Packet {
+                        bytes: entry.bytes.clone(),
+                        intake: Intake::Udp {
+                            read_at: entry.read_at,
+                        },
+                    })
+                    .collect(),
                 metrics,
                 operations,
                 &mut stop,
@@ -502,12 +543,14 @@ async fn publish_queue(
                 }
             }
         }
-        if abandoned {
-            let payload = entry.bytes.len();
-            metrics.lose(payload)?;
-            lost = (lost.0 + 1, lost.1 + payload as u64);
+        for entry in drain {
+            if abandoned {
+                let payload = entry.bytes.len();
+                metrics.lose(payload)?;
+                lost = (lost.0 + 1, lost.1 + payload as u64);
+            }
+            metrics.dequeued(entry.cost)?;
         }
-        metrics.dequeued(entry.cost)?;
     }
     if lost.0 != 0 {
         let id = metrics.snapshot()?.definition.id;
@@ -547,6 +590,16 @@ mod tests {
 
     /// A UDP listener whose store may archive, and whose clock fails at read number `clock_fails_at`.
     async fn udp_with(hold_bytes: Option<usize>, archiving: bool, clock_fails_at: u64) -> Udp {
+        udp_clocked(hold_bytes, archiving, clock_fails_at, 1000).await
+    }
+
+    /// As [`udp_with`], and datagram `n` is read at `base + step * n`.
+    async fn udp_clocked(
+        hold_bytes: Option<usize>,
+        archiving: bool,
+        clock_fails_at: u64,
+        step: u64,
+    ) -> Udp {
         let fixture = listener_with(SyslogTransport::Udp, 1, 1000, archiving);
         fixture
             .metrics
@@ -564,7 +617,7 @@ mod tests {
             if read >= clock_fails_at {
                 return Err(io::Error::other("the clock failed"));
             }
-            Ok(base + 1000 * read)
+            Ok(base + step * read)
         });
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(listen_udp(
@@ -787,6 +840,35 @@ mod tests {
             stored_lengths(&udp.fixture.store),
             [101, 102, 103, 104, 105]
         );
+        udp.finish().await.unwrap();
+    }
+
+    /// Value: the datagrams queued behind a held head are one drain, stored as one artifact with
+    /// a record per datagram, in send order; a datagram read a full span later starts the next
+    /// artifact. Fails if every datagram is its own artifact and commit.
+    #[tokio::test(start_paused = true)]
+    async fn queued_datagrams_are_stored_as_one_artifact_per_drain() {
+        let udp = udp_clocked(None, false, u64::MAX, 1).await;
+        udp.pressure().await;
+        let lengths: [u64; 5] = [101, 102, 103, 104, 105];
+        for len in lengths {
+            udp.send(len as usize).await;
+        }
+        udp.until_queued(lengths.len()).await;
+        relieve(&udp.fixture);
+        udp.until_stored(5).await;
+        assert_eq!(stored_lengths(&udp.fixture.store), lengths);
+        let mut artifacts: Vec<String> = udp
+            .fixture
+            .store
+            .records(crate::now().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|record| record.artifact_id)
+            .collect();
+        artifacts.sort();
+        artifacts.dedup();
+        assert_eq!(artifacts.len(), 1, "one drain is one artifact");
         udp.finish().await.unwrap();
     }
 

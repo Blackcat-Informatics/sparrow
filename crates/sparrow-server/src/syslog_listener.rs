@@ -537,8 +537,12 @@ mod printed {
 }
 
 fn increment(counter: &mut u64) -> io::Result<()> {
+    add(counter, 1)
+}
+
+fn add(counter: &mut u64, count: u64) -> io::Result<()> {
     *counter = counter
-        .checked_add(1)
+        .checked_add(count)
         .ok_or_else(|| io::Error::other("syslog intake counter overflow"))?;
     Ok(())
 }
@@ -835,7 +839,7 @@ async fn publish_spilled(
         match publish_held(
             store,
             &frame.source,
-            packet,
+            vec![packet],
             metrics,
             operations,
             stop,
@@ -950,31 +954,35 @@ fn prepare_spill_directory(dir: &std::path::Path) -> io::Result<()> {
     std::fs::remove_file(&probe).map_err(|error| refuse("remove its write probe", error))
 }
 
-/// Offer one packet to the store. A `STORAGE_PRESSURE` answer always leaves the packet with the
-/// caller, which holds it, spills it or counts it, so no packet is discarded here for pressure.
-/// A packet with a `stamp` that the store refuses as behind the archive watermark is offered
-/// once more with the commit instant and counted restamped: a log is never refused for its stamp.
+/// Offer one drain of packets to the store as one batch. A `STORAGE_PRESSURE` answer always
+/// leaves the packets with the caller, which holds, spills or counts them, so none is discarded
+/// here for pressure. A batch with a `stamp` that the store refuses as behind the archive
+/// watermark is offered once more with the commit instant and counted restamped, packet by
+/// packet: a log is never refused for its stamp. The packets of one batch share one stamp, the
+/// earliest instant any of them was read.
 async fn publish(
     store: sparrow_core::Store,
     source: String,
-    bytes: Arc<[u8]>,
+    packets: Vec<Arc<[u8]>>,
     metrics: &Metrics,
     stamp: Option<u64>,
 ) -> io::Result<Published> {
     enum Attempt {
-        Stored { failed: bool, stamped: Stamped },
+        Stored { failed: u64, stamped: Stamped },
         Refused,
         Pressured,
         Failed(String),
     }
+    let count = packets.len() as u64;
     let receiver = metrics.snapshot()?.receiver;
     let result = tokio::task::spawn_blocking(move || {
         let commit = crate::now()?;
         let mut now = stamp.unwrap_or(commit);
         let mut stamped = Stamped::Read;
+        let slices: Vec<&[u8]> = packets.iter().map(|packet| &packet[..]).collect();
         let artifact = match loop {
-            match store.ingest_received_syslog(&source, &receiver, &bytes, now) {
-                // Only a stamped packet is restamped; the commit instant of a TCP frame
+            match store.ingest_received_syslog_batch(&source, &receiver, &slices, now) {
+                // Only a stamped batch is restamped; the commit instant of a TCP frame
                 // behind the watermark is a clock regression and stays an error.
                 Err(error) if error.code == sparrow_core::ARCHIVE_WATERMARK => {
                     let Some(read_at) = stamp else {
@@ -1015,22 +1023,24 @@ async fn publish(
             Err(error) if store_wide(error.code) => return Ok(Attempt::Failed(error.to_string())),
             Err(error) => return Err(error),
         };
-        let record = store.record(artifact.record_ids.first().ok_or_else(|| {
-            sparrow_core::Error::new(
+        if artifact.record_ids.len() != slices.len() {
+            return Err(sparrow_core::Error::new(
                 "STORAGE_FAILURE",
-                "syslog publication has no packet occurrence",
-            )
-        })?)?;
-        let snapshot = record.syslog.ok_or_else(|| {
-            sparrow_core::Error::new(
-                "STORAGE_FAILURE",
-                "syslog publication has no protocol snapshot",
-            )
-        })?;
-        Ok::<_, sparrow_core::Error>(Attempt::Stored {
-            failed: snapshot.diagnostic.is_some(),
-            stamped,
-        })
+                "syslog publication has a different packet occurrence count than the drain",
+            ));
+        }
+        let mut failed = 0_u64;
+        for id in &artifact.record_ids {
+            let record = store.record(id)?;
+            let snapshot = record.syslog.ok_or_else(|| {
+                sparrow_core::Error::new(
+                    "STORAGE_FAILURE",
+                    "syslog publication has no protocol snapshot",
+                )
+            })?;
+            failed += u64::from(snapshot.diagnostic.is_some());
+        }
+        Ok::<_, sparrow_core::Error>(Attempt::Stored { failed, stamped })
     })
     .await
     .map_err(io::Error::other)?;
@@ -1043,16 +1053,16 @@ async fn publish(
         Attempt::Stored { failed, stamped } => {
             let mut line = None;
             metrics.update(|status| {
-                increment(&mut status.counts.accepted)?;
+                add(&mut status.counts.accepted, count)?;
                 match stamped {
                     Stamped::Read => {}
-                    Stamped::Commit => increment(&mut status.counts.restamped)?,
+                    Stamped::Commit => add(&mut status.counts.restamped, count)?,
                     Stamped::PastWatermark {
                         read_at,
                         commit,
                         stamp,
                     } => {
-                        increment(&mut status.counts.restamped_past_watermark)?;
+                        add(&mut status.counts.restamped_past_watermark, count)?;
                         line = status.past_watermark_line(
                             read_at,
                             commit,
@@ -1061,9 +1071,7 @@ async fn publish(
                         );
                     }
                 }
-                if failed {
-                    increment(&mut status.counts.interpretation_failures)?;
-                }
+                add(&mut status.counts.interpretation_failures, failed)?;
                 if status
                     .failure
                     .as_deref()
@@ -1080,7 +1088,7 @@ async fn publish(
         }
         Attempt::Refused => {
             metrics.update(|status| {
-                increment(&mut status.counts.refused)?;
+                add(&mut status.counts.refused, count)?;
                 status.failure = Some("packet refused by storage admission".into());
                 Ok(())
             })?;
@@ -1121,18 +1129,27 @@ const STORE_FAILURE_RETRY: Duration = Duration::from_secs(5);
 /// permit and, so the journal can announce its wait once the report interval has passed, on the
 /// same observer tick; it never retries on a clock.
 ///
-/// A UDP datagram is stamped with its read instant. A stop leaves it the same way, so the
-/// caller counts the rest of its queue as lost.
+/// A drain of packets is held and published as one batch. The datagrams of a UDP drain share
+/// the earliest read instant among them. A stop leaves the batch the same way, so the caller
+/// counts the rest of its queue as lost.
 async fn publish_held(
     store: &sparrow_core::Store,
     source: &str,
-    packet: Packet,
+    packets: Vec<Packet>,
     metrics: &Metrics,
     operations: &Arc<Semaphore>,
     stop: &mut watch::Receiver<bool>,
     wake: &mut Waiter,
 ) -> io::Result<Published> {
-    let Packet { bytes, intake } = packet;
+    // A batch is stamped with the earliest read instant of its datagrams; a drain that holds a
+    // frame with no read instant (TCP) is that one frame and takes the commit instant.
+    let stamp = packets
+        .iter()
+        .try_fold(u64::MAX, |earliest, packet| {
+            packet.intake.stamp().map(|read_at| earliest.min(read_at))
+        })
+        .filter(|_| !packets.is_empty());
+    let bytes: Vec<Arc<[u8]>> = packets.into_iter().map(|packet| packet.bytes).collect();
     let mut hold = Hold::new(metrics);
     // Counted while the frame is held for pressure, so the observer tick wakes it.
     let mut pressured = None;
@@ -1168,7 +1185,7 @@ async fn publish_held(
             source.to_owned(),
             bytes.clone(),
             metrics,
-            intake.stamp(),
+            stamp,
         )
         .await?;
         drop(permit);
@@ -1681,10 +1698,10 @@ async fn receive_tcp<R: AsyncRead + Unpin>(
         let published = publish_held(
             &store,
             &definition.source,
-            Packet {
+            vec![Packet {
                 bytes: bytes.clone(),
                 intake: Intake::Tcp,
-            },
+            }],
             metrics,
             &operations,
             &mut stop,
@@ -2103,7 +2120,7 @@ mod tests {
         let published = publish(
             store.clone(),
             "source".into(),
-            Arc::from(&b"<34>refused"[..]),
+            vec![Arc::from(&b"<34>refused"[..])],
             &metrics,
             None,
         )
@@ -3657,10 +3674,10 @@ mod tests {
         let published = publish_held(
             &fixture.store,
             "source",
-            Packet {
+            vec![Packet {
                 bytes: Arc::from(&b"<34>held"[..]),
                 intake: Intake::Tcp,
-            },
+            }],
             &fixture.metrics,
             &fixture.operations,
             &mut stopped,
