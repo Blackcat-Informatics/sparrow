@@ -175,6 +175,8 @@ pub(super) fn encode(
     }
     // Archive scope: `now` of zero reads evidence past its ordinary deadline, which the
     // deletion gate holds until a segment covers it.
+    let scope_started = std::time::Instant::now();
+    let phase_ms = std::cell::Cell::new((std::time::Duration::ZERO, std::time::Duration::ZERO));
     let (dataset, absent) = store
         .with_rdf_scope_ids(
             ReadSlot::Archive,
@@ -186,15 +188,34 @@ pub(super) fn encode(
             Some(ARCHIVE_ROW_ALLOWANCE),
             false,
             |view, absent| {
+                let import_started = std::time::Instant::now();
                 let mut builder = purrdf::RdfDatasetBuilder::new();
                 DatasetImporter::try_new(&mut builder, view)
                     .and_then(|mut importer| importer.try_append())
                     .map_err(failure)?;
                 push_links(&mut builder, &links)?;
                 push_marks(&mut builder, marks)?;
-                Ok::<_, Error>((builder.freeze().map_err(failure)?, absent.len() as u64))
+                let import = import_started.elapsed();
+                let freeze_started = std::time::Instant::now();
+                let frozen = builder.freeze().map_err(failure)?;
+                phase_ms.set((import, freeze_started.elapsed()));
+                Ok::<_, Error>((frozen, absent.len() as u64))
             },
         )
         .map_err(|error| Error::clone(&error))??;
-    Ok((write_gts(&dataset, blobs)?, absent))
+    let scope = scope_started.elapsed();
+    let (import, freeze) = phase_ms.get();
+    let write_started = std::time::Instant::now();
+    let file = write_gts(&dataset, blobs)?;
+    tracing::info!(
+        records = ids.len(),
+        artifacts = artifact_ids.len(),
+        absent,
+        scope_ms = scope.as_millis() as u64,
+        import_ms = import.as_millis() as u64,
+        freeze_ms = freeze.as_millis() as u64,
+        write_gts_ms = write_started.elapsed().as_millis() as u64,
+        "archive encode phases"
+    );
+    Ok((file, absent))
 }

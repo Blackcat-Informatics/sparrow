@@ -2229,7 +2229,16 @@ impl Store {
     /// register as one.
     fn lock_page(&self) -> Result<std::sync::MutexGuard<'_, Writer>, Error> {
         self.unlocked.writers.defer_page();
-        self.lock_uncounted()
+        let started = std::time::Instant::now();
+        let guard = self.lock_uncounted()?;
+        let waited = started.elapsed();
+        if waited >= std::time::Duration::from_secs(1) {
+            tracing::warn!(
+                waited_ms = waited.as_millis() as u64,
+                "background page waited on the writer lock past 1 s"
+            );
+        }
+        Ok(guard)
     }
 
     /// Take the writer lock without registering as a waiting writer: migration pages,

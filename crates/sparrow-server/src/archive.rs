@@ -984,15 +984,23 @@ impl Coordinator {
         segment: PreparedSegment,
     ) -> JobResult {
         let flight = Arc::clone(&reservation.flight);
+        let write_started = std::time::Instant::now();
         let completed = self.write_and_wait(reservation, store_id, segment)?;
+        let write_ms = write_started.elapsed().as_millis() as u64;
         if self.stopped() {
             return Err(flight.abandon(&self.root));
         }
         // A shutdown racing this authorized commit joins the coordinator before another
         // session can open. Only this coordinator ever receives and commits this reply.
+        let commit_started = std::time::Instant::now();
         store
             .archive_commit(&completed.0.segment_id)
             .map_err(ArchiveError::Store)?;
+        tracing::info!(
+            write_ms,
+            commit_ms = commit_started.elapsed().as_millis() as u64,
+            "archive write and commit finished"
+        );
         Ok(completed)
     }
 
@@ -1048,12 +1056,20 @@ impl Coordinator {
         while !self.stopped() {
             let reservation = self.filesystem.reserve(&self.timing, &self.root)?;
             self.status.phase(Phase::Preparing);
+            let prepare_started = std::time::Instant::now();
             let Some(segment) = store
                 .archive_prepare_bounded(now, sparrow_core::ARCHIVE_WORKER_ENTRY_LIMIT)
                 .map_err(ArchiveError::Store)?
             else {
                 break;
             };
+            let prepare_ms = prepare_started.elapsed().as_millis() as u64;
+            tracing::info!(
+                prepare_ms,
+                records = segment.records,
+                artifacts = segment.artifacts,
+                "archive prepare finished"
+            );
             if self.stopped() {
                 return Ok(committed);
             }
