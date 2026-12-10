@@ -110,6 +110,24 @@ macro_rules! decide {
                 }
                 Ok(())
             }
+
+            /// The removed producer continuity query answers with the reserved ordinal's exception.
+            async fn removed_producer_stream_get(
+                self: Rc<Self>,
+                _: sparrow::RemovedProducerStreamGetParams,
+                _: sparrow::RemovedProducerStreamGetResults,
+            ) -> capnp::Result<()> {
+                Err(crate::rpc::removed_operation("the producer continuity query"))
+            }
+
+            /// The removed receiver continuity query answers with the reserved ordinal's exception.
+            async fn removed_receiver_window_get(
+                self: Rc<Self>,
+                _: sparrow::RemovedReceiverWindowGetParams,
+                _: sparrow::RemovedReceiverWindowGetResults,
+            ) -> capnp::Result<()> {
+                Err(crate::rpc::removed_operation("the receiver continuity query"))
+            }
         }
 
         /// Every operation this gate decides, in schema snake case.
@@ -119,6 +137,8 @@ macro_rules! decide {
             $(stringify!($refuse),)*
             "auth_challenge",
             "authenticate",
+            "removed_producer_stream_get",
+            "removed_receiver_window_get",
         ];
     };
 }

@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907f77624024539542940f2ec01b3d34094383313ec268b1f57c6>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/e1692d838b006520038c3c9c45fb9b7400789f5314af144f718594844918ff14>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
@@ -95,7 +95,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/durability-status-wire> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/durable-import-chunk> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/durable-producer-directory-creation> .
-<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/durable-receiver-observation> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/durable-upload-progress-certificate> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/durable-watch-registry> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/entity-rdf-identity> .
@@ -115,9 +114,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/file-generation-query-reference> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/file-generation-registry> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/file-generation-wire-declaration> .
-<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/finite-sequence-gap-accounting> .
-<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/finite-sequence-registry> .
-<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/finite-sequence-window-lookup> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/frozen-query-capture-provenance> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/frozen-query-scope> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/handoff-bounded-identity-decoding> .
@@ -210,7 +206,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/producer-span-identity> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/producer-spool> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/producer-store-binding> .
-<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/producer-stream-agent-read> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/producer-tracing-capture> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/producer-tracing-field-admission> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/public-tcp-chap-law> .
@@ -230,7 +225,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/raw-record-boundaries> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/rdf-catalog-body-admission> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/rdf-term-identity> .
-<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/receiver-window-agent-read> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/record-context> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/record-dependency-retirement> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/record-result-capture> .
@@ -1326,17 +1320,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <#job/durable-producer-directory-creation> <https://blackcatinformatics.ca/raf/report/1#summary> "Create private producer directories and synchronize newly created directory entries through their first existing parent." .
 <#job/durable-producer-directory-creation> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-client/src/quarantine.rs" .
 <#job/durable-producer-directory-creation> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-client/src/spool.rs" .
-<#job/durable-receiver-observation> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::receiver_stream::Store::discard_syslog" .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::receiver_stream::Store::ingest_received_syslog" .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(assign_receiver_position_elsewhere|publish_receiver_registry_elsewhere)$" .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::receiver_stream::prepare" .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#jobId> "durable-receiver-observation" .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: durable syslog receiver observations." .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#summary> "One bounded storage owner publishes packet positions and known local discard observations; shared ingestion commits accepted bytes and receiver metadata together." .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/storage.rs" .
-<#job/durable-receiver-observation> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
 <#job/durable-upload-progress-certificate> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/durable-upload-progress-certificate> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/durable-upload-progress-certificate> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_client::import_progress::get_import_progress" .
@@ -1531,37 +1514,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <#job/file-generation-wire-declaration> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: schema 37 file-generation queries." .
 <#job/file-generation-wire-declaration> <https://blackcatinformatics.ca/raf/report/1#summary> "Record positions and generation metadata share one typed original watch/path and namespace identity encoder." .
 <#job/file-generation-wire-declaration> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
-<#job/finite-sequence-gap-accounting> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::producer_stream::prepare" .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::receiver_stream::prepare" .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(count_receiver_gap_elsewhere|count_producer_gap_elsewhere)$" .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::sequence_window::record_gap" .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#jobId> "finite-sequence-gap-accounting" .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: structured producer and durable receiver observation windows." .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#summary> "Inclusive gap arithmetic and bounded recent intervals have one implementation; producer unobserved gaps and receiver known discards retain separate contracts." .
-<#job/finite-sequence-gap-accounting> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/storage.rs" .
-<#job/finite-sequence-registry> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::producer_stream::registry" .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::receiver_stream::registry" .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(decode_receiver_registry_elsewhere|decode_producer_registry_elsewhere)$" .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::sequence_window::registry" .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#jobId> "finite-sequence-registry" .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: finite producer and receiver windows." .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#summary> "Producer and receiver windows share encoded/item admission, native catalog decoding and identity uniqueness; no second registry reader." .
-<#job/finite-sequence-registry> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/storage.rs" .
-<#job/finite-sequence-window-lookup> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::Store::producer_stream" .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::Store::receiver_window" .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(lookup_receiver_window_elsewhere|lookup_producer_window_elsewhere)$" .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::sequence_window::retained" .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#jobId> "finite-sequence-window-lookup" .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: finite producer and receiver windows." .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#summary> "Producer and receiver lookups share bounded opaque ID validation and finite expiry selection; summaries never renew record positions." .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/storage.rs" .
-<#job/finite-sequence-window-lookup> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
 <#job/frozen-query-capture-provenance> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/frozen-query-capture-provenance> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/frozen-query-capture-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::query_receipt::apply" .
@@ -2594,14 +2546,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <#job/producer-store-binding> <https://blackcatinformatics.ca/raf/report/1#specRef> "store replacement cannot consume unknown pending requests." .
 <#job/producer-store-binding> <https://blackcatinformatics.ca/raf/report/1#summary> "Bind producer retries to their first discovered persistent store and refuse socket replacement across store identities." .
 <#job/producer-store-binding> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
-<#job/producer-stream-agent-read> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::Command::execute" .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_access::agent::producer::Input::execute" .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#jobId> "producer-stream-agent-read" .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: producer_stream_get and producer-stream." .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#summary> "CLI and MCP producer stream reads share the generated contract and one exact renderer." .
-<#job/producer-stream-agent-read> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
 <#job/producer-tracing-capture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/producer-tracing-capture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/producer-tracing-capture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(capture_direct_tracing_event|capture_alternate_span_context)$" .
@@ -2807,16 +2751,6 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/698404f1a19907
 <#job/rdf-term-identity> <https://blackcatinformatics.ca/raf/report/1#jobId> "rdf-term-identity" .
 <#job/rdf-term-identity> <https://blackcatinformatics.ca/raf/report/1#specRef> "PurRDF canonical ProjectionTerm carrier; Sparrow persists its bytes without a second RDF term codec." .
 <#job/rdf-term-identity> <https://blackcatinformatics.ca/raf/report/1#summary> "Validate and serialize portable RDF 1.2 term identity, including scope, direction and nested triples." .
-<#job/receiver-window-agent-read> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::Command::execute" .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::tool::Operation::parse" .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(render_receiver_window_elsewhere|decode_receiver_tool_elsewhere)$" .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_access::agent::receiver::Input::execute" .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#jobId> "receiver-window-agent-read" .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: durable syslog receiver observations." .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#summary> "CLI and closed read-only MCP use one generated receiver lookup and renderer with explicit unknown loss and finite summary retention." .
-<#job/receiver-window-agent-read> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/rpc.rs" .
 <#job/record-context> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/record-context> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/record-context> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::context::scan_context_neighbors" .

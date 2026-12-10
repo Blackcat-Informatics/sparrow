@@ -172,5 +172,7 @@ classify! {
     unsupported {
         auth_challenge: AuthChallengeParams, AuthChallengeResults;
         authenticate: AuthenticateParams, AuthenticateResults;
+        removed_producer_stream_get: RemovedProducerStreamGetParams, RemovedProducerStreamGetResults;
+        removed_receiver_window_get: RemovedReceiverWindowGetParams, RemovedReceiverWindowGetResults;
     }
 }

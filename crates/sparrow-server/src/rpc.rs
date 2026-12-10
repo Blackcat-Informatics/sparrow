@@ -119,6 +119,11 @@ pub struct Rpc {
     tail: crate::live_tail::FollowStats,
 }
 
+/// The exception a reserved, removed method returns. Its schema method has no result to carry a code.
+pub(crate) fn removed_operation(what: &str) -> capnp::Error {
+    capnp::Error::failed(format!("UNSUPPORTED: {what} was removed"))
+}
+
 /// The full typed service and the ingest socket run no CHAP; only anonymous TCP does.
 pub(crate) fn chap_unsupported() -> Error {
     Error::new(
@@ -2119,6 +2124,24 @@ impl wire::sparrow::Server for Rpc {
             ),
         );
         Ok(())
+    }
+
+    /// The producer continuity query was removed; its reserved ordinal answers with an exception.
+    async fn removed_producer_stream_get(
+        self: Rc<Self>,
+        _params: wire::sparrow::RemovedProducerStreamGetParams,
+        _results: wire::sparrow::RemovedProducerStreamGetResults,
+    ) -> capnp::Result<()> {
+        Err(removed_operation("the producer continuity query"))
+    }
+
+    /// The receiver continuity query was removed; its reserved ordinal answers with an exception.
+    async fn removed_receiver_window_get(
+        self: Rc<Self>,
+        _params: wire::sparrow::RemovedReceiverWindowGetParams,
+        _results: wire::sparrow::RemovedReceiverWindowGetResults,
+    ) -> capnp::Result<()> {
+        Err(removed_operation("the receiver continuity query"))
     }
 
     async fn watch_claims(
