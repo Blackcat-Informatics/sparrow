@@ -193,6 +193,9 @@ LIMITS_SOURCE=$(dirname -- "${BASH_SOURCE[0]}")/systemd/user/sparrow.service.d/l
 DROPIN_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sparrow.service.d
 LIMIT_NOFILE=65536
 [[ -r $LIMITS_SOURCE ]] || die "cannot read $LIMITS_SOURCE"
+# The user unit's CPU quota, installed by the same stopped window: CPUQuota=300%.
+CPU_SOURCE=$(dirname -- "${BASH_SOURCE[0]}")/systemd/user/sparrow.service.d/cpu.conf
+[[ -r $CPU_SOURCE ]] || die "cannot read $CPU_SOURCE"
 # The one earlier copy this script accepts, by sha256: the drop-in the a50820e image installed. The
 # stopped window replaces it with LIMITS_SOURCE, so a host converges and this digest can be retired.
 # SPARROW_TEST_LIMITS_EARLIER_SHA256 is a test-only override of that digest; production leaves it unset.
@@ -204,7 +207,10 @@ for dropin in "$DROPIN_DIR"/*.conf; do
         cmp -s -- "$LIMITS_SOURCE" "$dropin" && continue
         [[ $(sha256sum -- "$dropin" | cut -d' ' -f1) == "$earlier_sha256" ]] && continue
     fi
-    die "foreign drop-in $dropin; only $LIMITS_SOURCE or the earlier copy with sha256 $earlier_sha256 is accepted there. Move it aside or bring it into the repository first"
+    if [[ $dropin == "$DROPIN_DIR/cpu.conf" ]]; then
+        cmp -s -- "$CPU_SOURCE" "$dropin" && continue
+    fi
+    die "foreign drop-in $dropin; only $LIMITS_SOURCE, the earlier copy with sha256 $earlier_sha256 and $CPU_SOURCE are accepted there. Move it aside or bring it into the repository first"
 done
 command -v getcap >/dev/null || die "getcap is missing; it checks the --to daemon's bind capability"
 getcap -- "$LIBEXEC/$TO" 2>/dev/null | grep -q cap_net_bind_service \
@@ -376,10 +382,15 @@ fi
 
 log "install $DROPIN_DIR/limits.conf (LimitNOFILE=$LIMIT_NOFILE)"
 install -D -m 0644 -- "$LIMITS_SOURCE" "$DROPIN_DIR/limits.conf"
+log "install $DROPIN_DIR/cpu.conf (CPUQuota=300%)"
+install -D -m 0644 -- "$CPU_SOURCE" "$DROPIN_DIR/cpu.conf"
 "${USER_SYSTEMCTL[@]}" daemon-reload
 soft=$("${USER_SYSTEMCTL[@]}" show -p LimitNOFILESoft --value sparrow.service)
 [[ $soft == "$LIMIT_NOFILE" ]] \
     || die "sparrow.service has LimitNOFILESoft=$soft after daemon-reload, not $LIMIT_NOFILE; another unit setting overrides $DROPIN_DIR/limits.conf"
+quota=$("${USER_SYSTEMCTL[@]}" show -p CPUQuotaPerSecUSec --value sparrow.service)
+[[ $quota == "3s" ]] \
+    || die "sparrow.service has CPUQuotaPerSecUSec=$quota after daemon-reload, not 3s; another unit setting overrides $DROPIN_DIR/cpu.conf"
 
 log "switch links"
 swap_link "$LIBEXEC/sparrowd" "$TO"
