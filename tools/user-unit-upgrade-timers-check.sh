@@ -88,7 +88,15 @@ case $1 in
             LimitNOFILESoft)
                 limit=$(cat -- "$HOME"/.config/systemd/user/sparrow.service.d/*.conf 2>/dev/null \
                     | sed -n 's/^LimitNOFILE=//p' | tail -n 1)
-                echo "${limit:-1024}" ;;
+                # STUB_SOFT_LIMIT: the value the manager reports, to fail the check after the stop.
+                echo "${STUB_SOFT_LIMIT:-${limit:-1024}}" ;;
+            # The CPU drop-in sets CPUQuota=300%, which the manager reports as a 3 s quota per second.
+            CPUQuotaPerSecUSec)
+                if grep -qs '^CPUQuota=300%' -- "$HOME"/.config/systemd/user/sparrow.service.d/cpu.conf; then
+                    echo 3s
+                else
+                    echo infinity
+                fi ;;
         esac ;;
     start) shift
         # STUB_HUP_ON_START=1: the login shell's SIGHUP reaches the script as it starts the service.
@@ -127,6 +135,37 @@ cmp -s -- "$here/../deploy/systemd/user/sparrow.service.d/limits.conf" \
     "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" \
     || fail "success path did not install the tracked limits.conf drop-in"
 echo "ok   success: drop-in installed, starts $(starts "$w" | tr '\n' ';')"
+
+# 1a. No sparrowd is left after the stop: ps exits 1, the normal answer when no process matches. The
+#     switch must not die there (the defect that stopped the live switch at the probe), and the
+#     config backup it wrote is kept beside the config.
+w=$(world no-daemon-left)
+printf '#!/bin/sh\nexit 1\n' >"$w/stubs/ps"
+touch "$w/state/sparrow-ship.timer.active"
+run "$w"
+((rc == 0)) || { echo "$out" >&2; fail "a switch with no sparrowd left after the stop exited $rc"; }
+grep -q 'daemon stopped' <<<"$out" || { echo "$out" >&2; fail "the switch did not reach 'daemon stopped'"; }
+ls "$w"/home/.config/sparrow/server.toml.before-sparrowd-schema71-bbb.* >/dev/null 2>&1 \
+    || fail "no config backup was written beside the config"
+echo "ok   no sparrowd left after the stop: switched, config backup written"
+
+# 1e. A failure after the stop and before the target starts rolls back by itself: the old image starts
+#     again on the links it had, the config backup is restored, the shipper timer comes back, and the
+#     run says so and exits non-zero. The target is never started. STUB_SOFT_LIMIT makes the
+#     descriptor-limit check fail after the stop.
+w=$(world rollback-after-stop)
+touch "$w/state/sparrow-ship.timer.active"
+run "$w" STUB_SOFT_LIMIT=1024
+((rc != 0)) || fail "a failure after the stop exited 0"
+grep -q 'rollback: restoring sparrowd-schema68-aaa' <<<"$out" || { echo "$out" >&2; fail "the rollback did not announce itself"; }
+grep -q 'answers status' <<<"$out" || { echo "$out" >&2; fail "the rollback did not confirm that the old image answers status"; }
+grep -q 'start sparrow.service (sparrowd-schema71-bbb)' <<<"$out" && fail "the target image was started during a rollback"
+[[ $(readlink "$w/home/.local/libexec/sparrow/sparrowd") == sparrowd-schema68-aaa ]] || fail "the rollback left the daemon link on the target"
+[[ $(readlink "$w/home/.local/bin/sparrow") == "$w/home/.local/libexec/sparrow/sparrow-schema68-aaa" ]] \
+    || fail "the rollback left the CLI link on the target"
+[[ -e $w/state/sparrow.service.active ]] || fail "the rollback did not start the old unit"
+[[ -e $w/state/sparrow-ship.timer.active ]] || fail "the rollback did not restore the shipper timer"
+echo "ok   failure after the stop: rolled back to the old image, timer restored, target not started"
 
 # 1b. A test instance's environment (user scope with the default unit name, which lib.sh refuses)
 #     does not stop the switch: the script addresses the user unit itself and clears both.

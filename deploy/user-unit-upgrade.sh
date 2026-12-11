@@ -16,6 +16,14 @@
 # Every check that can refuse runs before anything changes. Run it only when the restart is authorized.
 set -euo pipefail
 umask 077
+# A command that fails under errexit ends the script; without this line the exit prints nothing.
+# The trap names the command, its line and its status, so no failure exits silently.
+set -E
+on_error() {
+    local status=$1 line=$2 command=$3
+    ((status == 0)) || printf '%s ERROR at line %s: `%s` exited %s\n' "$(date -u +%FT%T.%3NZ)" "$line" "$command" "$status" >&2
+}
+trap 'on_error $? "$LINENO" "$BASH_COMMAND"' ERR
 
 usage() {
     cat <<'USAGE'
@@ -234,8 +242,14 @@ for dropin in "$DROPIN_DIR"/*.conf; do
     die "foreign drop-in $dropin; only $LIMITS_SOURCE, the earlier copy with sha256 $earlier_sha256 and $CPU_SOURCE are accepted there. Move it aside or bring it into the repository first"
 done
 command -v getcap >/dev/null || die "getcap is missing; it checks the --to daemon's bind capability"
-getcap -- "$LIBEXEC/$TO" 2>/dev/null | grep -q cap_net_bind_service \
+caps=$(getcap -- "$LIBEXEC/$TO" 2>/dev/null || true)
+[[ $caps == *cap_net_bind_service* ]] \
     || die "$LIBEXEC/$TO lacks cap_net_bind_service; a human with root runs: setcap cap_net_bind_service=ep $LIBEXEC/$TO"
+# Digests of the images the window installs, for the record: the --to pair is byte-identical to the
+# kept pair (checked above), so these name what runs.
+for image in "$TO" "$TO_CLI"; do
+    log "image $LIBEXEC/$image sha256 $(sha256sum -- "$LIBEXEC/$image" | cut -d' ' -f1)"
+done
 grep -q '^ingest_socket_path = ' "$SPARROW_CONFIG" || die "$SPARROW_CONFIG lacks the ingest keys"
 # The online backup keys were removed, and the server file refuses unknown keys, so the --to
 # image would fail to load a file that still names them, after this script had stopped the daemon.
@@ -311,6 +325,8 @@ abort_hold() {
     # read ended, or a second Ctrl-C) must not kill the restore half way.
     trap '' INT TERM HUP PIPE
     set +e
+    # This function restarts FROM itself, so the EXIT handler must not roll back a second time.
+    STOPPED=0
     down=$(elapsed_since_stop)
     "${USER_SYSTEMCTL[@]}" start $UNIT || started=0
     if ((started)); then
@@ -371,15 +387,63 @@ ship_state() {
         echo none
     fi
 }
-report_failure() {
+# Set once this run has stopped the unit, and once it has started TO. A failure between the two rolls
+# back by itself: FROM is started again on the unchanged store with the config backup restored. After
+# TO has started, the store may be upgraded, and FROM would refuse it, so the run does not roll back.
+STOPPED=0 TO_STARTED=0 CONFIG_BACKUP=''
+# Start FROM again after a failure while the unit is stopped, and say what state it left.
+rollback_after_stop() {
+    local ok=1 current
+    set +e
+    log "rollback: restoring $FROM after a failure before $TO started"
+    current=$(readlink -- "$LIBEXEC/sparrowd" 2>/dev/null || true)
+    if [[ $current != "$FROM" ]]; then
+        swap_link "$LIBEXEC/sparrowd" "$FROM" && swap_link "$CLI_LINK" "$LIBEXEC/$FROM_CLI" || ok=0
+    fi
+    cp -p -- "$CONFIG_BACKUP" "$SPARROW_CONFIG" || ok=0
+    "${USER_SYSTEMCTL[@]}" start "$UNIT" || ok=0
+    if ((ok)); then (wait_first_status) >/dev/null 2>&1 || ok=0; fi
+    restore_ship_timer || ok=0
+    if ((ok)); then
+        log "rollback: $FROM answers status on $SOCKET; the links name $FROM; the config is restored from $CONFIG_BACKUP; timer: ship $(ship_state)"
+    else
+        printf '%s ROLLBACK FAILED: %s is %s, links %s, config from %s; read journalctl --user -u %s and deploy/user-unit-upgrade.sh --help\n' \
+            "$(date -u +%FT%T.%3NZ)" "$UNIT" "$("${USER_SYSTEMCTL[@]}" is-active "$UNIT")" \
+            "$(readlink -- "$LIBEXEC/sparrowd" 2>/dev/null || echo none)" "$CONFIG_BACKUP" "$UNIT" >&2
+    fi
+}
+# The EXIT handler: prints the FAILED line for any nonzero exit, then rolls back when the unit is
+# stopped and TO has not started. A die or an errexit ends here alike.
+finish() {
     local rc=$?
+    trap - ERR
     ((rc == 0)) && return
     printf '%s FAILED (exit %s). %s is %s; timer: ship %s. Read the recovery note: deploy/user-unit-upgrade.sh --help\n' \
         "$(stamp)" "$rc" "$UNIT" "$("${USER_SYSTEMCTL[@]}" is-active "$UNIT")" \
         "$(ship_state)" >&2
+    if ((STOPPED && !TO_STARTED)); then
+        rollback_after_stop
+    elif ((TO_STARTED)); then
+        printf '%s NOT rolled back: %s was started and may have opened the store; the way back is by hand (deploy/user-unit-upgrade.sh --help)\n' \
+            "$(stamp)" "$TO" >&2
+    fi
 }
-trap report_failure EXIT
-before=$("$CLI_LINK" "$SOCKET" status) || die "the running daemon does not answer status on $SOCKET"
+trap finish EXIT
+# Every precondition the stop depends on is checked here, before anything changes. The first status
+# can refuse with RESOURCE_LIMIT while the daemon's RPC permits are busy, so it is retried for a
+# bounded time (a retry costs five seconds; the twelfth failure refuses).
+before=''
+for attempt in $(seq 12); do
+    if before=$("$CLI_LINK" "$SOCKET" status 2>/dev/null); then break; fi
+    ((attempt < 12)) || die "the running daemon does not answer status on $SOCKET after 12 attempts"
+    sleep 5
+done
+# The config backup the way back restores. It is a new name, never an overwrite.
+CONFIG_BACKUP="$SPARROW_CONFIG.before-$TO.$(date -u +%Y%m%dT%H%M%SZ)"
+[[ ! -e $CONFIG_BACKUP ]] || die "$CONFIG_BACKUP already exists; the backup name is taken"
+cp -p -- "$SPARROW_CONFIG" "$CONFIG_BACKUP"
+cmp -s -- "$SPARROW_CONFIG" "$CONFIG_BACKUP" || die "the config backup $CONFIG_BACKUP does not match $SPARROW_CONFIG"
+log "config backup $CONFIG_BACKUP"
 STORE_ID=$(status_field store_id <<<"$before")
 FORMAT=$(status_field store_format <<<"$before")
 schema=$(status_field schema_version <<<"$before")
@@ -404,12 +468,15 @@ else
 fi
 T0=$EPOCHREALTIME
 log "stop $UNIT"
+STOPPED=1
 "${USER_SYSTEMCTL[@]}" stop $UNIT
 settled $UNIT || die "$UNIT has not settled"
 # A daemon belongs to this switch when it runs with this switch's configuration. Another daemon on
 # the host, such as the live one under a different configuration, is not this unit's process.
-remaining=$(ps -C sparrowd -o pid=,args= | awk -v cfg="$SPARROW_CONFIG" \
-    '{ for (i = 2; i < NF; i++) if ($i == "--config" && $(i + 1) == cfg) { print; break } }')
+# ps exits 1 when no sparrowd runs at all, which is the normal answer after a stop: the pipeline's
+# status is therefore not checked, and an empty result means no daemon remains.
+remaining=$(ps -C sparrowd -o pid=,args= 2>/dev/null | awk -v cfg="$SPARROW_CONFIG" \
+    '{ for (i = 2; i < NF; i++) if ($i == "--config" && $(i + 1) == cfg) { print; break } }' || true)
 if [[ -n $remaining ]]; then
     printf '%s\n' "$remaining" >&2
     die "a sparrowd process for $SPARROW_CONFIG remains"
@@ -439,6 +506,7 @@ log "switch links"
 swap_link "$LIBEXEC/sparrowd" "$TO"
 swap_link "$CLI_LINK" "$LIBEXEC/$TO_CLI"
 log "start $UNIT ($TO)"
+TO_STARTED=1
 "${USER_SYSTEMCTL[@]}" start $UNIT
 
 wait_first_status
