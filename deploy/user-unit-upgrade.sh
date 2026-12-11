@@ -61,7 +61,7 @@ Before anything changes it refuses unless: the daemon link names --from; all fou
 executable; the --to pair is byte-identical to the kept pair in SPARROW_BIN; the --to daemon
 carries cap_net_bind_service (getcap: a human with root runs setcap, this script never does);
 server.toml sets the ingest keys and names neither backup_root nor backup_keep (both keys
-were removed; delete those two lines first, which the --from image also accepts); the store has copy-on-write off; the unit's drop-in directory
+were removed; delete those two lines first, which the --from image also accepts); the unit's drop-in directory
 holds no .conf but an identical limits.conf (deploy/systemd/user/sparrow.service.d); and the
 running daemon reports the --from schema. Then it stops sparrow-ship.timer and waits for the
 shipper, stops the unit, installs limits.conf (LimitNOFILE=65536, the store refuses to open below
@@ -232,7 +232,13 @@ fi
 STORE=$(config_value data_dir) || exit 1
 SOCKET=$(config_value socket_path) || exit 1
 INGEST_SOCKET=$(config_value ingest_socket_path) || exit 1
-no_copy_on_write "$STORE" || die "$STORE is not no-COW (lsattr shows no C)"
+# The store's copy-on-write attribute does not gate the switch. A store that keeps copy-on-write
+# is copied byte by byte (check_store_copy says full), and the switch runs on it unchanged.
+if no_copy_on_write "$STORE"; then
+    log "store $STORE has no copy-on-write (lsattr shows C)"
+else
+    log "store $STORE keeps copy-on-write (lsattr shows no C)"
+fi
 # The store copy's method and size, checked while nothing has changed; the copy itself is made in
 # the stopped window, below.
 if [[ -n $KEEP_COPY ]]; then
