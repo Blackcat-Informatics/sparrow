@@ -406,9 +406,13 @@ T0=$EPOCHREALTIME
 log "stop $UNIT"
 "${USER_SYSTEMCTL[@]}" stop $UNIT
 settled $UNIT || die "$UNIT has not settled"
-if [[ -n $(ps -C sparrowd -o pid=) ]]; then
-    ps -C sparrowd -o pid,args >&2
-    die "a sparrowd process remains"
+# A daemon belongs to this switch when it runs with this switch's configuration. Another daemon on
+# the host, such as the live one under a different configuration, is not this unit's process.
+remaining=$(ps -C sparrowd -o pid=,args= | awk -v cfg="$SPARROW_CONFIG" \
+    '{ for (i = 2; i < NF; i++) if ($i == "--config" && $(i + 1) == cfg) { print; break } }')
+if [[ -n $remaining ]]; then
+    printf '%s\n' "$remaining" >&2
+    die "a sparrowd process for $SPARROW_CONFIG remains"
 fi
 log "daemon stopped"
 if [[ -n $KEEP_COPY ]]; then
