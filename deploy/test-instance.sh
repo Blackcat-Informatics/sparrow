@@ -40,7 +40,11 @@ stops the test unit and removes it (the scratch directory, with its store, is ke
 removes the scratch store, intake, ingest socket directory and staged files, and only when the
 unit is stopped and SCRATCH holds a configuration written by this script. SPARROW_TEST_INGEST_GROUP,
 SPARROW_TEST_DISK_BUDGET (bytes, default 16 GiB) and SPARROW_TEST_MIN_FREE (bytes, default
-4 GiB) shape setup. setup requires SPARROW_TEST_ARCHIVE_DIR, an existing directory the invoking
+4 GiB) shape setup. A budget must exceed the daemon's 256 MiB write-ahead-log cap
+(`max_total_wal_size`, crates/sparrow-core/src/storage/table_options.rs) by a stated margin: the
+daemon counts retained log against the budget, so a budget equal to the cap refuses writes while
+the tables hold little data. The default 16 GiB leaves 15.75 GiB above the cap.
+setup requires SPARROW_TEST_ARCHIVE_DIR, an existing directory the invoking
 user can write and on a different device than SCRATCH (a tmpfs such as /dev/shm/NAME), and adds
 the [archive] table and its ReadWritePaths entry, because a writable daemon refuses to start
 without an archive. setup records the directory in
