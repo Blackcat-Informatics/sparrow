@@ -385,6 +385,7 @@ such a host:
 | `systemd/user/sparrow.service.d/limits.conf` | `~/.config/systemd/user/sparrow.service.d/limits.conf` | `user-unit-upgrade.sh`, in its stopped window |
 | `libexec/katamari-journal-spool` | `~/.local/libexec/sparrow/katamari-journal-spool` | the account, `install -D -m 0755` |
 | `systemd/user/katamari-journal-spool.service` | `~/.config/systemd/user/katamari-journal-spool.service` | the account, `install -D -m 0644` |
+| `libexec/sparrow-ship` | `~/.local/libexec/sparrow/sparrow-ship` | `make install-shipper` (`install-shipper.sh`), which refuses a dirty tree and a configuration the tracked loader rejects, and keeps the previous copy as `sparrow-ship.pre-REV` |
 | `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
 
 The store may sit on a separate volume. Point `data_dir` at a directory on that volume and keep

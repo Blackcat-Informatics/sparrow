@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 .DEFAULT_GOAL := check
-.PHONY: all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin
+.PHONY: all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper
 
 all: check
 
@@ -95,3 +95,8 @@ install-hooks:
 	git config --local hook.sparrow-verify.command 'make precommit'
 	git config --local hook.sparrow-verify.parallel false
 	git config --local hook.sparrow-verify.enabled true
+
+# Installs the shipper for the account's user timer; refuses a dirty tree and an
+# installed configuration that the tracked loader rejects (deploy/install-shipper.sh).
+install-shipper:
+	deploy/install-shipper.sh
