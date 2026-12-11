@@ -145,22 +145,30 @@ const _: () = assert!(PUBLICATION_DEADLINE.as_secs() < crate::transport::CONNECT
 /// The phases one publication attempt has reached, with the time each was reached. A timed-out
 /// attempt names them in its deadline error, so the next occurrence shows where it stopped.
 struct PublicationTiming {
+    claim: String,
     started: Instant,
     marks: std::cell::RefCell<Vec<(&'static str, Duration)>>,
 }
 
 impl PublicationTiming {
-    fn start() -> Self {
+    fn start(claim: &str) -> Self {
         Self {
+            claim: claim.to_owned(),
             started: Instant::now(),
             marks: std::cell::RefCell::new(Vec::new()),
         }
     }
 
+    /// Records a phase and logs it with its elapsed time, so a stalled phase is visible in the
+    /// journal before the deadline.
     fn mark(&self, phase: &'static str) {
-        self.marks
-            .borrow_mut()
-            .push((phase, self.started.elapsed()));
+        let elapsed = self.started.elapsed();
+        eprintln!(
+            "sparrowd: consume publish claim={} phase={phase} elapsed_ms={}",
+            self.claim,
+            elapsed.as_millis()
+        );
+        self.marks.borrow_mut().push((phase, elapsed));
     }
 
     /// The deadline text: the phases reached, each with its elapsed time, and those not reached.
@@ -2562,7 +2570,7 @@ async fn pass(
             .ok_or(Error::State(
                 "pending consumption journal has no configured watch owner",
             ))?;
-        let timing = PublicationTiming::start();
+        let timing = PublicationTiming::start(&id);
         let operation = async {
             let recovery = detector.owner.claim()?.recover(&id, crate::now()?).await?;
             timing.mark("recovered");

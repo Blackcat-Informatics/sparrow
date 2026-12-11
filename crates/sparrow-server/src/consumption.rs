@@ -1049,7 +1049,11 @@ impl ClaimRoot {
         // What the daemon recorded decides the path before any size rule: a claim with any
         // kept part receipt, a part draft or a part row is never published as one artifact,
         // whatever its limits now are. Only a clean absence at index 0 is measured below.
-        match sparrow_client::parts::recorded_prefix(client, &claim.journal.request_id).await? {
+        let prefix_started = std::time::Instant::now();
+        let prefix =
+            sparrow_client::parts::recorded_prefix(client, &claim.journal.request_id).await?;
+        publish_stage(&id, "prefix", prefix_started);
+        match prefix {
             Frontier::Pending(error) => return Err(error.into()),
             Frontier::Recorded(resume) => {
                 return self
@@ -1109,10 +1113,12 @@ impl ClaimRoot {
     ) -> Result<String, Error> {
         // Hashed once per claim; a retry reuses it, and `validate_claim` has already matched
         // the file to its observation for this attempt.
+        let started = std::time::Instant::now();
         let payload = attempt
             .progress
             .timed_digest(attempt.parts.whole_payload(&claim.file))
             .await?;
+        publish_stage(&claim.journal.import_id, "digest", started);
         let receipt = client
             .import_open_file_with_progress(
                 &claim.journal.request_id,
@@ -1127,6 +1133,7 @@ impl ClaimRoot {
                 Some(missing) => name_missing_limits(error, missing),
                 None => error,
             })?;
+        publish_stage(&claim.journal.import_id, "upload", started);
         let saved = self.store.consumption_get(&claim.journal.import_id)?;
         if saved.published_artifact.as_deref() != Some(&receipt.id) {
             return Err(Error::State(
@@ -1134,6 +1141,7 @@ impl ClaimRoot {
             ));
         }
         claim.journal = saved;
+        publish_stage(&claim.journal.import_id, "store_commit", started);
         #[cfg(test)]
         sparrow_test_support::crash::checkpoint("claim_published");
         Ok(receipt.id)
@@ -1282,6 +1290,15 @@ impl ClaimRoot {
         sparrow_test_support::crash::checkpoint("remove_checkpointed");
         Ok(removed)
     }
+}
+
+/// Logs one publish stage with the time elapsed since `started`, so the journal shows which
+/// stage of a claim's publication took the time before its deadline.
+fn publish_stage(claim: &str, stage: &str, started: std::time::Instant) {
+    eprintln!(
+        "sparrowd: consume publish claim={claim} phase={stage} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 #[cfg(test)]

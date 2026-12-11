@@ -2300,7 +2300,7 @@ fn unresolved_roots_still_fail_the_structural_checks() {
 /// phase it did not reach, so the journal shows where the attempt stopped.
 #[test]
 fn a_deadline_names_the_phases_reached_and_those_not_reached() {
-    let timing = super::PublicationTiming::start();
+    let timing = super::PublicationTiming::start("import:test");
     timing.mark("recovered");
     let text = timing.report();
     assert!(text.contains("reached: recovered at "), "{text}");
