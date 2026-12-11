@@ -78,6 +78,8 @@ Environment (defaults are the user-unit layout):
   SPARROW_CONFIG   the daemon's server.toml, with ship.toml beside it; the store
                    (data_dir) and sockets are read from it       ~/.config/sparrow/server.toml
   SPARROW_USER_UNIT  the user unit switched and its drop-in directory           sparrow.service
+  SPARROW_SHIP_TIMER the user timer that ships the spool, stopped for the switch; empty runs no
+                   shipper and says so; a rehearsal names a scratch timer           sparrow-ship.timer
   SPARROW_BIN      the kept images the --to pair must match      <repository>/bin
 
 Recovery depends on where it failed; the FAILED line names the unit and timer states.
@@ -151,6 +153,17 @@ UNIT=${SPARROW_USER_UNIT:-sparrow.service}
     echo "user-unit-upgrade: SPARROW_USER_UNIT must name a .service unit, not $UNIT" >&2
     exit 1
 }
+# The user timer that ships the daemon's spool, and its service. The default is the host's
+# sparrow-ship.timer. A rehearsal names a scratch timer of the same shape, or sets the variable
+# empty: then the run stops and starts no shipper and says so ("no shipper in this run").
+SHIP_TIMER=${SPARROW_SHIP_TIMER-sparrow-ship.timer}
+if [[ -n $SHIP_TIMER ]]; then
+    [[ $SHIP_TIMER =~ ^[A-Za-z0-9@._-]+\.timer$ ]] || {
+        echo "user-unit-upgrade: SPARROW_SHIP_TIMER must name a .timer unit, not $SHIP_TIMER" >&2
+        exit 1
+    }
+fi
+SHIP_UNIT=${SHIP_TIMER%.timer}.service
 SPARROW_PREFIX=${SPARROW_PREFIX:-${HOME:?}/.local}
 export SPARROW_PREFIX
 SPARROW_CONFIG=${SPARROW_CONFIG:-${HOME:?}/.config/sparrow/server.toml}
@@ -247,7 +260,7 @@ if [[ -n $KEEP_COPY ]]; then
 fi
 # Start sparrow-ship.timer again if it was active before this script stopped it.
 restore_ship_timer() {
-    ((ship_timer_was_active == 0)) || "${USER_SYSTEMCTL[@]}" start sparrow-ship.timer
+    ((ship_timer_was_active == 0)) || "${USER_SYSTEMCTL[@]}" start "$SHIP_TIMER"
 }
 # Wait for the first status answer, not for pressure "ready". pressure.phase is the disk-budget
 # maintenance state (sparrow-core storage/pressure.rs): it opens ready, or awaitingReclamation
@@ -306,12 +319,12 @@ abort_hold() {
     if ((started && answered)); then
         restore_ship_timer || timer_ok=0
         if ((timer_ok)); then
-            abort_note "hold aborted ($1) after $down s down: $FROM runs again on the unchanged store, the links name $FROM, sparrow-ship.timer is restored if it was active; the kept copy $KEEP_COPY remains"
+            abort_note "hold aborted ($1) after $down s down: $FROM runs again on the unchanged store, the links name $FROM, $SHIP_TIMER is restored if it was active; the kept copy $KEEP_COPY remains"
         else
-            abort_note "hold aborted ($1) after $down s down: $FROM runs again on the unchanged store and the links name $FROM, but starting sparrow-ship.timer FAILED (timer: $("${USER_SYSTEMCTL[@]}" is-active sparrow-ship.timer)); start it by hand; the kept copy $KEEP_COPY remains"
+            abort_note "hold aborted ($1) after $down s down: $FROM runs again on the unchanged store and the links name $FROM, but starting $SHIP_TIMER FAILED (timer: $("${USER_SYSTEMCTL[@]}" is-active $SHIP_TIMER)); start it by hand; the kept copy $KEEP_COPY remains"
         fi
     else
-        abort_note "hold aborted ($1) after $down s down: starting $FROM again FAILED or it does not answer status ($UNIT: $("${USER_SYSTEMCTL[@]}" is-active $UNIT)); the links name $FROM, the store is unchanged, sparrow-ship.timer is NOT restarted; read journalctl --user -u $UNIT and deploy/user-unit-upgrade.sh --help"
+        abort_note "hold aborted ($1) after $down s down: starting $FROM again FAILED or it does not answer status ($UNIT: $("${USER_SYSTEMCTL[@]}" is-active $UNIT)); the links name $FROM, the store is unchanged, $SHIP_TIMER is NOT restarted; read journalctl --user -u $UNIT and deploy/user-unit-upgrade.sh --help"
     fi
     exit 1
 }
@@ -350,12 +363,20 @@ hold_after_copy() {
     log "hold released after $(elapsed_since_stop) s down: proceeding"
 }
 # After the preconditions, a failure says what state it left (the recovery note is in --help).
+# The shipper timer's state for a report: "none" when this run has no shipper.
+ship_state() {
+    if [[ -n $SHIP_TIMER ]]; then
+        "${USER_SYSTEMCTL[@]}" is-active "$SHIP_TIMER"
+    else
+        echo none
+    fi
+}
 report_failure() {
     local rc=$?
     ((rc == 0)) && return
     printf '%s FAILED (exit %s). %s is %s; timer: ship %s. Read the recovery note: deploy/user-unit-upgrade.sh --help\n' \
         "$(stamp)" "$rc" "$UNIT" "$("${USER_SYSTEMCTL[@]}" is-active "$UNIT")" \
-        "$("${USER_SYSTEMCTL[@]}" is-active sparrow-ship.timer)" >&2
+        "$(ship_state)" >&2
 }
 trap report_failure EXIT
 before=$("$CLI_LINK" "$SOCKET" status) || die "the running daemon does not answer status on $SOCKET"
@@ -366,16 +387,20 @@ schema=$(status_field schema_version <<<"$before")
 log "store_id before: $STORE_ID, format $FORMAT, schema $schema"
 # Whether the shipper timer ran before this script stopped it: the abort path restores it.
 ship_timer_was_active=0
-"${USER_SYSTEMCTL[@]}" is-active --quiet sparrow-ship.timer && ship_timer_was_active=1
-log "stop timers"
-"${USER_SYSTEMCTL[@]}" stop sparrow-ship.timer
-for _ in $(seq 360); do
-    settled sparrow-ship.service && break
-    sleep 5
-done
-if ! settled sparrow-ship.service; then
-    restore_ship_timer
-    die "the shipper is still running; sparrow-ship.timer is started again if it was active before, nothing else changed"
+if [[ -n $SHIP_TIMER ]]; then
+    "${USER_SYSTEMCTL[@]}" is-active --quiet "$SHIP_TIMER" && ship_timer_was_active=1
+    log "stop timers"
+    "${USER_SYSTEMCTL[@]}" stop "$SHIP_TIMER"
+    for _ in $(seq 360); do
+        settled "$SHIP_UNIT" && break
+        sleep 5
+    done
+    if ! settled "$SHIP_UNIT"; then
+        restore_ship_timer
+        die "the shipper is still running; $SHIP_TIMER is started again if it was active before, nothing else changed"
+    fi
+else
+    log "no shipper in this run (SPARROW_SHIP_TIMER is empty)"
 fi
 T0=$EPOCHREALTIME
 log "stop $UNIT"
@@ -436,8 +461,12 @@ for w in v["consume_watches"]:
     print("watch id=%s coverage=%s pending_claims=%s failure=%s"
           % (w.get("id"), w.get("coverage"), w.get("pending_claims"), w.get("failure")))' <<<"$out"
 stat -c 'ingest socket %n %a %U:%G' -- "$INGEST_SOCKET"
-"${USER_SYSTEMCTL[@]}" start sparrow-ship.timer
-log "timer: ship $("${USER_SYSTEMCTL[@]}" is-active sparrow-ship.timer)"
+if [[ -n $SHIP_TIMER ]]; then
+    "${USER_SYSTEMCTL[@]}" start "$SHIP_TIMER"
+    log "timer: ship $("${USER_SYSTEMCTL[@]}" is-active "$SHIP_TIMER")"
+else
+    log "no shipper in this run"
+fi
 log "switched to $TO. Any online backfill continues in the running daemon; watch it with:"
 printf '  %s %s status   (migrations: done/total, failure)\n' "$CLI_LINK" "$SOCKET"
 printf "  journalctl --user -u $UNIT -g 'sparrowd: (migration|online migration failed)'\n"
