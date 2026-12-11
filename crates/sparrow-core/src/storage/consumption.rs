@@ -1051,9 +1051,18 @@ impl Store {
 
     /// Recover original ownership and publication state without a retry lease.
     pub fn consumption_get(&self, id: &str) -> Result<ConsumptionJournal, Error> {
-        self.lock()?
+        let started = std::time::Instant::now();
+        let writer = self.lock()?;
+        let lock_wait = started.elapsed();
+        let journal = writer
             .consumption(id)?
-            .ok_or_else(|| Error::new("NOT_FOUND", "unknown consumption journal"))
+            .ok_or_else(|| Error::new("NOT_FOUND", "unknown consumption journal"))?;
+        eprintln!(
+            "sparrowd: consumption_get id={id} lock_wait_ms={} total_ms={}",
+            lock_wait.as_millis(),
+            started.elapsed().as_millis()
+        );
+        Ok(journal)
     }
 
     /// Acknowledge a claimed terminal checkpoint without creating records,

@@ -408,21 +408,49 @@ impl Rpc {
     }
 
     /// Run one import operation only for the caller its importBegin bound.
-    async fn import_work<T: Send + 'static>(
+    #[track_caller]
+    fn import_work<T: Send + 'static>(
         &self,
+        id: String,
+        operation: impl FnOnce(sparrow_core::ImportOperation<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<(T, String), Error>> + '_ {
+        self.import_work_at(std::panic::Location::caller(), id, operation)
+    }
+
+    async fn import_work_at<T: Send + 'static>(
+        &self,
+        site: &'static std::panic::Location<'static>,
         id: String,
         operation: impl FnOnce(sparrow_core::ImportOperation<'_>) -> Result<T, Error> + Send + 'static,
     ) -> Result<(T, String), Error> {
         let intake = self.intake;
         let producer = self.producer;
         let bindings = self.source_bindings.clone();
-        self.work(move |store, now| {
-            let admitted = store.authorize_import(&id, intake.as_ref(), now, |source| {
-                bindings.admit(source, producer)
-            })?;
-            Ok((operation(admitted)?, store.store_id()?))
-        })
-        .await
+        let arrived = std::time::Instant::now();
+        let permit = self.admission.writer().await?;
+        let waited = arrived.elapsed();
+        let handled = std::time::Instant::now();
+        let logged = id.clone();
+        let result = self
+            .run(permit, site, move |store, now| {
+                let admitted = store.authorize_import(&id, intake.as_ref(), now, |source| {
+                    bindings.admit(source, producer)
+                })?;
+                Ok((operation(admitted)?, store.store_id()?))
+            })
+            .await;
+        if let Err(error) = &result {
+            self.pause.write_refused(error);
+        }
+        eprintln!(
+            "sparrowd: rpc import id={logged} site={}:{} wait_ms={} handler_ms={} ok={}",
+            site.file(),
+            site.line(),
+            waited.as_millis(),
+            handled.elapsed().as_millis(),
+            result.is_ok()
+        );
+        result
     }
 
     /// Attach the one bounded administration worker; requires two connection slots.
@@ -2426,42 +2454,58 @@ impl wire::sparrow::Server for Rpc {
             sparrow_core::ImportAdmission::WithReserve
         };
         let admission = self.admission.clone();
-        match admission
+        let arrived = std::time::Instant::now();
+        let outcome = admission
             .import_slot(
                 |deadline| {
                     let (request, source, payload) =
                         (request.clone(), source.clone(), payload.clone());
                     self.work_until(deadline, move |store, now| {
-                        Ok((
-                            store.import_start_with_admission(
-                                &request,
-                                &source,
-                                kind,
-                                length,
-                                &payload,
-                                intake,
-                                journal_admission,
-                                now,
-                            )?,
-                            store.store_id()?,
-                        ))
+                        let handled = std::time::Instant::now();
+                        let start = store.import_start_with_admission(
+                            &request,
+                            &source,
+                            kind,
+                            length,
+                            &payload,
+                            intake,
+                            journal_admission,
+                            now,
+                        )?;
+                        Ok((start, store.store_id()?, handled.elapsed()))
                     })
                 },
                 sparrow_core::import_journals_occupied,
             )
-            .await
-        {
-            Ok((sparrow_core::ImportStart::Staging(value), store)) => import_progress(
-                results.get().init_result().init_ok().init_staging(),
-                value,
-                &store,
-            )?,
-            Ok((sparrow_core::ImportStart::Accepted(value), store)) => artifact(
-                results.get().init_result().init_ok().init_accepted(),
-                value,
-                &store,
-            )?,
-            Err(e) => failure(results.get().init_result(), e),
+            .await;
+        let total = arrived.elapsed();
+        match outcome {
+            Ok((start, store, handler)) => {
+                eprintln!(
+                    "sparrowd: rpc import_begin source={source} total_ms={} handler_ms={} ok=true",
+                    total.as_millis(),
+                    handler.as_millis()
+                );
+                match start {
+                    sparrow_core::ImportStart::Staging(value) => import_progress(
+                        results.get().init_result().init_ok().init_staging(),
+                        value,
+                        &store,
+                    )?,
+                    sparrow_core::ImportStart::Accepted(value) => artifact(
+                        results.get().init_result().init_ok().init_accepted(),
+                        value,
+                        &store,
+                    )?,
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "sparrowd: rpc import_begin source={source} total_ms={} ok=false",
+                    total.as_millis()
+                );
+                failure(results.get().init_result(), e);
+            }
         }
         Ok(())
     }
