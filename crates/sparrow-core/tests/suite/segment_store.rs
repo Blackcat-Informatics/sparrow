@@ -154,8 +154,10 @@ fn acknowledged_records_survive_a_sigkill_under_load() {
         return;
     }
     let dir = tempfile::tempdir().expect("a directory");
+    // The suite target names each test by its module path.
+    let filter = format!("segment_store::{TEST}");
     let mut child = Command::new(std::env::current_exe().expect("the test binary"))
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", filter.as_str(), "--nocapture"])
         .env(CHILD_DIR, dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

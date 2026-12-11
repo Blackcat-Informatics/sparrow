@@ -13,12 +13,8 @@ publish.workspace = true
 license.workspace = true
 
 [[test]]
-name = "rpc"
-path = "rpc.rs"
-
-[[test]]
-name = "journal_forward"
-path = "journal_forward.rs"
+name = "suite"
+path = "suite/main.rs"
 
 [[bin]]
 name = "sparrow-rpc-fixture"
