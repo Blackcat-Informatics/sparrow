@@ -77,6 +77,7 @@ Environment (defaults are the user-unit layout):
   SPARROW_PREFIX   images in PREFIX/libexec/sparrow, CLI link PREFIX/bin/sparrow   ~/.local
   SPARROW_CONFIG   the daemon's server.toml, with ship.toml beside it; the store
                    (data_dir) and sockets are read from it       ~/.config/sparrow/server.toml
+  SPARROW_USER_UNIT  the user unit switched and its drop-in directory           sparrow.service
   SPARROW_BIN      the kept images the --to pair must match      <repository>/bin
 
 Recovery depends on where it failed; the FAILED line names the unit and timer states.
@@ -143,6 +144,13 @@ fi
 # lib.sh's image, link, configuration and store-copy helpers. A test instance's SPARROW_SCOPE and
 # SPARROW_UNIT name no unit this script addresses, so they are cleared.
 unset SPARROW_SCOPE SPARROW_UNIT
+# The user unit this script switches. The default is the host's sparrow.service; a rehearsal names
+# its own scratch unit, and the drop-in directory follows the same name.
+UNIT=${SPARROW_USER_UNIT:-sparrow.service}
+[[ $UNIT =~ ^[A-Za-z0-9@._-]+\.service$ ]] || {
+    echo "user-unit-upgrade: SPARROW_USER_UNIT must name a .service unit, not $UNIT" >&2
+    exit 1
+}
 SPARROW_PREFIX=${SPARROW_PREFIX:-${HOME:?}/.local}
 export SPARROW_PREFIX
 SPARROW_CONFIG=${SPARROW_CONFIG:-${HOME:?}/.config/sparrow/server.toml}
@@ -190,7 +198,7 @@ done
 # The stopped window installs this drop-in. Any other drop-in in the unit's
 # directory is refused, so nothing unreviewed changes the unit while the daemon is down.
 LIMITS_SOURCE=$(dirname -- "${BASH_SOURCE[0]}")/systemd/user/sparrow.service.d/limits.conf
-DROPIN_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sparrow.service.d
+DROPIN_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT.d
 LIMIT_NOFILE=65536
 [[ -r $LIMITS_SOURCE ]] || die "cannot read $LIMITS_SOURCE"
 # The user unit's CPU quota, installed by the same stopped window: CPUQuota=300%.
@@ -246,10 +254,10 @@ wait_first_status() {
     out=''
     deadline=$((SECONDS + STATUS_SECONDS))
     while :; do
-        state=$("${USER_SYSTEMCTL[@]}" show -p ActiveState --value sparrow.service)
+        state=$("${USER_SYSTEMCTL[@]}" show -p ActiveState --value $UNIT)
         if [[ $state == inactive || $state == failed ]]; then
-            "${USER_SYSTEMCTL[@]}" status --no-pager --lines=20 sparrow.service >&2 || true
-            die "sparrow.service is $state before its first status answer"
+            "${USER_SYSTEMCTL[@]}" status --no-pager --lines=20 $UNIT >&2 || true
+            die "$UNIT is $state before its first status answer"
         fi
         if out=$("$CLI_LINK" "$SOCKET" status 2>/dev/null); then break; fi
         ((SECONDS < deadline)) || die "no status answer within ${STATUS_SECONDS}s, the switch gate; the daemon is left running"
@@ -285,7 +293,7 @@ abort_hold() {
     trap '' INT TERM HUP PIPE
     set +e
     down=$(elapsed_since_stop)
-    "${USER_SYSTEMCTL[@]}" start sparrow.service || started=0
+    "${USER_SYSTEMCTL[@]}" start $UNIT || started=0
     if ((started)); then
         (wait_first_status) >/dev/null 2>&1 || answered=0
     fi
@@ -297,7 +305,7 @@ abort_hold() {
             abort_note "hold aborted ($1) after $down s down: $FROM runs again on the unchanged store and the links name $FROM, but starting sparrow-ship.timer FAILED (timer: $("${USER_SYSTEMCTL[@]}" is-active sparrow-ship.timer)); start it by hand; the kept copy $KEEP_COPY remains"
         fi
     else
-        abort_note "hold aborted ($1) after $down s down: starting $FROM again FAILED or it does not answer status (sparrow.service: $("${USER_SYSTEMCTL[@]}" is-active sparrow.service)); the links name $FROM, the store is unchanged, sparrow-ship.timer is NOT restarted; read journalctl --user -u sparrow.service and deploy/user-unit-upgrade.sh --help"
+        abort_note "hold aborted ($1) after $down s down: starting $FROM again FAILED or it does not answer status ($UNIT: $("${USER_SYSTEMCTL[@]}" is-active $UNIT)); the links name $FROM, the store is unchanged, sparrow-ship.timer is NOT restarted; read journalctl --user -u $UNIT and deploy/user-unit-upgrade.sh --help"
     fi
     exit 1
 }
@@ -323,7 +331,7 @@ hold_after_copy() {
     trap 'abort_hold SIGHUP' HUP
     trap '' PIPE # a dead output must not kill the script while the daemon is down
     while :; do
-        hold_say "$(stamp) HOLD: sparrow.service has been down $(elapsed_since_stop) s. The closed store is kept at $KEEP_COPY."
+        hold_say "$(stamp) HOLD: $UNIT has been down $(elapsed_since_stop) s. The closed store is kept at $KEEP_COPY."
         hold_say "Rehearse the lift on a second copy now, then answer: \"proceed\" switches the links and starts $TO; \"abort\" starts $FROM again on the unchanged store."
         read_answer answer || { hold_say ''; abort_hold "no answer: input ended or the answer pipe is gone"; }
         case $answer in
@@ -339,8 +347,8 @@ hold_after_copy() {
 report_failure() {
     local rc=$?
     ((rc == 0)) && return
-    printf '%s FAILED (exit %s). sparrow.service is %s; timer: ship %s. Read the recovery note: deploy/user-unit-upgrade.sh --help\n' \
-        "$(stamp)" "$rc" "$("${USER_SYSTEMCTL[@]}" is-active sparrow.service)" \
+    printf '%s FAILED (exit %s). %s is %s; timer: ship %s. Read the recovery note: deploy/user-unit-upgrade.sh --help\n' \
+        "$(stamp)" "$rc" "$UNIT" "$("${USER_SYSTEMCTL[@]}" is-active "$UNIT")" \
         "$("${USER_SYSTEMCTL[@]}" is-active sparrow-ship.timer)" >&2
 }
 trap report_failure EXIT
@@ -364,9 +372,9 @@ if ! settled sparrow-ship.service; then
     die "the shipper is still running; sparrow-ship.timer is started again if it was active before, nothing else changed"
 fi
 T0=$EPOCHREALTIME
-log "stop sparrow.service"
-"${USER_SYSTEMCTL[@]}" stop sparrow.service
-settled sparrow.service || die "sparrow.service has not settled"
+log "stop $UNIT"
+"${USER_SYSTEMCTL[@]}" stop $UNIT
+settled $UNIT || die "$UNIT has not settled"
 if [[ -n $(ps -C sparrowd -o pid=) ]]; then
     ps -C sparrowd -o pid,args >&2
     die "a sparrowd process remains"
@@ -385,18 +393,18 @@ install -D -m 0644 -- "$LIMITS_SOURCE" "$DROPIN_DIR/limits.conf"
 log "install $DROPIN_DIR/cpu.conf (CPUQuota=300%)"
 install -D -m 0644 -- "$CPU_SOURCE" "$DROPIN_DIR/cpu.conf"
 "${USER_SYSTEMCTL[@]}" daemon-reload
-soft=$("${USER_SYSTEMCTL[@]}" show -p LimitNOFILESoft --value sparrow.service)
+soft=$("${USER_SYSTEMCTL[@]}" show -p LimitNOFILESoft --value $UNIT)
 [[ $soft == "$LIMIT_NOFILE" ]] \
-    || die "sparrow.service has LimitNOFILESoft=$soft after daemon-reload, not $LIMIT_NOFILE; another unit setting overrides $DROPIN_DIR/limits.conf"
-quota=$("${USER_SYSTEMCTL[@]}" show -p CPUQuotaPerSecUSec --value sparrow.service)
+    || die "$UNIT has LimitNOFILESoft=$soft after daemon-reload, not $LIMIT_NOFILE; another unit setting overrides $DROPIN_DIR/limits.conf"
+quota=$("${USER_SYSTEMCTL[@]}" show -p CPUQuotaPerSecUSec --value $UNIT)
 [[ $quota == "3s" ]] \
-    || die "sparrow.service has CPUQuotaPerSecUSec=$quota after daemon-reload, not 3s; another unit setting overrides $DROPIN_DIR/cpu.conf"
+    || die "$UNIT has CPUQuotaPerSecUSec=$quota after daemon-reload, not 3s; another unit setting overrides $DROPIN_DIR/cpu.conf"
 
 log "switch links"
 swap_link "$LIBEXEC/sparrowd" "$TO"
 swap_link "$CLI_LINK" "$LIBEXEC/$TO_CLI"
-log "start sparrow.service ($TO)"
-"${USER_SYSTEMCTL[@]}" start sparrow.service
+log "start $UNIT ($TO)"
+"${USER_SYSTEMCTL[@]}" start $UNIT
 
 wait_first_status
 log "status answers; downtime $(elapsed_since_stop) s"
@@ -426,4 +434,4 @@ stat -c 'ingest socket %n %a %U:%G' -- "$INGEST_SOCKET"
 log "timer: ship $("${USER_SYSTEMCTL[@]}" is-active sparrow-ship.timer)"
 log "switched to $TO. Any online backfill continues in the running daemon; watch it with:"
 printf '  %s %s status   (migrations: done/total, failure)\n' "$CLI_LINK" "$SOCKET"
-printf "  journalctl --user -u sparrow.service -g 'sparrowd: (migration|online migration failed)'\n"
+printf "  journalctl --user -u $UNIT -g 'sparrowd: (migration|online migration failed)'\n"
