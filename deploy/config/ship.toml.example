@@ -11,8 +11,8 @@ max_chunk_bytes = 1048576      # line formats are split above 1 MiB ...
 max_chunk_lines = 32768        # ... or above 32,768 records, counting an unterminated last line;
                                # other formats ship whole and the watch splits over-bound files
 max_files_per_run = 64         # per source
-max_pending_bytes = 16777216   # all consume roots together
-max_queue_bytes = 1073741824   # stop queueing new files while queues hold this much
+max_pending_bytes = 16777216   # per consume root
+max_queue_bytes = 1073741824   # per source: stop queueing its new files while its queue holds this much
 # Needed only by a source that sets delete_acknowledged (a spool the shipper owns):
 # sparrow = "/usr/bin/sparrow"           # the CLI that asks the store for each part
 # socket = "/var/lib/sparrow/store/rpc.sock"     # the store socket it asks
