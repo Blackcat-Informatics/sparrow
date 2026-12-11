@@ -31,7 +31,7 @@ purrdf-ed25519 = "=5"
 purrdf-core = "=5"
 purrdf-rdf = "=5"
 purrdf-toml = "=5"
-getrandom = "0.3"
+getrandom = "0.4"
 tempfile = "3"
 rustix = { version = "1.1.6", features = ["fs"] }
 tracing = "0.1.44"
