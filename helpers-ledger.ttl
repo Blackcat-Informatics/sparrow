@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a4809051b07d6244413a31169b10d34b665c2d7c7bd231da1ce4e5>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/ee5d3b1f2bd9df5042ae0cb249684f001abec7453ca7010f0bd493bb425dc023>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
@@ -1671,11 +1671,11 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
 <#job/ingestion-status-agent-test-parity> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::agent_import_checkpoint" .
-<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::explicit_handoff_consumes_exact_generations_and_replays_after_removal_and_restart" .
-<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::typed_tail_handoff_retires_original_checkpoint_over_tcp_and_replays_through_cli_mcp_and_reopen" .
+<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::agent_import_checkpoint" .
+<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::explicit_handoff_consumes_exact_generations_and_replays_after_removal_and_restart" .
+<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::typed_tail_handoff_retires_original_checkpoint_over_tcp_and_replays_through_cli_mcp_and_reopen" .
 <#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(repeat_ingestion_status_agent_fixture|copy_ingestion_status_parity)$" .
-<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::agent_ingestion_status" .
+<#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::agent_ingestion_status" .
 <#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#jobId> "ingestion-status-agent-test-parity" .
 <#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: read-only upload progress." .
 <#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#summary> "One dev-only RPC fixture certifies SDK status and CLI/MCP equivalence across upload checkpoints, ordinary source retirement and tail-only acknowledgement; only independently captured status clocks differ." .
@@ -2900,9 +2900,9 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/rpc-connection-default> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
 <#job/rpc-daemon-start-fixture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::start" .
+<#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::start" .
 <#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(start_daemon_elsewhere)$" .
-<#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::start_with_stderr" .
+<#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::start_with_stderr" .
 <#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#jobId> "rpc-daemon-start-fixture" .
 <#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: daemon teardown." .
 <#job/rpc-daemon-start-fixture> <https://blackcatinformatics.ca/raf/report/1#summary> "One admitted daemon startup and bounded readiness loop supports inherited or captured stderr." .
@@ -2910,7 +2910,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/rpc-syslog-config-fixture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(append_syslog_config_elsewhere)$" .
-<#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::append_syslog_config" .
+<#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::append_syslog_config" .
 <#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#jobId> "rpc-syslog-config-fixture" .
 <#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: syslog listeners and daemon teardown." .
 <#job/rpc-syslog-config-fixture> <https://blackcatinformatics.ca/raf/report/1#summary> "One RPC fixture writes complete bounded syslog listener configuration for transport and teardown tests." .
@@ -3526,7 +3526,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/tail-root-claim-ownership> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
 <#job/tcp-daemon-test-binding> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/tcp-daemon-test-binding> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/tcp-daemon-test-binding> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::configure_tcp_listener" .
+<#job/tcp-daemon-test-binding> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::configure_tcp_listener" .
 <#job/tcp-daemon-test-binding> <https://blackcatinformatics.ca/raf/report/1#jobId> "tcp-daemon-test-binding" .
 <#job/tcp-daemon-test-binding> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: public TCP logging." .
 <#job/tcp-daemon-test-binding> <https://blackcatinformatics.ca/raf/report/1#summary> "Real-daemon direct and queued TCP acceptance share one explicit wildcard binding fixture." .
@@ -3549,8 +3549,8 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/temporal-backend-candidates> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
 <#job/test-child-socket-admission> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::configure_tcp_listener" .
-<#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::ProcessStart::admitted_spawn" .
+<#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::configure_tcp_listener" .
+<#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::ProcessStart::admitted_spawn" .
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#jobId> "test-child-socket-admission" .
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: schema 38 active file capture qualification." .
 <#job/test-child-socket-admission> <https://blackcatinformatics.ca/raf/report/1#summary> "Native process starts and TCP reservations share one harness lock so forked children cannot hold a released reservation before exec." .
@@ -3908,9 +3908,9 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/watch-catalog-codec> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
 <#job/watch-configuration-test-publication> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::append_consume_config" .
-<#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::append_tail_config" .
-<#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::append_watch_config" .
+<#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::append_consume_config" .
+<#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::append_tail_config" .
+<#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::append_watch_config" .
 <#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#jobId> "watch-configuration-test-publication" .
 <#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: schema 38 active file capture." .
 <#job/watch-configuration-test-publication> <https://blackcatinformatics.ca/raf/report/1#summary> "Consume and tail acceptance use one native TOML definition publication fixture." .
@@ -3937,10 +3937,10 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/63804eb7c8a480
 <#job/watch-mutation-identity> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
 <#job/watch-test-definition> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::append_consume_config" .
-<#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::rpc::append_tail_config" .
+<#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::append_consume_config" .
+<#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_rpc_tests::test_crate::suite::rpc::append_tail_config" .
 <#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(new_dynamic_watch_fixture|new_startup_watch_fixture)$" .
-<#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::rpc::watch_definition" .
+<#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_rpc_tests::test_crate::suite::rpc::watch_definition" .
 <#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#jobId> "watch-test-definition" .
 <#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#specRef> "durable typed watch administration." .
 <#job/watch-test-definition> <https://blackcatinformatics.ca/raf/report/1#summary> "Shared dev-only watch definition scaffolding serves startup, dynamic administration and recovery scenarios without copied configuration serializers." .
