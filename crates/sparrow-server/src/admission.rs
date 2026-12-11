@@ -20,6 +20,7 @@
 
 use std::{
     collections::BTreeMap,
+    panic::Location,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -228,6 +229,108 @@ const SHUTTING_DOWN: Refusal = Refusal {
     message: "RPC storage admission is closed; retry the same intent after reconnecting",
 };
 
+/// Which kind of acquisition holds a permit, as the status view names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolderClass {
+    /// A query or get, holding a reader slot and an operation permit.
+    Reader,
+    /// Intake work, holding an operation permit.
+    Writer,
+    /// A status read, holding a status slot only.
+    Status,
+}
+
+impl HolderClass {
+    /// The name the status view gives this class.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::Writer => "writer",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// One permit holder: the class of request, the call site that took the permit, and its age.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolderSnapshot {
+    /// The kind of acquisition.
+    pub class: HolderClass,
+    /// The source location of the RPC call that took the permit, as `file:line:column`.
+    pub site: String,
+    /// Time since the permit was taken.
+    pub age: Duration,
+}
+
+struct Holder {
+    class: HolderClass,
+    site: &'static Location<'static>,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct HolderTable {
+    next: u64,
+    entries: BTreeMap<u64, Holder>,
+}
+
+/// The permits in use now, keyed by a holder id. An [`Admitted`] owns one [`HolderGuard`].
+#[derive(Default)]
+struct Holders {
+    table: Mutex<HolderTable>,
+}
+
+impl Holders {
+    fn table(&self) -> std::sync::MutexGuard<'_, HolderTable> {
+        // The table holds plain values; a poisoned lock holds nothing half-updated.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold(self: &Arc<Self>, class: HolderClass, site: &'static Location<'static>) -> HolderGuard {
+        let mut table = self.table();
+        table.next += 1;
+        let id = table.next;
+        table.entries.insert(
+            id,
+            Holder {
+                class,
+                site,
+                since: Instant::now(),
+            },
+        );
+        HolderGuard {
+            holders: self.clone(),
+            id,
+        }
+    }
+
+    fn snapshot(&self) -> Vec<HolderSnapshot> {
+        let now = Instant::now();
+        self.table()
+            .entries
+            .values()
+            .map(|holder| HolderSnapshot {
+                class: holder.class,
+                site: holder.site.to_string(),
+                age: now.duration_since(holder.since),
+            })
+            .collect()
+    }
+}
+
+/// Removes its holder from the table when the permit it describes is released.
+struct HolderGuard {
+    holders: Arc<Holders>,
+    id: u64,
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        self.holders.table().entries.remove(&self.id);
+    }
+}
+
 /// Permits held for the duration of one storage operation. Dropping releases both.
 ///
 /// Fields drop in declaration order, so the reader slot is declared first and released first:
@@ -235,6 +338,7 @@ const SHUTTING_DOWN: Refusal = Refusal {
 /// order let a caller that waited for the permit and asked again at once be refused as busy by
 /// the slot of the read that had just ended (#349).
 pub struct Admitted {
+    _holder: HolderGuard,
     _reader: Option<OwnedSemaphorePermit>,
     _operation: Option<OwnedSemaphorePermit>,
 }
@@ -266,6 +370,7 @@ pub struct Admission {
     import_freed: tokio::sync::Notify,
     closing: watch::Sender<bool>,
     wait: Duration,
+    holders: Arc<Holders>,
 }
 
 /// The permits no reader may hold, out of `slots`: a quarter, rounded up, and never so many
@@ -305,6 +410,7 @@ impl Admission {
             import_freed: tokio::sync::Notify::new(),
             closing: watch::channel(false).0,
             wait,
+            holders: Arc::new(Holders::default()),
         })
     }
 
@@ -453,8 +559,8 @@ impl Admission {
     ///
     /// # Errors
     /// The refusal to answer the caller with.
-    pub async fn writer(&self) -> Result<Admitted, Refusal> {
-        self.writer_until(Instant::now() + self.wait).await
+    pub async fn writer(&self, site: &'static Location<'static>) -> Result<Admitted, Refusal> {
+        self.writer_until(Instant::now() + self.wait, site).await
     }
 
     /// As [`Admission::writer`], waiting no later than `deadline`. A begin-import that waits
@@ -462,7 +568,11 @@ impl Admission {
     ///
     /// # Errors
     /// The refusal to answer the caller with.
-    pub async fn writer_until(&self, deadline: Instant) -> Result<Admitted, Refusal> {
+    pub async fn writer_until(
+        &self,
+        deadline: Instant,
+        site: &'static Location<'static>,
+    ) -> Result<Admitted, Refusal> {
         self.require_open()?;
         let permit = match self.operations.clone().try_acquire_owned() {
             Ok(permit) => permit,
@@ -487,14 +597,17 @@ impl Admission {
             }
         };
         self.require_open()?;
-        Ok(Admitted::writer(permit))
+        Ok(Admitted::writer(
+            permit,
+            self.holders.hold(HolderClass::Writer, site),
+        ))
     }
 
     /// A permit for a reader, only if a reader slot and an operation permit are free now.
     ///
     /// # Errors
     /// The refusal to answer the caller with.
-    pub fn reader(&self) -> Result<Admitted, Refusal> {
+    pub fn reader(&self, site: &'static Location<'static>) -> Result<Admitted, Refusal> {
         self.require_open()?;
         let busy = || self.read_busy("RPC operation concurrency is at its configured limit");
         let slot = match self.readers.clone().try_acquire_owned() {
@@ -509,6 +622,7 @@ impl Admission {
         };
         self.require_open()?;
         Ok(Admitted {
+            _holder: self.holders.hold(HolderClass::Reader, site),
             _operation: Some(operation),
             _reader: Some(slot),
         })
@@ -537,7 +651,7 @@ impl Admission {
     ///
     /// # Errors
     /// The refusal to answer the caller with.
-    pub fn diagnostic(&self) -> Result<Admitted, Refusal> {
+    pub fn diagnostic(&self, site: &'static Location<'static>) -> Result<Admitted, Refusal> {
         self.require_open()?;
         let slot = match self.diagnostics.clone().try_acquire_owned() {
             Ok(slot) => slot,
@@ -548,6 +662,7 @@ impl Admission {
         };
         self.require_open()?;
         Ok(Admitted {
+            _holder: self.holders.hold(HolderClass::Status, site),
             _operation: None,
             _reader: Some(slot),
         })
@@ -555,8 +670,9 @@ impl Admission {
 }
 
 impl Admitted {
-    const fn writer(operation: OwnedSemaphorePermit) -> Self {
+    fn writer(operation: OwnedSemaphorePermit, holder: HolderGuard) -> Self {
         Self {
+            _holder: holder,
             _operation: Some(operation),
             _reader: None,
         }
@@ -712,6 +828,12 @@ pub(crate) fn encode_wait(
 
 impl Admission {
     /// Write operation waits and the private Unix ceiling in `status`.
+    /// The permits in use now, with their class, call site and age.
+    #[must_use]
+    pub fn holders(&self) -> Vec<HolderSnapshot> {
+        self.holders.snapshot()
+    }
+
     pub(crate) fn encode(
         &self,
         mut out: crate::sparrow_capnp::admission_status::Builder<'_>,
@@ -733,8 +855,16 @@ impl Admission {
             u32::try_from(IMPORT_SLOT_WAIT.as_millis()).unwrap_or(u32::MAX),
         );
         match connections {
-            Some(ceiling) => ceiling.encode(out.init_rpc_connections().init_value()),
-            None => out.init_rpc_connections().set_absent(()),
+            Some(ceiling) => ceiling.encode(out.reborrow().init_rpc_connections().init_value()),
+            None => out.reborrow().init_rpc_connections().set_absent(()),
+        }
+        let holders = self.holders();
+        let mut rows = out.init_holders(u32::try_from(holders.len()).unwrap_or(u32::MAX));
+        for (index, holder) in holders.iter().enumerate() {
+            let mut row = rows.reborrow().get(index as u32);
+            row.set_class(holder.class.name());
+            row.set_site(&holder.site);
+            row.set_age_ms(u64::try_from(holder.age.as_millis()).unwrap_or(u64::MAX));
         }
     }
 }
@@ -780,7 +910,9 @@ mod tests {
     #[test]
     fn a_finished_read_frees_its_reader_slot_before_its_operation_permit() {
         let admission = Admission::new(Arc::new(Semaphore::new(1)));
-        let read = admission.reader().expect("a free budget admits a reader");
+        let read = admission
+            .reader(std::panic::Location::caller())
+            .expect("a free budget admits a reader");
         let wake = Arc::new(SlotsAtWake {
             readers: admission.readers.clone(),
             free: AtomicU64::new(0),
@@ -931,7 +1063,10 @@ mod tests {
         let attempt = |deadline| {
             let admission = admission.clone();
             async move {
-                match admission.writer_until(deadline).await {
+                match admission
+                    .writer_until(deadline, std::panic::Location::caller())
+                    .await
+                {
                     Ok(_permit) => Err::<(), _>("full"),
                     Err(refusal) => Err(refusal.code),
                 }
@@ -972,7 +1107,10 @@ mod tests {
             let admission = admission.clone();
             attempts.fetch_add(1, Ordering::SeqCst);
             async move {
-                match admission.writer_until(deadline).await {
+                match admission
+                    .writer_until(deadline, std::panic::Location::caller())
+                    .await
+                {
                     Ok(_permit) => Err::<(), _>("full"),
                     Err(refusal) => Err(refusal.code),
                 }
@@ -1004,7 +1142,10 @@ mod tests {
             let admission = admission.clone();
             attempts.fetch_add(1, Ordering::SeqCst);
             async move {
-                match admission.writer_until(deadline).await {
+                match admission
+                    .writer_until(deadline, std::panic::Location::caller())
+                    .await
+                {
                     Ok(_permit) => Err::<(), _>("full"),
                     Err(refusal) => Err(refusal.code),
                 }
@@ -1029,24 +1170,53 @@ mod tests {
     /// checks are served; one more is refused and counted; and once shutdown begins it answers
     /// `SHUTTING_DOWN` like every other operation.
     #[test]
+    fn a_refused_read_finds_the_holder_of_each_slot_and_its_release_clears_it() {
+        let admission = Admission::new(Arc::new(Semaphore::new(4)));
+        // Four operation permits give three reader slots and one writer reserve.
+        let here = Location::caller();
+        let held: Vec<_> = (0..3).map(|_| admission.reader(here).unwrap()).collect();
+        let refused = admission.reader(Location::caller()).err().unwrap();
+        assert_eq!(refused.code, "RESOURCE_LIMIT");
+        let holders = admission.holders();
+        assert_eq!(holders.len(), 3);
+        assert!(
+            holders.iter().all(
+                |holder| holder.class == HolderClass::Reader && holder.site == here.to_string()
+            )
+        );
+        drop(held);
+        assert!(admission.holders().is_empty());
+    }
+
+    #[test]
     fn status_is_served_while_writers_hold_every_permit_and_stops_at_shutdown() {
         let operations = Arc::new(Semaphore::new(4));
         let admission = Admission::new(operations.clone());
         let _writers = operations.clone().try_acquire_many_owned(4).unwrap();
-        assert!(admission.reader().is_err());
+        assert!(admission.reader(std::panic::Location::caller()).is_err());
         let overlapping: Vec<_> = (0..admission.reader_slots())
-            .map(|_| admission.diagnostic().unwrap())
+            .map(|_| {
+                admission
+                    .diagnostic(std::panic::Location::caller())
+                    .unwrap()
+            })
             .collect();
         assert_eq!(
-            admission.diagnostic().err().map(|r| r.code),
+            admission
+                .diagnostic(std::panic::Location::caller())
+                .err()
+                .map(|r| r.code),
             Some("RESOURCE_LIMIT")
         );
         assert_eq!(admission.reader_refusals(), 2);
         drop(overlapping);
-        assert!(admission.diagnostic().is_ok());
+        assert!(admission.diagnostic(std::panic::Location::caller()).is_ok());
         admission.begin_shutdown();
         assert_eq!(
-            admission.diagnostic().err().map(|r| r.code),
+            admission
+                .diagnostic(std::panic::Location::caller())
+                .err()
+                .map(|r| r.code),
             Some("SHUTTING_DOWN")
         );
     }

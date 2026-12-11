@@ -414,6 +414,9 @@ struct ImportJournalLimits {
 struct ImportJournalStatus {
   limits @0 :ImportJournalLimits; active @1 :UInt32;
 }
+struct AdmissionHolder {
+  class @0 :Text; site @1 :Text; ageMs @2 :UInt64;
+}
 struct AdmissionStatus {
   # Operation permits no reader may hold, permits readers may hold, and how long a writer waits.
   writerReserve @0 :UInt32; readerSlots @1 :UInt32; writerWaitLimitMs @2 :UInt32;
@@ -424,6 +427,8 @@ struct AdmissionStatus {
   # The private Unix ceiling, absent in a test harness.
   rpcConnections @7 :OptionalConnectionCeilingStatus;
   publicTcpConnections @8 :TcpConnectionStatus;
+  # The permits in use now: who holds each, by its call site, and for how long.
+  holders @9 :List(AdmissionHolder);
 }
 # A full tail generation registry never refuses a file. A file tailed without a stored
 # checkpoint is read again from its start after a restart, so its `records` and `bytes` are at

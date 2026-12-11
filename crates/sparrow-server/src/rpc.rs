@@ -427,7 +427,10 @@ impl Rpc {
         let producer = self.producer;
         let bindings = self.source_bindings.clone();
         let arrived = std::time::Instant::now();
-        let permit = self.admission.writer().await?;
+        let permit = self
+            .admission
+            .writer(std::panic::Location::caller())
+            .await?;
         let waited = arrived.elapsed();
         let handled = std::time::Instant::now();
         let logged = id.clone();
@@ -558,7 +561,10 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.writer().await?;
+        let permit = self
+            .admission
+            .writer(std::panic::Location::caller())
+            .await?;
         let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
@@ -582,7 +588,10 @@ impl Rpc {
         deadline: tokio::time::Instant,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.writer_until(deadline).await?;
+        let permit = self
+            .admission
+            .writer_until(deadline, std::panic::Location::caller())
+            .await?;
         let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
@@ -604,7 +613,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.diagnostic()?;
+        let permit = self.admission.diagnostic(std::panic::Location::caller())?;
         let paused = self.pause.paused();
         let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
@@ -625,7 +634,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.reader()?;
+        let permit = self.admission.reader(std::panic::Location::caller())?;
         let paused = self.pause.paused();
         let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
@@ -5247,7 +5256,13 @@ mod tests {
         let (_dir, rpc, _operations) = admission_fixture(4);
         assert_eq!(rpc.admission.writer_reserve(), 1);
         assert_eq!(rpc.admission.reader_slots(), 3);
-        let storm: Vec<_> = (0..3).map(|_| rpc.admission.reader().unwrap()).collect();
+        let storm: Vec<_> = (0..3)
+            .map(|_| {
+                rpc.admission
+                    .reader(std::panic::Location::caller())
+                    .unwrap()
+            })
+            .collect();
         let refused = rpc.lookup(|_, _| Ok(1u8)).await.unwrap_err();
         assert_eq!(refused.code, "RESOURCE_LIMIT");
         assert_eq!(rpc.admission.reader_refusals(), 1);

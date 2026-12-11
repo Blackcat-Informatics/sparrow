@@ -638,7 +638,18 @@ fn admission(status: wire::admission_status::Reader<'_>) -> capnp::Result<Value>
     } else {
         Value::Null
     };
+    let mut holders: Vec<Value> = Vec::new();
+    for holder in status.get_holders()? {
+        holders.push(
+            Object::new()
+                .with("class", holder.get_class()?.to_str()?)
+                .with("site", holder.get_site()?.to_str()?)
+                .with("age_ms", holder.get_age_ms().to_string())
+                .into(),
+        );
+    }
     Ok(Object::new()
+        .with("holders", Value::array(holders))
         .with("writer_reserve", u64::from(status.get_writer_reserve()))
         .with("reader_slots", u64::from(status.get_reader_slots()))
         .with(
