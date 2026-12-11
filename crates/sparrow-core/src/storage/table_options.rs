@@ -26,10 +26,13 @@ pub(super) const PROFILE: &str = "sparrow.table-options/2";
 /// predecessor. Their existing files are rewritten once in the background.
 pub(super) const REWRITTEN: [&str; 2] = ["default", "payload"];
 
-/// Memtable bytes per family. Larger memtables flush less often into fewer, larger level-0
-/// files, so level 0 reaches its slowdown trigger later; memtable size changes no table file
-/// encoding, so the profile is unchanged.
+/// Memtable bytes for every family except `default`. Larger memtables flush less often into
+/// fewer, larger level-0 files, so level 0 reaches its slowdown trigger later; memtable size
+/// changes no table file encoding, so the profile is unchanged.
 const WRITE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+/// Memtable bytes for the `default` family, which takes most of the write volume: its flushes
+/// dominate compaction input, so it flushes into fewer, larger level-0 files.
+const DEFAULT_WRITE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 /// Memtables per family: one filling and up to three waiting for a flush before RocksDB
 /// stops writes, where two (its default) stopped intake whenever one flush lagged.
 const WRITE_BUFFERS: i32 = 4;
@@ -104,7 +107,11 @@ pub(super) fn descriptors() -> Vec<ColumnFamilyDescriptor> {
 /// Table and compression options for one declared family.
 pub(super) fn family(name: &str) -> Options {
     let mut options = Options::default();
-    options.set_write_buffer_size(WRITE_BUFFER_BYTES);
+    options.set_write_buffer_size(if name == "default" {
+        DEFAULT_WRITE_BUFFER_BYTES
+    } else {
+        WRITE_BUFFER_BYTES
+    });
     options.set_max_write_buffer_number(WRITE_BUFFERS);
     options.set_compression_type(DBCompressionType::Lz4);
     options.set_bottommost_compression_type(DBCompressionType::Zstd);
