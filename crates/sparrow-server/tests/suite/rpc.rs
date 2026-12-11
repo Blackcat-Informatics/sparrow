@@ -8308,7 +8308,7 @@ async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
         child
             .args([
                 "--exact",
-                "configured_spools_recover_after_producer_sigkill_and_drain_once",
+                "rpc::configured_spools_recover_after_producer_sigkill_and_drain_once",
                 "--nocapture",
             ])
             .env(CHILD, dir.path())
