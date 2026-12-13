@@ -485,11 +485,11 @@ This procedure sets the settle time of the `katamari.stored` source to 900 secon
   1. Keep the evidence: copy the live ledger, the saved ledger copy, the saved configuration copy and the check's output
      into a new directory `~/.local/state/sparrow/ship/evidence-katamari-settle-$(date -u +%Y%m%dT%H%M%SZ)/` with `cp -p`,
      and record `sha256sum` of each copy.
-  2. Tell the operator and the coordinator the failed check, its output and the evidence directory.
+  2. Report the failed check, its output and the evidence directory to the shipper's owner.
   3. Restore the configuration from its saved copy, by the undo's candidate, loader and rename: write a candidate from
      `ship.toml.pre-settle-katamari.stored`, validate it with the loader of step 3, and rename it into place.
   4. Do not restore the ledger from its saved copy. The saved copy lacks the entries recorded after step 1, and restoring
-     it would queue again the files those entries describe. The operator decides the ledger restore from the evidence.
+     it would queue again the files those entries describe. The shipper's owner decides the ledger restore from the evidence.
 - Leaves: the saved configuration copy and the saved ledger copy. Remove them only after a shipper run has passed with
   the new setting in place.
 - Effect: a bucket ships about 900 seconds after its last write, plus one shipper run. The partial artifacts already
