@@ -31,8 +31,10 @@ pub(super) const REWRITTEN: [&str; 2] = ["default", "payload"];
 /// changes no table file encoding, so the profile is unchanged.
 const WRITE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 /// Memtable bytes for the `default` family, which takes most of the write volume: its flushes
-/// dominate compaction input, so it flushes into fewer, larger level-0 files.
-const DEFAULT_WRITE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+/// dominate compaction input, so it flushes into fewer, larger level-0 files. Its four memtables
+/// stay within the daemon's 2 GiB memory high mark: a 256 MiB buffer would add about 1 GiB of
+/// memtable memory at peak, so the buffer is 64 MiB.
+const DEFAULT_WRITE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Memtables per family: one filling and up to three waiting for a flush before RocksDB
 /// stops writes, where two (its default) stopped intake whenever one flush lagged.
 const WRITE_BUFFERS: i32 = 4;
@@ -48,9 +50,9 @@ const SUBCOMPACTIONS: u32 = 2;
 /// log written after its last flush; with the cap unset RocksDB sizes it at four times all
 /// memtable capacity (3 families x 4 x 32 MiB x 4 = 1.5 GiB), which is the retained WAL seen
 /// in the live store (#309). Past this cap RocksDB itself flushes the families whose
-/// memtables hold the oldest live log, so it also covers a family added later. 256 MiB is two
-/// full memtable sets of the busy family (4 x 32 MiB), so ordinary ingest, which flushes the
-/// default family every 32 MiB, never reaches it and no flush storm results. A forced flush
+/// memtables hold the oldest live log, so it also covers a family added later. 256 MiB is one
+/// full memtable set of the busy family (4 x 64 MiB), so ordinary ingest, which flushes the
+/// default family every 64 MiB, reaches it only when flushes lag, and no flush storm results. A forced flush
 /// of an idle family writes one small level-0 file, at most about once per 256 MiB of WAL.
 /// Retained log is thus bounded at about this size, far inside the production maintenance
 /// reserve.
