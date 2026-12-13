@@ -377,6 +377,12 @@ such a host:
 | `systemd/user/katamari-journal-spool.service` | `~/.config/systemd/user/katamari-journal-spool.service` | the account, `install -D -m 0644` |
 | `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
 
+The store may sit on a separate volume. Point `data_dir` at a directory on that volume and keep
+the path that clients already use with a symlink to it, so `rpc.sock` keeps its client path. Add
+a drop-in with `RequiresMountsFor=MOUNT_POINT` so the unit refuses to start while the volume is
+not mounted. The archive directory is a separate, empty directory of its own for the store's
+identity; the archive worker writes the identity file into it on its first pass.
+
 The drop-in sets `LimitNOFILE=65536`. A user manager's default soft limit is 1024, and the store
 refuses to open below 2048 ([Unit behavior](../docs/deployment.md#unit-behavior)), so the daemon
 does not start without it. `deploy/tests/user-unit-limits.sh` checks the drop-in against the
