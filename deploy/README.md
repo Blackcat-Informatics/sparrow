@@ -383,6 +383,10 @@ a drop-in with `RequiresMountsFor=MOUNT_POINT` so the unit refuses to start whil
 not mounted. The archive directory is a separate, empty directory of its own for the store's
 identity; the archive worker writes the identity file into it on its first pass.
 
+Consume watches are part of the store, so a replaced store starts with none. Keep a copy of each
+watch definition outside the store, under the account's configuration directory, so that the
+watches can be registered again on the new store.
+
 The drop-in sets `LimitNOFILE=65536`. A user manager's default soft limit is 1024, and the store
 refuses to open below 2048 ([Unit behavior](../docs/deployment.md#unit-behavior)), so the daemon
 does not start without it. `deploy/tests/user-unit-limits.sh` checks the drop-in against the
