@@ -561,14 +561,16 @@ same entry. Inode reuse after a delete and create is not detected, and the
 device number never detected that either. A crash between queueing and recording
 the identity queues the file again. Each run
 then feeds the oldest queued items into their roots while the bytes waiting in
-all roots together stay within `max_pending_bytes`; an item larger than that
-budget is fed only into empty roots. Each move synchronizes the root and the
+each root stay within `max_pending_bytes`; an item larger than that budget is
+fed only into an empty root. A root at its budget waits, and the other roots keep
+feeding. Each move synchronizes the root and the
 queue. An identical item already waiting under the same name is dropped as a
 leftover of an interrupted run, and a different one waits until Sparrow
 consumes the earlier copy. A finished file that changes later has a new
 identity and is shipped again whole, so its earlier records appear twice.
-`max_files_per_run` and `max_queue_bytes` bound queueing, so a backlog drains
-over successive runs. Failures exit nonzero and leave originals untouched for
+`max_files_per_run` bounds queueing per run, and `max_queue_bytes` bounds the
+queue of each source, so a backlog drains over successive runs and one full
+queue does not stop another source. Failures exit nonzero and leave originals untouched for
 the next run.
 
 If a source ledger cannot be read or has a malformed entry, the shipper names

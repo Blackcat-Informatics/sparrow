@@ -17,10 +17,10 @@ refused publication would otherwise be retried indefinitely. Every other format
 is shipped whole. The consume watch uses ordered parts when one artifact cannot
 hold the file and publishes the manifest after the parts.
 
-Feeding keeps the bytes waiting in all consume roots together within
-`max_pending_bytes`, so a store stop's drain wait stays bounded however large a
-source file is. An item larger than the budget is fed only when every consume
-root is empty, and then alone.
+Feeding keeps the bytes waiting in each consume root within `max_pending_bytes`, so a
+store stop's drain wait stays bounded however large a source file is. A root at its
+budget waits; the other roots keep feeding. An item larger than the budget is fed only
+when its root is empty, and then alone.
 
 A ledger per source records each shipped identity (inode, size and modification
 time) after all of its copies are durably queued. The device number is not part
@@ -308,9 +308,10 @@ def enqueue(source, path, stat, config, queue, staging):
 
 
 def feed(config, intake, queues):
-    """Move queued items into consume roots while all roots stay within the budget."""
+    """Move queued items into consume roots. Each root keeps its own pending budget: a root
+    at its budget waits, and the other roots keep feeding."""
     budget = config["max_pending_bytes"]
-    pending = sum(size for name in queues for _, size in waiting(intake / name))
+    pending = {name: sum(size for _, size in waiting(intake / name)) for name in queues}
     fed = dict.fromkeys(queues, 0)
     blocked = set()
     progress = True
@@ -338,12 +339,13 @@ def feed(config, intake, queues):
                 else:
                     blocked.add(name)  # Wait until Sparrow consumes the earlier copy.
                 continue
-            if pending and pending + size > budget:
-                return fed
+            if pending[name] and pending[name] + size > budget:
+                blocked.add(name)  # This root is at its budget; the other roots keep feeding.
+                continue
             os.rename(queue / item, target)
             fsync_directory(root)
             fsync_directory(queue)
-            pending += size
+            pending[name] += size
             fed[name] += 1
             progress = True
     return fed
@@ -602,7 +604,8 @@ def run(config):
             fail(f"consume root {intake / source['name']} is missing; create it and its watch first")
         queues[source["name"]] = state / "queue" / source["name"]
         queues[source["name"]].mkdir(parents=True, exist_ok=True)
-    queued = sum(size for queue in queues.values() for _, size in waiting(queue))
+    # Each source's queue has its own byte limit; one full queue does not stop another source.
+    queued = {name: sum(size for _, size in waiting(queue)) for name, queue in queues.items()}
     now = time.time()
     failures = 0
     blocked_ledgers = 0
@@ -633,11 +636,13 @@ def run(config):
                 if count >= config["max_files_per_run"]:
                     print(f"sparrow-ship: {source['name']}: per-run file limit reached; resuming next run")
                     break
-                if queued and queued >= config["max_queue_bytes"]:
+                if queued[source["name"]] and queued[source["name"]] >= config["max_queue_bytes"]:
                     print(f"sparrow-ship: {source['name']}: queue full; resuming next run")
                     break
                 try:
-                    queued += enqueue(source, path, stat, config, queues[source["name"]], staging)
+                    queued[source["name"]] += enqueue(
+                        source, path, stat, config, queues[source["name"]], staging
+                    )
                 except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
                     failures += 1
                     print(f"sparrow-ship: {source['name']}: {path}: {error}", file=sys.stderr)

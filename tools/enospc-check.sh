@@ -21,9 +21,9 @@ log=${1:?usage: tools/enospc-check.sh LOG core|worker|floor [ARM]}
 mode=${2:?usage: tools/enospc-check.sh LOG core|worker|floor [ARM]}
 filter=a_full_disk_latch
 case "$mode" in
-  core) package=sparrow-core; selector=(--test enospc); target=enospc ;;
+  core) package=sparrow-core; selector=(--test suite); target=suite ;;
   worker) package=sparrow-server; selector=(--bin sparrowd); target=sparrowd ;;
-  floor) package=sparrow-rpc-tests; selector=(--test rpc); target=rpc
+  floor) package=sparrow-rpc-tests; selector=(--test suite); target=suite
          filter=runtime_free_space_pauses_writes_and_resumes_consumption ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

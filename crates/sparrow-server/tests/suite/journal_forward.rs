@@ -180,7 +180,7 @@ fn forwarder_command(dir: &Path, last: Option<u64>, gate: Option<&Path>) -> Comm
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut command = Command::new(std::env::current_exe().expect("test binary"));
     command
-        .args(["--exact", "forwarder_child", "--nocapture"])
+        .args(["--exact", "journal_forward::forwarder_child", "--nocapture"])
         .env("SPARROW_JOURNAL_CONFIG", dir.join("journal.toml"))
         .env("SPARROW_JOURNAL_FIXTURE", dir.join("fixture.txt"))
         .env(

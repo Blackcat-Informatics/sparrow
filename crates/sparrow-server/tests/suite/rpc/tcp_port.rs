@@ -89,7 +89,7 @@ fn tcp_test_ports_do_not_collide_across_processes() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "tcp_port::tcp_test_ports_do_not_collide_across_processes",
+            "rpc::tcp_port::tcp_test_ports_do_not_collide_across_processes",
         ])
         .env(LEASED_PORTS, ports.join(","))
         .admitted_output()

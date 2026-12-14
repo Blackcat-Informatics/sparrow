@@ -302,6 +302,8 @@ while the partial path remains.
   readable with `sudo chgrp sparrow FILE && sudo chmod 0640 FILE`.
 - Reversible: yes.
 
+After a store is replaced, a watch refused with `reconciliation required` because its root's `.sparrow-inflight` holds claims of the discarded store is recovered by moving that directory by literal path to a sibling outside the watched root, registering the watch again, and deleting the moved directory once its first publish completes.
+
 ## Stale socket
 
 - Symptom: `rpc.sock` exists while the unit is stopped.

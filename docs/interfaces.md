@@ -1918,6 +1918,13 @@ readable record spans. Retired and evicted spans contribute zero. The total
 measures logical occurrences before physical deduplication, compression or
 RocksDB overhead.
 
+The `store_format` key names the writer family the store holds now. A store
+that adopts a feature moves to the family that feature requires, and a store
+the binary creates starts in the family that binary writes for a new store.
+Two stores opened by one binary can therefore report different values when
+their feature history differs. The value describes the store's history, not
+the binary version, and clients must not compare it as a version number.
+
 Opening a store from an older writer family moves it into `sparrow.store/462`
 through `/571`. The identity preserves its log time, archive, intake, and
 sealed receipt settings. The synchronized open batch clears the old source

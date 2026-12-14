@@ -11958,7 +11958,7 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "streaming_journal_recovers_after_owned_writer_sigkill",
+            "storage::streaming_journal_recovers_after_owned_writer_sigkill",
             "--nocapture",
         ])
         .env("SPARROW_TEST_IMPORT_CRASH_STORE", dir.path())
