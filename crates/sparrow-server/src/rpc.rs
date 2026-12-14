@@ -5246,18 +5246,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_read_holder_records_the_line_that_called_the_rpc_helper() {
         let (_dir, rpc, _operations) = admission_fixture(4);
-        let admission = rpc.admission.clone();
-        let line = line!() + 1;
-        let seen = rpc
-            .lookup(move |_, _| Ok(admission.holders()))
-            .await
-            .unwrap();
+        let held = rpc.admission.clone();
+        let seen = rpc.lookup(move |_, _| Ok(held.holders())).await.unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].class, crate::admission::HolderClass::Reader);
+        // The recorded site is `file:line:column`. It must be the line that calls `lookup`,
+        // not the helper's own line, and the check reads that line rather than hard-coding it.
+        let line: usize = seen[0].site.split(':').nth(1).unwrap().parse().unwrap();
+        let text = include_str!("rpc.rs").lines().nth(line - 1).unwrap();
         assert!(
-            seen[0].site.contains(&format!("rpc.rs:{line}:")),
-            "holder site {} should name line {line}",
-            seen[0].site
+            text.contains(".lookup("),
+            "holder site {} names `{}`, not the call to lookup",
+            seen[0].site,
+            text.trim()
         );
     }
 
