@@ -8987,9 +8987,21 @@ async fn inline_ingest_refused_by_a_staged_journal_resumes_it_once() {
             })
             .await
             .unwrap();
-            // The staged resume completed the journal the inline route refused.
-            let after = cli(&socket, &["status"]);
-            assert_eq!(after["import_journals"]["active"].as_u64(), Some(0));
+            // The staged resume published the journal. A published journal keeps its import slot
+            // until the reclamation duty deletes it on its one-second tick, and status reports it
+            // active until then, so wait for that release within a bounded deadline.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = cli(&socket, &["status"]);
+                if status["import_journals"]["active"].as_u64() == Some(0) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "published import journal was not reclaimed: {status}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let stored = client
                 .ingest(
                     request,
