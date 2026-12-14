@@ -408,21 +408,49 @@ impl Rpc {
     }
 
     /// Run one import operation only for the caller its importBegin bound.
-    async fn import_work<T: Send + 'static>(
+    #[track_caller]
+    fn import_work<T: Send + 'static>(
         &self,
+        id: String,
+        operation: impl FnOnce(sparrow_core::ImportOperation<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<(T, String), Error>> + '_ {
+        self.import_work_at(std::panic::Location::caller(), id, operation)
+    }
+
+    async fn import_work_at<T: Send + 'static>(
+        &self,
+        site: &'static std::panic::Location<'static>,
         id: String,
         operation: impl FnOnce(sparrow_core::ImportOperation<'_>) -> Result<T, Error> + Send + 'static,
     ) -> Result<(T, String), Error> {
         let intake = self.intake;
         let producer = self.producer;
         let bindings = self.source_bindings.clone();
-        self.work(move |store, now| {
-            let admitted = store.authorize_import(&id, intake.as_ref(), now, |source| {
-                bindings.admit(source, producer)
-            })?;
-            Ok((operation(admitted)?, store.store_id()?))
-        })
-        .await
+        let arrived = std::time::Instant::now();
+        let permit = self.admission.writer(site).await?;
+        let waited = arrived.elapsed();
+        let handled = std::time::Instant::now();
+        let logged = id.clone();
+        let result = self
+            .run(permit, site, move |store, now| {
+                let admitted = store.authorize_import(&id, intake.as_ref(), now, |source| {
+                    bindings.admit(source, producer)
+                })?;
+                Ok((operation(admitted)?, store.store_id()?))
+            })
+            .await;
+        if let Err(error) = &result {
+            self.pause.write_refused(error);
+        }
+        eprintln!(
+            "sparrowd: rpc import id={logged} site={}:{} wait_ms={} handler_ms={} ok={}",
+            site.file(),
+            site.line(),
+            waited.as_millis(),
+            handled.elapsed().as_millis(),
+            result.is_ok()
+        );
+        result
     }
 
     /// Attach the one bounded administration worker; requires two connection slots.
@@ -530,7 +558,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.writer().await?;
+        let permit = self.admission.writer(site).await?;
         let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
@@ -554,7 +582,7 @@ impl Rpc {
         deadline: tokio::time::Instant,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.writer_until(deadline).await?;
+        let permit = self.admission.writer_until(deadline, site).await?;
         let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
@@ -576,7 +604,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.diagnostic()?;
+        let permit = self.admission.diagnostic(site)?;
         let paused = self.pause.paused();
         let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
@@ -597,7 +625,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.reader()?;
+        let permit = self.admission.reader(site)?;
         let paused = self.pause.paused();
         let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
@@ -2426,42 +2454,58 @@ impl wire::sparrow::Server for Rpc {
             sparrow_core::ImportAdmission::WithReserve
         };
         let admission = self.admission.clone();
-        match admission
+        let arrived = std::time::Instant::now();
+        let outcome = admission
             .import_slot(
                 |deadline| {
                     let (request, source, payload) =
                         (request.clone(), source.clone(), payload.clone());
                     self.work_until(deadline, move |store, now| {
-                        Ok((
-                            store.import_start_with_admission(
-                                &request,
-                                &source,
-                                kind,
-                                length,
-                                &payload,
-                                intake,
-                                journal_admission,
-                                now,
-                            )?,
-                            store.store_id()?,
-                        ))
+                        let handled = std::time::Instant::now();
+                        let start = store.import_start_with_admission(
+                            &request,
+                            &source,
+                            kind,
+                            length,
+                            &payload,
+                            intake,
+                            journal_admission,
+                            now,
+                        )?;
+                        Ok((start, store.store_id()?, handled.elapsed()))
                     })
                 },
                 sparrow_core::import_journals_occupied,
             )
-            .await
-        {
-            Ok((sparrow_core::ImportStart::Staging(value), store)) => import_progress(
-                results.get().init_result().init_ok().init_staging(),
-                value,
-                &store,
-            )?,
-            Ok((sparrow_core::ImportStart::Accepted(value), store)) => artifact(
-                results.get().init_result().init_ok().init_accepted(),
-                value,
-                &store,
-            )?,
-            Err(e) => failure(results.get().init_result(), e),
+            .await;
+        let total = arrived.elapsed();
+        match outcome {
+            Ok((start, store, handler)) => {
+                eprintln!(
+                    "sparrowd: rpc import_begin source={source} total_ms={} handler_ms={} ok=true",
+                    total.as_millis(),
+                    handler.as_millis()
+                );
+                match start {
+                    sparrow_core::ImportStart::Staging(value) => import_progress(
+                        results.get().init_result().init_ok().init_staging(),
+                        value,
+                        &store,
+                    )?,
+                    sparrow_core::ImportStart::Accepted(value) => artifact(
+                        results.get().init_result().init_ok().init_accepted(),
+                        value,
+                        &store,
+                    )?,
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "sparrowd: rpc import_begin source={source} total_ms={} ok=false",
+                    total.as_millis()
+                );
+                failure(results.get().init_result(), e);
+            }
         }
         Ok(())
     }
@@ -5198,12 +5242,38 @@ mod tests {
     /// INVARIANT (#246, #91): readers can hold at most `max - writer_reserve` permits, so a
     /// query storm leaves the reserved permit to ingest, and a reader beyond its share is
     /// refused at once and counted rather than queued ahead of a writer.
+    /// A holder records the line that called the RPC helper, not the helper's own line.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_holder_records_the_line_that_called_the_rpc_helper() {
+        let (_dir, rpc, _operations) = admission_fixture(4);
+        let held = rpc.admission.clone();
+        let seen = rpc.lookup(move |_, _| Ok(held.holders())).await.unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].class, crate::admission::HolderClass::Reader);
+        // The recorded site is `file:line:column`. It must be the line that calls `lookup`,
+        // not the helper's own line, and the check reads that line rather than hard-coding it.
+        let line: usize = seen[0].site.split(':').nth(1).unwrap().parse().unwrap();
+        let text = include_str!("rpc.rs").lines().nth(line - 1).unwrap();
+        assert!(
+            text.contains(".lookup("),
+            "holder site {} names `{}`, not the call to lookup",
+            seen[0].site,
+            text.trim()
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_query_storm_cannot_starve_the_writer_sub_pool() {
         let (_dir, rpc, _operations) = admission_fixture(4);
         assert_eq!(rpc.admission.writer_reserve(), 1);
         assert_eq!(rpc.admission.reader_slots(), 3);
-        let storm: Vec<_> = (0..3).map(|_| rpc.admission.reader().unwrap()).collect();
+        let storm: Vec<_> = (0..3)
+            .map(|_| {
+                rpc.admission
+                    .reader(std::panic::Location::caller())
+                    .unwrap()
+            })
+            .collect();
         let refused = rpc.lookup(|_, _| Ok(1u8)).await.unwrap_err();
         assert_eq!(refused.code, "RESOURCE_LIMIT");
         assert_eq!(rpc.admission.reader_refusals(), 1);

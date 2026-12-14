@@ -195,8 +195,13 @@ mod tests {
         let identity = store.store_id().unwrap();
         let operations = Arc::new(tokio::sync::Semaphore::new(2));
         let admission = Admission::new(operations.clone());
-        let permit = admission.writer().await.unwrap();
-        let diagnostic = admission.diagnostic().unwrap();
+        let permit = admission
+            .writer(std::panic::Location::caller())
+            .await
+            .unwrap();
+        let diagnostic = admission
+            .diagnostic(std::panic::Location::caller())
+            .unwrap();
         let owner = store.clone();
         let (entered, running) = tokio::sync::oneshot::channel();
         let (release, paused) = std::sync::mpsc::channel();
@@ -240,11 +245,30 @@ mod tests {
                 _ = tokio::task::yield_now() => {}
             }
             assert_eq!(
-                admission.writer().await.err().unwrap().code,
+                admission
+                    .writer(std::panic::Location::caller())
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
                 "SHUTTING_DOWN"
             );
-            assert_eq!(admission.reader().err().unwrap().code, "SHUTTING_DOWN");
-            assert_eq!(admission.diagnostic().err().unwrap().code, "SHUTTING_DOWN");
+            assert_eq!(
+                admission
+                    .reader(std::panic::Location::caller())
+                    .err()
+                    .unwrap()
+                    .code,
+                "SHUTTING_DOWN"
+            );
+            assert_eq!(
+                admission
+                    .diagnostic(std::panic::Location::caller())
+                    .err()
+                    .unwrap()
+                    .code,
+                "SHUTTING_DOWN"
+            );
             release.send(()).unwrap();
             worker.await.unwrap();
             let buffered = store.durability_status().unwrap();

@@ -3904,6 +3904,10 @@ Three limits that used to refuse at once now wait, and every wait is counted.
 `readerRefusals`, `importSlotWait`, `importSlotWaitLimitMs` and `rpcConnections`
 (the private Unix `maxConnections`, `activeConnections`, `ceilingWait` and
 `leaseExpiries`). It also reports `publicTcpConnections`.
+`holders` lists each admission permit in use: `class` (`reader`, `writer` or `status`),
+`site` (the source location of the RPC call that took the permit, as `file:line:column`)
+and `ageMs`. An entry is removed when its permit is released. The status reply carries
+it as ordinal 9 of `AdmissionStatus`; a server that predates it sends no list.
 Each wait has `waits` (acquisitions that had to wait), `waiting`
 (now), `longestWaitMs` (finished or running) and `timeouts`. `status.ingestSocket`
 reports `ceilingWait` and `leaseExpiries`. The CLI and MCP status show them as
