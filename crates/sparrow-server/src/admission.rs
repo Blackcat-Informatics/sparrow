@@ -827,13 +827,13 @@ pub(crate) fn encode_wait(
 }
 
 impl Admission {
-    /// Write operation waits and the private Unix ceiling in `status`.
     /// The permits in use now, with their class, call site and age.
     #[must_use]
     pub fn holders(&self) -> Vec<HolderSnapshot> {
         self.holders.snapshot()
     }
 
+    /// Write operation waits and the private Unix ceiling in `status`.
     pub(crate) fn encode(
         &self,
         mut out: crate::sparrow_capnp::admission_status::Builder<'_>,

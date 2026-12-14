@@ -427,10 +427,7 @@ impl Rpc {
         let producer = self.producer;
         let bindings = self.source_bindings.clone();
         let arrived = std::time::Instant::now();
-        let permit = self
-            .admission
-            .writer(std::panic::Location::caller())
-            .await?;
+        let permit = self.admission.writer(site).await?;
         let waited = arrived.elapsed();
         let handled = std::time::Instant::now();
         let logged = id.clone();
@@ -561,10 +558,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self
-            .admission
-            .writer(std::panic::Location::caller())
-            .await?;
+        let permit = self.admission.writer(site).await?;
         let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
@@ -588,10 +582,7 @@ impl Rpc {
         deadline: tokio::time::Instant,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self
-            .admission
-            .writer_until(deadline, std::panic::Location::caller())
-            .await?;
+        let permit = self.admission.writer_until(deadline, site).await?;
         let result = self.run(permit, site, operation).await;
         if let Err(error) = &result {
             self.pause.write_refused(error);
@@ -613,7 +604,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.diagnostic(std::panic::Location::caller())?;
+        let permit = self.admission.diagnostic(site)?;
         let paused = self.pause.paused();
         let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
@@ -634,7 +625,7 @@ impl Rpc {
         site: &'static std::panic::Location<'static>,
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let permit = self.admission.reader(std::panic::Location::caller())?;
+        let permit = self.admission.reader(site)?;
         let paused = self.pause.paused();
         let result = self.run(permit, site, operation).await;
         self.pause.read_finished(paused, &result);
@@ -5251,6 +5242,25 @@ mod tests {
     /// INVARIANT (#246, #91): readers can hold at most `max - writer_reserve` permits, so a
     /// query storm leaves the reserved permit to ingest, and a reader beyond its share is
     /// refused at once and counted rather than queued ahead of a writer.
+    /// A holder records the line that called the RPC helper, not the helper's own line.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_holder_records_the_line_that_called_the_rpc_helper() {
+        let (_dir, rpc, _operations) = admission_fixture(4);
+        let admission = rpc.admission.clone();
+        let line = line!() + 1;
+        let seen = rpc
+            .lookup(move |_, _| Ok(admission.holders()))
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].class, crate::admission::HolderClass::Reader);
+        assert!(
+            seen[0].site.contains(&format!("rpc.rs:{line}:")),
+            "holder site {} should name line {line}",
+            seen[0].site
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_query_storm_cannot_starve_the_writer_sub_pool() {
         let (_dir, rpc, _operations) = admission_fixture(4);
