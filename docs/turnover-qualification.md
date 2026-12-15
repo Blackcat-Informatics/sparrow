@@ -5,6 +5,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Offline turnover qualification
 
+The database measurements and procedures below do not qualify the shard release.
+Use the [shard measurement contract](../PLAN.md#measurement-contract) for that release.
+
+---
+
+## Database qualification reference
+
 ## Workload and method
 
 The `turnover` example runs production intake, pinning, retirement, reopen

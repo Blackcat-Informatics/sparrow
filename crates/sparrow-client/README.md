@@ -3,6 +3,21 @@
 
 # sparrow-client
 
+## Shard release delivery
+
+Use a matching client and daemon. Send batches directly during healthy
+operation. Buffer outages on a bounded local disk spool outside the home
+directory. Drain pending batches on reconnection to the same identity.
+Report queue overflow and ambiguous delivery. A successful local enqueue
+does not prove remote persistence. Never replay pre-reset state.
+
+The API examples below describe the published database client. Its default
+confirmed spool has different durability and I/O costs.
+
+---
+
+## Current binary reference
+
 Use `Console::install_auto("build.worker").await?` to give a Rust application
 readable terminal diagnostics. When the application finds a Sparrow destination,
 the same calls also send structured events with their fields and span context.

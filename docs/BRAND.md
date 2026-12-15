@@ -15,23 +15,17 @@ client binary and the `sparrow.service` user unit.
 
 ## Positioning
 
-Sparrow should read as a dependable, bounded evidence service for agents. It
-retains diagnostic logs and data for a fixed window and makes them searchable
-as a semantic graph. It is not a dashboard, a metrics system or a
-general-purpose database. Its claims are measured and its limits are
-explicit: coverage, refusals and partial results are reported, never hidden.
+Describe the debugging task first. State which providers and time ranges
+a search covers. Make gaps visible.
 
 ## Tagline
 
-Temporal diagnostic evidence, carried gently: retained, pinned and
-queryable as a graph.
+One place to search and follow server logs.
 
 ## Repository description
 
-Sparrow: a Rust service that retains diagnostic logs and data for a bounded
-window, deduplicates and compresses them, keeps named pins, and serves
-full-text and SPARQL queries over PurRDF to agents through Cap'n Proto RPC,
-MCP and a CLI.
+Sparrow collects logs from a Linux host and offers a CLI and MCP tools
+for following events, finding literal strings and correlating services.
 
 ## Voice
 
@@ -73,7 +67,7 @@ reserved.
 
 ## Colour tokens
 
-- cat / ink: `#111214`
+- cat / ink: `rgb(17, 18, 20)`
 - paper (bird body, wing, tail): `#fffdf5`
 - feature (cat eyes, ears, whiskers): `#ffffff`
 - accents: red `#ea4335`, blue `#4285f4`, yellow `#fbbc05`, green `#34a853`

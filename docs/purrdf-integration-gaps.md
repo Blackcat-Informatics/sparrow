@@ -5,6 +5,34 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # PurRDF integration
 
+## Shard dependencies
+
+The shard design assumes the upstream capabilities below. Verify the selected
+release against the [workload checks](../PLAN.md#workload-checks). The runtime
+lock and the revision for the helper census serve separate purposes.
+
+- Use the [GTS specification](https://github.com/Blackcat-Informatics/gmeow-gts/blob/main/docs/GTS-SPEC.md)
+  for live compression, incremental metadata, closing indexes, summaries,
+  range reads and the `string_index` selection and trust rules. Use
+  [PF-rollset](https://github.com/Blackcat-Informatics/gmeow-gts/blob/main/docs/v2/PF-rollset.md)
+  for catalogue membership. Substring selection is a release dependency
+  even when a particular page lacks a filter.
+- Use [PurRDF](https://github.com/Blackcat-Informatics/purrdf/blob/main/crates/rdf/src/gts/segment_set.rs)
+  for the segment set and fallible query view. Keep statements disjoint across
+  files. Build derived metadata in bounded sets as shards close. Avoid
+  rewriting an unbounded dictionary on every append.
+- Distinguish lazy file selection from sparse unit access. A segment source
+  returning complete files can read an entire selected shard. Measure actual
+  remote reads. Use the upstream graph and unit range interfaces for sparse
+  retrieval and validate coverage separately. Request any missing operation
+  upstream before qualification.
+
+The database integration below describes the currently linked implementation.
+
+---
+
+## Current binary reference
+
 Sparrow uses the pinned PurRDF release for native RDF, SPARQL and text work.
 The [architecture](architecture.md) describes the ownership boundary, and
 the [interfaces](interfaces.md) define typed requests and results.

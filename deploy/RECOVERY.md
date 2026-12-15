@@ -5,6 +5,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Sparrow recovery
 
+## Shard release
+
+After a crash, recover the complete active prefix and reconcile sealed identities. Preserve unverified copies. Report gaps and stop activation on failure. A failed initial installation requires another empty installation. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).
+
+The commands below apply only to the database release.
+
+---
+
+## Current binary reference
+
 Each entry gives the symptom, the diagnosis, the recovery and whether the
 recovery is reversible. Paths and units are those of [README.md](README.md).
 Commands prefixed with `sudo` need root.

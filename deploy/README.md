@@ -5,6 +5,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Deploying Sparrow
 
+## Shard release
+
+Install matching binaries and provision separate local state and NAS roots. Verify fresh identities and log coverage before enabling sources. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).
+
+The commands below apply only to the database release.
+
+---
+
+## Current binary reference
+
 This directory holds example material for running Sparrow on a Linux host: the
 systemd units, the AppArmor profile, configuration templates, the helper
 scripts and these documents. Treat every path, user name and address as a default

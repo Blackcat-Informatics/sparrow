@@ -5,6 +5,39 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Broad query paging
 
+## Shard search
+
+The shard release evaluates one bounded request over the live prefix and
+immutable local and remote files. Use the following order.
+
+1. Snapshot catalogue membership. Select every shard whose range overlaps
+   the request. For a half-open window, keep a member when its maximum is at
+   least the start and its minimum precedes the end. Unknown bounds require
+   examination. Include late arrivals through their effective event ranges.
+2. Evaluate internal SPARQL over page metadata through PurRDF. Select the
+   smallest safe set of units by provider, host and time. Use the same filters
+   on the complete active prefix, scanning unindexed pages.
+3. Probe the GTS `string_index` for byte literals. Below three bytes scan.
+   Use the upstream scheme for trigrams and its longer windows. A negative
+   excludes a unit only with verified coverage, applicable authenticated
+   prefix and retained evidence bound to this immutable object. A signature
+   alone is insufficient. Missing, damaged or stale filters require a scan.
+4. Batch nearby reads. Decompress possible matches and verify literal bytes
+   within each individual record. Never match across records or in framing.
+   Evaluate time, severity and decoded JSON predicates on the selected records.
+   A raw-byte filter cannot exclude a match on a decoded JSON value.
+5. Merge by requested clock and stable identity. Bound memory and return a
+   continuation when needed. Report inaccessible intervals and sources
+   explicitly. Never count a second copy of a shard during archive transfer.
+
+Compare candidate bytes, actual bytes fetched and result equality against
+an exhaustive scan in the [workload checks](../PLAN.md#workload-checks).
+The database paging contract below applies only to the current build.
+
+---
+
+## Current binary reference
+
 Record, text, key and value queries stage their complete admitted result metadata
 incrementally into an anonymous disk file before publishing a page. This includes
 field qualification, source-time ordering, native ranked text and artifact grouping.

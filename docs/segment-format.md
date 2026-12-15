@@ -5,6 +5,38 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Segment format
 
+## Shard pages
+
+The shard release writes one GTS v2 file per shard. Append complete log
+records to pages grouped by provider, host and format. Allow different
+timestamps within a page. Flush on byte, count or latency bounds. A large
+admitted record occupies a page alone. Refuse an over-limit record explicitly
+and count it. Never split a record across independently searched units.
+
+| Layer | Contents |
+| --- | --- |
+| Record | Original bytes with unambiguous framing and compact per-record time offsets, clock basis and severity when available |
+| Page | One GTS binary unit with complete records, compressed through GTS. One RDF subject identifies the page by store, shard and page ordinal. |
+| Page metadata | Qualified unit digest, provider, host, format, first ordinal, count and inclusive extrema for receipt and effective event times |
+| Shard | Ordered pages, commits, GTS closing index, verified bounds and stable identity |
+
+Keep record payloads distinct from framing when matching. Preserve duplicate
+occurrences even when two pages have the same digest. Identify a record by
+store, shard and ordinal. Scope all page statements to their unique subjects
+so the PurRDF segment set stays disjoint. Emit no shared vocabulary declarations
+in each shard. Keep individual JSON fields and log text out of the RDF graph.
+
+Use the GTS `string_index` frame on eligible clear units, covering the full
+decoded unit. Limit access to the same audience as the logs. A missing filter
+changes only the cost of [search](query-streaming.md#shard-search). Select
+sizes and compression from the [replay](../PLAN.md#measurement-contract).
+
+The scratch format below describes the experimental writer in the current build.
+
+---
+
+## Current scratch format
+
 A live segment is one file of accepted records written through PurRDF as GTS v2.
 `SegmentWriter` in `sparrow-core` appends flushes to one file and `read_segment`
 returns the pages of one file's bytes. The [segment store](segment-store.md) is the

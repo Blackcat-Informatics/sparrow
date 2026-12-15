@@ -5,6 +5,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Performance qualification
 
+The database measurements and procedures below do not qualify the shard release.
+Use the [shard measurement contract](../PLAN.md#measurement-contract) for that release.
+
+---
+
+## Database qualification reference
+
 Measure workload shape, durability, admission and resource use together.
 Each measurement reports the input sizes and formats, record counts,
 query coverage, paging and typed refusals. Record the compiler, build

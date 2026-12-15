@@ -5,6 +5,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Native reclamation
 
+The database measurements and procedures below do not qualify the shard release.
+Use the [shard measurement contract](../PLAN.md#measurement-contract) for that release.
+
+---
+
+## Database qualification reference
+
 Sparrow must demonstrate physical recovery after logical retirement, preserve
 pinned/shared bytes, expose native failures and admit the refused write again.
 A new bounded file-compaction API is not a prerequisite, and this contract requires no new

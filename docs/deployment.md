@@ -5,6 +5,28 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Installing Sparrow on Linux
 
+## Shard deployment
+
+Use the [clean installation procedure](../MIGRATION.md) for the shard release.
+Put all runtime writes outside home directories. Use dedicated local state
+storage for active and sealed shards, catalogue state, producer spools,
+shipper checkpoints, caches and temporary files. Isolate each service's
+writable directories by identity. Send diagnostics to the system journal.
+Keep secrets and configuration separate from disposable data.
+
+Check mount identity, free space, permissions and the archive destination
+before starting writers. Avoid writing to the underlying local mount point
+when the NAS is absent. Exercise status on a fresh connection during intake
+pressure. Alert on increasing spool age, refusals, gaps and unverified copies.
+Use the [archive failure policy](archive-format.md#shard-retention).
+
+The examples below configure the database release only. Do not use its
+upgrade, recovery or file-consumption procedures for the reset.
+
+---
+
+## Current binary reference
+
 The example deployment lives in [`deploy/`](../deploy/README.md): a system
 unit, `sparrow.service`, running as the `sparrow` user, with its store and private socket under `/var/lib/sparrow/store`,
 its consume roots under `/var/lib/sparrow/intake` and its configuration in

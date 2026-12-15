@@ -5,6 +5,34 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Segment store
 
+## Shard lifecycle
+
+The shard release uses the [page format](segment-format.md#shard-pages).
+Allocate a unique sequence before writing. Bound both queue memory and the
+time a partial batch waits. Append batches and share syncs across requests.
+Readers snapshot a complete prefix and the catalogue without holding up
+the writer. A live tail also covers accepted records awaiting a roll.
+
+Roll on whichever comes first, configured age or stored size. Finish the
+current complete unit, close with the GTS index and locator, and publish
+the sealed identity before exposing the file to [archival](archive-format.md#shard-retention).
+Keep roll and index work bounded. If sealing fails, retain the file and
+report the failure. Never catalogue an incomplete file as sealed.
+
+On restart, lock the directory, validate identities and recover the complete
+readable prefix of the active shard. Report the discarded tail and any
+uncertain interval. Preserve damaged closed files, mark their coverage
+unavailable and rebuild missing catalogue entries from verified files.
+Reconcile local and remote copies by identity before resuming transfers.
+A catalogue failure cannot turn a missing interval into an empty answer.
+
+The scratch store below supplies reusable mechanisms. Its provisional limits
+and deployment restrictions describe the current binary.
+
+---
+
+## Current scratch store
+
 The segment store is a directory of live segments written by one writer thread.
 `SegmentStore` in `sparrow-core` takes requests from any number of
 `StoreAppender` handles through a bounded queue, appends them to the one open
