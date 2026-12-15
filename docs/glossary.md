@@ -5,6 +5,27 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Sparrow glossary
 
+## Shard release
+
+| Term | Meaning |
+| --- | --- |
+| Provider | A named source of log records, such as a service or journal feed. |
+| Receipt time | The instant Sparrow takes the record, used for local retention. |
+| Effective event time | The source instant, or receipt time with an explicit fallback marker. |
+| Page | A [binary unit](segment-format.md#shard-pages) of complete records with one RDF description. |
+| Shard | A time- and size-bounded GTS file. Only the active file accepts appends. |
+| Catalogue | The [ordered membership](archive-format.md#shard-retention) of local and archived shards, independent of file location. |
+| Archive | Verified NAS copies of the same sealed files. |
+| Candidate | A page that needs exact inspection under the [search rules](query-streaming.md#shard-search). |
+| Coverage | Which requested intervals and sources could be examined. Gaps survive pagination. |
+
+---
+
+## Current binary terminology
+
+<details>
+<summary>Expand the reference for the current build</summary>
+
 Each entry gives the term's meaning in Sparrow and the document that governs it.
 The governing document wins over this page. The
 [architecture](architecture.md#1-goals-and-boundaries) defines the project scope.
@@ -44,3 +65,5 @@ The governing document wins over this page. The
 | Sync thread | The thread of a segment store that syncs the open segment through its sync handle at a set interval and reports a failed sync to the writer thread. | [Segment store, section 7](segment-store.md#7-sync-and-seal-threads) |
 | Seal thread | The thread of a segment store that closes each rolled segment in roll order, syncing it, and counts the outcome. A rolled segment is not sealed until its close completes. | [Segment store, section 7](segment-store.md#7-sync-and-seal-threads) |
 | Watermark | The durable `archive:through` position: the last eviction position written to the archive and verified. Nothing after it is deleted. | [Archive format, section 7](archive-format.md#7-deletion-gate-and-store-fence) |
+
+</details>

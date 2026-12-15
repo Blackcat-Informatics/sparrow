@@ -5,56 +5,72 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Sparrow architecture
 
-This is the design contract for Sparrow's first implementation. It defines
-required behavior, selected defaults, and qualification work. The implementation
-and finite acceptance checks are complete; executable surfaces are specified in
-[Interfaces](interfaces.md).
-Production capacity claims remain limited to the measured envelopes in the
-[acceptance boundary](implementation-plan.md#current-acceptance-boundary).
+## Shard architecture
 
-The external contracts and examples are defined in [Interfaces](interfaces.md).
-The [glossary](glossary.md) names each term and the document that governs it.
+The [plan](../PLAN.md) defines release acceptance. The shard release collects
+disposable server logs. It provides best-effort delivery comparable to ordinary
+log files. Keep independent copies of irreplaceable data. Arbitrary file
+storage, per-record semantic projections, pins and public graph queries fall
+outside this design.
+
+```text
+SDK, syslog, journals, text and JSONL
+             |
+       bounded intake ──────> filtered subscribers
+             |
+       one batch writer
+             |
+       active GTS shard ────> sealed local files ────> verified NAS copies
+                                      |
+                             PF-rollset catalogue
+                                      |
+                           PurRDF page selection
+                                      |
+                       substring probes and byte checks
+                                      |
+                                  CLI and MCP
+```
+
+### Work on the intake path
+
+Parse source identity and times once. Preserve the record bytes, including
+line endings. Assign receipt time at intake. Keep a source timestamp when
+available and mark the receipt fallback otherwise. A late event can widen a
+shard's event range without changing its retention age.
+
+Use one bounded queue and one appender. The SDK and shippers send batches.
+The shipper tracks file identity, rotation and offsets at the source and sends
+records directly. Journal cursors belong to the forwarder. The daemon never
+needs ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
+Give subscribers bounded independent queues. Slow queries, disconnected tails
+and archive I/O must stay outside the writer's critical section.
+
+### Work at roll and read time
+
+The [store](segment-store.md#shard-lifecycle) seals the file in place and
+publishes catalogue membership. One [format](segment-format.md#shard-pages)
+serves both locations. The [archive](archive-format.md#shard-retention)
+changes placement without transforming the content. Rebuild derived state
+from the files. Use [PurRDF](purrdf-integration-gaps.md#shard-dependencies)
+for metadata evaluation and GTS operations. [Search](query-streaming.md#shard-search)
+reads only candidates and verifies exact record boundaries.
+
+The following database reference covers the shipped implementation. Its
+format and retention mechanisms do not carry into the shard release.
+
+---
+
+## Database implementation reference
+
+<details>
+<summary>Expand the reference for the current build</summary>
 
 ## 1. Goals and boundaries
 
-Sparrow consolidates ephemeral diagnostic artifacts into a bounded store with
-agent-oriented discovery, exact-byte inspection, and semantic queries. Its
-implementation language is Rust. The first deployment is one Linux server with
-local disks and initially under 10 GiB/day of uncompressed ingestion. Native
-RocksDB and compression dependencies are acceptable.
-
-The first version includes full JSON/JSONL and Markdown projection, structured
-and unstructured logs, live syslog, systemd journal forwarding, file/API imports, completed-file consumption,
-active-log tailing, named pins, MCP, CLI, and a Rust logging client. These ship in
-the milestones below rather than as one undifferentiated implementation.
-
-Sparrow is a low-assurance, high-throughput, searchable, centralized log store, a
-radical improvement over scattered log files. It optimizes only for speed and
-storage efficiency. A mechanism that costs speed or space without preventing a
-loss a logging store cannot tolerate is removed or relaxed, and Sparrow owes no
-more durability, privacy or tamper-evidence than the plain log files it
-replaces. Place data requiring long-term storage, privacy, encryption,
-validation or resilience in a system designed for those requirements.
-Different subsets of the same data may need different storage. Keep an
-independent copy of irreplaceable evidence. Sparrow prioritizes a fast inlet,
-deduplication and compression and keeps signatures off the ingestion hot path.
-
-Producers send Sparrow what they set aside, including cruft: material a
-producer no longer wants in its own store. Sparrow stores it as any other artifact or record and
-retires it, once the archive holds it, at `received_at + 30 days` unless a pin
-keeps it, and never deletes it before it is archived; the intake, limits and lookup are in the [cruft section of the interfaces](interfaces.md#cruft).
-
-There is one global 30-day retention policy. Per-class retention, replication,
-distributed queries, embeddings, an embedded language model, and a human
-dashboard are outside the first version. Agents perform reasoning using evidence
-and tools exposed by Sparrow.
-
-Initial sample locations were `/var/log`, application JSONL logs and
-model-inference artifact trees. Bounded
-read-only structural discovery is recorded in the
-[implementation plan](implementation-plan.md). It does not establish complete
-corpus coverage, repetition rates, size distributions, or peak ingestion rates;
-those remain performance qualification work.
+The production database build accepts files and log batches, keeps original
+bytes in RocksDB and serves projected data through the current RPC schema.
+Its pin, artifact and query rules apply only to this build. See the
+[current interface reference](interfaces.md#current-binary-reference).
 
 ## 2. Responsibilities and data flow
 
@@ -795,81 +811,4 @@ not directly comparable; any combined ranking uses an explicit PurRDF retrieval
 fusion policy. Store-backed full-text SPARQL relations use its public extension
 seams and caller-selected IRIs.
 
-## 8. Qualification, metrics, and milestones
-
-### Acceptance scenarios
-
-| Area | Required scenario and result |
-| --- | --- |
-| Bytes and projection | Retrieve exact JSON, Markdown, JSONL, CRLF logs, blank lines, binary input, and final unterminated records; validate native projections against PurRDF. |
-| Deduplication | Repeated input shares physical content/projections but preserves occurrence counts; expiring one reference does not delete another's evidence. |
-| Semantic backend | Compare representative stored-view queries with the resident PurRDF view, including cross-record joins, blank scopes, direction, triple terms, reifiers, annotations, and empty graphs. |
-| Retention | Use an injected clock to exercise the exact 30-day boundary; queries exclude expired entries while physical reclamation can lag. |
-| Pins | Exercise named creation, addition, renewal, overlap, release, expiry, name reuse, and rejected expired targets; record pins survive parent expiry without retaining unrelated records. |
-| Pressure | Evict oldest unpinned data; retain pins; backpressure when protected bytes or native reclamation prevent safe admission; keep status/release operations usable. |
-| Archive | Never retire unarchived evidence by expiry or pressure; retire it after its segment commits; keep archived pins; refuse unconfigured fenced stores, older binaries and clock regression. |
-| Consumption | Inject crashes before claim, mid-import, before publication, after durable publication, and around unlink; retain recoverability and avoid duplicate publication or deleting replacements. |
-| Linux watching | Exercise writable/read-only closes, reopen after close, multiple writers, moved-in publication, files closed before startup, new subdirectories, queue overflow, watch exhaustion, and stale path events; reconcile without treating missing events as completion. |
-| Tailing | Exercise append, unfinished records, rename rotation, completion, truncation, inode/path changes, and checkpoint recovery; expose observed gaps. |
-| Tail completion | Finalize a generation after older records have expired without replaying events or renewing retention; do not claim a complete file from surviving fragments or remove a source with unresolved capture gaps. |
-| Query evidence | Distinguish exact, certain, at-most, unknown, incomplete-index, paginated, and failed-storage responses consistently across MCP and CLI. |
-| Client transport | Verify stable retry identities, buffered versus durable acknowledgements, bounded queues, visible drops, and flush/shutdown. |
-
-These are the acceptance tests to implement with their features. Documentation
-validation checks links, examples, type/operation consistency, and agreed defaults.
-
-### Performance qualification
-
-Establish baselines for sustained input and backlog bursts, full JSON/Markdown
-projection, selective and broad queries, text search, and maintenance concurrent
-with ingestion. Use synthetic fixtures first, then representative production
-samples with recorded corpus fingerprints and size/repetition distributions.
-
-Report accepted raw bytes and records per second; projection statements and
-index bytes; end-to-end ingest/query latency distributions; process RSS and
-bounded-cache use; physical bytes by component; whole-store compression and
-deduplication ratios; write amplification; expiry/reclamation lag; and pin-held
-bytes. Measure a simulated 30-day turnover, sparse and dense pins, incompressible
-inputs, malformed records, and bursts large enough to trigger backpressure.
-
-Publish hardware, filesystem/quota, build/dependency revisions, configuration,
-corpus, measurement method, and whether the store was warm or cold. Raw payload
-compression alone is not a whole-store density result. No throughput or density
-target is claimed from preliminary sample discovery. Inaccessible inputs remain
-an explicit corpus coverage gap.
-
-Operational status exposes intake/drops, queue/flush lag, projection failures,
-active import/checkpoint states, oldest retained time, live/physical/reclaimable
-bytes, active pins, query refusals/certainty, and storage pressure. Monitor the
-effective retained window when early eviction occurs.
-
-### Implementation sequence
-
-| Milestone | Deliverable and exit criteria |
-| --- | --- |
-| 0 — Definition | These three documents agree on types, lifecycle, defaults, and interfaces. No executable scaffolding is part of this milestone. |
-| 1 — Storage and lifetime | Raw storage/retrieval, manifests, reference accounting, global expiry, disk admission, and durable named pins pass their acceptance scenarios. |
-| 2 — Import | Cap'n Proto/file streaming, idempotent import journals, durable completed-file consumption, and restart recovery pass byte/deletion scenarios. |
-| 3 — Query and agents | Native full projections, persistent graph/text adapters, coverage/certainty receipts, stdio MCP over the typed daemon client, and CLI pass semantic and interface comparisons. |
-| 4 — Continuous producers | Syslog, active tailing, and the Rust `tracing` client pass framing, rotation, checkpoint, buffering, and delivery scenarios. |
-
-Within milestone 3, prioritize the agent investigation surfaces: temporal and
-field filtering, key/value discovery, full-text logs and JSONL, and bounded
-context with exact-byte evidence. The [implementation plan](implementation-plan.md)
-subdivides these deliverables without replacing the milestone acceptance gates.
-
-Qualify each storage/index format before connecting a destructive watch to a
-production directory. Use a copy of representative inputs for that qualification;
-the later configured consume operation is the producer handoff authority.
-
-### Design references
-
-- [PurRDF backend contract](https://github.com/Blackcat-Informatics/purrdf/blob/main/docs/design/purrdf-backend-contract.md)
-- [PurRDF persistent read sessions](https://github.com/Blackcat-Informatics/purrdf/blob/main/crates/rdf-core/STORAGE.md)
-- [PurRDF JSON codec and measurements](https://github.com/Blackcat-Informatics/purrdf/tree/main/crates/json)
-- [PurRDF Markdown codec](https://github.com/Blackcat-Informatics/purrdf/tree/main/crates/markdown)
-- [PurRDF text ranking](https://github.com/Blackcat-Informatics/purrdf/tree/main/crates/text)
-- [PurRDF query governor profile](https://github.com/Blackcat-Informatics/purrdf/blob/main/docs/SPARQL-GOVERNOR-PROFILE.md)
-
-The `main` links track upstream development. Use the revision in
-`registry/compatibility.toml` when qualifying the compiled release.
+</details>

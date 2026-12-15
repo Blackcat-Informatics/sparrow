@@ -3,7 +3,44 @@ SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinform
 SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 -->
 
-# Sparrow archive format: `sparrow-archive/1`
+# Sparrow archive
+
+## Shard retention
+
+Keep up to **30 days or 50 GB** locally, whichever limit is reached first.
+Use receipt time and 50,000,000,000 stored bytes. Include the active file in
+capacity accounting. Roll it when necessary. Select the oldest closed files
+first. Archive a whole shard when its oldest receipt reaches the age limit
+or when space is needed. Younger records in the same file remain searchable
+on the NAS. Preserve room to seal the active file.
+
+Maintain a PF-rollset catalogue ordered by receipt, with member ordinals,
+counts, bounds, head and whole-file digests. Keep location separate from
+identity. Record overlapping event ranges independently. Report ordering
+anomalies and examine every possible overlap. Reconcile the catalogue
+against storage before relying on it to exclude files.
+
+1. Copy the closed file unchanged to a temporary destination on the verified
+   NAS mount. Do not re-encode, compact or strip its substring filters.
+2. Sync and verify size and file digest, publish the destination atomically
+   and persist the directory change. Reuse an existing identical copy.
+   Stop on an identity conflict.
+3. Commit verified placement, then retire the local file once readers release
+   it. A crash between steps may leave two copies. Return each record once.
+4. If the mount or verification fails, retain the local copy, report lag
+   and retry. At the safe capacity limit refuse new writes explicitly and
+   count losses. Never delete unverified data to make space.
+
+Search both locations through the [same reader](query-streaming.md#shard-search).
+Automatic NAS pruning is outside this release. The separately encoded archive
+below belongs only to the current database implementation.
+
+---
+
+## Current archive reference for `sparrow-archive/1`
+
+<details>
+<summary>Expand the reference for the current build</summary>
 
 Sparrow keeps disposable logs searchable until their 30-day deadline. Before it deletes
 aged-out evidence, it can write that evidence to a large, slower archive, such
@@ -474,3 +511,5 @@ bytes. So the cost grows with the number of segments only through the path list,
 artifact through the selected records and the joined output. The implementation and the
 multi-segment fixtures establish this shape; the peak was not measured. The artifact has no size
 ceiling of its own. There is no restore into Sparrow.
+
+</details>

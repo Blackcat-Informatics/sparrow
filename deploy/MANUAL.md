@@ -5,6 +5,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Running Sparrow by hand
 
+## Shard release
+
+Use disposable roots and isolated sockets for rehearsal. Test append, roll, tail and archive verification with synthetic records. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).
+
+The commands below apply only to the database release.
+
+---
+
+## Current binary reference
+
 Use this for diagnosis, or when systemd cannot run the unit. The unit stays
 the source of truth; these commands reproduce its environment as closely as a
 shell can. Never run a second daemon on a store another one owns: stop the

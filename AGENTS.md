@@ -11,20 +11,21 @@ before changing deployment or repository workflows.
 
 ## Scope and ownership
 
-Sparrow stores disposable logs and artifacts on one Linux server. It optimizes
-for throughput and storage efficiency. Keep independent copies of irreplaceable
-data. Reads preserve the exact bytes of accepted evidence. Retention is based on
-receipt time. Pins extend retention, and deletion requires an already verified
-archive copy.
+Follow [the delivery plan](PLAN.md) and [clean installation](MIGRATION.md).
+Sparrow collects disposable logs on one Linux host. Prioritize intake speed,
+physical I/O and storage density in that order. Keep exact record bytes in
+GTS pages and RDF metadata at page granularity. Retire a local shard only
+after verifying its archive copy. Preserve the distinction between the shard
+target and the current binary in documentation and qualification claims.
 
-Sparrow owns storage, intake, retention and pins. PurRDF owns RDF semantics,
-codecs, projections, SPARQL and text search. Use its public facade or native
-helpers before introducing another implementation. Request an upstream seam
-when no public interface supplies a needed operation.
+Sparrow owns intake, storage policy, log selection and retention. Use the
+PurRDF public facade for GTS, RDF, SPARQL and substring acceleration. Request
+missing operations upstream. Exclude artifact storage, old-store compatibility
+and conversion code from the shard release.
 
 Use a branch and keep unrelated work intact. Preserve both sides of a merge
-conflict by reading their behavior and callers. Keep live daemon, store and
-service operations under the operator's explicit control.
+conflict by reading their behavior and callers. Obtain explicit authorization for every
+live daemon, store or service operation.
 
 ## Code
 

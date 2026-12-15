@@ -5,6 +5,52 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Sparrow interfaces
 
+## Log interface
+
+These are the required behaviors of the shard release. The schema reference
+below documents the current binary. The replacement advertises its capabilities
+before accepting input. Reject incompatible clients explicitly. Preserve
+allocated wire ordinals and reserve removed methods. Keep CLI and MCP on the
+same typed client. No public SPARQL, artifact upload, graph export or pin API
+is required.
+
+| Operation | Contract |
+| --- | --- |
+| Search | Return complete matching records in a half-open time interval. Default to effective event time. Allow receipt time, provider inclusion or exclusion, host, severity, literal bytes and structured JSON field filters. |
+| Context | Read an interval around an instant or an identified record across providers. A ten-minute interval around 22:30 runs from 22:25 inclusive to 22:35 exclusive in the supplied zone. |
+| Tail | Follow new receipts with server-side filters. Stream in the CLI and use bounded resumable windows in MCP. Report an explicit gap when a subscriber falls behind. |
+| Inspect | Retrieve an occurrence by identity with original bytes, provider, host, receipt time, effective event time, clock basis and local or archive origin. |
+| Status and discovery | Answer independently of ordinary writer admission, including on fresh connections. Report intake rates, queue and spool pressure, refusals, drops, active work, archive lag and unavailable coverage. |
+
+Require explicit zones for query instants. Use stable record identity to break
+time ties. Bind a cursor to its filters and read boundary. Return continuation
+and coverage separately. An exhausted work budget or unreadable shard cannot
+produce a successful empty complete result. See [search](query-streaming.md#shard-search).
+
+### Intake receipts
+
+A buffered acknowledgement covers a complete append handed to the operating
+system. A shared sync can follow later. A crash may lose recent data and a
+retry after an uncertain response may duplicate records. Count permanent
+refusals, retries, overflow and uncertain acceptance separately. Distinguish
+local queue admission from server acceptance. Expose the limits before
+submission. Keep status usable even when ingestion saturates the server.
+
+### Investigation examples
+
+| Request | Selection and result |
+| --- | --- |
+| Find `connection refused` between two instants | Search the exact bytes across local and archived logs. Return one result per matching occurrence of a record, even if its text repeats the phrase. |
+| Follow everything except three providers | Apply the exclusion set before delivery. Keep a cursor across bounded MCP calls and flag a gap if it falls behind. |
+| What happened around 22:30 yesterday? | Resolve the date and offset first. Merge the ten-minute window across providers. Show the source clock or receipt fallback on each row. |
+
+---
+
+## Current binary reference
+
+<details>
+<summary>Expand the reference for the current build</summary>
+
 Schema 45 uses anonymous, disk-admitted immutable staging for record, text, key
 and value pages, including field filters, source-time ordering and artifact grouping. Each page remains bounded
 and replayable with the original absolute deadline; release removes only the
@@ -2341,8 +2387,7 @@ The native pattern API is in `purrdf-core`. Sparrow uses that pinned kernel
 for pattern compilation and matching.
 
 The initial agent investigation surfaces include `keys_list`, `values_search`,
-and `records_context`, as detailed in the
-[implementation plan](implementation-plan.md). JSON fields use native RFC 6901
+and `records_context`, as specified below. JSON fields use native RFC 6901
 pointers and occurrence identities. Key presence counts distinguish records from
 value occurrences; absent fields, nulls, and duplicate members remain distinct.
 Value operators identify their lexical or decoded semantics. Field and text
@@ -6026,3 +6071,5 @@ This read does not advance intake, synchronize buffered writes, retire evidence,
 renew pins or run compaction. Logical retirement eligibility never certifies
 physical bytes freed or recovery of storage admission. Forced bounded physical
 reclamation and sustained operational qualification remain separate requirements.
+
+</details>

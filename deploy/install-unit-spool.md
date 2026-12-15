@@ -5,6 +5,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Install a unit spool
 
+## Shard release
+
+Start journal collection at a fresh cursor. Send new records through the shipper and bound outage buffering outside home directories. Never replay a discarded store’s queue. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).
+
+The commands below apply only to the database release.
+
+---
+
+## Current binary reference
+
 This guide installs one spool for the journal lines of one system unit, through the tracked program
 `deploy/libexec/sparrow-unit-spool`, and ships them to the store under their own shipper source. It applies
 "Spooling one unit's journal lines" in `../docs/deployment.md`. A unit that already has a spool is not installed

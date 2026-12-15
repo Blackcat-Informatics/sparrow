@@ -5,18 +5,18 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 # Contributing to Sparrow
 
 Thanks for your interest in Sparrow. This repository holds the Rust workspace
-for the diagnostic evidence service: the storage core, the server with its
+for the single-host log service: the storage core, the server with its
 Cap'n Proto RPC, CLI and stdio MCP adapter, and the producer client. The
 RAF helper census guards against duplicated code. Issues and pull requests
 are welcome.
 
-Read [the architecture](docs/architecture.md) and
+Read [the delivery plan](PLAN.md), [the architecture](docs/architecture.md) and
 [the interfaces](docs/interfaces.md) before changing behaviour.
 
 ## Ways to contribute
 
 - **Report a bug or request a feature.** Open an issue with a minimal
-  reproduction: the input artifact, the command or RPC call, and what Sparrow
+  reproduction: a sanitized input record, the command or RPC call, and what Sparrow
   reported.
 - **Fix a bug or add a feature.** Open a pull request against `main` from a
   topic branch.
