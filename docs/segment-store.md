@@ -33,6 +33,9 @@ and deployment restrictions describe the current binary.
 
 ## Current scratch store
 
+<details>
+<summary>Expand the reference for the current build</summary>
+
 The segment store is a directory of live segments written by one writer thread.
 `SegmentStore` in `sparrow-core` takes requests from any number of
 `StoreAppender` handles through a bounded queue, appends them to the one open
@@ -383,3 +386,5 @@ of unknown durability.
   a segment location carries the `segment` member, which a binary before schema 76 rejects,
   so rolling back discards the scratch store with those rows. The segment writer and
   reader stay as they are.
+
+</details>

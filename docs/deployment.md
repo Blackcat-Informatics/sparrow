@@ -27,6 +27,9 @@ upgrade, recovery or file-consumption procedures for the reset.
 
 ## Current binary reference
 
+<details>
+<summary>Expand the reference for the current build</summary>
+
 The example deployment lives in [`deploy/`](../deploy/README.md): a system
 unit, `sparrow.service`, running as the `sparrow` user, with its store and private socket under `/var/lib/sparrow/store`,
 its consume roots under `/var/lib/sparrow/intake` and its configuration in
@@ -1126,3 +1129,5 @@ under the advertised limits as they stand, so a change of limits is absorbed. A 
 whose span the new limits no longer admit cannot be cut again, because later parts start where
 it ends: the claim stays pending, holding its source, until limits that admit that span are
 restored. No retirement removes such a claim while its source is held.
+
+</details>

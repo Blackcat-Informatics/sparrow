@@ -62,39 +62,15 @@ format and retention mechanisms do not carry into the shard release.
 
 ## Database implementation reference
 
+<details>
+<summary>Expand the reference for the current build</summary>
+
 ## 1. Goals and boundaries
 
-Sparrow consolidates ephemeral diagnostic artifacts into a bounded store with
-agent-oriented discovery, exact-byte inspection, and semantic queries. Its
-implementation language is Rust. The first deployment is one Linux server with
-local disks and initially under 10 GiB/day of uncompressed ingestion. Native
-RocksDB and compression dependencies are acceptable.
-
-The first version includes full JSON/JSONL and Markdown projection, structured
-and unstructured logs, live syslog, systemd journal forwarding, file/API imports, completed-file consumption,
-active-log tailing, named pins, MCP, CLI, and a Rust logging client. These ship in
-the milestones below rather than as one undifferentiated implementation.
-
-Sparrow is a low-assurance, high-throughput, searchable, centralized log store, a
-radical improvement over scattered log files. It optimizes only for speed and
-storage efficiency. A mechanism that costs speed or space without preventing a
-loss a logging store cannot tolerate is removed or relaxed, and Sparrow owes no
-more durability, privacy or tamper-evidence than the plain log files it
-replaces. Place data requiring long-term storage, privacy, encryption,
-validation or resilience in a system designed for those requirements.
-Different subsets of the same data may need different storage. Keep an
-independent copy of irreplaceable evidence. Sparrow prioritizes a fast inlet,
-deduplication and compression and keeps signatures off the ingestion hot path.
-
-Producers send Sparrow what they set aside, including cruft: material a
-producer no longer wants in its own store. Sparrow stores it as any other artifact or record and
-retires it, once the archive holds it, at `received_at + 30 days` unless a pin
-keeps it, and never deletes it before it is archived; the intake, limits and lookup are in the [cruft section of the interfaces](interfaces.md#cruft).
-
-There is one global 30-day retention policy. Per-class retention, replication,
-distributed queries, embeddings, an embedded language model, and a human
-dashboard are outside the first version. Agents perform reasoning using evidence
-and tools exposed by Sparrow.
+The production database build accepts files and log batches, keeps original
+bytes in RocksDB and serves projected data through the current RPC schema.
+Its pin, artifact and query rules apply only to this build. See the
+[current interface reference](interfaces.md#current-binary-reference).
 
 ## 2. Responsibilities and data flow
 
@@ -834,3 +810,5 @@ Scores identify their corpus/scope and profile. Different scopes' raw scores are
 not directly comparable; any combined ranking uses an explicit PurRDF retrieval
 fusion policy. Store-backed full-text SPARQL relations use its public extension
 seams and caller-selected IRIs.
+
+</details>

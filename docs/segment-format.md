@@ -37,6 +37,9 @@ The scratch format below describes the experimental writer in the current build.
 
 ## Current scratch format
 
+<details>
+<summary>Expand the reference for the current build</summary>
+
 A live segment is one file of accepted records written through PurRDF as GTS v2.
 `SegmentWriter` in `sparrow-core` appends flushes to one file and `read_segment`
 returns the pages of one file's bytes. The [segment store](segment-store.md) is the
@@ -269,3 +272,5 @@ the page key.
 
 A changed meaning takes a new predicate IRI. A reader refuses a predicate it does
 not know.
+
+</details>

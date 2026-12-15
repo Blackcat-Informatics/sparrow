@@ -36,9 +36,20 @@ refusals, retries, overflow and uncertain acceptance separately. Distinguish
 local queue admission from server acceptance. Expose the limits before
 submission. Keep status usable even when ingestion saturates the server.
 
+### Investigation examples
+
+| Request | Selection and result |
+| --- | --- |
+| Find `connection refused` between two instants | Search the exact bytes across local and archived logs. Return one result per matching occurrence of a record, even if its text repeats the phrase. |
+| Follow everything except three providers | Apply the exclusion set before delivery. Keep a cursor across bounded MCP calls and flag a gap if it falls behind. |
+| What happened around 22:30 yesterday? | Resolve the date and offset first. Merge the ten-minute window across providers. Show the source clock or receipt fallback on each row. |
+
 ---
 
 ## Current binary reference
+
+<details>
+<summary>Expand the reference for the current build</summary>
 
 Schema 45 uses anonymous, disk-admitted immutable staging for record, text, key
 and value pages, including field filters, source-time ordering and artifact grouping. Each page remains bounded
@@ -6060,3 +6071,5 @@ This read does not advance intake, synchronize buffered writes, retire evidence,
 renew pins or run compaction. Logical retirement eligibility never certifies
 physical bytes freed or recovery of storage admission. Forced bounded physical
 reclamation and sustained operational qualification remain separate requirements.
+
+</details>

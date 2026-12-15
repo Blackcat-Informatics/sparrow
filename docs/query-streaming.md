@@ -38,6 +38,9 @@ The database paging contract below applies only to the current build.
 
 ## Current binary reference
 
+<details>
+<summary>Expand the reference for the current build</summary>
+
 Record, text, key and value queries stage their complete admitted result metadata
 incrementally into an anonymous disk file before publishing a page. This includes
 field qualification, source-time ordering, native ranked text and artifact grouping.
@@ -237,3 +240,5 @@ descriptors remain normal inspection races; other inspection errors fail.
 The existing fault-endpoint scenario separately checks four-call admission,
 notification cancellation, partial framing and session responsiveness. These
 are focused scenarios, not sustained production cancellation-load acceptance.
+
+</details>

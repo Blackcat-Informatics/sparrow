@@ -39,6 +39,9 @@ below belongs only to the current database implementation.
 
 ## Current archive reference for `sparrow-archive/1`
 
+<details>
+<summary>Expand the reference for the current build</summary>
+
 Sparrow keeps disposable logs searchable until their 30-day deadline. Before it deletes
 aged-out evidence, it can write that evidence to a large, slower archive, such
 as a NAS. This document defines the archive's on-disk format, the write
@@ -508,3 +511,5 @@ bytes. So the cost grows with the number of segments only through the path list,
 artifact through the selected records and the joined output. The implementation and the
 multi-segment fixtures establish this shape; the peak was not measured. The artifact has no size
 ceiling of its own. There is no restore into Sparrow.
+
+</details>

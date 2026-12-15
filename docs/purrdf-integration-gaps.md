@@ -15,7 +15,7 @@ lock and the revision for the helper census serve separate purposes.
   for live compression, incremental metadata, closing indexes, summaries,
   range reads and the `string_index` selection and trust rules. Use
   [PF-rollset](https://github.com/Blackcat-Informatics/gmeow-gts/blob/main/docs/v2/PF-rollset.md)
-  for catalogue membership. Substring selection is a release dependency
+  for catalogue membership. The proposed substring facility is a release dependency
   even when a particular page lacks a filter.
 - Use [PurRDF](https://github.com/Blackcat-Informatics/purrdf/blob/main/crates/rdf/src/gts/segment_set.rs)
   for the segment set and fallible query view. Keep statements disjoint across
@@ -32,6 +32,9 @@ The database integration below describes the currently linked implementation.
 ---
 
 ## Current binary reference
+
+<details>
+<summary>Expand the reference for the current build</summary>
 
 Sparrow uses the pinned PurRDF release for native RDF, SPARQL and text work.
 The [architecture](architecture.md) describes the ownership boundary, and
@@ -83,3 +86,5 @@ cover selected graph, text, explanation and whole-store admission cases.
 The [synthetic turnover results](turnover-qualification.md#schema-62-retention-and-native-compaction-policy)
 cover logical graph closure after retirement. Production-scale query
 latency and capacity require separate workloads.
+
+</details>
