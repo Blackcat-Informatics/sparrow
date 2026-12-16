@@ -134,9 +134,14 @@ fn group_by_key(flush: &[SegmentBatch<'_>]) -> Vec<Vec<usize>> {
 }
 
 /// Cut the records of one group into pages: a page holds at most
-/// [`PAGE_BYTES_MAX`] bytes and [`PAGE_RECORDS_MAX`] records, and a record
+/// `page_bytes_max` bytes and [`PAGE_RECORDS_MAX`] records, and a record
 /// longer than the byte limit is a page of its own.
-fn cut_pages(records: &[Placed], group: Range<usize>, pages: &mut Vec<PagePlan>) {
+fn cut_pages(
+    records: &[Placed],
+    group: Range<usize>,
+    page_bytes_max: usize,
+    pages: &mut Vec<PagePlan>,
+) {
     let mut open: Option<(usize, usize)> = None;
     for at in group.clone() {
         let Some(record) = records.get(at) else {
@@ -144,7 +149,7 @@ fn cut_pages(records: &[Placed], group: Range<usize>, pages: &mut Vec<PagePlan>)
         };
         let length = record.bytes.len();
         if let Some((start, bytes)) = open {
-            let fits = bytes + length <= PAGE_BYTES_MAX && at - start < PAGE_RECORDS_MAX;
+            let fits = bytes + length <= page_bytes_max && at - start < PAGE_RECORDS_MAX;
             if fits {
                 open = Some((start, bytes + length));
                 continue;
@@ -152,7 +157,7 @@ fn cut_pages(records: &[Placed], group: Range<usize>, pages: &mut Vec<PagePlan>)
             push_page(records, pages, start..at);
             open = None;
         }
-        if length > PAGE_BYTES_MAX {
+        if length > page_bytes_max {
             push_page(records, pages, at..at + 1);
         } else {
             open = Some((at, length));
@@ -185,6 +190,7 @@ pub(super) fn plan(
     flush: &[SegmentBatch<'_>],
     first_page: u64,
     first_ordinal: u64,
+    page_bytes_max: usize,
 ) -> Result<Layout, SegmentError> {
     for (index, batch) in flush.iter().enumerate() {
         check_batch(index, batch)?;
@@ -220,7 +226,12 @@ pub(super) fn plan(
     }
     let mut group_start = 0;
     for end in group_ends {
-        cut_pages(&layout.records, group_start..end, &mut layout.pages);
+        cut_pages(
+            &layout.records,
+            group_start..end,
+            page_bytes_max,
+            &mut layout.pages,
+        );
         group_start = end;
     }
     let pages = u64::try_from(layout.pages.len())

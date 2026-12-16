@@ -295,7 +295,7 @@ impl SegmentWriter {
             return Err(failure);
         }
         let written = self.shared.with(|state| state.written);
-        let layout = layout::plan(flush, self.pages, written.records)?;
+        let layout = layout::plan(flush, self.pages, written.records, layout::PAGE_BYTES_MAX)?;
         if layout.pages.is_empty() {
             return Ok(layout.ranges);
         }
