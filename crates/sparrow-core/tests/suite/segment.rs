@@ -758,6 +758,10 @@ fn check_cut(cut: &[u8], expected: &Expectation<'_>) {
     let trailing = at - complete_end;
     assert_eq!(read.end.trailing_bytes, trailing, "trailing bytes at {at}");
     assert_eq!(read.pages.len(), pages, "pages at {at}");
+    assert!(
+        read.pages.iter().all(|page| page.is_borrowed()),
+        "a cut file's pages borrow the input, so no cut copies more than it holds, at {at}"
+    );
     let found = found_records(&read);
     let records: usize = expected
         .records_in_group
@@ -948,6 +952,10 @@ fn a_file_holding_parity_cut_near_each_parity_frame_reads_as_its_prefix() {
         let read =
             read_segment(cut, SEQUENCE).unwrap_or_else(|error| panic!("cut at {at}: {error:?}"));
         let groups = quads.iter().filter(|end| **end <= at).count();
+        assert!(
+            read.pages.iter().all(|page| page.is_borrowed()),
+            "borrowed at {at}"
+        );
         let found = found_records(&read);
         assert_eq!(found.len(), groups * PAGES_PER_FLUSH, "records at {at}");
         for (record, bytes) in found.iter().zip(&expected) {
