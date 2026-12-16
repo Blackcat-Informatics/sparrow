@@ -810,20 +810,23 @@ mod tests {
     #[test]
     fn completed_path_open_refuses_symlinks_directories_and_fifos_without_waiting() {
         let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("file");
+        // TMPDIR can name a symlink (the build wrapper points it at /bt), and the
+        // no-follow open rejects every symlink in its path. Use the resolved directory.
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let file = root.join("file");
         std::fs::write(&file, b"source").unwrap();
         super::open_completed_file(&file).unwrap();
-        let link = directory.path().join("link");
+        let link = root.join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(super::open_completed_file(&link).is_err());
-        let parent_link = directory.path().join("parent-link");
-        std::os::unix::fs::symlink(directory.path(), &parent_link).unwrap();
+        let parent_link = root.join("parent-link");
+        std::os::unix::fs::symlink(&root, &parent_link).unwrap();
         assert!(super::open_completed_file(&parent_link.join("file")).is_err());
         assert!(matches!(
-            super::open_completed_file(directory.path()),
+            super::open_completed_file(&root),
             Err(crate::Error::InvalidArgument(_))
         ));
-        let fifo = directory.path().join("fifo");
+        let fifo = root.join("fifo");
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
             &fifo,
