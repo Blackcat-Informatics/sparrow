@@ -28325,3 +28325,61 @@ fn many_small_providers_are_stored_without_a_database_write_or_a_sync_each() {
         stats.requests
     );
 }
+
+/// Value: a tail batch through the segment route is stored in the segment and its checkpoint
+/// advances in the registry the existing reader uses. Protects: an accepted batch carries a
+/// segment receipt, the generation reads back at the batch's end offset and record count, and
+/// a replayed batch is refused by the checkpoint before anything is appended, leaving the
+/// checkpoint and the segment where the first acceptance left them.
+#[test]
+fn a_tail_batch_through_the_segment_route_advances_its_checkpoint_once() {
+    use sparrow_core::{InstanceRole, TailStart};
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    store.watch_registry_replace(None, b"registered").unwrap();
+    let declaration = TailStart {
+        request_id: "segment-tail-start".into(),
+        watch: "tail".into(),
+        watch_revision: 1,
+        directories: CONSUMPTION_DIRECTORIES,
+        path: b"active.log".to_vec(),
+        source: "segment-tail".into(),
+        format: "log".into(),
+        device: 1,
+        inode: 7,
+    };
+    let generation = store.tail_start(&declaration, 1).unwrap();
+    let records = || store.segment_store().unwrap().stats().records;
+
+    let first = store
+        .tail_append(&generation.id, 0, b"one\ntwo\n", false, 2)
+        .unwrap();
+    assert!(first.artifact.unwrap().segment_receipt.is_some());
+    let row = store.tail_generation(&generation.id).unwrap();
+    assert_eq!((row.offset, row.records), (8, 2));
+    assert_eq!(records(), 2);
+
+    let replay = store
+        .tail_append(&generation.id, 0, b"one\ntwo\n", false, 3)
+        .unwrap_err();
+    assert_eq!(replay.code, "CONFLICT", "{replay}");
+    let row = store.tail_generation(&generation.id).unwrap();
+    assert_eq!((row.offset, row.records), (8, 2));
+    assert_eq!(records(), 2, "a refused replay appends nothing");
+
+    store
+        .tail_append(&generation.id, 8, b"three\n", false, 4)
+        .unwrap();
+    let row = store.tail_generation(&generation.id).unwrap();
+    assert_eq!((row.offset, row.records), (14, 3));
+    assert_eq!(records(), 3);
+}

@@ -51,7 +51,17 @@ allocation by reference to this document.
 The stored format is fixed. A scratch-role daemon configured with `segment_store_path`
 takes its inline intake through this store alone, with no database row read or written and
 no writer lock, and its `sequenceRead` method reads from it; a production daemon never opens
-it and takes intake through the database. A retried request is appended again. The scratch contract, including its at-least-once
+it and takes intake through the database. A retried request is appended again.
+
+Tail origins are the one exception to the no-database-write rule. The tail checkpoint is one
+shared database row that the tail reader and the replay check read, and the file forwarders
+carry most of the traffic, so a tail batch is appended to the segment store first and its
+checkpoint row is committed to the database after the append. A batch the checkpoint refuses,
+a replay among them, is refused with `CONFLICT` before anything is appended. A crash between
+the append and the commit leaves the checkpoint behind the segment, and the retry appends the
+records again.
+
+The scratch contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
 default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
