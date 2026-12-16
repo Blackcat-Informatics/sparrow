@@ -2179,6 +2179,67 @@ impl Store {
         segments.records_between(sequence, first, end)
     }
 
+    /// Accept one request into the segment store alone: no database row is read or
+    /// written and the writer lock is not taken. The receipt returns once the flush that
+    /// holds the records is written to the operating system; the sync thread makes it
+    /// durable on its own interval, shared across requests. The artifact names the
+    /// segment, the receipt time and the ordinals the records received; it has no
+    /// record identities because no record row exists. A retry appends the records again
+    /// (at-least-once), and the producer, receiver and tail positions of the origin are
+    /// not kept: a tail checkpoint is refused for that reason.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` for a tail origin, `RESOURCE_LIMIT` for a request over the
+    /// inline bound or a record over the record bound, a retryable `RESOURCE_LIMIT` when
+    /// the segment store's queue stays full, and the segment store's other errors.
+    fn ingest_segment(
+        &self,
+        source: &str,
+        format: &str,
+        bytes: &[u8],
+        origin: ingest::Origin<'_>,
+        intake: Option<intake::Intake>,
+        now: u64,
+    ) -> Result<Artifact, Error> {
+        if bytes.len() > INLINE_ARTIFACT_BYTES {
+            return Err(batch_bound(
+                origin,
+                "inline ingestion carries at most 16 MiB; stage a larger artifact through import_begin",
+            ));
+        }
+        if origin.tail().is_some() {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a segment-store instance keeps no tail checkpoint; it takes no tail batch",
+            ));
+        }
+        let ends: Vec<usize> = origin.layout().map_or_else(
+            || record_ends(format, bytes, true).collect(),
+            |layout| layout.ends.clone(),
+        );
+        let receipt = self.append_records(source, format, bytes, ends)?;
+        Ok(Artifact {
+            buffered: None,
+            id: random_id("artifact")?,
+            source: source.to_owned(),
+            format: format.to_owned(),
+            received_at: receipt.as_ref().map_or(now, |r| r.received_at_ms),
+            expires_at: now.checked_add(RETENTION_MS).ok_or_else(|| {
+                Error::new(
+                    "INVALID_ARGUMENT",
+                    "acceptance timestamp overflows retention deadline",
+                )
+            })?,
+            byte_length: bytes.len() as u64,
+            payload_id: format!("blake3:{}", hex::encode(blake3::hash(bytes).as_bytes())),
+            record_ids: Vec::new(),
+            intake,
+            segment_receipt: receipt,
+            chunks: Vec::new(),
+            evicted: false,
+        })
+    }
+
     /// Append one accepted request to the segment store, split into the records `ends`
     /// marks. Without a segment store, nothing is appended and no receipt is returned.
     fn append_records(
@@ -2457,6 +2518,9 @@ impl Store {
                 consumption::SET_INTAKE_REFUSAL,
             ));
         }
+        if self.segments.is_some() {
+            return self.ingest_segment(source, format, bytes, origin, intake, now);
+        }
         let writer = self.lock()?;
         if bytes.len() > INLINE_ARTIFACT_BYTES {
             return Err(batch_bound(
@@ -2633,11 +2697,7 @@ impl Store {
             chunks: Vec::new(),
             evicted: false,
         };
-        let (mut batch, mut artifact, estimate) = prepared.finish_artifact(artifact)?;
-        // A scratch instance appends before the commit, so every committed artifact has its
-        // records in the segment. A commit that then fails leaves records in the segment that
-        // no artifact names, and a retry appends them again; segment records are at-least-once.
-        artifact.segment_receipt = self.append_records(source, format, bytes, ends)?;
+        let (mut batch, artifact, estimate) = prepared.finish_artifact(artifact)?;
         put(&mut batch, &artifact.id, &artifact);
         recordless::publish(&mut batch, &artifact)?;
         writer.ingest_receipt(&mut batch, request_id, &artifact, origin, now)?;

@@ -28024,8 +28024,8 @@ fn eviction_clears_a_records_chunk_list_in_the_write_that_marks_it_evicted() {
 /// Value: only a scratch instance holds a segment store, and only its new acceptances reach
 /// it. Protects: a production instance and an instance with no role refuse to open one, so
 /// their acceptances carry no segment receipt; a scratch instance opens one once, appends
-/// each new acceptance with the record ordinals the artifact stores, and appends nothing for
-/// a replayed request.
+/// each acceptance with its record ordinals and stores no database row for it, and a retried
+/// request id is appended again (at-least-once).
 #[test]
 fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
     use sparrow_core::InstanceRole;
@@ -28063,8 +28063,9 @@ fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
     assert_eq!(receipt.ranges.len(), 1);
     assert_eq!(
         receipt.ranges[0].end.get() - receipt.ranges[0].start.get(),
-        first.record_ids.len() as u64
+        2
     );
+    assert_eq!(store.artifact(&first.id).unwrap_err().code, "NOT_FOUND");
     let next = store.ingest("r2", "source", "log", b"c\n", 2).unwrap();
     let next = next
         .segment_receipt
@@ -28072,9 +28073,12 @@ fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
     assert_eq!(next.sequence, receipt.sequence);
     assert_eq!(next.ranges[0].start, receipt.ranges[0].end);
 
-    let replay = store.ingest("r1", "source", "log", b"a\nb\n", 3).unwrap();
-    assert!(replay.segment_receipt.is_none(), "a replay appends nothing");
-    assert_eq!(store.segment_store().unwrap().stats().records, 3);
+    let retry = store.ingest("r1", "source", "log", b"a\nb\n", 3).unwrap();
+    assert!(
+        retry.segment_receipt.is_some(),
+        "a retry appends the records again"
+    );
+    assert_eq!(store.segment_store().unwrap().stats().records, 5);
 }
 
 /// Value: a scratch store with a segment store refuses to publish a staged import, and
@@ -28157,7 +28161,7 @@ fn a_scratch_acceptance_is_appended_and_read_back_by_receipt_time() {
     let read = segment
         .records_received_between(receipt.received_at_ms, receipt.received_at_ms + 1)
         .unwrap();
-    assert_eq!(read.len(), accepted.record_ids.len());
+    assert_eq!(read.len(), 2);
     assert_eq!(read[0].sequence, receipt.sequence.unwrap());
     assert_eq!(read[0].ordinal, receipt.ranges[0].start);
     assert!(
@@ -28172,12 +28176,12 @@ fn a_scratch_acceptance_is_appended_and_read_back_by_receipt_time() {
     assert!(before.is_empty());
 }
 
-/// Value: an acceptance's segment location is stored with its artifact and read back
-/// after a reopen, so the payload lookup can say which segment holds its records. Protects:
-/// a scratch acceptance's location survives a restart unchanged, and a production acceptance
-/// stores none and reads as absent.
+/// Value: a scratch acceptance leaves no database row, and an instance with no segment store
+/// keeps its artifact row. Protects: the artifact of a segment-store acceptance is not found
+/// after a reopen, its records are still in the segment, and a production acceptance stores
+/// none of the segment location and reads as absent.
 #[test]
-fn a_scratch_acceptance_keeps_its_segment_location_across_a_reopen() {
+fn a_scratch_acceptance_leaves_no_database_row_and_a_production_one_does() {
     use sparrow_core::InstanceRole;
     let with = |role| Config {
         instance_role: role,
@@ -28198,8 +28202,9 @@ fn a_scratch_acceptance_keeps_its_segment_location_across_a_reopen() {
 
     let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
     store.open_segment_store(segments.path()).unwrap();
-    let stored = store.artifact(&accepted.id).unwrap();
-    assert_eq!(stored.segment_receipt, Some(location));
+    assert_eq!(store.artifact(&accepted.id).unwrap_err().code, "NOT_FOUND");
+    let sequence = location.sequence.expect("a sequence");
+    assert_eq!(store.segment_records(sequence, 0, 2).unwrap().len(), 2);
 
     let production = tempfile::tempdir().unwrap();
     let plain = Store::open(production.path(), with(None)).unwrap();
@@ -28207,34 +28212,6 @@ fn a_scratch_acceptance_keeps_its_segment_location_across_a_reopen() {
     assert!(unlocated.segment_receipt.is_none());
     let read_back = plain.artifact(&unlocated.id).unwrap();
     assert!(read_back.segment_receipt.is_none());
-}
-
-/// Value: a scratch acceptance whose artifact row names a segment location expires with
-/// the rest of the store. Protects: retirement accepts the `segment` member of an artifact
-/// row, so expiry reads and deletes it without a storage failure.
-#[test]
-fn a_scratch_acceptance_with_a_segment_location_expires_without_refusal() {
-    use sparrow_core::{EvictionLimits, InstanceRole};
-    let with = |role| Config {
-        instance_role: role,
-        ..config()
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let segments = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
-    store.open_segment_store(segments.path()).unwrap();
-    let accepted = store
-        .ingest("expiry-located", "source", "log", b"old\n", 0)
-        .unwrap();
-    assert!(accepted.segment_receipt.is_some());
-    let limits = EvictionLimits::default();
-    loop {
-        let report = store.expire_bounded(31 * DAY, limits).unwrap();
-        if !report.continuation {
-            break;
-        }
-    }
-    assert_eq!(store.artifact(&accepted.id).unwrap_err().code, "NOT_FOUND");
 }
 
 /// Value: the records of a segment are read back by sequence and ordinal range, in
@@ -28279,4 +28256,72 @@ fn a_scratch_segment_reads_back_by_ordinal_range() {
         .segment_records(sparrow_core::SegmentSequence::new(9999), 0, 1)
         .unwrap_err();
     assert_eq!(absent.code, "NOT_FOUND", "{absent}");
+}
+
+/// Value: many small providers reach the segment store without a database write and without
+/// a sync of their own. Protects: concurrent single-record requests from distinct sources
+/// are each answered with a receipt, every record is stored once, the database directory is
+/// unchanged by the intake, and the syncs the store ran are fewer than its requests.
+#[test]
+fn many_small_providers_are_stored_without_a_database_write_or_a_sync_each() {
+    use sparrow_core::InstanceRole;
+    const PROVIDERS: usize = 64;
+    const REQUESTS: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let snapshot = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                (
+                    entry.file_name(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = snapshot();
+    let store = &store;
+    std::thread::scope(|scope| {
+        for provider in 0..PROVIDERS {
+            scope.spawn(move || {
+                for request in 0..REQUESTS {
+                    let accepted = store
+                        .ingest(
+                            &format!("p{provider}-{request}"),
+                            &format!("provider-{provider}"),
+                            "log",
+                            b"one line\n",
+                            1,
+                        )
+                        .unwrap();
+                    assert!(accepted.segment_receipt.is_some());
+                }
+            });
+        }
+    });
+    assert_eq!(snapshot(), before, "the intake wrote to the database");
+    let stats = store.segment_store().unwrap().stats();
+    assert_eq!(stats.requests, (PROVIDERS * REQUESTS) as u64);
+    assert_eq!(stats.records, (PROVIDERS * REQUESTS) as u64);
+    assert!(
+        stats.syncs < stats.requests,
+        "{} syncs for {} requests",
+        stats.syncs,
+        stats.requests
+    );
 }

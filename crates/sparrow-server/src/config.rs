@@ -994,6 +994,26 @@ mod tests {
         assert!(scratch.segment_store().is_some());
     }
 
+    /// INVARIANT: a production daemon, which never opens a segment store, takes intake through
+    /// the database route: the accepted artifact is stored there and carries no segment receipt.
+    #[test]
+    fn a_production_daemon_takes_intake_through_the_database_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("store");
+        let config =
+            sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let base = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{base}instance_role = \"production\"\n")).unwrap();
+        let store = ServerConfig::read(&config).unwrap().open_store().unwrap();
+        assert!(store.segment_store().is_none());
+        let accepted = store
+            .ingest("request-1", "host.example", "log", b"one\ntwo\n", 1_000)
+            .unwrap();
+        assert!(accepted.segment_receipt.is_none());
+        assert_eq!(accepted.record_ids.len(), 2);
+        assert_eq!(store.artifact(&accepted.id).unwrap().id, accepted.id);
+    }
+
     #[test]
     fn server_toml_example_documents_every_ingest_key() {
         let example = include_str!("../../../deploy/config/server.toml.example");

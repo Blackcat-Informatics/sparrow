@@ -20010,12 +20010,11 @@ async fn client_cut_parts_are_accepted_by_the_daemon_and_one_more_unit_is_refuse
         .await;
 }
 
-/// Value: a record accepted by a scratch daemon reads back through `payloadLookup` with
-/// its segment location, and through `sequenceRead` by ordinal range with its bytes. Protects:
-/// the payload entry names the segment and ordinals that hold the accepted records, and a
-/// range read returns exactly those records' bytes in order.
+/// Value: a record accepted by a scratch daemon reads back through `sequenceRead` by the
+/// ordinal range its receipt names. Protects: the receipt names the segment and ordinals that
+/// hold the accepted records, and a range read returns exactly those records' bytes in order.
 #[tokio::test(flavor = "current_thread")]
-async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
+async fn a_scratch_daemon_reads_a_record_back_by_ordinal() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let dir = tempfile::tempdir().unwrap();
@@ -20047,12 +20046,6 @@ async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
                 .to_str()
                 .unwrap()
                 .to_owned();
-            let payload_id = artifact
-                .get_payload_id()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned();
             let receipt = match artifact.get_segment_receipt().unwrap().which().unwrap() {
                 wire::optional_segment_receipt::Value(value) => value.unwrap(),
                 wire::optional_segment_receipt::Absent(()) => {
@@ -20060,23 +20053,7 @@ async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
                 }
             };
 
-            let mut lookup = client.payload_lookup_request();
-            let mut query = lookup.get().init_query();
-            query.set_store_id(&store_id);
-            query.set_schema_version(sparrow_client::SCHEMA_VERSION);
-            query.set_payload_id(&payload_id);
-            query.set_page_size(10);
-            let response = lookup.send().promise.await.unwrap();
-            let page = rpc_ok(response.get().unwrap().get_result().unwrap());
-            let located = page.get_segment_receipts().unwrap();
-            assert_eq!(located.len(), 1);
-            let location = match located.get(0).which().unwrap() {
-                wire::optional_segment_receipt::Value(value) => value.unwrap(),
-                wire::optional_segment_receipt::Absent(()) => {
-                    panic!("the payload lookup names the segment that holds the record")
-                }
-            };
-            assert_eq!(location.get_sequence(), receipt.get_sequence());
+            let location = receipt;
             assert_eq!(location.get_first_ordinal(), 0);
             assert_eq!(location.get_last_ordinal(), 1);
 
