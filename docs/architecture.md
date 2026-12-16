@@ -55,6 +55,27 @@ from the files. Use [PurRDF](purrdf-integration-gaps.md#shard-dependencies)
 for metadata evaluation and GTS operations. [Search](query-streaming.md#shard-search)
 reads only candidates and verifies exact record boundaries.
 
+### Page, roll and compression selection
+
+The shard release compresses each page with GTS live compression at zstd
+level 3, the level of the rotated-file control measured on the frozen log
+corpus. The control rotated at 64 MiB and stored 0.155 of its input.
+Each shard rolls on whichever comes first: its stored size reaching 64 MiB or
+its configured age. Matching the control's rotation size keeps the ratio
+comparison like for like.
+
+A page holds complete records of one provider, host and format, bounded at
+16,384 bytes. An admitted record larger than the bound occupies a page alone.
+The bound follows from the range-read constraint on content-defined chunks in
+the [page format](segment-format.md#shard-pages). Only the 64 MiB control has a
+measured ratio. The page-size ratio at 16,384 bytes is not measured. Expect
+it to be worse than the control, because a small unit compresses less; the
+selection is final only after that measurement.
+
+The `string_index` filter stays optional. Its selection and trust rules come
+from the upstream GTS scheme. It is not implemented in this release, so search
+reads every candidate page's bytes until that capability is available.
+
 The following database reference covers the shipped implementation. Its
 format and retention mechanisms do not carry into the shard release.
 
