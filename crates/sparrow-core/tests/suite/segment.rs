@@ -1049,3 +1049,58 @@ fn ingestion_accepts_the_six_labels_and_refuses_any_other_with_the_same_error() 
         );
     }
 }
+
+/// Write `flush` and return the closed file's bytes with the ordinals `append`
+/// returned.
+fn write_flushes(flushes: &[&[Owned]]) -> (Vec<u8>, Vec<Vec<Range<Ordinal>>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    let ranges = flushes
+        .iter()
+        .map(|flush| writer.append(&views(flush)).unwrap())
+        .collect();
+    writer.close().unwrap();
+    (fs::read(segment_path(dir.path())).unwrap(), ranges)
+}
+
+/// A record over the page bound is a page of its own between pages of its
+/// neighbours, a record of exactly the bound shares a page, and every record reads
+/// back byte for byte.
+#[test]
+fn a_record_over_the_page_bound_is_a_page_alone_and_reads_back_exactly() {
+    let (before, over, exact, after) = (
+        vec![b'b'; 100],
+        vec![b'o'; 16_385],
+        vec![b'e'; 16_384],
+        vec![b'a'; 100],
+    );
+    let flush = [
+        Owned::new("big", Format::Opaque, 1, &[&before, &over, &after]),
+        Owned::new("exact", Format::Opaque, 1, &[&exact, &after]),
+    ];
+    let (bytes, ranges) = write_flushes(&[&flush]);
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    assert_ranges(&found_records(&read), &flush, &ranges[0]);
+    let shapes: Vec<(String, u64, usize)> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.source.to_string(),
+                page.record_count(),
+                page.bytes().len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            ("big".to_owned(), 1, 100),
+            ("big".to_owned(), 1, 16_385),
+            ("big".to_owned(), 1, 100),
+            ("exact".to_owned(), 1, 16_384),
+            ("exact".to_owned(), 1, 100),
+        ],
+        "a record that fills or passes the bound leaves no room for another"
+    );
+}
