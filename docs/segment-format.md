@@ -95,8 +95,8 @@ and one receipt time, from one flush. Its blob has no media type.
   a key in a flush are laid out together, the keys in order of first appearance,
   each batch's records contiguous and in input order. A record's page is therefore
   not determined by the order of the batches in the flush.
-- A page holds at least one record, at most 16,384 records and at most 16,384
-  bytes. One record longer than 16,384 bytes is a page of its own.
+- A page holds at least one record, at most 16,384 records and at most 65,536
+  bytes. One record longer than 65,536 bytes is a page of its own.
 - Several pages may hold identical bytes and name one digest.
 
 ## 5. Envelope

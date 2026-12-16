@@ -60,17 +60,22 @@ reads only candidates and verifies exact record boundaries.
 The shard release compresses each page with GTS live compression at zstd
 level 3, the level of the rotated-file control measured on the frozen log
 corpus. The control rotated at 64 MiB and stored 0.155 of its input.
-Each shard rolls on whichever comes first: its stored size reaching 64 MiB or
-its configured age. Matching the control's rotation size keeps the ratio
+Each shard rolls on whichever comes first: its stored size reaching 64 MiB,
+10,000 records or its configured age. Matching the control's rotation size keeps the ratio
 comparison like for like.
 
 A page holds complete records of one provider, host and format, bounded at
-16,384 bytes. An admitted record larger than the bound occupies a page alone.
+65,536 bytes. An admitted record larger than the bound occupies a page alone.
 The bound follows from the range-read constraint on content-defined chunks in
-the [page format](segment-format.md#shard-pages). Only the 64 MiB control has a
-measured ratio. The page-size ratio at 16,384 bytes is not measured. Expect
-it to be worse than the control, because a small unit compresses less; the
-selection is final only after that measurement.
+the [page format](segment-format.md#shard-pages).
+
+Measured cost of paging, zstd level 3, frozen corpus: each page compressed
+alone stores 0.1316 of its input at 64 KiB, against 0.1553 for the 64 MiB
+rotated control. Per-page compression cannot beat whole-file compression on the
+same bytes, and a single-source check on the largest source shows it does not:
+its 64 KiB pages are 54% larger than the whole file. The corpus-wide page figure
+therefore disagrees with the per-source check, and the cost of paging is not
+established until that conflict is resolved.
 
 The `string_index` filter stays optional. Its selection and trust rules come
 from the upstream GTS scheme. It is not implemented in this release, so search
