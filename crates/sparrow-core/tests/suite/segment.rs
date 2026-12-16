@@ -1137,3 +1137,53 @@ fn identical_records_keep_every_occurrence() {
         ]
     );
 }
+
+/// A record received earlier than the records already stored, in a later flush,
+/// is a page of its own with its own receipt range and the ordinals that follow;
+/// the earlier pages keep their ranges.
+#[test]
+fn a_late_record_in_a_later_flush_keeps_its_own_page_and_ranges() {
+    let first = [Owned::new("host", Format::Log, 5_000, &[b"on time\n"])];
+    let late = [Owned::new("host", Format::Log, 1_000, &[b"late\n"])];
+    let later = [Owned::new("host", Format::Log, 6_000, &[b"after\n"])];
+    let events = [Some(900)];
+    let late = [late[0].view().with_event_times(&events)];
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    writer.append(&views(&first)).unwrap();
+    let late_ranges = writer.append(&late).unwrap();
+    writer.append(&views(&later)).unwrap();
+    writer.close().unwrap();
+    let bytes = fs::read(segment_path(dir.path())).unwrap();
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    assert_eq!(
+        (late_ranges[0].start.get(), late_ranges[0].end.get()),
+        (1, 2)
+    );
+    let pages: Vec<_> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.first.get(),
+                page.record_count(),
+                (page.received_from_ms, page.received_to_ms),
+                page.event_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            (0, 1, (5_000, 5_000), None),
+            (1, 1, (1_000, 1_000), Some((900, 900))),
+            (2, 1, (6_000, 6_000), None),
+        ]
+    );
+    assert_eq!(
+        (read.least_received_ms, read.greatest_received_ms),
+        (Some(1_000), Some(6_000))
+    );
+    let found = found_records(&read);
+    assert_eq!(found[1].bytes, b"late\n");
+}
