@@ -1195,3 +1195,32 @@ fn a_late_record_in_a_later_flush_keeps_its_own_page_and_ranges() {
     let found = found_records(&read);
     assert_eq!(found[1].bytes, b"late\n");
 }
+
+/// The shard write path emits envelope rows per page and no row per record: the
+/// graph's statement count depends on the pages alone, however many records the
+/// pages hold, and a row group is one `Quads` frame.
+#[test]
+fn pages_are_written_as_frames_with_no_rdf_statement_per_record() {
+    let lines: Vec<Vec<u8>> = (0..5_000_u32)
+        .map(|n| format!("line {n}\n").into_bytes())
+        .collect();
+    let slices: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
+    let few = [Owned::new("rows", Format::Log, 1, &slices[..10])];
+    let many = [Owned::new("rows", Format::Log, 1, &slices)];
+    let statements = |flush: &[Owned]| {
+        let (bytes, _) = write_flushes(&[flush]);
+        let read = read_segment(&bytes, SEQUENCE).unwrap();
+        let Ok(ReadGraph::Second(graph)) = read_gts(&bytes, ReadCapacity::default()) else {
+            panic!("a generation 2 graph");
+        };
+        (graph.rdf.lines().count(), read.pages.len(), read.records())
+    };
+    let (rows_few, pages_few, records_few) = statements(&few);
+    let (rows_many, pages_many, records_many) = statements(&many);
+    assert_eq!((records_few, records_many), (10, 5_000));
+    assert!(pages_many > pages_few, "the larger flush needs more pages");
+    // A line-framed page states seven rows: digest, source, format, two receipt
+    // times, first ordinal and record count.
+    assert_eq!(rows_few, 7 * pages_few);
+    assert_eq!(rows_many, 7 * pages_many);
+}
