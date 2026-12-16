@@ -6,6 +6,11 @@
 
 all: check
 
+# Tests open completed inputs and claim files with symlink refusal, so the
+# scratch root they run under must not itself contain a symlink. The managed
+# cargo wrapper takes its TMPDIR from STAGE_CARGO_TMPDIR; resolve it here.
+export STAGE_CARGO_TMPDIR := $(shell realpath -m "$${STAGE_CARGO_TMPDIR:-/bt}")
+
 # Two gates. `precommit` is what the pre-commit hook runs: tool presence,
 # formatting and the release clippy over all targets; no tests and no cargo
 # lock. `check` is the full gate (hook-check first, so a checkout without the
