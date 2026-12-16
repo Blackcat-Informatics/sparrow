@@ -869,6 +869,56 @@ fn shutdown_appends_what_is_queued_and_then_refuses_requests() {
     assert_eq!(error.code, "SHUTTING_DOWN");
 }
 
+/// INVARIANT: a request that finds the queue full for the whole admission wait is
+/// refused with a retryable `RESOURCE_LIMIT` and counted, none of its records is
+/// stored, and the requests behind and after it are still admitted.
+#[test]
+fn a_request_waiting_past_the_admission_wait_is_refused_as_retryable_overload() {
+    let fixture = Fixture::new(StoreConfig {
+        queue_requests: 1,
+        admit_wait: Duration::from_millis(100),
+        ..config()
+    });
+    let appender = fixture.store.appender();
+    fixture.append(&["w"]).expect("appended");
+    let (entered, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    fixture.plan.faults(0).on_write.set(move || {
+        entered.send(()).expect("the test listens");
+        released.recv().expect("the test releases the write");
+    });
+    let queue = Arc::clone(&appender.queue);
+    let receipts = thread::scope(|scope| {
+        let held_flush = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["a"])))
+        };
+        held.recv().expect("the first flush is held in its write");
+        let queued = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["b"])))
+        };
+        wait_for("the request to queue", || queue.queued() == 1);
+        let refused = appender
+            .append(request(&["c"]))
+            .expect_err("the queue stays full");
+        assert_eq!(refused.code, "RESOURCE_LIMIT");
+        assert!(refused.is_retryable(), "{refused}");
+        release.send(()).expect("the write waits");
+        [held_flush, queued].map(|handle| handle.join().expect("an appender").expect("appended"))
+    });
+    let late = fixture.append(&["d"]).expect("admitted after a refusal");
+    assert_eq!(fixture.store.stats().refused_overloaded, 1);
+    assert_eq!(seq(&receipts[0]), seq(&late));
+    let mut texts = fixture.stored(seq(&late));
+    texts.sort();
+    assert_eq!(
+        texts,
+        ["a", "b", "d", "w"],
+        "the refused request stored nothing"
+    );
+}
+
 /// INVARIANT: a request that is queued when the writer thread stops receives an
 /// error instead of waiting for ever, and admission is closed afterwards.
 #[test]

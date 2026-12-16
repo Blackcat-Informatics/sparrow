@@ -80,6 +80,9 @@ pub struct StoreStats {
     /// bound. Each such request is counted once, however many of its records are
     /// over the bound, and none of its records is stored.
     pub refused_over_limit: u64,
+    /// Requests refused with a retryable `RESOURCE_LIMIT` because the queue
+    /// stayed full for the whole admission wait. None of their records is stored.
+    pub refused_overloaded: u64,
     /// Segments failed by a write or an encoding.
     pub failed_writes: u64,
     /// Segments whose close report names a sync failure or covers fewer records

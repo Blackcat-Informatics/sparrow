@@ -93,6 +93,9 @@ pub struct StoreConfig {
     /// The most bytes of records the queue holds. A request larger than this joins
     /// an empty queue.
     pub queue_bytes: usize,
+    /// How long a request waits for room in the queue, and for the requests that
+    /// arrived before it, before the store refuses it as overloaded.
+    pub admit_wait: Duration,
     /// The most records one flush takes from the queue, unless one request holds
     /// more.
     pub flush_records: usize,
@@ -113,6 +116,7 @@ impl Default for StoreConfig {
             sync_interval: Duration::from_secs(2),
             queue_requests: 256,
             queue_bytes: 64 << 20,
+            admit_wait: Duration::from_secs(5),
             flush_records: 64 << 10,
             flush_bytes: 16 << 20,
             retention: Duration::from_secs(30 * 24 * 60 * 60),
@@ -129,6 +133,7 @@ impl StoreConfig {
             ("sync_interval", self.sync_interval.is_zero()),
             ("queue_requests", self.queue_requests == 0),
             ("queue_bytes", self.queue_bytes == 0),
+            ("admit_wait", self.admit_wait.is_zero()),
             ("flush_records", self.flush_records == 0),
             ("flush_bytes", self.flush_bytes == 0),
             ("retention", self.retention.is_zero()),
@@ -242,14 +247,15 @@ impl StoreAppender {
     /// Append `batches` as one request and wait until the flush that holds them is
     /// written and handed to the kernel. Durability follows the next sync.
     ///
-    /// The call waits while the queue is full, and requests are admitted in the
-    /// order they arrive.
+    /// The call waits while the queue is full, for at most the configured
+    /// `admit_wait`, and requests are admitted in the order they arrive.
     ///
     /// # Errors
     /// Fails only this request, without writing any of its records, with
     /// `INVALID_ARGUMENT` or `RESOURCE_LIMIT` when a batch's record ends are
-    /// inconsistent or a record is over the record bound, and with `SHUTTING_DOWN`
-    /// after shutdown. A flush that fails answers each of its requests with
+    /// inconsistent or a record is over the record bound, with a retryable
+    /// `RESOURCE_LIMIT` when the queue stays full for the whole `admit_wait`
+    /// (counted as `refused_overloaded`), and with `SHUTTING_DOWN` after shutdown. A flush that fails answers each of its requests with
     /// `STORAGE_PRESSURE`, which is retryable, when a write, an encoding or a
     /// segment create fails, and with `STORAGE_FAILURE` when the clock reads past
     /// the format's last receipt time or the sequence space is exhausted.
@@ -265,7 +271,12 @@ impl StoreAppender {
             }
         }
         let (reply, answer) = mpsc::channel();
-        self.queue.admit(Request::new(batches, reply))?;
+        if let Err(error) = self.queue.admit(Request::new(batches, reply)) {
+            if error.code == "RESOURCE_LIMIT" {
+                self.stats.update(|stats| stats.refused_overloaded += 1);
+            }
+            return Err(error);
+        }
         answer.recv().unwrap_or_else(|_| {
             Err(Error::new(
                 "STORAGE_FAILURE",

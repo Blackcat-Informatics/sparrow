@@ -200,8 +200,10 @@ sequence still yields a higher sequence.
   record bound of the segment format. Each request refused for the record bound is
   counted once in `refused_over_limit`. A request never reaches a flush it could fail.
 - The queue is bounded by the number of requests and by the bytes of their records. A
-  full queue blocks the caller: that is the store's back pressure, and neither bound
-  refuses a request. A request larger than the byte bound joins an empty queue.
+  full queue holds the caller for at most `admit_wait` (default 5 s). When the wait
+  ends the request is refused with `RESOURCE_LIMIT`, which is retryable, and counted in
+  `refused_overloaded`; none of its records is stored and the requests behind it keep
+  their order. A request larger than the byte bound joins an empty queue.
   Requests are admitted in arrival order, so a smaller request does not pass a waiting
   larger one.
 - Control messages between the threads are not held behind these bounds. The writer
@@ -360,6 +362,7 @@ of unknown durability.
 | rolled segments awaiting their seal | 2 |
 | requests in the queue | 256 |
 | record bytes in the queue | 64 MiB |
+| wait for room in the queue | 5 s |
 | records in a flush | 65,536 |
 | record bytes in a flush | 16 MiB |
 | record bytes one subscriber holds | 64 MiB |
