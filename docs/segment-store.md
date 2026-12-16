@@ -197,7 +197,8 @@ sequence still yields a higher sequence.
 - Each batch is checked by the segment writer's own input check before the request is
   queued, so a refused request fails only itself, with `INVALID_ARGUMENT` for
   inconsistent record ends and `RESOURCE_LIMIT`, not retryable, for a record over the
-  record bound of the segment format. A request never reaches a flush it could fail.
+  record bound of the segment format. Each request refused for the record bound is
+  counted once in `refused_over_limit`. A request never reaches a flush it could fail.
 - The queue is bounded by the number of requests and by the bytes of their records. A
   full queue blocks the caller: that is the store's back pressure, and neither bound
   refuses a request. A request larger than the byte bound joins an empty queue.
@@ -337,7 +338,8 @@ flushes; the pages written; the most records in one flush; the segments closed b
 shutdown by cause (records, bytes, age, exhausted, failure); the roll time, which is
 the time spent closing rolled segments, as section 6 states; the seal wait, which is the
 time the writer thread spends in admission before it hands over a segment, including
-the lock overhead when it does not wait; the syncs and their total time; the segments
+the lock overhead when it does not wait; the syncs and their total time; the requests
+refused for a record over the record bound; the segments
 failed by a write or an encoding; the segments counted as failed syncs; and the records
 of unknown durability.
 

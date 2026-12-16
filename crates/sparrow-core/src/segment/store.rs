@@ -43,8 +43,8 @@ use self::{
     tail::Tail,
 };
 use super::{
-    Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentSequence, SegmentSource,
-    SegmentWriter, layout::check_batch,
+    Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
+    SegmentSource, SegmentWriter, layout::check_batch,
 };
 use crate::{Error, format::Format};
 
@@ -235,6 +235,7 @@ pub struct ReceivedRecord {
 #[derive(Clone, Debug)]
 pub struct StoreAppender {
     queue: Arc<Queue>,
+    stats: Arc<SharedStats>,
 }
 
 impl StoreAppender {
@@ -256,7 +257,12 @@ impl StoreAppender {
         for (index, batch) in batches.iter().enumerate() {
             // The receipt time is stamped when the flush is taken, so the check runs
             // with none.
-            check_batch(index, &batch.view(0))?;
+            if let Err(error) = check_batch(index, &batch.view(0)) {
+                if matches!(error, SegmentError::RecordTooLong { .. }) {
+                    self.stats.update(|stats| stats.refused_over_limit += 1);
+                }
+                return Err(error.into());
+            }
         }
         let (reply, answer) = mpsc::channel();
         self.queue.admit(Request::new(batches, reply))?;
@@ -425,7 +431,10 @@ impl SegmentStore {
         };
         Ok(Self {
             dir: dir.to_path_buf(),
-            appender: StoreAppender { queue },
+            appender: StoreAppender {
+                queue,
+                stats: Arc::clone(&stats),
+            },
             stats,
             running: Some(Running {
                 writer,

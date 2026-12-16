@@ -76,6 +76,10 @@ pub struct StoreStats {
     pub syncs: u64,
     /// The time spent in those syncs.
     pub sync_time: Duration,
+    /// Requests refused before any write because a record was over the record
+    /// bound. Each such request is counted once, however many of its records are
+    /// over the bound, and none of its records is stored.
+    pub refused_over_limit: u64,
     /// Segments failed by a write or an encoding.
     pub failed_writes: u64,
     /// Segments whose close report names a sync failure or covers fewer records

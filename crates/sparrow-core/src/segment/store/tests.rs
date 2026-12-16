@@ -377,6 +377,43 @@ fn an_idle_store_creates_no_segment_file() {
     assert_eq!(shutdown.stats.rolls, super::RollCounts::default());
 }
 
+/// INVARIANT: a record over the record bound refuses its whole request with a
+/// non-retryable `RESOURCE_LIMIT`, counts the refusal once, stores none of the
+/// request's records and leaves the open segment and later requests unaffected; a
+/// record of exactly the bound is stored.
+#[test]
+fn a_record_over_the_record_bound_is_refused_counted_and_writes_nothing() {
+    use crate::segment::layout::RECORD_BYTES_MAX;
+    let fixture = Fixture::new(config());
+    let before = fixture.append(&["kept"]).expect("appended");
+    let length = |sequence: SegmentSequence| {
+        fs::metadata(fixture.dir.path().join(sequence.file_name()))
+            .expect("the segment file")
+            .len()
+    };
+    let size = length(seq(&before));
+
+    // `sized` adds the newline, so this record is one byte over the bound.
+    let mut over = request(&["innocent"]);
+    over.extend(sized(RECORD_BYTES_MAX));
+    let error = fixture.store.appender().append(over).unwrap_err();
+    assert_eq!(error.code, "RESOURCE_LIMIT");
+    assert!(!error.is_retryable());
+    let stats = fixture.store.stats();
+    assert_eq!((stats.refused_over_limit, stats.requests), (1, 1));
+    assert_eq!(length(seq(&before)), size, "nothing was written");
+    assert_eq!(fixture.stored(seq(&before)), ["kept"]);
+
+    let exact = sized(RECORD_BYTES_MAX - 1);
+    let receipt = fixture.store.appender().append(exact).expect("appended");
+    assert_eq!(seq(&receipt), seq(&before));
+    assert_eq!(fixture.store.stats().refused_over_limit, 1);
+    fixture.append(&["after"]).expect("the store still appends");
+    let stored = fixture.stored(seq(&before));
+    assert_eq!(stored.len(), 3);
+    assert_eq!((stored[0].as_str(), stored[2].as_str()), ("kept", "after"));
+}
+
 /// INVARIANT: a request that holds no record writes nothing and creates no segment:
 /// its receipt has no sequence and empty ranges, and the store's file set is unchanged.
 #[test]
