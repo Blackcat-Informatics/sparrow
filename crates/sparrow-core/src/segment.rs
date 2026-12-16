@@ -15,6 +15,7 @@ mod layout;
 mod reader;
 mod sink;
 mod store;
+pub(crate) use store::find;
 mod types;
 mod writer;
 

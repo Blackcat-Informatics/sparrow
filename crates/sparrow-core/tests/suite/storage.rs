@@ -28383,3 +28383,178 @@ fn a_tail_batch_through_the_segment_route_advances_its_checkpoint_once() {
     assert_eq!((row.offset, row.records), (14, 3));
     assert_eq!(records(), 3);
 }
+
+/// Value: the segment route's search answers a rare literal, a common phrase and a receipt
+/// window as an exhaustive pass over the same records does. Protects: exact byte literals
+/// within one record (binary bytes, duplicate content and raw JSON escapes included),
+/// receipt-time ties and half-open windows, one decoded field constraint, an explicit
+/// truncation at the limit, and a refusal of every query part the scan does not answer.
+#[test]
+fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
+    use sparrow_core::{
+        FieldConstraint, InstanceRole, JsonPredicate, QueryScope, QuerySelection, RecordQuery,
+        segment_record_id,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    let scope = |limit: usize, from: u64, before: u64| QueryScope {
+        selection: QuerySelection::Live,
+        source: None,
+        sources: None,
+        diagnostics: Default::default(),
+        require_complete_index: false,
+        received_from: from,
+        received_before: before,
+        limit,
+        scan_budget: 100_000,
+    };
+    let text = |literal: &str| RecordQuery {
+        text: Some(literal.into()),
+        ..RecordQuery::default()
+    };
+
+    let mut lines = Vec::new();
+    let mut expected_common = 0;
+    for index in 0..300 {
+        let line = match index {
+            137 => "event id-7f3a9c failed".to_owned(),
+            index if index % 3 == 0 => {
+                expected_common += 1;
+                format!("event {index} disk error on sda")
+            }
+            index => format!("event {index} ok"),
+        };
+        lines.push(line);
+    }
+    lines.push("repeat me".into());
+    lines.push("repeat me".into());
+    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let first = store
+        .ingest("search-1", "host-a", "log", body.as_bytes(), 1)
+        .unwrap();
+    let first_receipt = first.segment_receipt.clone().unwrap();
+    let binary: &[u8] = b"\x00\xffneedle-bin\x01\x02";
+    store
+        .ingest("search-2", "host-b", "opaque", binary, 2)
+        .unwrap();
+    store
+        .ingest(
+            "search-3",
+            "host-b",
+            "jsonl",
+            b"{\"m\":\"a\\u0041b\",\"level\":\"x\"}\n",
+            3,
+        )
+        .unwrap();
+
+    let all = scope(1000, 0, u64::MAX);
+    let rare = store.segment_search(&all, &text("id-7f3a9c")).unwrap();
+    assert_eq!(rare.matches.len(), 1);
+    let sequence = first_receipt.sequence.unwrap();
+    assert_eq!(
+        rare.matches[0].id,
+        segment_record_id(sequence, sparrow_core::Ordinal::new(137))
+    );
+    assert_eq!(rare.matches[0].literal_span, Some((6, 15)));
+
+    let common = store.segment_search(&all, &text("disk error")).unwrap();
+    assert_eq!(
+        (common.matches.len(), common.truncated),
+        (expected_common, false)
+    );
+    let cut = store
+        .segment_search(&scope(5, 0, u64::MAX), &text("disk error"))
+        .unwrap();
+    assert_eq!((cut.matches.len(), cut.truncated), (5, true));
+    assert_eq!(cut.matches, common.matches[..5]);
+
+    let duplicate = store.segment_search(&all, &text("repeat me")).unwrap();
+    assert_eq!(duplicate.matches.len(), 2);
+    assert_ne!(duplicate.matches[0].id, duplicate.matches[1].id);
+    let binary_hit = store.segment_search(&all, &text("needle-bin")).unwrap();
+    assert_eq!(binary_hit.matches.len(), 1);
+    assert_eq!(binary_hit.matches[0].length, binary.len() as u64);
+    let escaped = store.segment_search(&all, &text("a\\u0041b")).unwrap();
+    assert_eq!(escaped.matches.len(), 1);
+    assert!(
+        store
+            .segment_search(&all, &text("aAb"))
+            .unwrap()
+            .matches
+            .is_empty(),
+        "a literal is raw bytes, not a decoded value"
+    );
+    let decoded = RecordQuery {
+        fields: vec![FieldConstraint {
+            predicate: JsonPredicate {
+                path: Some("/m".into()),
+                decoded: Some("aAb".into()),
+                ..JsonPredicate::default()
+            },
+            ..FieldConstraint::default()
+        }],
+        ..RecordQuery::default()
+    };
+    assert_eq!(
+        store.segment_search(&all, &decoded).unwrap().matches.len(),
+        1
+    );
+
+    // Every record of one flush shares its receipt time, so a window holding that
+    // instant holds all of them and a half-open window ending at it holds none.
+    let at = first_receipt.received_at_ms;
+    let flush_ids: std::collections::BTreeSet<String> = (0..lines.len() as u64)
+        .map(|ordinal| segment_record_id(sequence, sparrow_core::Ordinal::new(ordinal)))
+        .collect();
+    let window = store
+        .segment_search(
+            &scope(1000, at.saturating_sub(300_000), at + 300_000),
+            &RecordQuery::default(),
+        )
+        .unwrap();
+    let held: std::collections::BTreeSet<String> = window
+        .matches
+        .iter()
+        .map(|found| found.id.clone())
+        .collect();
+    assert!(flush_ids.is_subset(&held));
+    let before = store
+        .segment_search(&scope(1000, 0, at), &RecordQuery::default())
+        .unwrap();
+    assert!(
+        before
+            .matches
+            .iter()
+            .all(|found| !flush_ids.contains(&found.id))
+    );
+
+    for refused in [
+        RecordQuery {
+            event_interval: Some(sparrow_core::EventInterval { from: 0, before: 1 }),
+            ..RecordQuery::default()
+        },
+        RecordQuery {
+            fields: vec![FieldConstraint::default(), FieldConstraint::default()],
+            ..RecordQuery::default()
+        },
+    ] {
+        let error = store.segment_search(&all, &refused).unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT", "{error}");
+    }
+
+    let production = tempfile::tempdir().unwrap();
+    let plain = Store::open(production.path(), config()).unwrap();
+    assert_eq!(
+        plain.segment_search(&all, &text("x")).unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+}

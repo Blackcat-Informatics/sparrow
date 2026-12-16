@@ -17889,6 +17889,117 @@ async fn a_scratch_daemon_returns_the_segment_receipt_of_an_inline_ingest() {
         .await;
 }
 
+/// Value: `recordsSearch` on a daemon with a segment store answers from a scan of that store
+/// and `recordsSearch` on a daemon without one answers from the database. Protects: a literal
+/// selects the segment records that hold it, each with a segment identity, the text section
+/// names the byte-literal match, a result over the limit is reported as limited and
+/// incomplete with an unknown count, and the database route keeps its record identities.
+#[tokio::test(flavor = "current_thread")]
+async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store_is_open() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            async fn search(
+                client: &wire::sparrow::Client,
+                literal: &str,
+                limit: u32,
+            ) -> capnp::capability::Response<wire::sparrow::records_search_results::Owned>
+            {
+                let mut request = client.records_search_request();
+                let mut query = request.get().init_query();
+                query.reborrow().init_text().set_value(literal);
+                let mut scope = query.init_scope();
+                scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
+                scope.set_limit(limit);
+                scope.init_received_before().set_unix_millis(u64::MAX);
+                request.send().promise.await.unwrap()
+            }
+            for segmented in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let data = dir.path().join("store");
+                let socket = data.join("rpc.sock");
+                let segments = dir.path().join("segments");
+                std::fs::create_dir(&segments).unwrap();
+                let config = write_server_config(dir.path(), &data, &socket);
+                let mut text = std::fs::read_to_string(&config).unwrap();
+                text.push_str(if segmented {
+                    "instance_role = \"scratch\"\n"
+                } else {
+                    "instance_role = \"production\"\n"
+                });
+                if segmented {
+                    text.push_str(&format!(
+                        "segment_store_path = \"{}\"\n",
+                        segments.display()
+                    ));
+                }
+                std::fs::write(&config, text).unwrap();
+                let _daemon = start(&config, &socket).await;
+                let connection = connect(&socket).await.unwrap();
+                let client = connection.client.clone();
+                let mut request = client.ingest_request();
+                let mut input = request.get().init_request();
+                input.set_request_id("search-1");
+                input.set_source("search");
+                input.set_format(wire::Format::Log);
+                input.set_bytes(b"alpha needle-1\nbeta\nneedle-1 again\n");
+                let response = request.send().promise.await.unwrap();
+                rpc_ok(response.get().unwrap().get_result().unwrap());
+
+                let answer = search(&client, "needle-1", 100).await;
+                let results = rpc_ok(answer.get().unwrap().get_result().unwrap());
+                let rows = results.get_rows().unwrap();
+                assert_eq!(rows.len(), 2);
+                let id = rows
+                    .get(0)
+                    .get_record_id()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                if segmented {
+                    assert!(id.starts_with("segment:"), "{id}");
+                    assert!(id.ends_with(":0"), "{id}");
+                    let literal = match results.get_text().unwrap().which().unwrap() {
+                        wire::optional_text_results::Value(value) => value.unwrap(),
+                        wire::optional_text_results::Absent(()) => panic!("no match kind"),
+                    };
+                    assert_eq!(
+                        literal
+                            .get_ranking()
+                            .unwrap()
+                            .get_analyzer()
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        "byte-literal"
+                    );
+                    assert!(matches!(
+                        results.get_receipt().unwrap().get_execution().unwrap(),
+                        wire::Execution::Complete
+                    ));
+                    let cut = search(&client, "needle-1", 1).await;
+                    let cut = rpc_ok(cut.get().unwrap().get_result().unwrap());
+                    assert_eq!(cut.get_rows().unwrap().len(), 1);
+                    assert!(matches!(
+                        cut.get_receipt().unwrap().get_execution().unwrap(),
+                        wire::Execution::Limited
+                    ));
+                    assert!(matches!(
+                        cut.get_receipt().unwrap().get_certainty().unwrap(),
+                        wire::Certainty::Incomplete
+                    ));
+                    assert!(matches!(
+                        cut.get_qualified_records().unwrap().which().unwrap(),
+                        wire::count::Unknown(())
+                    ));
+                } else {
+                    assert!(id.starts_with("record:"), "{id}");
+                }
+            }
+        })
+        .await;
+}
+
 /// Value (#377): `discover` answers on the ingest socket with the store id and the instance role,
 /// the one guard a sender has against sending test cruft to the live store. A store created with
 /// `instance_role = "scratch"` reads `scratch` there; a store with no role reads `unspecified`,

@@ -940,7 +940,13 @@ fn a_scan_finds_a_rare_exact_literal_among_many_records() {
     assert_eq!(found[0].format, Format::Log);
     assert_eq!(found[0].received_at_ms, receipt.received_at_ms);
     let mut all = 0;
-    fixture.store.scan(|_| all += 1).expect("the scan runs");
+    fixture
+        .store
+        .scan(|_| {
+            all += 1;
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("the scan runs");
     assert_eq!(all, texts.len());
     assert!(
         fixture

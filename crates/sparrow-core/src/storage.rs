@@ -77,6 +77,7 @@ mod recordless;
 pub(crate) mod result_read;
 pub(crate) mod retention_metrics;
 mod retire;
+pub(crate) mod segment_search;
 mod source_context;
 pub(crate) mod source_read;
 mod source_summary;

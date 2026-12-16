@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The segment route's record search: an exhaustive scan of the segment store with the live
+//! tail's per-record filter and an exact byte literal, and no index.
+//!
+//! The query's text is a byte literal verified as a substring within each record. At most
+//! one field constraint is applied, through [`TailFilter`]. Every other part of a record
+//! query that the scan cannot answer is refused, so a result is never narrower than asked.
+
+use std::ops::ControlFlow;
+
+use super::Store;
+use crate::{
+    Error, JsonPredicate, QueryScope, QuerySelection, RecordQuery, TailFilter,
+    segment::{Ordinal, SegmentSequence, find},
+};
+
+/// The record identity of a segment record: `segment:<sequence>:<ordinal>`, the sequence as
+/// the 20 decimal digits of its file name and the ordinal in decimal.
+#[must_use]
+pub fn segment_record_id(sequence: SegmentSequence, ordinal: Ordinal) -> String {
+    format!("segment:{:020}:{}", sequence.get(), ordinal.get())
+}
+
+/// One record the scan selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentMatch {
+    /// The identity of the record, see [`segment_record_id`].
+    pub id: String,
+    /// The logical source of the record.
+    pub source: String,
+    /// The receipt time of the record's page in Unix milliseconds.
+    pub received_at_ms: u64,
+    /// The record's length in bytes.
+    pub length: u64,
+    /// The byte range of the first occurrence of the literal in the record, when the query
+    /// has one.
+    pub literal_span: Option<(u64, u64)>,
+}
+
+/// The answer of one scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentSearch {
+    /// The selected records in scan order, at most the scope's limit.
+    pub matches: Vec<SegmentMatch>,
+    /// More records matched than the limit admits; the rest are not returned or counted.
+    pub truncated: bool,
+    /// The records the scan examined. A truncated scan stops at the first record over the
+    /// limit.
+    pub visited: u64,
+    /// The literal the scan matched, as the query gave it.
+    pub literal: Option<String>,
+}
+
+impl Store {
+    /// Search the segment store of this scratch instance by exhaustive scan.
+    ///
+    /// The scope's receipt interval, exact source and source alternatives select records;
+    /// the query's text is an exact byte literal within one record, and at most one field
+    /// constraint without a parent binding must hold on the same record. At most the
+    /// scope's limit of records is returned; the scan stops at the first match over it and
+    /// reports the truncation.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` when no segment store is open on this instance, when the scope or
+    /// query is invalid, and for each part the scan does not answer: a selection other than
+    /// the live store, diagnostic scope dimensions, `require_complete_index`, an event
+    /// interval, more than one field constraint, a parent binding or path, and an empty
+    /// text. Otherwise the segment store's error when a segment cannot be read.
+    pub fn segment_search(
+        &self,
+        scope: &QueryScope,
+        query: &RecordQuery,
+    ) -> Result<SegmentSearch, Error> {
+        let segments = self.segments.as_ref().ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "no segment store is open on this instance",
+            )
+        })?;
+        scope.validate()?;
+        query.validate()?;
+        let refuse = |part: &str| {
+            Err(Error::new(
+                "INVALID_ARGUMENT",
+                format!("the segment route does not answer {part}; use the database route"),
+            ))
+        };
+        if !matches!(scope.selection, QuerySelection::Live) {
+            return refuse("an evidence or pin selection");
+        }
+        if !scope.diagnostics.is_empty() {
+            return refuse("a diagnostic scope filter");
+        }
+        if scope.require_complete_index || query.require_complete_index {
+            return refuse("require_complete_index");
+        }
+        if query.event_interval.is_some() {
+            return refuse("an event interval");
+        }
+        if query.fields.len() > 1 {
+            return refuse("more than one field constraint");
+        }
+        if query
+            .fields
+            .iter()
+            .any(|field| field.parent_binding.is_some() || field.parent_path.is_some())
+        {
+            return refuse("a parent binding");
+        }
+        if query.text.as_deref().is_some_and(str::is_empty) {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a literal search needs at least one byte",
+            ));
+        }
+        let predicate: Option<JsonPredicate> =
+            query.fields.first().map(|field| field.predicate.clone());
+        let mut matcher = predicate
+            .map(|field| {
+                self.tail_matcher(TailFilter {
+                    field: Some(field),
+                    ..TailFilter::default()
+                })
+            })
+            .transpose()?;
+        let literal = query.text.as_deref().map(str::as_bytes);
+        let mut search = SegmentSearch {
+            matches: Vec::new(),
+            truncated: false,
+            visited: 0,
+            literal: query.text.clone(),
+        };
+        let mut failure = None;
+        segments.scan_located(|sequence, record| {
+            if !(scope.received_from..scope.received_before).contains(&record.received_at_ms)
+                || !scope.matches_source(record.source.as_str())
+            {
+                return ControlFlow::Continue(());
+            }
+            search.visited += 1;
+            let span = match literal {
+                Some(literal) => match find(&record.bytes, literal) {
+                    Some(start) => Some((start as u64, (start + literal.len()) as u64)),
+                    None => return ControlFlow::Continue(()),
+                },
+                None => None,
+            };
+            if let Some(matcher) = matcher.as_mut() {
+                match matcher.matches(record) {
+                    Ok(true) => {}
+                    Ok(false) => return ControlFlow::Continue(()),
+                    Err(error) => {
+                        failure = Some(error);
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            if search.matches.len() == scope.limit {
+                search.truncated = true;
+                return ControlFlow::Break(());
+            }
+            search.matches.push(SegmentMatch {
+                id: segment_record_id(sequence, record.ordinal),
+                source: record.source.as_str().to_owned(),
+                received_at_ms: record.received_at_ms,
+                length: record.bytes.len() as u64,
+                literal_span: span,
+            });
+            ControlFlow::Continue(())
+        })?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(search),
+        }
+    }
+}

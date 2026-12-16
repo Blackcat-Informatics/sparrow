@@ -24,7 +24,7 @@ mod tests;
 use std::{
     fmt,
     fs::File,
-    ops::Range,
+    ops::{ControlFlow, Range},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread::{self, JoinHandle},
@@ -620,6 +620,7 @@ impl SegmentStore {
                     });
                 }
             }
+            ControlFlow::Continue(())
         })?;
         Ok(records)
     }
@@ -627,21 +628,47 @@ impl SegmentStore {
     /// Visit every record the store holds, in segment order and then ordinal order, as a
     /// subscriber to the tail receives it: with its source, format, receipt time and bytes.
     /// The open segment is read up to its last complete page, so the scan covers the live
-    /// prefix and every closed segment. No index is consulted.
+    /// prefix and every closed segment. No index is consulted. The scan ends when `visit`
+    /// returns [`ControlFlow::Break`].
     ///
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
-    pub fn scan(&self, mut visit: impl FnMut(&TailRecord)) -> Result<(), Error> {
+    pub fn scan(&self, mut visit: impl FnMut(&TailRecord) -> ControlFlow<()>) -> Result<(), Error> {
         self.scan_pages(|_, page| {
             for (index, record) in page.records().enumerate() {
-                visit(&TailRecord {
+                let record = TailRecord {
                     ordinal: Ordinal::new(page.first.get() + index as u64),
                     source: page.source.clone(),
                     format: page.format,
                     received_at_ms: page.received_from_ms,
                     bytes: record.to_vec(),
-                });
+                };
+                visit(&record)?;
             }
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record.
+    ///
+    /// # Errors
+    /// As [`SegmentStore::records_received_between`].
+    pub fn scan_located(
+        &self,
+        mut visit: impl FnMut(SegmentSequence, &TailRecord) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        self.scan_pages(|sequence, page| {
+            for (index, record) in page.records().enumerate() {
+                let record = TailRecord {
+                    ordinal: Ordinal::new(page.first.get() + index as u64),
+                    source: page.source.clone(),
+                    format: page.format,
+                    received_at_ms: page.received_from_ms,
+                    bytes: record.to_vec(),
+                };
+                visit(sequence, &record)?;
+            }
+            ControlFlow::Continue(())
         })
     }
 
@@ -662,9 +689,10 @@ impl SegmentStore {
         }
         let mut found = Vec::new();
         self.scan(|record| {
-            if contains(&record.bytes, literal) {
+            if find(&record.bytes, literal).is_some() {
                 found.push(record.clone());
             }
+            ControlFlow::Continue(())
         })?;
         Ok(found)
     }
@@ -673,7 +701,7 @@ impl SegmentStore {
     /// pages in segment order.
     fn scan_pages(
         &self,
-        mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>),
+        mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
         for sequence in directory::segment_sequences(&self.dir)? {
             let path = self.dir.join(sequence.file_name());
@@ -690,7 +718,9 @@ impl SegmentStore {
                 )
             })?;
             for page in &read.pages {
-                visit(sequence, page);
+                if visit(sequence, page).is_break() {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -791,20 +821,19 @@ impl Drop for SegmentStore {
     }
 }
 
-/// Whether `haystack` holds `needle`, a nonempty byte string, as a contiguous run.
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((first, rest)) = needle.split_first() else {
-        return true;
-    };
+/// The offset of the first occurrence of `needle`, a nonempty byte string, in `haystack`
+/// as a contiguous run.
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (first, rest) = needle.split_first()?;
     let mut from = 0;
     while let Some(at) = haystack[from..].iter().position(|byte| byte == first) {
         let start = from + at + 1;
         if haystack[start..].starts_with(rest) {
-            return true;
+            return Some(from + at);
         }
         from = start;
     }
-    false
+    None
 }
 
 /// Start a named thread.

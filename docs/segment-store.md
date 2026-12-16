@@ -61,6 +61,17 @@ a replay among them, is refused with `CONFLICT` before anything is appended. A c
 the append and the commit leaves the checkpoint behind the segment, and the retry appends the
 records again.
 
+A scratch daemon answers `recordsSearch` by an exhaustive scan of its segment store, one
+segment at a time, with no index. A record's identity is `segment:<sequence>:<ordinal>`, the
+sequence as 20 decimal digits. The query text is an exact byte literal verified within each
+record; at most one field constraint without a parent binding applies; the receipt interval
+and sources select records. An event interval, a second field, a parent binding, a selection
+other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
+grouping and a cursor are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
+caps the rows; a result over it is cut at the limit, reported as limited and incomplete with
+an unknown qualified count. The text section names the match: profile `literal`, analyzer
+`byte-literal`. A daemon without a segment store answers from the database.
+
 The scratch contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
 default bounds in section 10 are provisional.
