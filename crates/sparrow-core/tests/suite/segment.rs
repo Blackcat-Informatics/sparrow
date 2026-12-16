@@ -1104,3 +1104,36 @@ fn a_record_over_the_page_bound_is_a_page_alone_and_reads_back_exactly() {
         "a record that fills or passes the bound leaves no room for another"
     );
 }
+
+/// Identical records keep one occurrence each: within a batch, across batches of
+/// one page, across sources and across flushes. Every occurrence has its own
+/// ordinal and is read back, and each page keeps its own bytes.
+#[test]
+fn identical_records_keep_every_occurrence() {
+    let first = [
+        Owned::new("dup", Format::Log, 1, &[b"same\n", b"same\n", b"same\n"]),
+        Owned::new("dup", Format::Log, 2, &[b"same\n"]),
+        Owned::new("other", Format::Log, 1, &[b"same\n", b"same\n"]),
+    ];
+    let second = [Owned::new("dup", Format::Log, 3, &[b"same\n", b"same\n"])];
+    let (bytes, ranges) = write_flushes(&[&first, &second]);
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    let found = found_records(&read);
+    assert_eq!(found.len(), 8, "no occurrence is dropped");
+    assert!(found.iter().all(|record| record.bytes == b"same\n"));
+    assert_ranges(&found, &first, &ranges[0]);
+    assert_ranges(&found, &second, &ranges[1]);
+    let counts: Vec<(String, u64)> = read
+        .pages
+        .iter()
+        .map(|page| (page.source.to_string(), page.record_count()))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("dup".to_owned(), 4),
+            ("other".to_owned(), 2),
+            ("dup".to_owned(), 2)
+        ]
+    );
+}
