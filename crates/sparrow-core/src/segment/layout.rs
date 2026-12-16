@@ -13,7 +13,7 @@ use super::{
 use crate::format::Format;
 
 /// The most bytes a page holds, unless it is one record that is longer.
-pub(super) const PAGE_BYTES_MAX: usize = 65_536;
+pub(super) const PAGE_BYTES_MAX: usize = 16_384;
 /// The most records a page holds.
 pub(super) const PAGE_RECORDS_MAX: usize = 16_384;
 /// The most pages in one row group. Seven rows each, so a group's fold holds at

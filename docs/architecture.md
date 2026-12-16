@@ -65,17 +65,14 @@ Each shard rolls on whichever comes first: its stored size reaching 64 MiB,
 comparison like for like.
 
 A page holds complete records of one provider, host and format, bounded at
-65,536 bytes. An admitted record larger than the bound occupies a page alone.
-The bound follows from the range-read constraint on content-defined chunks in
-the [page format](segment-format.md#shard-pages).
+16,384 bytes. An admitted record larger than the bound occupies a page alone.
+The bound is fixed by the canonical form: PurRDF stores a longer blob as
+content-defined chunks, and a range read by the digest of the whole blob then
+finds no unit. The [page format](segment-format.md#shard-pages) states the rule.
 
-Measured cost of paging, zstd level 3, frozen corpus: each page compressed
-alone stores 0.1316 of its input at 64 KiB, against 0.1553 for the 64 MiB
-rotated control. Per-page compression cannot beat whole-file compression on the
-same bytes, and a single-source check on the largest source shows it does not:
-its 64 KiB pages are 54% larger than the whole file. The corpus-wide page figure
-therefore disagrees with the per-source check, and the cost of paging is not
-established until that conflict is resolved.
+Measured cost, zstd level 3 with each page compressed alone, frozen corpus:
+0.1753 of input, against 0.1553 for the 64 MiB rotated control. The per-page
+figure excludes the GTS framing of each page, so the stored cost is higher.
 
 The `string_index` filter stays optional. Its selection and trust rules come
 from the upstream GTS scheme. It is not implemented in this release, so search
