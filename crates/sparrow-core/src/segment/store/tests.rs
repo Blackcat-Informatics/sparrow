@@ -319,6 +319,50 @@ fn a_segment_rolls_when_the_clock_reaches_its_age_bound() {
     assert_eq!(fixture.stored(seq(&first)), ["a"]);
 }
 
+/// INVARIANT: whatever closes a segment, the next segment starts its own page and
+/// ordinal numbering at zero, and each segment's pages hold exactly the records it
+/// was given, in order.
+#[test]
+fn a_roll_by_records_bytes_or_age_starts_the_next_segment_at_ordinal_zero() {
+    type Roll = fn(&Fixture);
+    let rolls: [(StoreConfig, Roll); 3] = [
+        (
+            StoreConfig {
+                segment_records: 2,
+                ..config()
+            },
+            |_| {},
+        ),
+        (
+            StoreConfig {
+                segment_bytes: 1,
+                ..config()
+            },
+            |_| {},
+        ),
+        (config(), |fixture| {
+            fixture.clock.set(T0 + 60_000);
+        }),
+    ];
+    for (config, advance) in rolls {
+        let fixture = Fixture::new(config);
+        let first = fixture.append(&["a", "b"]).expect("appended");
+        advance(&fixture);
+        fixture.store.tick();
+        let second = fixture.append(&["c", "d", "e"]).expect("appended");
+        assert!(seq(&second) > seq(&first), "the segment rolled");
+        for (sequence, records) in [(seq(&first), 2_u64), (seq(&second), 3)] {
+            let bytes = fs::read(fixture.dir.path().join(sequence.file_name())).expect("a file");
+            let segment = read(&bytes, sequence).expect("the segment reads");
+            assert_eq!(segment.records(), records);
+            assert_eq!(segment.pages[0].first.get(), 0, "ordinals restart at zero");
+        }
+        assert_eq!(fixture.stored(seq(&first)), ["a", "b"]);
+        assert_eq!(fixture.stored(seq(&second)), ["c", "d", "e"]);
+        assert_eq!(second.ranges[0].start.get(), 0);
+    }
+}
+
 /// INVARIANT: a store that has received no record creates no segment file, however
 /// long it idles and whether it is ticked or shut down.
 #[test]
