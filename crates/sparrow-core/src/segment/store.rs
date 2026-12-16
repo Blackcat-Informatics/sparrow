@@ -605,14 +605,14 @@ impl SegmentStore {
                 )
             })?;
             for page in &read.pages {
-                if !(from_ms..to_ms).contains(&page.received_at_ms) {
+                if !(from_ms..to_ms).contains(&page.received_from_ms) {
                     continue;
                 }
                 for (index, record) in page.records().enumerate() {
                     records.push(ReceivedRecord {
                         sequence,
                         ordinal: Ordinal::new(page.first.get() + index as u64),
-                        received_at_ms: page.received_at_ms,
+                        received_at_ms: page.received_from_ms,
                         bytes: record.to_vec(),
                     });
                 }

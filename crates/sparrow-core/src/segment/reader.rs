@@ -36,16 +36,20 @@ enum Framing {
     Lengths(Vec<usize>),
 }
 
-/// One page of a segment: whole records of one source and one format received at
-/// one instant.
+/// One page of a segment: whole records of one source and one format.
 #[derive(Clone, Debug)]
 pub struct SegmentPage<'a> {
     /// The source of every record in the page.
     pub source: SegmentSource,
     /// The format of every record in the page.
     pub format: Format,
-    /// The receipt time of every record in the page, in Unix milliseconds.
-    pub received_at_ms: u64,
+    /// The least receipt time of any record in the page, in Unix milliseconds.
+    pub received_from_ms: u64,
+    /// The greatest receipt time of any record in the page, in Unix milliseconds.
+    pub received_to_ms: u64,
+    /// The least and greatest effective event time of the page's records in Unix
+    /// milliseconds, or `None` when no record has one.
+    pub event_ms: Option<(u64, u64)>,
     /// The ordinal of the page's first record. The records have consecutive
     /// ordinals from it.
     pub first: Ordinal,
@@ -262,8 +266,8 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
         .collect();
     let pages: Vec<SegmentPage<'_>> = pages.into_iter().map(|(_, page)| page).collect();
     Ok(SegmentRead {
-        least_received_ms: pages.iter().map(|page| page.received_at_ms).min(),
-        greatest_received_ms: pages.iter().map(|page| page.received_at_ms).max(),
+        least_received_ms: pages.iter().map(|page| page.received_from_ms).min(),
+        greatest_received_ms: pages.iter().map(|page| page.received_to_ms).max(),
         end: SegmentEnd {
             state,
             trailing_bytes,
@@ -414,7 +418,8 @@ struct Envelope<'g> {
     digest: Digest,
     source: SegmentSource,
     format: Format,
-    received_at_ms: u64,
+    received_ms: (u64, u64),
+    event_ms: Option<(u64, u64)>,
     first: u64,
     records: u64,
     lengths: Option<&'g [u8]>,
@@ -462,7 +467,7 @@ impl<'g> Objects<'g, '_> {
         }
     }
 
-    fn received_at(&self, object: Option<TermId>) -> Option<u64> {
+    fn time_ms(&self, object: Option<TermId>) -> Option<u64> {
         let LiteralValue::Time(seconds, nanoseconds) = self.value(object)? else {
             return None;
         };
@@ -494,9 +499,28 @@ impl<'g> Objects<'g, '_> {
         let format = self
             .format(required(Predicate::Format)?)
             .ok_or_else(|| wrong(Predicate::Format))?;
-        let received_at_ms = self
-            .received_at(required(Predicate::ReceivedAt)?)
-            .ok_or_else(|| wrong(Predicate::ReceivedAt))?;
+        let received_from = self
+            .time_ms(required(Predicate::ReceivedFrom)?)
+            .ok_or_else(|| wrong(Predicate::ReceivedFrom))?;
+        let received_to = self
+            .time_ms(required(Predicate::ReceivedTo)?)
+            .filter(|to| *to >= received_from)
+            .ok_or_else(|| wrong(Predicate::ReceivedTo))?;
+        let event_ms = match (object(Predicate::EventFrom), object(Predicate::EventTo)) {
+            (None, None) => None,
+            (Some(_), None) => return Err(PageFault::MissingRow(Predicate::EventTo.name())),
+            (None, Some(_)) => return Err(PageFault::MissingRow(Predicate::EventFrom.name())),
+            (from, to) => {
+                let from = self
+                    .time_ms(from)
+                    .ok_or_else(|| wrong(Predicate::EventFrom))?;
+                let to = self
+                    .time_ms(to)
+                    .filter(|to| *to >= from)
+                    .ok_or_else(|| wrong(Predicate::EventTo))?;
+                Some((from, to))
+            }
+        };
         let first = self
             .unsigned(required(Predicate::First)?)
             .ok_or_else(|| wrong(Predicate::First))?;
@@ -517,7 +541,8 @@ impl<'g> Objects<'g, '_> {
             digest,
             source,
             format,
-            received_at_ms,
+            received_ms: (received_from, received_to),
+            event_ms,
             first,
             records,
             lengths,
@@ -603,7 +628,9 @@ fn pages_of<'a>(
             SegmentPage {
                 source: envelope.source,
                 format: envelope.format,
-                received_at_ms: envelope.received_at_ms,
+                received_from_ms: envelope.received_ms.0,
+                received_to_ms: envelope.received_ms.1,
+                event_ms: envelope.event_ms,
                 first: Ordinal::new(envelope.first),
                 records: envelope.records,
                 bytes,

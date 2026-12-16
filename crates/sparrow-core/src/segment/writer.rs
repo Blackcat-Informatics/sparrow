@@ -270,20 +270,19 @@ impl SegmentWriter {
     /// Append one flush and return the ordinals each batch received, in input
     /// order.
     ///
-    /// Records that share a source, format and receipt time are laid out
-    /// together, the keys in order of first appearance, each batch's records
-    /// contiguous and in order, so ordinals follow that layout and not the input
-    /// order. A batch with no records receives an empty range; an empty flush
+    /// Records that share a source and format are laid out together, the keys in
+    /// order of first appearance, each batch's records contiguous and in order, so
+    /// ordinals follow that layout and not the input order. A batch with no records receives an empty range; an empty flush
     /// writes nothing. The flush is encoded in memory and reaches the file with
     /// one write; it ends in a commit.
     ///
     /// # Errors
     /// Returns a refusal before anything is written, with no ordinal assigned and
     /// the writer usable, when a batch's record ends are inconsistent with its
-    /// bytes, a record is over 64 MiB or a receipt time is after
-    /// 9999-12-31T23:59:59.999Z. Returns [`SegmentError::Exhausted`] when a count
-    /// would pass its range. Returns the writer's first failure,
-    /// without writing, when it is failed. Returns [`SegmentError::Encode`] when
+    /// bytes, a record is over 64 MiB, a receipt time or event time is after
+    /// 9999-12-31T23:59:59.999Z or a batch's event times do not match its records. Returns
+    /// [`SegmentError::Exhausted`] when a count would pass its range. Returns the
+    /// writer's first failure, without writing, when it is failed. Returns [`SegmentError::Encode`] when
     /// PurRDF cannot encode the flush and [`SegmentError::Write`] when the write
     /// fails; both fail the writer, and after a write failure the file is cut back
     /// to the last complete flush.
@@ -295,7 +294,7 @@ impl SegmentWriter {
             return Err(failure);
         }
         let written = self.shared.with(|state| state.written);
-        let layout = layout::plan(flush, self.pages, written.records)?;
+        let layout = layout::plan(flush, self.pages, written.records, layout::PAGE_BYTES_MAX)?;
         if layout.pages.is_empty() {
             return Ok(layout.ranges);
         }
@@ -584,6 +583,14 @@ impl PageRows<'_> {
     }
 }
 
+/// The time value of an instant in Unix milliseconds.
+fn time_value(fold: &mut RdfFold, at_ms: u64) -> Result<TermId, EncodeFault> {
+    Ok(fold.intern_literal_value(TypedValue::Time {
+        seconds: i64::try_from(at_ms / 1000)?,
+        nanoseconds: u32::try_from(at_ms % 1000 * 1_000_000)?,
+    })?)
+}
+
 /// The envelope rows of one row group, as a fold. `number` is the page number of
 /// the group's first page.
 fn group_rows(
@@ -604,17 +611,18 @@ fn group_rows(
             .ok_or("a page names a missing batch")?;
         let count = u64::try_from(page.records.len())?;
         let first_ordinal = layout.ordinal(page.records.start)?;
-        let at = batch.received_at_ms;
         let digest = fold.intern_literal_value(TypedValue::Octets(digest))?;
         let source = fold.intern_term(Term::Typed {
             lexical: Cow::Borrowed(batch.source.as_str()),
             datatype: vocabulary.string,
         })?;
         let format = fold.intern_term(Term::Iri(Cow::Owned(format_iri(batch.format))))?;
-        let received_at = fold.intern_literal_value(TypedValue::Time {
-            seconds: i64::try_from(at / 1000)?,
-            nanoseconds: u32::try_from(at % 1000 * 1_000_000)?,
-        })?;
+        let received_from = time_value(&mut fold, page.received_ms.0)?;
+        let received_to = time_value(&mut fold, page.received_ms.1)?;
+        let events = match page.event_ms {
+            Some((from, to)) => Some((time_value(&mut fold, from)?, time_value(&mut fold, to)?)),
+            None => None,
+        };
         let first = fold.intern_literal_value(TypedValue::Unsigned(first_ordinal))?;
         let records = fold.intern_literal_value(TypedValue::Unsigned(count))?;
         let lengths = if count >= 2 && !line_framed(page_records(flush, layout, page)?) {
@@ -631,7 +639,12 @@ fn group_rows(
         rows.add(Predicate::Digest, digest)?;
         rows.add(Predicate::Source, source)?;
         rows.add(Predicate::Format, format)?;
-        rows.add(Predicate::ReceivedAt, received_at)?;
+        rows.add(Predicate::ReceivedFrom, received_from)?;
+        rows.add(Predicate::ReceivedTo, received_to)?;
+        if let Some((from, to)) = events {
+            rows.add(Predicate::EventFrom, from)?;
+            rows.add(Predicate::EventTo, to)?;
+        }
         rows.add(Predicate::First, first)?;
         rows.add(Predicate::Records, records)?;
         if let Some(lengths) = lengths {

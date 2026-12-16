@@ -68,7 +68,6 @@ impl Owned {
 struct Found {
     source: String,
     format: Format,
-    at: u64,
     bytes: Vec<u8>,
 }
 
@@ -84,7 +83,6 @@ fn found_records(read: &SegmentRead<'_>) -> Vec<Found> {
             found.push(Found {
                 source: page.source.to_string(),
                 format: page.format,
-                at: page.received_at_ms,
                 bytes: record.to_vec(),
             });
         }
@@ -104,7 +102,6 @@ fn assert_ranges(found: &[Found], flush: &[Owned], ranges: &[Range<Ordinal>]) {
             .map(|bytes| Found {
                 source: batch.source.to_string(),
                 format: batch.format,
-                at: batch.at,
                 bytes: bytes.to_vec(),
             })
             .collect();
@@ -233,6 +230,120 @@ fn every_record_reads_back_exactly_and_ranges_name_the_records() {
     assert_eq!(ranges_two[0].end, ranges_two[2].start);
 }
 
+/// A page takes the records of one source and format whatever their receipt
+/// times, cut at the byte bound, an oversize record alone. Its envelope states the
+/// least and greatest receipt time and event time of its own records, and no event
+/// time when none of them has one. The record bytes read back exactly.
+#[test]
+fn a_page_states_the_receipt_and_event_extrema_of_its_own_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    let (small, long, tail) = (vec![b'a'; 8_000], vec![b'b'; 20_000], vec![b'c'; 100]);
+    let other = SegmentSource::new("other").unwrap();
+    let batches = [
+        Owned::new("host", Format::Opaque, 300, &[&small]),
+        Owned::new("host", Format::Opaque, 100, &[&small, &long]),
+        Owned::new("host", Format::Opaque, 200, &[&tail]),
+    ];
+    let first = [Some(5)];
+    let second = [Some(1), Some(7)];
+    let third = [None];
+    let flush = [
+        batches[0].view().with_event_times(&first),
+        batches[1].view().with_event_times(&second),
+        batches[2].view().with_event_times(&third),
+        SegmentBatch::new(&other, Format::Opaque, 50, b"z", &[1]),
+    ];
+    let ranges = writer.append(&flush).unwrap();
+    writer.close().unwrap();
+    let bytes = fs::read(segment_path(dir.path())).unwrap();
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    let found = found_records(&read);
+    for (batch, range) in batches.iter().zip(&ranges) {
+        let (start, end) = (range.start.get() as usize, range.end.get() as usize);
+        let stored: Vec<&[u8]> = found[start..end]
+            .iter()
+            .map(|f| f.bytes.as_slice())
+            .collect();
+        assert_eq!(stored, batch.records());
+    }
+    let pages: Vec<_> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.source.to_string(),
+                page.record_count(),
+                (page.received_from_ms, page.received_to_ms),
+                page.event_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            ("host".to_owned(), 2, (100, 300), Some((1, 5))),
+            ("host".to_owned(), 1, (100, 100), Some((7, 7))),
+            ("host".to_owned(), 1, (200, 200), None),
+            ("other".to_owned(), 1, (50, 50), None),
+        ]
+    );
+    assert_eq!(
+        (read.least_received_ms, read.greatest_received_ms),
+        (Some(50), Some(300))
+    );
+}
+
+/// Event times are refused before any write when they do not match the records or
+/// pass the last admitted instant, and the writer stays usable.
+#[test]
+fn bad_event_times_are_refused_before_any_write() {
+    const LAST_MS: u64 = 253_402_300_799_999;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    let batch = Owned::new("a", Format::Log, 1, &[b"x\n", b"y\n"]);
+    let short = [Some(1)];
+    let late = [Some(1), Some(LAST_MS + 1)];
+    let fine = [None, Some(LAST_MS)];
+    let error = writer
+        .append(&[batch.view().with_event_times(&short)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SegmentError::EventTimeCount {
+                batch: 0,
+                found: 1,
+                records: 2
+            }
+        ),
+        "{error:?}"
+    );
+    let error = writer
+        .append(&[batch.view().with_event_times(&late)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SegmentError::EventTime {
+                batch: 0,
+                record: 1,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(Error::from(error).code, "INVALID_ARGUMENT");
+    assert_eq!(writer.records(), 0);
+    writer
+        .append(&[batch.view().with_event_times(&fine)])
+        .unwrap();
+    writer.close().unwrap();
+    let bytes = fs::read(segment_path(dir.path())).unwrap();
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    assert_eq!(read.pages[0].event_ms, Some((LAST_MS, LAST_MS)));
+}
+
 /// A page holds at most 16,384 bytes and 16,384 records; a longer record is a page
 /// of its own.
 #[test]
@@ -281,7 +392,7 @@ fn a_flush_of_more_than_585_pages_reads_back_in_row_groups() {
     let flush: Vec<Owned> = texts
         .iter()
         .enumerate()
-        .map(|(n, text)| Owned::new("many", Format::Log, n as u64, &[text]))
+        .map(|(n, text)| Owned::new(&format!("many{n}"), Format::Log, n as u64, &[text]))
         .collect();
     let ranges = writer.append(&views(&flush)).unwrap();
     writer.close().unwrap();
@@ -501,7 +612,14 @@ fn every_prefix_reads_as_the_row_groups_whose_quads_frame_is_complete() {
         Owned::new("b", Format::Syslog, 10, &[b"<1>x", b"<2>y"]),
     ];
     let many: Vec<Owned> = (0..590_u64)
-        .map(|n| Owned::new("m", Format::Opaque, 100 + n, &[format!("{n}").as_bytes()]))
+        .map(|n| {
+            Owned::new(
+                &format!("m{n}"),
+                Format::Opaque,
+                100 + n,
+                &[format!("{n}").as_bytes()],
+            )
+        })
         .collect();
     let last = vec![Owned::new("c", Format::Log, 900, &[b"tail\n"])];
     let mut lengths = vec![header_len];

@@ -32,6 +32,8 @@ pub(super) const PAGES_MAX: u64 = 10_000_000_000;
 #[derive(Clone, Debug)]
 pub(super) struct Placed {
     pub(super) batch: usize,
+    /// The record's index in its batch.
+    pub(super) record: usize,
     pub(super) bytes: Range<usize>,
 }
 
@@ -40,9 +42,14 @@ pub(super) struct Placed {
 pub(super) struct PagePlan {
     /// The page's records, as indexes into [`Layout::records`].
     pub(super) records: Range<usize>,
-    /// The batch of the page's first record, which names its source, format and
-    /// receipt time.
+    /// The batch of the page's first record, which names its source and format.
     pub(super) batch: usize,
+    /// The least and greatest receipt time of the page's records in Unix
+    /// milliseconds.
+    pub(super) received_ms: (u64, u64),
+    /// The least and greatest event time of the page's records in Unix
+    /// milliseconds, or `None` when no record has one.
+    pub(super) event_ms: Option<(u64, u64)>,
 }
 
 /// A flush laid out in pages. The record at index `i` of `records` has the
@@ -62,7 +69,6 @@ pub(super) struct Layout {
 struct PageKey<'a> {
     source: &'a str,
     format: Format,
-    received_at_ms: u64,
 }
 
 /// Check one batch against the rules of the writer's input.
@@ -72,6 +78,22 @@ pub(super) fn check_batch(index: usize, batch: &SegmentBatch<'_>) -> Result<(), 
             batch: index,
             received_at_ms: batch.received_at_ms,
         });
+    }
+    if !batch.event_times_ms.is_empty() && batch.event_times_ms.len() != batch.ends.len() {
+        return Err(SegmentError::EventTimeCount {
+            batch: index,
+            found: batch.event_times_ms.len(),
+            records: batch.ends.len(),
+        });
+    }
+    for (record, event) in batch.event_times_ms.iter().enumerate() {
+        if let Some(event_at_ms) = event.filter(|at| *at > RECEIVED_AT_MS_MAX) {
+            return Err(SegmentError::EventTime {
+                batch: index,
+                record,
+                event_at_ms,
+            });
+        }
     }
     let mut previous = 0;
     for (record, end) in batch.ends.iter().enumerate() {
@@ -120,7 +142,6 @@ fn group_by_key(flush: &[SegmentBatch<'_>]) -> Vec<Vec<usize>> {
         let key = PageKey {
             source: batch.source.as_str(),
             format: batch.format,
-            received_at_ms: batch.received_at_ms,
         };
         let group = *group_of.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -134,9 +155,15 @@ fn group_by_key(flush: &[SegmentBatch<'_>]) -> Vec<Vec<usize>> {
 }
 
 /// Cut the records of one group into pages: a page holds at most
-/// [`PAGE_BYTES_MAX`] bytes and [`PAGE_RECORDS_MAX`] records, and a record
+/// `page_bytes_max` bytes and [`PAGE_RECORDS_MAX`] records, and a record
 /// longer than the byte limit is a page of its own.
-fn cut_pages(records: &[Placed], group: Range<usize>, pages: &mut Vec<PagePlan>) {
+fn cut_pages(
+    flush: &[SegmentBatch<'_>],
+    records: &[Placed],
+    group: Range<usize>,
+    page_bytes_max: usize,
+    pages: &mut Vec<PagePlan>,
+) {
     let mut open: Option<(usize, usize)> = None;
     for at in group.clone() {
         let Some(record) = records.get(at) else {
@@ -144,30 +171,55 @@ fn cut_pages(records: &[Placed], group: Range<usize>, pages: &mut Vec<PagePlan>)
         };
         let length = record.bytes.len();
         if let Some((start, bytes)) = open {
-            let fits = bytes + length <= PAGE_BYTES_MAX && at - start < PAGE_RECORDS_MAX;
+            let fits = bytes + length <= page_bytes_max && at - start < PAGE_RECORDS_MAX;
             if fits {
                 open = Some((start, bytes + length));
                 continue;
             }
-            push_page(records, pages, start..at);
+            push_page(flush, records, pages, start..at);
             open = None;
         }
-        if length > PAGE_BYTES_MAX {
-            push_page(records, pages, at..at + 1);
+        if length > page_bytes_max {
+            push_page(flush, records, pages, at..at + 1);
         } else {
             open = Some((at, length));
         }
     }
     if let Some((start, _)) = open {
-        push_page(records, pages, start..group.end);
+        push_page(flush, records, pages, start..group.end);
     }
 }
 
-fn push_page(records: &[Placed], pages: &mut Vec<PagePlan>, range: Range<usize>) {
+/// Add the page of `range`, with the extrema of its records' receipt and event
+/// times.
+fn push_page(
+    flush: &[SegmentBatch<'_>],
+    records: &[Placed],
+    pages: &mut Vec<PagePlan>,
+    range: Range<usize>,
+) {
     let batch = records.get(range.start).map_or(0, |record| record.batch);
+    let mut received: Option<(u64, u64)> = None;
+    let mut events: Option<(u64, u64)> = None;
+    for placed in records.get(range.clone()).unwrap_or_default() {
+        let Some(owner) = flush.get(placed.batch) else {
+            continue;
+        };
+        let at = owner.received_at_ms;
+        received = Some(received.map_or((at, at), |(least, greatest)| {
+            (least.min(at), greatest.max(at))
+        }));
+        if let Some(at) = owner.event_times_ms.get(placed.record).copied().flatten() {
+            events = Some(events.map_or((at, at), |(least, greatest)| {
+                (least.min(at), greatest.max(at))
+            }));
+        }
+    }
     pages.push(PagePlan {
         records: range,
         batch,
+        received_ms: received.unwrap_or_default(),
+        event_ms: events,
     });
 }
 
@@ -175,7 +227,8 @@ fn push_page(records: &[Placed], pages: &mut Vec<PagePlan>, range: Range<usize>)
 ///
 /// Every batch is checked first; the first inconsistent batch refuses the whole
 /// flush. Records that share a page key are laid out together, the keys in order
-/// of first appearance, each batch's records contiguous and in order. Ordinals
+/// of first appearance, each batch's records contiguous and in order. A page
+/// holds at most `page_bytes_max` bytes unless it is one longer record. Ordinals
 /// continue from `first_ordinal` and page numbers from `first_page`.
 ///
 /// # Errors
@@ -185,6 +238,7 @@ pub(super) fn plan(
     flush: &[SegmentBatch<'_>],
     first_page: u64,
     first_ordinal: u64,
+    page_bytes_max: usize,
 ) -> Result<Layout, SegmentError> {
     for (index, batch) in flush.iter().enumerate() {
         check_batch(index, batch)?;
@@ -204,9 +258,10 @@ pub(super) fn plan(
             };
             let began = layout.records.len();
             let mut start = 0;
-            for end in batch.ends {
+            for (record, end) in batch.ends.iter().enumerate() {
                 layout.records.push(Placed {
                     batch: index,
+                    record,
                     bytes: start..*end,
                 });
                 start = *end;
@@ -220,7 +275,13 @@ pub(super) fn plan(
     }
     let mut group_start = 0;
     for end in group_ends {
-        cut_pages(&layout.records, group_start..end, &mut layout.pages);
+        cut_pages(
+            flush,
+            &layout.records,
+            group_start..end,
+            page_bytes_max,
+            &mut layout.pages,
+        );
         group_start = end;
     }
     let pages = u64::try_from(layout.pages.len())

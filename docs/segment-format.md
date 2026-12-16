@@ -88,15 +88,17 @@ flush therefore never holds a page with some of its rows.
 
 ## 4. Page
 
-A page is the concatenated exact bytes of whole records of one source, one format
-and one receipt time, from one flush. Its blob has no media type.
+A page is the concatenated exact bytes of whole records of one source and one
+format, from one flush. Its records may differ in receipt time and event time. Its
+blob has no media type.
 
-- The page key is the source, the format and the receipt time. Records that share
+- The page key is the source and the format. Records that share
   a key in a flush are laid out together, the keys in order of first appearance,
   each batch's records contiguous and in input order. A record's page is therefore
   not determined by the order of the batches in the flush.
-- A page holds at least one record, at most 16,384 records and at most 16,384
-  bytes. One record longer than 16,384 bytes is a page of its own.
+- A page holds at least one record, at most 16,384 records and at most the page
+  byte bound, 16,384 bytes. One record longer than the bound is a page of its
+  own.
 - Several pages may hold identical bytes and name one digest.
 
 ## 5. Envelope
@@ -110,7 +112,10 @@ and every predicate is under `urn:sparrow:vocab:`.
 | `digest` | 32 octets, the unit digest of the page's blob | always |
 | `source` | `xsd:string` literal, the source label | always |
 | `format` | IRI `urn:sparrow:vocab:format:<label>` | always |
-| `receivedAt` | time value, millisecond precision, not before the epoch | always |
+| `receivedFrom` | time value, millisecond precision, not before the epoch: the least receipt time of the page's records | always |
+| `receivedTo` | time value of the same kind: the greatest receipt time, not before `receivedFrom` | always |
+| `eventFrom` | time value of the same kind: the least effective event time of the page's records | with `eventTo`, when at least one record has an event time |
+| `eventTo` | time value of the same kind: the greatest event time, not before `eventFrom` | with `eventFrom` |
 | `first` | unsigned, the ordinal of the page's first record | always |
 | `records` | unsigned, the number of records in the page, at least one | always |
 | `lengths` | octets, the record lengths as unsigned little-endian base-128 integers | see section 6 |
@@ -143,7 +148,7 @@ The reader enforces these rules and not the writer's page bounds of section 4.
   bound is narrower than the 128 MiB atomic artifact bound of the present store.
 - The receipt time is Unix milliseconds, from 0 to 253,402,300,799,999
   (9999-12-31T23:59:59.999Z), the last instant PurRDF's `xsd:dateTime` writer
-  formats. The writer refuses a batch with a later receipt time. A time value is
+  formats. The writer refuses a batch with a later receipt time or event time. A time value is
   stored as seconds and nanoseconds, and a reader refuses a value finer than a
   millisecond.
 
@@ -162,7 +167,10 @@ received.
 
 - `append` takes one flush: an ordered list of batches, each a source, a format, a
   receipt time, bytes and the end offset of each record in the bytes. Record ends
-  are non-decreasing and the last equals the length of the bytes. A batch with no
+  are non-decreasing and the last equals the length of the bytes. A batch may
+  also give one effective event time per record, or none for a record whose time
+  is unknown; the count must equal the record count and each time is within the
+  range of section 7. A batch with no
   bytes and no ends adds no record and receives an empty range. An empty flush
   writes nothing.
 - An input that breaks these rules, the record bound, the source bound or the
@@ -204,8 +212,9 @@ received.
 ## 10. Reader
 
 - `read_segment` takes the bytes of a segment file and its sequence. It returns the
-  pages in page-number order, each with its source, format, receipt time, first
-  ordinal, record count and records, the least and greatest receipt time, and the
+  pages in page-number order, each with its source, format, receipt time range,
+  event time range if any, first ordinal, record count and records, the least and
+  greatest receipt time, and the
   end of the file: PurRDF's end state, the trailing bytes and the number of blobs
   whose digest no returned page names.
 - A reader finds a page's bytes by its digest and never by blob position, so it
@@ -254,7 +263,7 @@ failed is included.
 - Artifact boundaries: they survive only as the ranges `append` returns.
 - Intake identity, the syslog receiver observation, and producer and tail
   positions.
-- A receipt time or an event time per record: a record has the receipt time of its
+- A receipt time or an event time per record: a record has the time ranges of its
   page. Event time, host, severity and trace identifier are read from record bytes.
 - The byte extent of each page in the file.
 

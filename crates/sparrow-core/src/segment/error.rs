@@ -247,6 +247,24 @@ pub enum SegmentError {
         /// The length of the record.
         length: usize,
     },
+    /// A batch gives event times for some number of records other than its own.
+    EventTimeCount {
+        /// The index of the batch in the flush.
+        batch: usize,
+        /// The event times the batch gives.
+        found: usize,
+        /// The records the batch holds.
+        records: usize,
+    },
+    /// A record's event time is after the last admitted instant.
+    EventTime {
+        /// The index of the batch in the flush.
+        batch: usize,
+        /// The index of the record in the batch.
+        record: usize,
+        /// The event time in Unix milliseconds.
+        event_at_ms: u64,
+    },
     /// A batch's receipt time is past the last instant a time value holds.
     ReceiptTime {
         /// The index of the batch in the flush.
@@ -355,6 +373,23 @@ impl fmt::Display for SegmentError {
                 "record {record} of batch {batch} is {length} bytes, over the {} byte record bound",
                 super::layout::RECORD_BYTES_MAX
             ),
+            Self::EventTimeCount {
+                batch,
+                found,
+                records,
+            } => write!(
+                f,
+                "batch {batch} gives {found} event times for {records} records"
+            ),
+            Self::EventTime {
+                batch,
+                record,
+                event_at_ms,
+            } => write!(
+                f,
+                "record {record} of batch {batch} has event time {event_at_ms} ms, over the last admitted instant of {} ms",
+                super::layout::RECEIVED_AT_MS_MAX
+            ),
             Self::ReceiptTime {
                 batch,
                 received_at_ms,
@@ -399,6 +434,8 @@ impl StdError for SegmentError {
             Self::SourceBound { .. }
             | Self::RecordEnds { .. }
             | Self::RecordTooLong { .. }
+            | Self::EventTimeCount { .. }
+            | Self::EventTime { .. }
             | Self::ReceiptTime { .. }
             | Self::Exhausted { .. }
             | Self::Damaged(_) => None,
@@ -455,6 +492,8 @@ impl From<SegmentError> for Error {
             }
             SegmentError::SourceBound { .. }
             | SegmentError::RecordEnds { .. }
+            | SegmentError::EventTimeCount { .. }
+            | SegmentError::EventTime { .. }
             | SegmentError::ReceiptTime { .. } => Self::new("INVALID_ARGUMENT", message),
             SegmentError::RecordTooLong { .. } => Self::input_bound(message),
             SegmentError::Exhausted { .. }
