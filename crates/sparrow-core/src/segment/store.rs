@@ -608,9 +608,74 @@ impl SegmentStore {
         from_ms: u64,
         to_ms: u64,
     ) -> Result<Vec<ReceivedRecord>, Error> {
-        let sequences = directory::segment_sequences(&self.dir)?;
         let mut records = Vec::new();
-        for sequence in sequences {
+        self.scan_pages(|sequence, page| {
+            if (from_ms..to_ms).contains(&page.received_from_ms) {
+                for (index, record) in page.records().enumerate() {
+                    records.push(ReceivedRecord {
+                        sequence,
+                        ordinal: Ordinal::new(page.first.get() + index as u64),
+                        received_at_ms: page.received_from_ms,
+                        bytes: record.to_vec(),
+                    });
+                }
+            }
+        })?;
+        Ok(records)
+    }
+
+    /// Visit every record the store holds, in segment order and then ordinal order, as a
+    /// subscriber to the tail receives it: with its source, format, receipt time and bytes.
+    /// The open segment is read up to its last complete page, so the scan covers the live
+    /// prefix and every closed segment. No index is consulted.
+    ///
+    /// # Errors
+    /// As [`SegmentStore::records_received_between`].
+    pub fn scan(&self, mut visit: impl FnMut(&TailRecord)) -> Result<(), Error> {
+        self.scan_pages(|_, page| {
+            for (index, record) in page.records().enumerate() {
+                visit(&TailRecord {
+                    ordinal: Ordinal::new(page.first.get() + index as u64),
+                    source: page.source.clone(),
+                    format: page.format,
+                    received_at_ms: page.received_from_ms,
+                    bytes: record.to_vec(),
+                });
+            }
+        })
+    }
+
+    /// The records that contain `literal` as a byte substring, in scan order.
+    ///
+    /// The literal is verified within each record's own bytes: a match never spans two
+    /// records, and the page framing is never searched. A record is returned once however
+    /// often the literal occurs in it.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` for an empty literal, and as [`SegmentStore::scan`].
+    pub fn scan_literal(&self, literal: &[u8]) -> Result<Vec<TailRecord>, Error> {
+        if literal.is_empty() {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a literal search needs at least one byte",
+            ));
+        }
+        let mut found = Vec::new();
+        self.scan(|record| {
+            if contains(&record.bytes, literal) {
+                found.push(record.clone());
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// Read every segment file whole through the segment reader and visit its complete
+    /// pages in segment order.
+    fn scan_pages(
+        &self,
+        mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>),
+    ) -> Result<(), Error> {
+        for sequence in directory::segment_sequences(&self.dir)? {
             let path = self.dir.join(sequence.file_name());
             let bytes = std::fs::read(&path).map_err(|source| {
                 Error::new(
@@ -625,20 +690,10 @@ impl SegmentStore {
                 )
             })?;
             for page in &read.pages {
-                if !(from_ms..to_ms).contains(&page.received_from_ms) {
-                    continue;
-                }
-                for (index, record) in page.records().enumerate() {
-                    records.push(ReceivedRecord {
-                        sequence,
-                        ordinal: Ordinal::new(page.first.get() + index as u64),
-                        received_at_ms: page.received_from_ms,
-                        bytes: record.to_vec(),
-                    });
-                }
+                visit(sequence, page);
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     /// The counters now.
@@ -734,6 +789,22 @@ impl Drop for SegmentStore {
             tracing::warn!(%error, "the segment store did not stop cleanly");
         }
     }
+}
+
+/// Whether `haystack` holds `needle`, a nonempty byte string, as a contiguous run.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let mut from = 0;
+    while let Some(at) = haystack[from..].iter().position(|byte| byte == first) {
+        let start = from + at + 1;
+        if haystack[start..].starts_with(rest) {
+            return true;
+        }
+        from = start;
+    }
+    false
 }
 
 /// Start a named thread.
