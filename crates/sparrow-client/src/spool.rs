@@ -10,6 +10,10 @@ use std::{
     io::{BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -108,6 +112,41 @@ pub struct SpoolStats {
     pub confirmed_token: Vec<u8>,
 }
 
+/// How far the scan of the unconfirmed backlog has advanced. Segments before the
+/// checkpoint's cursor are not scanned and are not counted. All zero for a spool without a
+/// backlog, and the final values remain after the scan ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryProgress {
+    /// Segments whose frames the scan has read completely.
+    pub segments_scanned: u64,
+    /// Segments the scan reads: the cursor's segment and every later one.
+    pub segments_total: u64,
+    /// Bytes of those segments the scan has read.
+    pub bytes_scanned: u64,
+    /// Bytes in the segments the scan reads.
+    pub bytes_total: u64,
+}
+
+/// The scan's counters, read without taking the log's lock.
+#[derive(Debug, Default)]
+pub(crate) struct ScanProgress {
+    segments_scanned: AtomicU64,
+    segments_total: AtomicU64,
+    bytes_scanned: AtomicU64,
+    bytes_total: AtomicU64,
+}
+
+impl ScanProgress {
+    pub(crate) fn snapshot(&self) -> RecoveryProgress {
+        RecoveryProgress {
+            segments_scanned: self.segments_scanned.load(Ordering::Relaxed),
+            segments_total: self.segments_total.load(Ordering::Relaxed),
+            bytes_scanned: self.bytes_scanned.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
 const FRAME_MAX: usize = 128 << 10;
 const PREFIX: usize = 44;
 const FORMAT: &str = "sparrow-spool/1";
@@ -160,6 +199,10 @@ pub(crate) struct Log {
     active: Option<(u64, File)>,
     appended_token: Vec<u8>,
     pub(crate) stats: SpoolStats,
+    pub(crate) progress: Arc<ScanProgress>,
+    /// Runs after each scanned segment, with its index.
+    #[cfg(test)]
+    pub(crate) after_segment: Option<Box<dyn FnMut(u64) + Send>>,
 }
 
 fn options() -> OpenOptions {
@@ -491,6 +534,9 @@ impl Log {
             sizes,
             active: None,
             stats,
+            progress: Arc::default(),
+            #[cfg(test)]
+            after_segment: None,
         })
     }
 
@@ -517,6 +563,16 @@ impl Log {
         // The incomplete final append is cut only after every check passes, so a failed
         // recovery changes nothing on disk.
         let mut torn = None;
+        let (mut segments, mut bytes) = (0, 0);
+        for (_, &size) in self.sizes.range(self.head.cursor.segment..) {
+            segments += 1;
+            bytes += size;
+        }
+        self.progress
+            .segments_total
+            .store(segments, Ordering::Relaxed);
+        self.progress.bytes_total.store(bytes, Ordering::Relaxed);
+        let mut scanned = 0_u64;
         for (&index, size) in &mut self.sizes {
             if index < self.head.cursor.segment {
                 // The checkpoint confirmed this segment. Its frames are read only if it is
@@ -540,8 +596,12 @@ impl Log {
                 .write(true)
                 .open(segment(&self.config.dir, index))?;
             let mut reader = BufReader::new(&file);
+            let length = *size;
             let mut offset = 0;
             loop {
+                self.progress
+                    .bytes_scanned
+                    .store(scanned + offset, Ordering::Relaxed);
                 let pos = Position {
                     segment: index,
                     offset,
@@ -580,6 +640,17 @@ impl Log {
                         offset += length;
                     }
                 }
+            }
+            scanned += length;
+            self.progress
+                .bytes_scanned
+                .store(scanned, Ordering::Relaxed);
+            self.progress
+                .segments_scanned
+                .fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(hook) = &mut self.after_segment {
+                hook(index);
             }
             self.stats.bytes = self
                 .stats

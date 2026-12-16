@@ -17,7 +17,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   `send`, `send_with_token` and `offer_spooled` return `Emitted`,
   `Admission::Queued` carries an optional sequence, and `SendError` gains
   `RecoveryQueueFull` and `Failed`. Await `Delivery::ready` before reading
-  `accepted_token`.
+  `accepted_token`. `DeliveryStats::recovery` reports the scan's progress
+  (`RecoveryProgress`: segments and bytes read of those it covers) without taking
+  the spool's lock.
 
 - `sparrow-client` declares `SCHEMA_VERSION` 76 and carries the scratch read-back
   (`payloadLookup` segment locations and `sequenceRead`). Version 0.4.0 declares 74;
