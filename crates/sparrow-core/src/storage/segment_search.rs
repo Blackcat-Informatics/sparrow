@@ -426,25 +426,19 @@ impl Store {
                 "the requested neighbors and the anchor exceed the scope's limit",
             ));
         }
-        let anchor = segments.neighbor(sequence, ordinal)?;
-        if !(scope.received_from..scope.received_before).contains(&anchor.received_at_ms)
-            || !scope.matches_source(&anchor.source)
-        {
-            return Err(Error::new(
-                "NOT_FOUND",
-                format!("record {id} lies outside the scope's receipt interval or sources"),
-            ));
-        }
         let scope_receipt = super::scope_receipt::capture(&self.store_id()?, scope, None)?;
         let bounds = crate::segment::NeighborBounds {
             received: scope.received_from..scope.received_before,
             floor_ms: self.segment_floor_ms,
             max_segments: scope.scan_budget,
         };
-        let (earlier, later) =
-            segments.neighbors((sequence, ordinal), (before, after), &bounds, &|neighbor| {
-                scope.matches_source(&neighbor.source)
-            })?;
+        let crate::segment::Neighborhood {
+            anchor,
+            earlier,
+            later,
+        } = segments.neighbors((sequence, ordinal), (before, after), &bounds, &|source| {
+            scope.matches_source(source)
+        })?;
         let mut profiles = std::collections::HashMap::new();
         let anchor_event = self.context_event(&mut profiles, &anchor)?;
         let mut rows = |side: crate::segment::NeighborSide| -> Result<SegmentContextSide, Error> {

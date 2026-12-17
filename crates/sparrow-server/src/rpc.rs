@@ -3134,9 +3134,10 @@ impl wire::sparrow::Server for Rpc {
             let id = anchor.get_id()?.to_str()?.to_owned();
             let neighbors = (input.get_before() as usize, input.get_after() as usize);
             let scope = scope(input.get_scope()?, &self)?;
-            let answer = match (self.check_store(&store_id), scope) {
-                (Err(error), _) | (_, Err(error)) => Err(error),
-                (Ok(()), Ok(scope)) => {
+            let ordering = input.get_ordering().map_err(invalid);
+            let answer = match (self.check_store(&store_id), scope, ordering) {
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+                (Ok(()), Ok(scope), Ok(wire::ContextOrder::ReceivedAtRecordId)) => {
                     self.lookup(move |store, now| {
                         store
                             .segment_context(&id, &scope, neighbors)

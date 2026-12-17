@@ -20461,7 +20461,7 @@ fn same_artifact_on_retry(
 /// INVARIANT: a context read on a daemon whose intake reaches its segment store returns the
 /// records adjacent to the anchor in receipt order across every source, oldest first, with each
 /// neighbor's source and event time, and the anchor's identity is the segment record identity its
-/// ingest receipt named.
+/// ingest receipt named; an anchor in a segment the store does not hold answers `NOT_FOUND`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_segment_context_returns_receipt_order_neighbors_across_sources() {
     tokio::task::LocalSet::new()
@@ -20544,6 +20544,28 @@ async fn a_segment_context_returns_receipt_order_neighbors_across_sources() {
                 context.get_before().unwrap().get_frontier().unwrap(),
                 wire::ContextFrontier::ScopeBoundary,
                 "the store holds no record before the first one"
+            );
+            assert_eq!(
+                context.get_receipt().unwrap().get_certainty().unwrap(),
+                wire::Certainty::Exact
+            );
+
+            // A segment the store does not hold is not found, not a storage failure.
+            let mut request = client.capability().records_context_request();
+            let mut query = request.get().init_query();
+            let mut anchor = query.reborrow().init_anchor();
+            anchor.set_store_id(&store_id);
+            anchor.set_id(format!("segment:{:020}:0", u64::MAX - 1));
+            query.set_before(1);
+            query.set_after(1);
+            let mut scope = query.init_scope();
+            scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
+            scope.set_limit(10);
+            scope.init_received_before().set_unix_millis(u64::MAX);
+            let response = request.send().promise.await.unwrap();
+            assert_eq!(
+                rpc_error_code(response.get().unwrap().get_result().unwrap()),
+                "NOT_FOUND"
             );
         })
         .await;

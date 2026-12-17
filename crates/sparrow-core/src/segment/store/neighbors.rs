@@ -5,15 +5,18 @@
 //!
 //! Receipt order is the store's own order: segments by sequence, records by ordinal. The walk
 //! reads whole segment files, one at a time, outward from the anchor's segment, so it needs no
-//! index. Each direction is bounded by a segment budget, and a walk that reaches the retention
-//! floor stops there: records before the floor were retired to the archive and are not read.
+//! index. Every record of a page shares the page's source and receipt time, so the selection
+//! is decided per page and only the records kept are copied. A closed segment whose catalogued
+//! receipt range misses the requested interval is not read. Each direction is bounded by a
+//! segment budget, and a walk that reaches the retention floor stops there: records before the
+//! floor were retired to the archive and are not read.
 
 use super::directory;
 use super::{Error, SegmentSequence, SegmentStore};
-use crate::segment::Ordinal;
+use crate::segment::{Ordinal, SegmentPage, SegmentRead};
 use std::ops::Range;
 
-/// One record next to the anchor.
+/// One record of a neighborhood.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Neighbor {
     /// The segment that holds the record.
@@ -37,8 +40,8 @@ pub enum NeighborFrontier {
     RequestedCount,
     /// No segment remains in that direction.
     ScopeBoundary,
-    /// The segment budget or the retention floor ended the walk, so nearer records may be
-    /// missing from this answer.
+    /// The segment budget or the retention floor ended the walk, or a segment was retired
+    /// while the walk ran, so nearer records may be missing from this answer.
     Limited,
 }
 
@@ -47,10 +50,21 @@ pub enum NeighborFrontier {
 pub struct NeighborSide {
     /// The retained neighbors, oldest first.
     pub records: Vec<Neighbor>,
-    /// The segment files read in this direction.
+    /// The segment files read in this direction, the anchor's included.
     pub segments_read: u64,
     /// Why the walk stopped.
     pub frontier: NeighborFrontier,
+}
+
+/// An anchor record with its neighbors on each side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Neighborhood {
+    /// The anchor record.
+    pub anchor: Neighbor,
+    /// The records before the anchor, oldest first.
+    pub earlier: NeighborSide,
+    /// The records after the anchor, oldest first.
+    pub later: NeighborSide,
 }
 
 /// The limits of one walk: the receipt interval a record must fall in, the retention floor
@@ -66,30 +80,59 @@ pub struct NeighborBounds {
 }
 
 impl SegmentStore {
-    /// The `before` records earlier than `anchor` and the `after` records later than it, in
-    /// receipt order across every source, each side oldest first. A record `keep` rejects is
-    /// neither returned nor counted.
+    /// The record `anchor` with the `before` records earlier than it and the `after` records
+    /// later than it, in receipt order across every source, each side oldest first. A record
+    /// whose source `keep` rejects, or whose receipt time lies outside `bounds.received`, is
+    /// neither returned nor counted. The earlier side reports [`NeighborFrontier::Limited`]
+    /// when `bounds.received` starts before the retention floor and the walk did not find its
+    /// count, because the retired records were not read.
     ///
     /// # Errors
-    /// `NOT_FOUND` when the anchor's segment is not held or the anchor is not a record of it,
-    /// and the store's error when a segment cannot be read or parsed.
+    /// `NOT_FOUND` when the store holds no segment `anchor.0`, when the anchor is not a record
+    /// of it, and when `bounds.received` or `keep` rejects the anchor; `STORAGE_FAILURE` when a
+    /// segment cannot be read or parsed.
     pub fn neighbors(
         &self,
         anchor: (SegmentSequence, Ordinal),
         (before, after): (usize, usize),
         bounds: &NeighborBounds,
-        keep: &dyn Fn(&Neighbor) -> bool,
-    ) -> Result<(NeighborSide, NeighborSide), Error> {
-        let sequences = directory::segment_sequences(&self.dir)?;
-        let at = sequences.binary_search(&anchor.0).map_err(|_| {
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Neighborhood, Error> {
+        let missing = || {
             Error::new(
                 "NOT_FOUND",
-                format!("no segment {} in this store", anchor.0),
+                format!("segment {} holds no record {}", anchor.0, anchor.1.get()),
             )
-        })?;
-        // The anchor's own segment is read by both walks; each keeps only its side of the anchor.
-        let earlier = self.walk(
-            sequences[..=at].iter().rev().copied(),
+        };
+        let sequences = directory::segment_sequences(&self.dir)?;
+        let at = sequences.binary_search(&anchor.0).map_err(|_| missing())?;
+        let bytes = self.segment_bytes(anchor.0)?.ok_or_else(missing)?;
+        let read = parse(&bytes, anchor.0)?;
+        let found = read
+            .pages
+            .iter()
+            .find_map(|page| {
+                let index = anchor.1.get().checked_sub(page.first.get())?;
+                if index >= page.record_count() {
+                    return None;
+                }
+                let index = usize::try_from(index).ok()?;
+                Some(neighbor(anchor.0, page, index, page.records().nth(index)?))
+            })
+            .ok_or_else(missing)?;
+        if !bounds.received.contains(&found.received_at_ms) || !keep(&found.source) {
+            return Err(Error::new(
+                "NOT_FOUND",
+                format!(
+                    "segment {} record {} lies outside the requested receipt interval or sources",
+                    anchor.0,
+                    anchor.1.get()
+                ),
+            ));
+        }
+        let mut earlier = self.walk(
+            &read,
+            sequences[..at].iter().rev().copied(),
             Walk {
                 anchor,
                 side: Side::Earlier,
@@ -99,7 +142,8 @@ impl SegmentStore {
             },
         )?;
         let later = self.walk(
-            sequences[at..].iter().copied(),
+            &read,
+            sequences[at + 1..].iter().copied(),
             Walk {
                 anchor,
                 side: Side::Later,
@@ -108,28 +152,24 @@ impl SegmentStore {
                 keep,
             },
         )?;
-        Ok((earlier, later))
+        // Records received before the floor were retired with their segments, so an earlier
+        // walk that ran out of segments has not seen them when the interval reaches below it.
+        if bounds.received.start < bounds.floor_ms
+            && earlier.frontier == NeighborFrontier::ScopeBoundary
+        {
+            earlier.frontier = NeighborFrontier::Limited;
+        }
+        Ok(Neighborhood {
+            anchor: found,
+            earlier,
+            later,
+        })
     }
 
-    /// The one record `ordinal` of segment `sequence`, with its page's receipt time and source.
-    ///
-    /// # Errors
-    /// `NOT_FOUND` when the segment is not held or holds no record at `ordinal`, and the
-    /// store's error when the segment cannot be read or parsed.
-    pub fn neighbor(&self, sequence: SegmentSequence, ordinal: Ordinal) -> Result<Neighbor, Error> {
-        self.read_segment_neighbors(sequence)?
-            .into_iter()
-            .find(|neighbor| neighbor.ordinal == ordinal)
-            .ok_or_else(|| {
-                Error::new(
-                    "NOT_FOUND",
-                    format!("segment {sequence} holds no record {}", ordinal.get()),
-                )
-            })
-    }
-
+    /// One direction: the anchor's own segment `own`, then `order` outward from it.
     fn walk(
         &self,
+        own: &SegmentRead<'_>,
         order: impl Iterator<Item = SegmentSequence>,
         walk: Walk<'_>,
     ) -> Result<NeighborSide, Error> {
@@ -139,31 +179,26 @@ impl SegmentStore {
             if walk.wanted == 0 {
                 break 'segments NeighborFrontier::RequestedCount;
             }
+            segments_read = 1;
+            if let Some(frontier) = walk.collect(own, walk.anchor.0, &mut records) {
+                break 'segments frontier;
+            }
             for sequence in order {
+                if self.misses(sequence, &walk.bounds.received) {
+                    continue;
+                }
                 if segments_read as usize >= walk.bounds.max_segments {
                     break 'segments NeighborFrontier::Limited;
                 }
                 segments_read += 1;
-                let mut segment = self.read_segment_neighbors(sequence)?;
-                if walk.side == Side::Earlier {
-                    segment.reverse();
-                }
-                for neighbor in segment {
-                    if sequence == walk.anchor.0 && !walk.side.holds(&neighbor, walk.anchor.1) {
-                        continue;
-                    }
-                    if !walk.bounds.received.contains(&neighbor.received_at_ms)
-                        || !(walk.keep)(&neighbor)
-                    {
-                        continue;
-                    }
-                    if neighbor.received_at_ms < walk.bounds.floor_ms {
-                        break 'segments NeighborFrontier::Limited;
-                    }
-                    records.push(neighbor);
-                    if records.len() == walk.wanted {
-                        break 'segments NeighborFrontier::RequestedCount;
-                    }
+                // A segment the retention pass deleted while the walk ran held records that
+                // are now in the archive only.
+                let Some(bytes) = self.segment_bytes(sequence)? else {
+                    break 'segments NeighborFrontier::Limited;
+                };
+                let read = parse(&bytes, sequence)?;
+                if let Some(frontier) = walk.collect(&read, sequence, &mut records) {
+                    break 'segments frontier;
                 }
             }
             NeighborFrontier::ScopeBoundary
@@ -178,35 +213,52 @@ impl SegmentStore {
         })
     }
 
-    /// Every record of one segment, in ordinal order, with its page's receipt time and source.
-    fn read_segment_neighbors(&self, sequence: SegmentSequence) -> Result<Vec<Neighbor>, Error> {
-        let path = self.dir.join(sequence.file_name());
-        let bytes = std::fs::read(&path).map_err(|source| {
-            Error::new(
+    /// Whether the catalogue shows that the closed segment `sequence` holds no record received
+    /// within `received`. The open segment is not catalogued and is always read.
+    fn misses(&self, sequence: SegmentSequence, received: &Range<u64>) -> bool {
+        match self.lock_catalog().received_range(sequence) {
+            None => false,
+            Some(None) => true,
+            Some(Some((least, greatest))) => greatest < received.start || least >= received.end,
+        }
+    }
+
+    /// The bytes of segment `sequence`, or `None` when its file is gone.
+    fn segment_bytes(&self, sequence: SegmentSequence) -> Result<Option<Vec<u8>>, Error> {
+        match std::fs::read(self.dir.join(sequence.file_name())) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::new(
                 "STORAGE_FAILURE",
                 format!("could not read segment {sequence}: {source}"),
-            )
-        })?;
-        let read = crate::segment::read(&bytes, sequence).map_err(|error| {
-            Error::new(
-                "STORAGE_FAILURE",
-                format!("segment {sequence} does not parse: {error}"),
-            )
-        })?;
-        let mut out = Vec::new();
-        for page in &read.pages {
-            for (index, record) in page.records().enumerate() {
-                out.push(Neighbor {
-                    sequence,
-                    ordinal: Ordinal::new(page.first.get() + index as u64),
-                    source: page.source.as_str().to_owned(),
-                    received_at_ms: page.received_from_ms,
-                    source_time_ns: page.source_time_ns(index),
-                    bytes: record.to_vec(),
-                });
-            }
+            )),
         }
-        Ok(out)
+    }
+}
+
+fn parse(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, Error> {
+    crate::segment::read(bytes, sequence).map_err(|error| {
+        Error::new(
+            "STORAGE_FAILURE",
+            format!("segment {sequence} does not parse: {error}"),
+        )
+    })
+}
+
+/// The record at `index` of `page`, copied out.
+fn neighbor(
+    sequence: SegmentSequence,
+    page: &SegmentPage<'_>,
+    index: usize,
+    bytes: &[u8],
+) -> Neighbor {
+    Neighbor {
+        sequence,
+        ordinal: Ordinal::new(page.first.get() + index as u64),
+        source: page.source.as_str().to_owned(),
+        received_at_ms: page.received_from_ms,
+        source_time_ns: page.source_time_ns(index),
+        bytes: bytes.to_vec(),
     }
 }
 
@@ -217,11 +269,11 @@ enum Side {
 }
 
 impl Side {
-    /// Whether a record of the anchor's own segment lies on this side of the anchor.
-    fn holds(self, neighbor: &Neighbor, anchor: Ordinal) -> bool {
+    /// Whether the record `ordinal` of the anchor's own segment lies on this side of the anchor.
+    fn holds(self, ordinal: u64, anchor: Ordinal) -> bool {
         match self {
-            Self::Earlier => neighbor.ordinal < anchor,
-            Self::Later => neighbor.ordinal > anchor,
+            Self::Earlier => ordinal < anchor.get(),
+            Self::Later => ordinal > anchor.get(),
         }
     }
 }
@@ -231,5 +283,51 @@ struct Walk<'a> {
     side: Side,
     wanted: usize,
     bounds: &'a NeighborBounds,
-    keep: &'a dyn Fn(&Neighbor) -> bool,
+    keep: &'a dyn Fn(&str) -> bool,
+}
+
+impl Walk<'_> {
+    /// Append the selected records of one segment to `records` in walk order, and return the
+    /// frontier when the walk ends inside it.
+    fn collect(
+        &self,
+        read: &SegmentRead<'_>,
+        sequence: SegmentSequence,
+        records: &mut Vec<Neighbor>,
+    ) -> Option<NeighborFrontier> {
+        let mut pages: Vec<&SegmentPage<'_>> = read.pages.iter().collect();
+        if self.side == Side::Earlier {
+            pages.reverse();
+        }
+        for page in pages {
+            if !self.bounds.received.contains(&page.received_from_ms)
+                || !(self.keep)(page.source.as_str())
+            {
+                continue;
+            }
+            if page.received_from_ms < self.bounds.floor_ms {
+                return Some(NeighborFrontier::Limited);
+            }
+            let mut held: Vec<(usize, &[u8])> = page
+                .records()
+                .enumerate()
+                .filter(|(index, _)| {
+                    sequence != self.anchor.0
+                        || self
+                            .side
+                            .holds(page.first.get() + *index as u64, self.anchor.1)
+                })
+                .collect();
+            if self.side == Side::Earlier {
+                held.reverse();
+            }
+            for (index, bytes) in held {
+                records.push(neighbor(sequence, page, index, bytes));
+                if records.len() == self.wanted {
+                    return Some(NeighborFrontier::RequestedCount);
+                }
+            }
+        }
+        None
+    }
 }

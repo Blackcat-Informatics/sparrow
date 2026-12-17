@@ -3533,10 +3533,14 @@ scope's receipt interval, exact source and source alternatives select the anchor
 neighbors; a record they reject is neither returned nor counted, and an anchor they reject
 answers `NOT_FOUND`. A selection other than the live store, a diagnostic scope filter and
 `requireCompleteIndex` are refused with `INVALID_ARGUMENT`, and `before + after + 1` must not
-exceed the scope's limit. `scope.scanBudget` is the most segment files one direction reads.
-A direction that reaches that budget, or the retention floor before which records were
-retired to the archive, reports the `scanBudget` frontier, and the receipt reports limited
-execution and incomplete certainty, since nearer records may be missing from the answer. The
+exceed the scope's limit. `scope.scanBudget` is the most segment files one direction reads;
+a closed segment whose catalogued receipt range misses the scope's interval is skipped without
+being read or counted. A direction that reaches that budget or a record before the retention
+floor, an earlier direction that runs out of segments while the scope's interval starts before
+the floor, and a direction that finds a segment retired during the read report the `scanBudget`
+frontier. The receipt then reports limited execution and incomplete certainty, since nearer
+records may be missing from the answer. A segment or record the store does not hold answers
+`NOT_FOUND`. The
 capture's `directionVisits` is that segment budget; its catalog, reply and membership
 allowances are zero because the walk reads no catalog and admits no selection. Each row's
 record and artifact identity is the segment record identity, and its event time is the
