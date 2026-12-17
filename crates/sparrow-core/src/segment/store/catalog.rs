@@ -11,7 +11,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
@@ -404,18 +404,24 @@ impl Catalog {
     fn set_entry(&mut self, sequence: SegmentSequence, entry: Entry) {
         let range = range_of(&entry);
         self.entries.insert(sequence, entry);
-        lock_ranges(&self.ranges).insert(sequence, range);
+        self.ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sequence, range);
     }
 
     /// Drop the entry of `sequence` and its published range.
     fn remove_entry(&mut self, sequence: SegmentSequence) {
         self.entries.remove(&sequence);
-        lock_ranges(&self.ranges).remove(&sequence);
+        self.ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&sequence);
     }
 
     /// Rebuild the published ranges from every entry.
     fn publish_ranges(&mut self) {
-        let mut ranges = lock_ranges(&self.ranges);
+        let mut ranges = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
         ranges.clear();
         for (sequence, entry) in &self.entries {
             ranges.insert(*sequence, range_of(entry));
@@ -645,8 +651,4 @@ fn malformed(path: &Path, line: usize, detail: &str) -> Error {
 /// The receipt range an entry publishes: `None` for a segment with no record.
 fn range_of(entry: &Entry) -> Option<(u64, u64)> {
     entry.least_received_ms.zip(entry.greatest_received_ms)
-}
-
-fn lock_ranges(ranges: &Ranges) -> MutexGuard<'_, BTreeMap<SegmentSequence, Option<(u64, u64)>>> {
-    ranges.lock().unwrap_or_else(PoisonError::into_inner)
 }
