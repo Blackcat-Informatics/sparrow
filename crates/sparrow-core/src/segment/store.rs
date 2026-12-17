@@ -322,25 +322,23 @@ impl fmt::Debug for SegmentStore {
 impl SegmentStore {
     /// Open the store in `dir`.
     ///
-    /// The directory must exist and hold only segment files `<sequence>.gts`, side
-    /// files `<sequence>.tail`, the lock file `lock` and the state file `state`. The
-    /// store takes an exclusive lock on the lock file, loads the catalogue from the state
-    /// file and reads every segment the state file does not describe. The highest
-    /// segment and each segment read at open have the bytes after their last valid frame
-    /// moved to a side file, and the segment is truncated to that frame. No segment file
-    /// is created: the first flush does.
+    /// The directory must exist and hold only segment files `<sequence>.gts`, the lock
+    /// file `lock` and the state file `state`. The store takes an exclusive lock on the
+    /// lock file, loads the catalogue from the state file and reads every segment the
+    /// state file does not describe. The highest segment and each segment read at open
+    /// are truncated to their last whole page and the commit that follows it, and the
+    /// recovery logs the units dropped as a lower bound on the records lost. No segment
+    /// file is created: the first flush does.
     ///
     /// # Errors
     /// Fails when a bound is zero, when the directory holds another entry (the
     /// error names it), when another store holds the lock (the error names the
     /// directory), when the state file is malformed (the error names it and its
     /// line), when a segment cannot be read or synced (the error names the file, which
-    /// stays in place and blocks the store until it is moved away), when a side file
-    /// holds bytes other than the ones being moved to it (the error names the side file,
-    /// which is not overwritten), when a side file cannot be written, synced, renamed or
-    /// read, when a segment cannot be truncated to its last valid frame, when a truncated
-    /// segment does not read back to a valid end (the error names the file in each case),
-    /// and when a thread cannot be started.
+    /// stays in place and blocks the store until it is moved away), when a segment
+    /// cannot be truncated to its last whole page, when a frame before the cut fails its
+    /// checks (the error names the file, which is unchanged), and when a thread cannot
+    /// be started.
     pub fn open(dir: &Path, config: StoreConfig, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         Self::open_with(dir, config, clock, Box::new(SegmentWriter::create))
     }
