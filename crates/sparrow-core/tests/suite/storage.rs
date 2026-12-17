@@ -28021,45 +28021,35 @@ fn eviction_clears_a_records_chunk_list_in_the_write_that_marks_it_evicted() {
     }
 }
 
-/// Value: only a scratch instance holds a segment store, and only its new acceptances reach
-/// it. Protects: a production instance and an instance with no role refuse to open one, so
-/// their acceptances carry no segment receipt; a scratch instance opens one once, appends
-/// each acceptance with its record ordinals and stores no database row for it, and a retried
-/// request id is appended again (at-least-once).
+/// Value: an instance of any role opens a segment store once, and its acceptances reach it.
+/// Protects: a production instance, a scratch instance and an instance with no role all open
+/// one; a second open is refused; each acceptance is appended with its record ordinals and
+/// stores no database row, and a retried request id is appended again (at-least-once).
 #[test]
-fn only_a_scratch_instance_opens_a_segment_store_and_appends_new_acceptances() {
+fn any_instance_opens_a_segment_store_once_and_appends_new_acceptances() {
     use sparrow_core::InstanceRole;
     let with = |role| Config {
         instance_role: role,
         ..config()
     };
-    for role in [None, Some(InstanceRole::Production)] {
+    for role in [None, Some(InstanceRole::Scratch)] {
         let dir = tempfile::tempdir().unwrap();
         let segments = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), with(role)).unwrap();
-        let refused = store.open_segment_store(segments.path()).unwrap_err();
-        assert_eq!(refused.code, "INVALID_ARGUMENT", "{refused}");
-        assert!(store.segment_store().is_none());
+        store.open_segment_store(segments.path()).unwrap();
         let artifact = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
-        assert!(artifact.segment_receipt.is_none());
-        assert_eq!(
-            std::fs::read_dir(segments.path()).unwrap().count(),
-            0,
-            "a refused instance must leave the segment directory untouched"
-        );
+        assert!(artifact.segment_receipt.is_some(), "{role:?}");
     }
 
     let dir = tempfile::tempdir().unwrap();
     let segments = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
+    let mut store = Store::open(dir.path(), with(Some(InstanceRole::Production))).unwrap();
     store.open_segment_store(segments.path()).unwrap();
     let twice = store.open_segment_store(segments.path()).unwrap_err();
     assert_eq!(twice.code, "INVALID_ARGUMENT", "{twice}");
 
     let first = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
-    let receipt = first
-        .segment_receipt
-        .expect("a scratch acceptance is appended");
+    let receipt = first.segment_receipt.expect("an acceptance is appended");
     assert_eq!(receipt.ranges.len(), 1);
     assert_eq!(
         receipt.ranges[0].end.get() - receipt.ranges[0].start.get(),

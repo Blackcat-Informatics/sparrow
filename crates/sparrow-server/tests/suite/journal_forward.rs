@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The journal forwarder against an isolated daemon and a synthetic `journalctl`.
+//! The journal forwarder against an isolated production daemon that appends to its segment
+//! store, and a synthetic `journalctl`.
 //!
 //! The forwarder runs in a child process of this test binary, with a fake `journalctl` first
 //! on `PATH`. The fake prints fixture entries after the `--after-cursor` it is given, so the
@@ -136,17 +137,46 @@ fn cli(socket: &Path, args: &[&str]) -> purrdf_lex::json::Value {
         .expect("CLI prints JSON")
 }
 
-/// Wait until the daemon reports `count` live records, failing at the deadline.
-async fn wait_for_records(socket: &Path, count: u64) -> Result<(), String> {
+/// The fixture index of every journal entry the daemon's segment store holds, in store order.
+fn stored_entries(segments: &Path) -> Vec<u64> {
+    const MARK: &[u8] = b"s=synthetic;i=";
+    sparrow_test_support::segments::stored_records(segments)
+        .into_iter()
+        .filter(|record| record.source == "journal.system")
+        .map(|record| {
+            let at = record
+                .bytes
+                .windows(MARK.len())
+                .position(|window| window == MARK)
+                .expect("a forwarded entry carries its cursor");
+            let digits: Vec<u8> = record.bytes[at + MARK.len()..]
+                .iter()
+                .copied()
+                .take_while(u8::is_ascii_digit)
+                .collect();
+            std::str::from_utf8(&digits)
+                .expect("cursor digits")
+                .parse()
+                .expect("cursor index")
+        })
+        .collect()
+}
+
+/// Wait until the segment store holds entries `1..=count`, failing at the deadline.
+async fn wait_for_entries(segments: &Path, count: u64) -> Result<(), String> {
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let status = cli(socket, &["status"]);
-        let live = status["live_records"].as_str().unwrap_or("0").to_owned();
-        if live == count.to_string() {
+        let mut held = stored_entries(segments);
+        held.sort_unstable();
+        held.dedup();
+        if held == (1..=count).collect::<Vec<_>>() {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(format!("daemon holds {live} records, expected {count}"));
+            return Err(format!(
+                "the segment store holds {} distinct entries, expected 1..={count}",
+                held.len()
+            ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -201,10 +231,41 @@ fn forwarder_command(dir: &Path, last: Option<u64>, gate: Option<&Path>) -> Comm
     command
 }
 
-fn run_forwarder(dir: &Path, last: Option<u64>) -> Child {
-    forwarder_command(dir, last, None)
-        .spawn()
-        .expect("start the forwarder child")
+/// A forwarder child that is SIGKILLed with its process group and reaped when the guard drops,
+/// so a test that panics before its explicit kill leaves no forwarder running.
+struct Forwarder(Child);
+
+impl std::ops::Deref for Forwarder {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Forwarder {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let pid = rustix::process::Pid::from_child(&self.0);
+            // Best effort during unwinding: the group may already have exited, and a panic
+            // in drop would abort the test binary.
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn run_forwarder(dir: &Path, last: Option<u64>) -> Forwarder {
+    Forwarder(
+        forwarder_command(dir, last, None)
+            .spawn()
+            .expect("start the forwarder child"),
+    )
 }
 
 /// SIGKILL the forwarder's whole process group, including its `journalctl`.
@@ -219,6 +280,7 @@ fn kill_group(child: &mut Child) {
 struct Rig {
     dir: tempfile::TempDir,
     socket: PathBuf,
+    segments: PathBuf,
     state: PathBuf,
     daemon: Daemon,
 }
@@ -229,7 +291,8 @@ impl Rig {
         let dir = tempfile::tempdir().expect("temporary directory");
         let store = dir.path().join("store");
         let socket = store.join("rpc.sock");
-        let server = sparrow_test_support::write_server_config(dir.path(), &store, &socket);
+        let (server, segments) =
+            sparrow_test_support::write_segment_server_config(dir.path(), &store, &socket);
         let daemon = start_daemon(&server, &socket).await;
 
         let bin = dir.path().join("bin");
@@ -255,6 +318,7 @@ impl Rig {
         Self {
             dir,
             socket,
+            segments,
             state,
             daemon,
         }
@@ -277,8 +341,8 @@ impl Rig {
             .collect()
     }
 
-    async fn wait_for_records(&self, count: u64) {
-        wait_for_records(&self.socket, count)
+    async fn wait_for_entries(&self, count: u64) {
+        wait_for_entries(&self.segments, count)
             .await
             .unwrap_or_else(|error| {
                 panic!(
@@ -340,43 +404,30 @@ impl Rig {
         token
     }
 
-    /// The cursor (`/fields/4/value`) of every record the daemon holds.
-    fn forwarded_cursors(&self) -> Vec<String> {
-        let rows = cli(
-            &self.socket,
-            &[
-                "values",
-                "--source",
-                "journal.system",
-                "--path",
-                "/fields/4/value",
-                "--received-from",
-                "1970-01-01T00:00:00Z",
-                "--scan-budget",
-                "100000",
-                "--page-size",
-                "1000",
-            ],
+    /// Every fixture entry is held and nothing outside the fixture is. An entry is held more
+    /// than once only when it lies in `replayed`, the span a restart may deliver again: the
+    /// segment route stores a retried batch again rather than recognizing it.
+    fn assert_each_entry_held(&self, replayed: Option<std::ops::RangeInclusive<u64>>) {
+        let held = self.stored_entries();
+        let mut distinct = held.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct,
+            (1..=ENTRIES).collect::<Vec<_>>(),
+            "no entry is lost"
         );
-        rows["rows"]
-            .as_array()
-            .expect("values rows")
-            .iter()
-            .map(|row| row["lexical"].as_str().expect("cursor value").to_owned())
-            .collect()
+        for entry in &distinct {
+            let copies = held.iter().filter(|held| *held == entry).count();
+            assert!(
+                copies == 1 || replayed.as_ref().is_some_and(|span| span.contains(entry)),
+                "entry {entry} is held {copies} times outside the replayed span {replayed:?}"
+            );
+        }
     }
 
-    /// Every fixture entry is held, each cursor exactly once.
-    fn assert_each_entry_held_once(&self) {
-        let mut cursors = self.forwarded_cursors();
-        assert_eq!(cursors.len() as u64, ENTRIES, "one row per forwarded entry");
-        cursors.sort_unstable();
-        cursors.dedup();
-        assert_eq!(cursors.len() as u64, ENTRIES, "no entry is held twice");
-        assert_eq!(
-            cursors.first().map(String::as_str),
-            Some(cursor(1).as_str())
-        );
+    fn stored_entries(&self) -> Vec<u64> {
+        stored_entries(&self.segments)
     }
 }
 
@@ -404,21 +455,22 @@ fn spool_holds(dir: &Path, needle: &[u8]) -> bool {
     })
 }
 
-/// INVARIANT: a forwarder killed mid-stream resumes after the last accepted cursor, so the
-/// daemon holds each fixture entry exactly once, with its cursor and mapping intact.
+/// INVARIANT: a forwarder killed mid-stream after its entries were confirmed resumes after the
+/// last accepted cursor, so the segment store holds each fixture entry exactly once, and the
+/// mapping the forwarder defines is the daemon's.
 #[tokio::test(flavor = "current_thread")]
 async fn forwarder_killed_mid_stream_resumes_without_loss_or_duplicates() {
     let rig = Rig::new().await;
 
     let mut first = run_forwarder(rig.dir.path(), Some(FIRST_RUN_LAST));
-    rig.wait_for_records(FIRST_RUN_LAST).await;
+    rig.wait_for_entries(FIRST_RUN_LAST).await;
     kill_group(&mut first);
 
     let mut second = run_forwarder(rig.dir.path(), None);
-    rig.wait_for_records(ENTRIES).await;
+    rig.wait_for_entries(ENTRIES).await;
     kill_group(&mut second);
 
-    rig.assert_each_entry_held_once();
+    rig.assert_each_entry_held(None);
 
     // The mapping the forwarder defines is the one the daemon reports.
     let mapping = cli(&rig.socket, &["diagnostic-get", "journal.system"]);
@@ -445,7 +497,7 @@ async fn cursor_file_never_passes_confirmed_delivery() {
 
     rig.resume_daemon();
     let mut second = run_forwarder(rig.dir.path(), None);
-    rig.wait_for_records(ENTRIES).await;
+    rig.wait_for_entries(ENTRIES).await;
     let last = cursor(ENTRIES);
     wait_until(
         || rig.cursor_file() == last,
@@ -456,7 +508,8 @@ async fn cursor_file_never_passes_confirmed_delivery() {
 
 /// INVARIANT: a restart resumes after the spool's accepted token when the spool is ahead of
 /// the cursor file, so entries the spool already holds are replayed from it and never read
-/// from the journal a second time.
+/// from the journal a second time. Nothing is lost while the daemon answers nothing; only the
+/// spooled entries, which the daemon may have taken before the kill, can be held twice.
 #[tokio::test(flavor = "current_thread")]
 async fn forwarder_resumes_after_the_spool_token_before_the_cursor_file() {
     let rig = Rig::new().await;
@@ -480,8 +533,8 @@ async fn forwarder_resumes_after_the_spool_token_before_the_cursor_file() {
         Some(cursor(FIRST_RUN_LAST).as_str()),
         "the restart resumed from the cursor file instead of the spool's token"
     );
-    rig.wait_for_records(ENTRIES).await;
+    rig.wait_for_entries(ENTRIES).await;
     kill_group(&mut second);
 
-    rig.assert_each_entry_held_once();
+    rig.assert_each_entry_held(Some(1..=FIRST_RUN_LAST));
 }

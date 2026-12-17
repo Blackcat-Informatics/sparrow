@@ -12,6 +12,9 @@ pub mod crash;
 /// Wall-clock reads for tests that place event times relative to ingested receipts.
 pub mod clock;
 
+/// Records read from a daemon's segment files while it runs.
+pub mod segments;
+
 /// Production flush default used by the shared storage fixture macro.
 pub use sparrow_core::DEFAULT_FLUSH_INTERVAL_MS as STORAGE_FLUSH_INTERVAL_MS;
 /// Production import journal default used by the shared storage fixture macro.
@@ -170,6 +173,24 @@ pub fn write_server_config(
     let config = dir.join("server.toml");
     std::fs::write(&config, format!("socket_path = {socket:?}\ndata_dir = {store:?}\ndisk_budget = 134217728\nmaintenance_reserve = 8388608\nmin_free_bytes = 1048576\nmax_records = 10000\nmax_pin_members = 100\nmax_concurrent_requests = 4\ntext_lexicon_dir = {:?}\n", text_lexicon_dir())).unwrap();
     config
+}
+
+/// [`write_server_config`] for a production daemon whose intake appends to a segment store in
+/// `dir/segments`, which is created. Returns the configuration path and the segment directory.
+pub fn write_segment_server_config(
+    dir: &std::path::Path,
+    store: &std::path::Path,
+    socket: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let config = write_server_config(dir, store, socket);
+    let segments = dir.join("segments");
+    std::fs::create_dir(&segments).unwrap();
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "instance_role = \"production\"\nsegment_store_path = {segments:?}\n"
+    ));
+    std::fs::write(&config, text).unwrap();
+    (config, segments)
 }
 
 /// Give a daemon configuration the archive destination a writable `sparrowd` requires, unless it

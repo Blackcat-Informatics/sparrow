@@ -16,7 +16,7 @@ is required.
 
 | Operation | Contract |
 | --- | --- |
-| Search | Return complete matching records in a half-open time interval. Default to effective event time. Allow receipt time, provider inclusion or exclusion, host, severity, literal bytes and structured JSON field filters. |
+| Search | Return complete matching records in a half-open time interval. Default to effective event time. Allow receipt time, provider inclusion or exclusion, host, severity, literal bytes and structured JSON field filters. A journal entry replayed after a forwarder restart can be stored twice, so counts of entries from a replay span may exceed the journal. |
 | Context | Read an interval around an instant or an identified record across providers. A ten-minute interval around 22:30 runs from 22:25 inclusive to 22:35 exclusive in the supplied zone. |
 | Tail | Follow new receipts with server-side filters. Stream in the CLI and use bounded resumable windows in MCP. Report an explicit gap when a subscriber falls behind. |
 | Inspect | Retrieve an occurrence by identity with original bytes, provider, host, receipt time, effective event time, clock basis and local or archive origin. |
@@ -3487,32 +3487,27 @@ The `Artifact` result of `ingest`, `eventsIngest` and `sealedEventsIngest` gains
 field `segmentReceipt @12 :OptionalSegmentReceipt`, after `intake @11`. Its value is a
 `SegmentReceipt`: `sequence`, `receivedAtMs`, `firstOrdinal` and `lastOrdinal`, which
 give the segment that holds an accepted batch, its receipt time, and the ordinals of
-its first and last record. A scratch-role instance (`instance_role = "scratch"` with
-`segment_store_path`) appends each new acceptance to its segment store before the
-commit and sets the field; a replayed acceptance appends nothing and leaves it absent.
-A production instance never opens a segment store, refuses `segment_store_path`, and
-leaves the field absent, so production results are unchanged.
-A scratch instance with `segment_store_path` accepts inline requests only: a staged
+its first and last record. An instance of any role configured with `segment_store_path` appends each acceptance
+to its segment store and sets the field; an instance without it leaves the field absent.
+The SDK counts the records of an acceptance that carries the field from its ordinals, so a
+producer's acknowledgement check holds on either route.
+An instance with `segment_store_path` accepts inline requests only: a staged
 import, including the `import` route the CLI uses for a file, is refused at publication
 with `INVALID_ARGUMENT`, and a replay of an import published before the segment store
-opened returns its receipt. Each acceptance is also appended; a request whose
-commit later fails after the append keeps its records in the segment, and a retry of
-that request appends them again. Segment records are therefore at-least-once: a segment
-may hold records that no artifact in the store names. The segment is a disposable intake
-copy, not the record of acceptance; the artifact catalogue is.
+opened returns its receipt. An acceptance writes no artifact or record row, and a retry
+of a request appends its records again, so segment records are at-least-once. The segment
+store is the record of acceptance.
 
-Schema 76 adds two read paths on a scratch instance. `payloadLookup` returns, in
-`segmentReceipts` (schema 76, field 5), the stored segment location of each artifact in
-`artifactIds`, by index; an artifact with no location is absent. The ids and their locations
-come from one snapshot and take no writer lock; only a scratch instance reads the locations.
-`sequenceRead` (method 58) reads the segment file and returns the records of one segment
-whose ordinals lie in `firstOrdinal..endOrdinal` (end exclusive), in ordinal order, with
-their bytes. `artifactGet` on a scratch instance also returns the artifact's location. A sequence the store does not hold
-answers `NOT_FOUND`. A read serves only the records the segment file holds as complete
-pages; a segment still being written returns its complete pages. `SCHEMA_VERSION` is 77; a client on an earlier
-schema is refused by a daemon on 77, as for every additive schema change. A replayed
-acceptance's receipt omits `segmentReceipt`; its location is read through `payloadLookup`.
-Rollback to a binary before schema 76 is possible only if the scratch store is discarded,
+Schema 76 adds `sequenceRead` (method 58), which reads the segment file and returns the
+records of one segment whose ordinals lie in `firstOrdinal..endOrdinal` (end exclusive), in
+ordinal order, with their bytes. A sequence the store does not hold answers `NOT_FOUND`. A
+read serves only the records the segment file holds as complete pages; a segment still being
+written returns its complete pages. `payloadLookup` on an instance with a segment store
+answers `UNSUPPORTED`, because the payload index is written only by the database route; its
+`segmentReceipts` field (schema 76, field 5) is empty on every other instance.
+`SCHEMA_VERSION` is 77; a client on an earlier schema is refused by a daemon on 77, as for
+every additive schema change.
+Rollback to a binary before schema 76 is possible only if the store is discarded,
 because the older catalogue scanner rejects the `segment` member of an artifact row.
 
 Schema 77 adds `archiveCoverage` (field 11) to `RecordsResults`, set by the segment route and
