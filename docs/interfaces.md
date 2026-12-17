@@ -3522,6 +3522,13 @@ the receipt time before which segment records were retired to the archive. When 
 receipt interval starts before the floor, `gap` is true and `[gapFrom, gapBefore)` is the part
 of the request that no search covered, and the receipt's certainty and the event coverage
 report the answer as incomplete. A request that starts at or after the floor has no gap.
+The agent's `records_search` output (CLI and MCP) renders it as `archive_coverage` with
+`origin`, `floor` and `gap` (`null`, or `from` and `before`); the database route renders `null`.
+A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
+repeats the query with that value as the cursor. The agent's ingest output renders the
+acceptance's `segmentReceipt` as `segment_receipt` (`sequence`, `received_at`, `first_ordinal`,
+`last_ordinal`), from which a scratch caller reads the `segment:<sequence>:<ordinal>` identities
+of its records, and `null` where the daemon sent none.
 Rollback to a binary before schema 77 loses the field only.
 
 `tailFollow` (method 59) follows the records a scratch instance accepts after the call.

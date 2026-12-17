@@ -16,6 +16,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - A segment-route `recordsSearch` that is cut at the limit returns the identity of the first
   record over it as the next cursor, and `bytesRead` reads a range of a record by its
   `segment:` artifact identity.
+- The agent's `records_search` output renders `archive_coverage`, and its ingest output renders
+  `segment_receipt`. Both were on the wire and not printed. Consumers that read the JSON see two
+  new keys; no wire field or schema version changes.
 
 ## 0.5.0 - unreleased
 
