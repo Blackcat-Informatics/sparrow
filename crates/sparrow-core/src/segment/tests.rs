@@ -9,11 +9,10 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::Ordering,
-        mpsc::{self, RecvTimeoutError},
+        atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
-    time::Duration,
 };
 
 use super::{
@@ -296,21 +295,29 @@ fn close_claims_nothing_past_a_failed_sync_hidden_by_a_write_failure() {
     let covered = handle.sync().expect("a healthy sync");
     append(&mut writer, 2, &["c", "d", "e"]).expect("a healthy flush");
 
-    // The write fails while the handle's sync is in flight, then the sync fails.
-    let (give, take) = mpsc::channel();
+    // The write fails while the handle's sync is in flight, then the sync fails. The
+    // sync runs on its own thread: the writer stays on this one.
+    let (in_flight, flying) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
     faults.write.store(WRITE_REFUSED, Ordering::SeqCst);
     faults.sync_data.store(true, Ordering::SeqCst);
     faults.on_sync_data.set(move || {
-        let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
-        assert!(matches!(error, SegmentError::Write { .. }));
-        give.send(writer).expect("the writer returns");
+        in_flight.send(()).expect("the test listens");
+        released.recv().expect("the test releases the sync");
     });
-    let error = handle.sync().expect_err("the sync fails");
+    let syncing = thread::spawn(move || handle.sync());
+    flying.recv().expect("the sync is in flight");
+    let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
+    assert!(matches!(error, SegmentError::Write { .. }));
+    release.send(()).expect("the sync waits");
+    let error = syncing
+        .join()
+        .expect("the sync thread")
+        .expect_err("the sync fails");
     assert!(
         matches!(error, SegmentError::Write { .. }),
         "the first failure stands: {error:?}"
     );
-    let writer = take.recv().expect("the writer");
 
     faults.sync_data.store(false, Ordering::SeqCst);
     let failure = writer.close().expect_err("close reports the write failure");
@@ -345,28 +352,31 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
     let syncing = thread::spawn(move || handle.sync());
     flying.recv().expect("the sync is in flight");
 
-    let (closed, closing) = mpsc::channel();
-    let closer = thread::spawn(move || closed.send(writer.close()).expect("the test listens"));
-    // With the turn this wait always runs out; without it `close` returns at once.
+    // The releaser frees the sync only once told that `close` is about to run, and
+    // records that it did so first. `close`, on this thread, can return only after the
+    // release, so it must see the flag set.
+    let (go, going) = mpsc::channel::<()>();
+    let freed = Arc::new(AtomicBool::new(false));
+    let releaser = thread::spawn({
+        let freed = Arc::clone(&freed);
+        move || {
+            going.recv().expect("the test starts the close");
+            freed.store(true, Ordering::SeqCst);
+            release.send(()).expect("the sync waits");
+        }
+    });
+    go.send(()).expect("the releaser listens");
+    let failure = writer.close().expect_err("close reports the sync failure");
     assert!(
-        matches!(
-            closing.recv_timeout(Duration::from_millis(100)),
-            Err(RecvTimeoutError::Timeout)
-        ),
-        "close waits for the sync in flight"
+        freed.load(Ordering::SeqCst),
+        "close returned before the sync in flight was released"
     );
-
-    release.send(()).expect("the sync waits");
+    releaser.join().expect("the release thread");
     let error = syncing
         .join()
         .expect("the sync thread")
         .expect_err("the sync fails");
     assert_eq!(error.unknown_records(), Some(3));
-    let failure = closing
-        .recv()
-        .expect("close returns")
-        .expect_err("close reports the sync failure");
-    closer.join().expect("the close thread");
     assert!(matches!(failure.error, SegmentError::Sync { .. }));
     assert_eq!(failure.error.unknown_records(), Some(3));
     assert_eq!(failure.written.records, 5);
