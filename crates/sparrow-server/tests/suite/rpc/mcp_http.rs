@@ -293,3 +293,241 @@ async fn exchange(
 fn decode(body: &str) -> Value {
     json::read_slice(body.as_bytes(), json::Limits::default()).unwrap()
 }
+
+/// One ingested line of the event-window fixture: the source time the profile reads from it
+/// (`None` for a line it cannot read), its record identity and its bytes.
+struct FixtureLine {
+    time: Option<String>,
+    id: String,
+    bytes: Vec<u8>,
+}
+
+/// A JSON string literal for `text`.
+fn json_text(text: &str) -> String {
+    let mut out = String::from("\"");
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The CLI and the MCP records search answer a segment-route search over an event window as an
+/// exhaustive pass over the ingested lines does. Protects: the half-open event window selects
+/// the lines whose source time lies in it, including ties, late lines (received after a later
+/// source time), duplicate content, a JSON-escaped literal and a line the profile cannot read
+/// (excluded from a window, found without one) with non-UTF-8 bytes. Both front ends return the
+/// same record ids in receipt order.
+#[tokio::test(flavor = "current_thread")]
+async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_the_segment_route() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let segments = dir.path().join("segments");
+            std::fs::create_dir(&segments).unwrap();
+            let config = write_server_config(dir.path(), &data, &socket);
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "instance_role = \"scratch\"\nsegment_store_path = \"{}\"\n",
+                segments.display()
+            ));
+            std::fs::write(&config, text).unwrap();
+            let _daemon = start(&config, &socket).await;
+            // The source time profile reads the RFC 3339 `t` member of each JSON line.
+            let profile = cli(&socket, &["source-time", "events", "/t", "rfc3339"]);
+            assert_eq!(profile["source"].as_str(), Some("events"));
+
+            let stamp = |seconds: u64| {
+                format!(
+                    "2026-03-01T{:02}:{:02}:{:02}Z",
+                    10 + seconds / 3600,
+                    (seconds / 60) % 60,
+                    seconds % 60
+                )
+            };
+            // Sixty lines, one every 30 seconds; every tenth line repeats the previous instant
+            // (a tie) and every seventh line repeats the same text (duplicate content).
+            let mut first: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+            for index in 0..60_u64 {
+                let at = if index % 10 == 9 { index - 1 } else { index };
+                let time = stamp(at * 30);
+                let message = if index % 7 == 3 {
+                    "repeated disk error".to_owned()
+                } else if index == 41 {
+                    "id-7f3a9c failed".to_owned()
+                } else if index % 4 == 0 {
+                    format!("event {index} disk error")
+                } else {
+                    format!("event {index} ok")
+                };
+                let bytes = format!("{{\"t\":\"{time}\",\"msg\":\"{message}\"}}").into_bytes();
+                first.push((Some(time), bytes));
+            }
+            // A JSON-escaped phrase: the literal is the raw bytes, backslashes included.
+            first.push((
+                Some("2026-03-01T10:29:00Z".to_owned()),
+                br#"{"t":"2026-03-01T10:29:00Z","msg":"say \"disk error\""}"#.to_vec(),
+            ));
+            // Late lines: their source times lie in the window, and they arrive after the lines
+            // above, which carry later source times.
+            let late: Vec<(Option<String>, Vec<u8>)> = vec![
+                (
+                    Some("2026-03-01T10:27:00Z".to_owned()),
+                    br#"{"t":"2026-03-01T10:27:00Z","msg":"late disk error"}"#.to_vec(),
+                ),
+                (
+                    Some("2026-03-01T10:27:00Z".to_owned()),
+                    br#"{"t":"2026-03-01T10:27:00Z","msg":"late ok"}"#.to_vec(),
+                ),
+            ];
+
+            // A line the profile cannot read, with non-UTF-8 bytes around the phrase. A log
+            // request reads no JSON, so the line has no source time.
+            let binary: Vec<(Option<String>, Vec<u8>)> =
+                vec![(None, b"\xff\xfe disk error\x80".to_vec())];
+
+            let connection = sparrow_server::connect(&socket).await.unwrap();
+            let mut lines = Vec::new();
+            let requests = [
+                ("edge-1", wire::Format::Jsonl, first),
+                ("edge-2", wire::Format::Jsonl, late),
+                ("edge-3", wire::Format::Log, binary),
+            ];
+            for (request_id, format, batch) in requests {
+                let body: Vec<u8> = batch
+                    .iter()
+                    .flat_map(|(_, bytes)| bytes.iter().copied().chain(std::iter::once(b'\n')))
+                    .collect();
+                let mut request = connection.client.ingest_request();
+                let mut input = request.get().init_request();
+                input.set_request_id(request_id);
+                input.set_source("events");
+                input.set_format(format);
+                input.set_bytes(&body);
+                let response = request.send().promise.await.unwrap();
+                let artifact = super::rpc_ok(response.get().unwrap().get_result().unwrap());
+                let receipt = match artifact.get_segment_receipt().unwrap().which().unwrap() {
+                    wire::optional_segment_receipt::Value(value) => value.unwrap(),
+                    wire::optional_segment_receipt::Absent(()) => panic!("no segment receipt"),
+                };
+                for (index, (time, bytes)) in batch.into_iter().enumerate() {
+                    lines.push(FixtureLine {
+                        time,
+                        id: format!(
+                            "segment:{:020}:{}",
+                            receipt.get_sequence(),
+                            receipt.get_first_ordinal() + index as u64
+                        ),
+                        bytes,
+                    });
+                }
+            }
+            drop(connection);
+
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+                .arg(&socket)
+                .args(["mcp", "--http", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .admitted_spawn()
+                .unwrap();
+            let mut ready = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
+            )
+            .await
+            .expect("HTTP MCP startup timed out")
+            .unwrap();
+            let address: SocketAddr = ready
+                .trim()
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/mcp")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let host = address.to_string();
+
+            let windows: [Option<(&str, &str)>; 2] = [
+                None,
+                Some(("2026-03-01T10:25:00Z", "2026-03-01T10:35:00Z")),
+            ];
+            let literals = [
+                "disk error",
+                "repeated disk error",
+                r#"\"disk error\""#,
+                "id-7f3a9c",
+            ];
+            for literal in literals {
+                for window in windows {
+                    let want: Vec<&str> = lines
+                        .iter()
+                        .filter(|line| {
+                            let found = line
+                                .bytes
+                                .windows(literal.len())
+                                .any(|bytes| bytes == literal.as_bytes());
+                            let in_window = window.is_none_or(|(from, before)| {
+                                line.time
+                                    .as_deref()
+                                    .is_some_and(|time| from <= time && time < before)
+                            });
+                            found && in_window
+                        })
+                        .map(|line| line.id.as_str())
+                        .collect();
+
+                    let mut cli_args = vec!["records", "--source", "events", "--text", literal, "--limit", "100"];
+                    if let Some((from, before)) = window {
+                        cli_args.extend(["--event-from", from, "--event-before", before]);
+                    }
+                    let cli_answer = cli(&socket, &cli_args);
+
+                    let mut arguments = format!(
+                        r#""source":"events","text":{},"limit":100"#,
+                        json_text(literal)
+                    );
+                    if let Some((from, before)) = window {
+                        arguments.push_str(&format!(
+                            r#","event_from":"{from}","event_before":"{before}""#
+                        ));
+                    }
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"records_search","arguments":{{{arguments}}}}}}}"#
+                    );
+                    let (status, _, body) = exchange(
+                        address,
+                        "POST",
+                        &host,
+                        "MCP-Protocol-Version: 2025-11-25\r\n",
+                        &body,
+                    )
+                    .await;
+                    assert_eq!(status, 200);
+                    let response = decode(&body);
+                    assert_eq!(response["result"]["isError"].as_bool(), Some(false), "{response:?}");
+                    let mcp_answer = response["result"]["structuredContent"].clone();
+
+                    let ids = |answer: &Value| -> Vec<String> {
+                        answer["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|row| row["record_id"].as_str().unwrap().to_owned())
+                            .collect()
+                    };
+                    assert_eq!(ids(&cli_answer), want, "{literal} {window:?} cli");
+                    assert_eq!(ids(&mcp_answer), want, "{literal} {window:?} mcp");
+                }
+            }
+            child.kill().await.unwrap();
+        })
+        .await;
+}
