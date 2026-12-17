@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
@@ -56,6 +57,11 @@ pub(super) enum Durability {
     Unknown,
 }
 
+/// The receipt range of each closed segment, `None` for a segment with no record. It is a
+/// copy of the entries' ranges that readers consult on their own lock, which no writer holds
+/// across I/O, so a read never waits on the catalogue.
+pub(super) type Ranges = Arc<Mutex<BTreeMap<SegmentSequence, Option<(u64, u64)>>>>;
+
 /// The closed segments of one store directory, with their state file.
 #[derive(Debug)]
 pub(super) struct Catalog {
@@ -63,6 +69,7 @@ pub(super) struct Catalog {
     entries: BTreeMap<SegmentSequence, Entry>,
     /// The entries differ from the state file, which the next save replaces.
     dirty: bool,
+    ranges: Ranges,
 }
 
 impl Catalog {
@@ -94,7 +101,9 @@ impl Catalog {
             dir: dir.to_path_buf(),
             entries,
             dirty: false,
+            ranges: Arc::default(),
         };
+        catalog.publish_ranges();
         let listed: BTreeSet<SegmentSequence> = present.iter().copied().collect();
         let missing: Vec<SegmentSequence> = catalog
             .entries
@@ -110,7 +119,7 @@ impl Catalog {
                 archived = entry.archive.is_some(),
                 "a catalogued segment file is gone; its catalogue entry is dropped"
             );
-            catalog.entries.remove(sequence);
+            catalog.remove_entry(*sequence);
         }
         catalog.dirty |= !missing.is_empty();
         for sequence in present {
@@ -128,7 +137,7 @@ impl Catalog {
             .entries
             .get(&closed.sequence)
             .is_some_and(|entry| entry.pinned);
-        self.entries.insert(
+        self.set_entry(
             closed.sequence,
             Entry {
                 bytes: closed.bytes,
@@ -205,7 +214,7 @@ impl Catalog {
                 )
             })?
         };
-        self.entries.insert(
+        self.set_entry(
             sequence,
             Entry {
                 bytes: length,
@@ -242,14 +251,6 @@ impl Catalog {
             self.save()?;
         }
         Ok(())
-    }
-
-    /// The least and greatest receipt time of the closed segment `sequence`: `None` when the
-    /// catalogue holds no closed segment `sequence`, and `Some(None)` for a closed segment
-    /// with no record.
-    pub(super) fn received_range(&self, sequence: SegmentSequence) -> Option<Option<(u64, u64)>> {
-        let entry = self.entries.get(&sequence)?;
-        Some(entry.least_received_ms.zip(entry.greatest_received_ms))
     }
 
     /// The sum of the closed segments' file lengths.
@@ -394,9 +395,36 @@ impl Catalog {
                 format!("could not delete {}: {error}", path.display()),
             )
         })?;
-        self.entries.remove(&sequence);
+        self.remove_entry(sequence);
         self.dirty = true;
         Ok(())
+    }
+
+    /// Insert or replace the entry of `sequence`, keeping the published ranges in step.
+    fn set_entry(&mut self, sequence: SegmentSequence, entry: Entry) {
+        let range = range_of(&entry);
+        self.entries.insert(sequence, entry);
+        lock_ranges(&self.ranges).insert(sequence, range);
+    }
+
+    /// Drop the entry of `sequence` and its published range.
+    fn remove_entry(&mut self, sequence: SegmentSequence) {
+        self.entries.remove(&sequence);
+        lock_ranges(&self.ranges).remove(&sequence);
+    }
+
+    /// Rebuild the published ranges from every entry.
+    fn publish_ranges(&mut self) {
+        let mut ranges = lock_ranges(&self.ranges);
+        ranges.clear();
+        for (sequence, entry) in &self.entries {
+            ranges.insert(*sequence, range_of(entry));
+        }
+    }
+
+    /// The handle readers use to consult the receipt ranges without the catalogue lock.
+    pub(super) fn ranges(&self) -> Ranges {
+        Arc::clone(&self.ranges)
     }
 
     fn entry_mut(&mut self, sequence: SegmentSequence) -> Result<&mut Entry, Error> {
@@ -612,4 +640,13 @@ fn malformed(path: &Path, line: usize, detail: &str) -> Error {
             path.display()
         ),
     )
+}
+
+/// The receipt range an entry publishes: `None` for a segment with no record.
+fn range_of(entry: &Entry) -> Option<(u64, u64)> {
+    entry.least_received_ms.zip(entry.greatest_received_ms)
+}
+
+fn lock_ranges(ranges: &Ranges) -> MutexGuard<'_, BTreeMap<SegmentSequence, Option<(u64, u64)>>> {
+    ranges.lock().unwrap_or_else(PoisonError::into_inner)
 }
