@@ -1957,3 +1957,113 @@ fn flushes_share_one_sync_and_read_back_by_receipt_time() {
     assert_eq!(all.len(), 3);
     assert!(all.iter().all(|record| record.sequence == seq(&first)));
 }
+
+/// Two closed segments of a retention fixture, the older of which the archive copies first.
+fn two_closed_segments(fixture: &Fixture) -> (SegmentSequence, SegmentSequence) {
+    let older = seq(&fixture.append(&["a"]).expect("appended"));
+    let newer = seq(&fixture.append(&["b"]).expect("appended"));
+    let dir = fixture.dir.path();
+    wait_for_catalog(&fixture.store, file_len(dir, older) + file_len(dir, newer));
+    (older, newer)
+}
+
+/// INVARIANT: an archive pass copies each closed segment byte for byte and records the copy,
+/// and retention deletes the local segment only once the record exists and it has expired.
+#[test]
+fn an_archive_pass_copies_a_closed_segment_and_retires_it_once_expired() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let dir = fixture.dir.path();
+    let archive = tempfile::tempdir().expect("archive dir");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert_eq!(pass.copied, 2);
+    assert!(pass.failures.is_empty(), "{:?}", pass.failures);
+    assert_eq!(
+        fs::read(archive.path().join(older.file_name())).expect("the copy"),
+        fs::read(dir.join(older.file_name())).expect("the segment"),
+    );
+    assert!(pass.retired.is_empty(), "nothing has expired yet");
+    assert!(dir.join(older.file_name()).exists());
+
+    fixture.clock.set(T0 + 60_000);
+    let expired = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert_eq!(expired.retired, vec![older]);
+    assert!(!dir.join(older.file_name()).exists());
+}
+
+/// INVARIANT: an archive file that already holds a segment's bytes, left by a crash between
+/// the placement and the record, is adopted and not copied again.
+#[test]
+fn an_archive_pass_adopts_an_identical_file_left_by_a_crash_before_its_record() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let archive = tempfile::tempdir().expect("archive dir");
+    fs::copy(
+        fixture.dir.path().join(older.file_name()),
+        archive.path().join(older.file_name()),
+    )
+    .expect("the crash left a copy");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert_eq!((pass.adopted, pass.copied), (1, 1));
+    assert!(pass.failures.is_empty(), "{:?}", pass.failures);
+}
+
+/// INVARIANT: an archive file with different bytes under a segment's name is a conflict: it is
+/// left unchanged, the segment is not recorded, and the local segment is not deleted.
+#[test]
+fn an_archive_conflict_leaves_the_file_and_the_local_segment_alone() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let archive = tempfile::tempdir().expect("archive dir");
+    fs::write(archive.path().join(older.file_name()), b"other bytes").expect("the other file");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert_eq!(pass.conflicts, 1);
+    assert_eq!(
+        fs::read(archive.path().join(older.file_name())).expect("the file"),
+        b"other bytes"
+    );
+
+    fixture.clock.set(T0 + 60_000);
+    let expired = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert_eq!(expired.conflicts, 1);
+    assert!(expired.retired.is_empty());
+    assert!(fixture.dir.path().join(older.file_name()).exists());
+}
+
+/// INVARIANT: a `.partial` file left by an interrupted copy is overwritten by the next pass,
+/// and no partial file survives a completed copy.
+#[test]
+fn an_interrupted_copy_is_replaced_by_the_next_pass() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let archive = tempfile::tempdir().expect("archive dir");
+    let partial = archive
+        .path()
+        .join(format!("{}.partial", older.file_name()));
+    fs::write(&partial, b"torn").expect("the interrupted copy");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert_eq!(pass.copied, 2);
+    assert!(!partial.exists());
+    assert_eq!(
+        fs::read(archive.path().join(older.file_name())).expect("the copy"),
+        fs::read(fixture.dir.path().join(older.file_name())).expect("the segment"),
+    );
+}

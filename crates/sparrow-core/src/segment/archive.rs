@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The archive pass of the segment store: each closed segment is copied unchanged into the
+//! archive directory, verified by reading the copy back, and recorded as archived. Retention
+//! then deletes the local file, and only that once the record exists.
+
+use super::{store::ArchiveCopy, store::SegmentStore, types::SegmentSequence};
+use crate::Error;
+use purrdf_hash::{blake3, hex};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
+
+/// What one archive pass did, one count per segment outcome.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchivePass {
+    /// Segments copied, read back, verified and recorded.
+    pub copied: u64,
+    /// Segments whose archive file already held the same bytes, for example after a crash
+    /// between the rename and the record. Recorded without a second copy.
+    pub adopted: u64,
+    /// Segments whose archive file holds different bytes. Neither file is changed, and the
+    /// segment is not recorded, so it stays local.
+    pub conflicts: u64,
+    /// Segments whose copy could not be made or did not verify, each with its cause. The copy
+    /// is removed and the segment stays local, to be tried again by the next pass.
+    pub failures: Vec<(SegmentSequence, String)>,
+    /// Segments retention deleted after this pass.
+    pub retired: Vec<SegmentSequence>,
+}
+
+impl SegmentStore {
+    /// Copy every closed segment that lacks a current archive copy into `root`, verify each
+    /// copy, record it, and then delete the expired archived segments.
+    ///
+    /// The copy is written as `<name>.partial`, synced, renamed to `<name>`, and read back
+    /// before it is recorded. A leftover `.partial` from an interrupted pass is overwritten.
+    /// An existing `<name>` with the same bytes is adopted; one with other bytes is a conflict
+    /// and is left alone. The caller checks that `root` is on its own mount before the pass.
+    ///
+    /// # Errors
+    /// Fails when `root` is not a directory, when the archive state of a segment cannot be
+    /// recorded, and when retention cannot delete a file. Per-segment copy failures are counted
+    /// in [`ArchivePass::failed`] and do not stop the pass.
+    pub fn archive_pass(&self, root: &Path) -> Result<ArchivePass, Error> {
+        if !root.is_dir() {
+            return Err(Error::new(
+                "STORAGE_FAILURE",
+                format!("archive directory {} is not a directory", root.display()),
+            ));
+        }
+        let mut pass = ArchivePass::default();
+        for (sequence, source) in self.archive_candidates() {
+            match archive_one(root, &source, sequence) {
+                Ok(Placed::Copied(copy)) => {
+                    self.record_archive_copy(sequence, copy)?;
+                    pass.copied += 1;
+                }
+                Ok(Placed::Adopted(copy)) => {
+                    self.record_archive_copy(sequence, copy)?;
+                    pass.adopted += 1;
+                }
+                Ok(Placed::Conflict) => pass.conflicts += 1,
+                Err(error) => pass.failures.push((sequence, error.to_string())),
+            }
+        }
+        pass.retired = self.retain()?;
+        Ok(pass)
+    }
+}
+
+/// The outcome of placing one segment's copy in the archive.
+enum Placed {
+    Copied(ArchiveCopy),
+    Adopted(ArchiveCopy),
+    Conflict,
+}
+
+/// Copy `source` to `root/<name>`, or adopt an identical file already there, and verify it.
+fn archive_one(root: &Path, source: &Path, sequence: SegmentSequence) -> Result<Placed, Error> {
+    let bytes = fs::read(source).map_err(|error| io_error(source, &error))?;
+    let digest = digest_of(&bytes);
+    let copy = ArchiveCopy {
+        bytes: bytes.len() as u64,
+        digest: digest.clone(),
+    };
+    let target = root.join(sequence.file_name());
+    let partial = root.join(format!("{}.partial", sequence.file_name()));
+    match fs::read(&target) {
+        Ok(existing) if existing == bytes => {
+            remove_if_present(&partial)?;
+            return Ok(Placed::Adopted(copy));
+        }
+        Ok(_) => return Ok(Placed::Conflict),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&target, &error)),
+    }
+    write_synced(&partial, &bytes)?;
+    fs::rename(&partial, &target).map_err(|error| io_error(&target, &error))?;
+    sync_dir(root)?;
+    let read_back = fs::read(&target).map_err(|error| io_error(&target, &error))?;
+    if digest_of(&read_back) != digest {
+        remove_if_present(&target)?;
+        return Err(Error::new(
+            "STORAGE_FAILURE",
+            format!("archive copy {} did not verify", target.display()),
+        ));
+    }
+    Ok(Placed::Copied(copy))
+}
+
+/// The digest recorded for an archive copy: the algorithm, a colon, and the hex digest.
+fn digest_of(bytes: &[u8]) -> String {
+    format!("blake3:{}", hex::encode(blake3::hash(bytes).as_bytes()))
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut file = File::create(path).map_err(|error| io_error(path, &error))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| io_error(path, &error))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), Error> {
+    File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| io_error(dir, &error))
+}
+
+fn remove_if_present(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, &error)),
+    }
+}
+
+fn io_error(path: &Path, error: &std::io::Error) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!("archive file {}: {error}", path.display()),
+    )
+}

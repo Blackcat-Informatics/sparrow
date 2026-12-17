@@ -366,6 +366,17 @@ impl Catalog {
         fs::metadata(path).is_ok_and(|metadata| metadata.len() == copy.bytes)
     }
 
+    /// The closed segments whose durability is known and whose archive copy is missing or
+    /// no longer matches the file, in sequence order.
+    pub(super) fn archive_candidates(&self) -> Vec<(SegmentSequence, PathBuf)> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.durable)
+            .filter(|(sequence, entry)| !self.archived_at_length(**sequence, entry))
+            .map(|(sequence, _)| (*sequence, self.dir.join(sequence.file_name())))
+            .collect()
+    }
+
     /// Unlink one segment and drop its entry in memory; the caller saves the state.
     fn delete(&mut self, sequence: SegmentSequence) -> Result<(), Error> {
         let path = self.dir.join(sequence.file_name());

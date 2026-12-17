@@ -604,6 +604,30 @@ fn require_own_mount(
     Ok(())
 }
 
+/// Refuse an archive directory that is not on its own mount, with the cause. The check the
+/// segment archive runs before each pass, the same rule [`require_own_mount`] applies to the
+/// archive directory against the root filesystem. Read only.
+///
+/// # Errors
+/// Returns the reason the directory is not on a share, or the I/O failure that prevents the
+/// check. The caller copies nothing and retires nothing after an error.
+pub fn check_mount(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let place = |path: &Path| -> Result<Placement, String> {
+        let device = fs::metadata(path)
+            .map(|metadata| metadata.dev())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let stat =
+            rustix::fs::statfs(path).map_err(|errno| format!("{}: {errno}", path.display()))?;
+        // The kernel's word is signed on some targets; the magic numbers are 32-bit patterns.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let f_type = u64::from(stat.f_type as u32);
+        Ok(Placement { device, f_type })
+    };
+    let root = Path::new("/");
+    require_own_mount(dir, place(dir)?, root, place(root)?).map_err(|error| error.to_string())
+}
+
 /// Read the two placements and apply [`require_own_mount`]. Read only.
 fn require_mounted(flight: &Flight, dir: &Path) -> Result<(), ArchiveError> {
     use std::os::unix::fs::MetadataExt;

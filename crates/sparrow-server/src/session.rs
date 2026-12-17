@@ -269,6 +269,26 @@ impl Session {
                 Err(error) => return self.finish(Err(error.into()), &[]).await,
             }
         }
+        // The segment store's archive copies closed segments into the same directory, under
+        // the store's id, on the same interval.
+        if let (Some(archive), Some(segments)) =
+            (config.archive.as_ref(), self.store.segment_store())
+        {
+            let store_id = match self.store.store_id() {
+                Ok(store_id) => store_id,
+                Err(error) => return self.finish(Err(error.into()), &[]).await,
+            };
+            let worker = sparrow_server::segment_archive::Worker::start(
+                Arc::clone(segments),
+                archive.dir.clone(),
+                store_id,
+                Duration::from_secs(archive.check_secs),
+            );
+            match worker {
+                Ok(worker) => self.workers.segment_archive = Some(worker),
+                Err(error) => return self.finish(Err(error.into()), &[]).await,
+            }
+        }
         self.run_local(
             sockets,
             rpc,

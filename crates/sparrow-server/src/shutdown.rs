@@ -13,6 +13,7 @@ pub(super) struct Workers {
     pub syslog: Option<sparrow_server::syslog_listener::SyslogWorker>,
     pub maintenance: Option<Worker>,
     pub archive: Option<sparrow_server::archive::Worker>,
+    pub segment_archive: Option<sparrow_server::segment_archive::Worker>,
 }
 
 pub(super) async fn finish(

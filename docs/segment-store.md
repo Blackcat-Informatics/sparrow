@@ -224,6 +224,18 @@ sequence still yields a higher sequence.
   excludes the open segment and a rolled segment whose close has not yet recorded it. It
   measures disk use; it does not limit it.
 
+### 4.3 Archive copy
+
+An archive pass copies each closed segment whose archive copy is missing or no longer matches
+its length. The copy is written as `<name>.partial`, synced, renamed to `<name>` in the archive
+directory, read back, and checked against the BLAKE3 digest of the source. Only a verified copy
+is recorded with its length and digest, and retention then deletes the local segment once it
+has expired. An archive file that already holds the same bytes is adopted without a second copy.
+An archive file with different bytes is a conflict: neither file is changed and the segment stays
+local. A `.partial` file from an interrupted copy is overwritten by the next pass. A pass refuses
+to run when the archive directory is not on its own mount, and then copies and deletes nothing.
+A scratch-role daemon runs the pass into `segments/<store id>` under its archive directory.
+
 ## 5. Queue and appender
 
 - `StoreAppender` is cloneable. `append` takes the owned batches of one request (a

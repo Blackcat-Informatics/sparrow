@@ -2709,6 +2709,18 @@ impl wire::sparrow::Server for Rpc {
                 return Ok(());
             }
         };
+        // The payload index is written only by the database intake path. A store with a segment
+        // store admits records there, so a lookup would miss them without saying so; it refuses.
+        if self.store.segment_store().is_some() {
+            failure(
+                results.get().init_result(),
+                Error::new(
+                    "UNSUPPORTED",
+                    "payload lookup does not cover records admitted to the segment store; it has no payload index there",
+                ),
+            );
+            return Ok(());
+        }
         let echoed = (store_id, payload_id.clone());
         match self
             .lookup(move |store, _| store.payload_lookup(&payload_id, cursor.as_deref(), page_size))
