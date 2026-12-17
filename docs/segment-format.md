@@ -31,6 +31,16 @@ decoded unit. Limit access to the same audience as the logs. A missing filter
 changes only the cost of [search](query-streaming.md#shard-search). Select
 sizes and compression from the [replay](../PLAN.md#measurement-contract).
 
+A shard cut at any byte by a crash recovers to its whole pages. `recover_pages`
+reads the file once through PurRDF's forward reader in 64 KiB chunks, keeps every
+page whose envelope frame is whole and the commit that directly follows it, and
+truncates and syncs the file after them. It reports the bytes kept and dropped, the
+units written whole whose envelope was cut, and the bytes after the last whole
+frame. An envelope carries the record count of its page, so the records in a
+dropped unit cannot be counted: the report states a lower bound of one record per
+unit. A frame before the cut that fails its payload, link, commit or unit-digest
+check refuses recovery and leaves the file unchanged.
+
 The scratch format below describes the experimental writer in the current build.
 
 ---

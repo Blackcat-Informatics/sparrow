@@ -173,7 +173,7 @@ impl SegmentRead<'_> {
 }
 
 /// The header the writer emits.
-fn live_header() -> Result<Vec<u8>, SegmentError> {
+pub(super) fn live_header() -> Result<Vec<u8>, SegmentError> {
     let mut header = Vec::new();
     Encoder::new_live(&mut header).map_err(|source| SegmentError::Unreadable {
         source: std::sync::Arc::new(source),
@@ -280,7 +280,7 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
 /// A PurRDF read error, kept as text because the library's error is a plain
 /// debug value.
 #[derive(Debug)]
-struct ReadFailure(String);
+pub(super) struct ReadFailure(pub(super) String);
 
 impl std::fmt::Display for ReadFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

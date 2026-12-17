@@ -726,3 +726,131 @@ fn a_line_bound_below_the_segments_labelling_size_is_refused_for_labelling_size(
         "{refused:?}"
     );
 }
+
+/// Recovery of a file cut at an arbitrary byte keeps the whole pages, drops the
+/// rest and names the loss.
+mod recovery {
+    use std::path::PathBuf;
+
+    use super::{
+        super::{RecoverError, SegmentRecovery, recover_pages},
+        SEQUENCE, append, file_bytes, read, writer_in,
+    };
+
+    /// A file of two flushes, and the length after the first.
+    fn two_flushes() -> (Vec<u8>, usize) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (mut writer, _faults) = writer_in(dir.path());
+        append(&mut writer, 1, &["alpha", "beta"]).expect("the first flush");
+        let first = usize::try_from(writer.bytes()).expect("a length");
+        append(&mut writer, 2, &["gamma", "delta"]).expect("the second flush");
+        (file_bytes(dir.path()), first)
+    }
+
+    /// Recover a file holding `bytes`; return the outcome and the file afterwards.
+    fn recover(bytes: &[u8]) -> (Result<SegmentRecovery, RecoverError>, Vec<u8>) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path: PathBuf = dir.path().join(SEQUENCE.file_name());
+        std::fs::write(&path, bytes).expect("the cut file");
+        let outcome = recover_pages(&path);
+        (outcome, std::fs::read(&path).expect("the recovered file"))
+    }
+
+    fn records_of(bytes: &[u8]) -> u64 {
+        let segment = read(bytes, SEQUENCE).expect("the recovered file reads");
+        assert_eq!(
+            segment.end.trailing_bytes, 0,
+            "no byte follows the last frame"
+        );
+        segment.records()
+    }
+
+    /// INVARIANT: a file that ends at a flush boundary, and a whole file, lose
+    /// nothing and are not rewritten.
+    #[test]
+    fn a_file_cut_at_a_flush_boundary_or_whole_loses_nothing() {
+        let (full, first) = two_flushes();
+        for (cut, records) in [(first, 2), (full.len(), 4)] {
+            let (outcome, after) = recover(&full[..cut]);
+            let recovery = outcome.expect("a whole file recovers");
+            assert!(recovery.is_whole(), "{recovery:?}");
+            assert_eq!(recovery.kept_bytes, u64::try_from(cut).expect("a length"));
+            assert_eq!((recovery.units_lost, recovery.torn_bytes), (0, 0));
+            assert_eq!(after, &full[..cut]);
+            assert_eq!(records_of(&after), records);
+        }
+    }
+
+    /// INVARIANT: a cut at any byte of a flush leaves a file that reads whole. The
+    /// pages whose envelope frame is whole stay, every byte after them goes, and the
+    /// bytes kept and dropped add to the length cut. The units written without their
+    /// envelope are counted as the loss.
+    #[test]
+    fn a_cut_inside_a_flush_keeps_only_pages_with_a_whole_envelope_and_counts_the_loss() {
+        let (full, first) = two_flushes();
+        // The envelope frame ends where the second page first reads back: the least
+        // cut that keeps four records, found by bisection because a kept count only
+        // grows with the cut.
+        let keeps_page = |cut: usize| records_of(&recover(&full[..cut]).1) == 4;
+        let (mut low, mut high) = (first, full.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if keeps_page(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        for cut in (first..full.len()).step_by(7).chain([low]) {
+            let (outcome, after) = recover(&full[..cut]);
+            let recovery = outcome.expect("a cut file recovers");
+            assert_eq!(
+                recovery.kept_bytes + recovery.dropped_bytes,
+                u64::try_from(cut).expect("a length")
+            );
+            assert_eq!(after.len() as u64, recovery.kept_bytes);
+            assert!(recovery.units_lost <= 1, "{cut}: {recovery:?}");
+            let records = records_of(&after);
+            assert_eq!(records, if cut >= low { 4 } else { 2 }, "{cut}");
+            assert_eq!(recovery.records_lost_at_least(), recovery.units_lost);
+        }
+        // Cut one byte short of the second page's envelope frame: its unit is whole,
+        // so one page is lost, and the cut frame's bytes are reported.
+        let envelope_end = low;
+        let (outcome, after) = recover(&full[..envelope_end - 1]);
+        let recovery = outcome.expect("a cut file recovers");
+        assert_eq!(after.len(), first);
+        assert_eq!(recovery.units_lost, 1);
+        assert!(recovery.torn_bytes > 0, "{recovery:?}");
+        // A cut inside the first unit's frame drops only that frame's bytes.
+        let (outcome, after) = recover(&full[..first + 5]);
+        let recovery = outcome.expect("a cut file recovers");
+        assert_eq!(
+            (after.len(), recovery.dropped_bytes, recovery.torn_bytes),
+            (first, 5, 5)
+        );
+        assert_eq!(recovery.units_lost, 0);
+    }
+
+    /// INVARIANT: an empty file is a segment whose creation was cut and loses
+    /// nothing; a prefix of the header is dropped whole, and bytes that are not
+    /// the header are refused and left in place.
+    #[test]
+    fn a_file_cut_inside_or_before_its_header_recovers_to_nothing() {
+        let (full, _) = two_flushes();
+        let (outcome, after) = recover(&[]);
+        let recovery = outcome.expect("an empty file recovers");
+        assert!(recovery.is_whole() && after.is_empty(), "{recovery:?}");
+        let (outcome, after) = recover(&full[..5]);
+        let recovery = outcome.expect("a header prefix recovers");
+        assert_eq!((recovery.kept_bytes, recovery.dropped_bytes), (0, 5));
+        assert!(after.is_empty());
+        let foreign = b"not a segment, but long enough to pass the header length";
+        let (outcome, after) = recover(foreign);
+        assert!(
+            matches!(outcome, Err(RecoverError::Damaged(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(after, foreign);
+    }
+}

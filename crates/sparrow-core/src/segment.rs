@@ -13,6 +13,7 @@ mod envelope;
 mod error;
 mod layout;
 mod reader;
+mod recover;
 mod sink;
 mod store;
 mod types;
@@ -28,6 +29,7 @@ pub use error::{
     CutBack, EndsFault, FramingFault, PageFault, RowFault, SegmentDamage, SegmentError, SyncReport,
 };
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
+pub use recover::{RecoverError, SegmentRecovery, recover_pages};
 pub use store::{
     AppendReceipt, Clock, Delivery, RollCounts, SUBSCRIBER_HELD_BYTES, SegmentStore, StoreAppender,
     StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush,
