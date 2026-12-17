@@ -81,6 +81,21 @@ fn render_receipt(artifact: sparrow_client::ArtifactReceipt) -> Result<Value> {
         .into_iter()
         .map(Value::from)
         .collect::<Vec<_>>();
+    // The segment that holds the acceptance on a scratch instance. A scratch caller reads the
+    // record identities `segment:<sequence>:<ordinal>` from its sequence and ordinal range.
+    let segment = match &artifact.segment_receipt {
+        Some(receipt) => Object::new()
+            .with("sequence", receipt.sequence.to_string())
+            .with(
+                "received_at",
+                sparrow_core::format_instant(receipt.received_at_ms)
+                    .map_err(|e| invalid(e.to_string()))?,
+            )
+            .with("first_ordinal", receipt.first_ordinal.to_string())
+            .with("last_ordinal", receipt.last_ordinal.to_string())
+            .into(),
+        None => Value::Null,
+    };
     Ok(Object::new()
         .with("store_id", artifact.store_id)
         .with("artifact_id", artifact.id)
@@ -99,6 +114,7 @@ fn render_receipt(artifact: sparrow_client::ArtifactReceipt) -> Result<Value> {
         .with("byte_length", artifact.byte_length.to_string())
         .with("payload_id", artifact.payload_id)
         .with("record_ids", Value::array(records))
+        .with("segment_receipt", segment)
         .with("buffered_through", buffered)
         .with(
             "durability",
@@ -108,4 +124,52 @@ fn render_receipt(artifact: sparrow_client::ArtifactReceipt) -> Result<Value> {
             },
         )
         .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, render_receipt, wire};
+    use sparrow_client::{ArtifactReceipt, SegmentReceipt};
+
+    fn receipt(segment_receipt: Option<SegmentReceipt>) -> ArtifactReceipt {
+        ArtifactReceipt {
+            buffered_through: None,
+            store_id: "store".into(),
+            id: "artifact:1".into(),
+            source: "scratch".into(),
+            format: wire::Format::Log,
+            received_at: 1,
+            expires_at: 2,
+            byte_length: 3,
+            payload_id: "blake3:p".into(),
+            record_ids: Vec::new(),
+            durability: wire::Durability::Durable,
+            segment_receipt,
+        }
+    }
+
+    /// INVARIANT: a scratch acceptance prints the segment and ordinal range that name its
+    /// records; a production acceptance prints none.
+    #[test]
+    fn a_scratch_acceptance_prints_the_segment_that_names_its_records() {
+        let scratch = render_receipt(receipt(Some(SegmentReceipt {
+            sequence: 7,
+            received_at_ms: 1000,
+            first_ordinal: 0,
+            last_ordinal: 4,
+        })))
+        .unwrap();
+        let segment = &scratch["segment_receipt"];
+        assert_eq!(segment["sequence"].as_str(), Some("7"));
+        assert_eq!(
+            segment["received_at"].as_str(),
+            Some("1970-01-01T00:00:01Z")
+        );
+        assert_eq!(segment["first_ordinal"].as_str(), Some("0"));
+        assert_eq!(segment["last_ordinal"].as_str(), Some("4"));
+        assert!(matches!(
+            render_receipt(receipt(None)).unwrap()["segment_receipt"],
+            Value::Null
+        ));
+    }
 }

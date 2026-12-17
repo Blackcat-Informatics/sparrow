@@ -231,6 +231,29 @@ impl Input {
     }
 }
 
+/// The segment route's archive coverage: the store read, the retention floor and, when the scope
+/// starts before the floor, the receipt interval no search covered. `null` on the database route,
+/// which sets none.
+fn archive_coverage(found: wire::records_results::Reader<'_>) -> Result<Value> {
+    if !found.has_archive_coverage() {
+        return Ok(Value::Null);
+    }
+    let coverage = found.get_archive_coverage()?;
+    let gap = if coverage.get_gap() {
+        Object::new()
+            .with("from", instant(coverage.get_gap_from()?)?)
+            .with("before", instant(coverage.get_gap_before()?)?)
+            .into()
+    } else {
+        Value::Null
+    };
+    Ok(Object::new()
+        .with("origin", coverage.get_origin()?.to_str()?)
+        .with("floor", instant(coverage.get_floor()?)?)
+        .with("gap", gap)
+        .into())
+}
+
 pub(super) fn render(found: wire::records_results::Reader<'_>) -> Result<Value> {
     let groups = match found.get_artifact_groups()?.which()? {
         wire::optional_artifact_match_groups::Absent(()) => Value::Null,
@@ -300,6 +323,7 @@ pub(super) fn render(found: wire::records_results::Reader<'_>) -> Result<Value> 
         })
         .collect::<Result<Vec<Value>>>()?;
     let coverage = found.get_event_coverage()?;
+    let archive = archive_coverage(found)?;
     let page = super::catalog::page(found.get_page()?)?;
     Ok(Object::new()
         .with("operation", "records_search")
@@ -316,6 +340,7 @@ pub(super) fn render(found: wire::records_results::Reader<'_>) -> Result<Value> 
                 )
                 .with("membership_complete", coverage.get_membership_complete()),
         )
+        .with("archive_coverage", archive)
         .with("receipt", receipt(found.get_receipt()?)?)
         .with(
             "time_basis",
@@ -340,4 +365,60 @@ pub(super) fn render(found: wire::records_results::Reader<'_>) -> Result<Value> 
         .with("rows", Value::array(rows))
         .with("text", text)
         .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, render, wire};
+
+    /// Render a segment-route answer: a record that is the second page of a cut scan.
+    fn rendered(fill: impl FnOnce(wire::records_results::Builder<'_>)) -> Value {
+        let mut message = capnp::message::Builder::new_default();
+        let mut root = message.init_root::<wire::records_results::Builder<'_>>();
+        root.reborrow().init_qualified_records().set_known(0);
+        root.reborrow().init_artifact_groups().set_absent(());
+        root.reborrow().init_text().set_absent(());
+        root.reborrow()
+            .init_page()
+            .init_next_cursor()
+            .set_absent(());
+        fill(root);
+        let reader = message
+            .get_root_as_reader::<wire::records_results::Reader<'_>>()
+            .unwrap();
+        render(reader).unwrap()
+    }
+
+    /// INVARIANT: a segment-route answer reports the interval before the retention floor that no
+    /// search covered, so a record retired to the archive is a named gap and not an absence; an
+    /// answer with no gap reports the floor and no interval; the database route reports none.
+    #[test]
+    fn a_gap_before_the_retention_floor_is_rendered_and_absence_is_not_one() {
+        let gap = rendered(|mut root| {
+            let mut coverage = root.reborrow().init_archive_coverage();
+            coverage.set_origin("local");
+            coverage.reborrow().init_floor().set_unix_millis(2000);
+            coverage.set_gap(true);
+            coverage.reborrow().init_gap_from().set_unix_millis(1000);
+            coverage.reborrow().init_gap_before().set_unix_millis(2000);
+        });
+        let coverage = &gap["archive_coverage"];
+        assert_eq!(coverage["origin"].as_str(), Some("local"));
+        assert_eq!(coverage["floor"].as_str(), Some("1970-01-01T00:00:02Z"));
+        assert_eq!(
+            coverage["gap"]["from"].as_str(),
+            Some("1970-01-01T00:00:01Z")
+        );
+        assert_eq!(
+            coverage["gap"]["before"].as_str(),
+            Some("1970-01-01T00:00:02Z")
+        );
+        let covered = rendered(|mut root| {
+            let mut coverage = root.reborrow().init_archive_coverage();
+            coverage.set_origin("local");
+            coverage.reborrow().init_floor().set_unix_millis(2000);
+        });
+        assert!(covered["archive_coverage"]["gap"].is_null());
+        assert!(rendered(|_| {})["archive_coverage"].is_null());
+    }
 }
