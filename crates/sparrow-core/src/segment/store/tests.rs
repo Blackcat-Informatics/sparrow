@@ -204,9 +204,10 @@ fn sized(length: usize) -> Vec<StoreBatch> {
 /// One batch holding a single record of `length` bytes that compression does not shrink,
 /// so a segment's file length follows the record bytes.
 fn incompressible(length: usize) -> Vec<StoreBatch> {
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut bytes: Vec<u8> = (0..length)
-        .map(|_| splitmix64_next(&mut state).to_le_bytes()[0])
+    let mut state = 1_u64;
+    let mut bytes: Vec<u8> = std::iter::repeat_with(|| splitmix64_next(&mut state).to_le_bytes())
+        .flatten()
+        .take(length)
         .collect();
     bytes.push(b'\n');
     let ends = vec![bytes.len()];

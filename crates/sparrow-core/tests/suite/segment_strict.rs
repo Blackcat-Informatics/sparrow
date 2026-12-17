@@ -606,9 +606,10 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     let source = SegmentSource::new("s").unwrap();
     // Bytes that compression does not shrink, so the record's frame and the parity
     // after it keep their size.
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let record: Vec<u8> = (0..5_000_000_u32)
-        .map(|_| splitmix64_next(&mut state).to_le_bytes()[0])
+    let mut state = 1_u64;
+    let record: Vec<u8> = std::iter::repeat_with(|| splitmix64_next(&mut state).to_le_bytes())
+        .flatten()
+        .take(5_000_000)
         .collect();
     let ends = [record.len()];
     let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);
