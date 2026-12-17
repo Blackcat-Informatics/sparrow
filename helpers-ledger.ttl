@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/ee5d3b1f2bd9df5042ae0cb249684f001abec7453ca7010f0bd493bb425dc023>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/d8e316eef05219654b2bdbffbf3ef149b4eb2989a16ab5f2081c210ba60cbe9b>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
@@ -243,6 +243,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/ee5d3b1f2bd9df
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scoped-native-sparql-read> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scoped-rdf-physical-cursor-merge> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/sealed-producer-publication> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/segment-daemon-test-fixture> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/set-part-artifact-state> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/shared-claimed-descriptor-validation> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/shared-domain-error-construction> .
@@ -2953,6 +2954,16 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/ee5d3b1f2bd9df
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#summary> "Compare the exact retained receipt and fence a missing receipt against the server deadline and persistent retirement watermark before first publication." .
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/src/storage/producer_stream.rs" .
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
+<#job/segment-daemon-test-fixture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::write_segment_server_config" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(segment_records|write_segment_server_config|stored_segment_records)$" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::segments::segment_records" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#jobId> "segment-daemon-test-fixture" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/segment-store.md: intake contracts; docs/segment-format.md: shard pages." .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#summary> "Integration scenarios share one dev-only configuration for a production daemon that appends to a segment store, and one reader of the records in its segment files while it runs." .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/journal_forward.rs" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc.rs" .
 <#job/set-part-artifact-state> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/set-part-artifact-state> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/set-part-artifact-state> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::Store::ingest_part_receipt" .

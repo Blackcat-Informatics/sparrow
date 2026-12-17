@@ -514,9 +514,8 @@ pub struct Artifact {
     pub record_ids: Vec<String>,
     /// Endpoint and caller identity, present only for evidence accepted on the ingest socket.
     pub intake: Option<intake::Intake>,
-    /// Where a scratch-role instance appended this acceptance's records in its segment
-    /// store. Absent on every other instance. The artifact row keeps the location; the
-    /// receipt of a replayed acceptance omits it, because a replay appends nothing.
+    /// Where an instance with a segment store appended this acceptance's records in its segment
+    /// store. Absent on every other instance.
     pub segment_receipt: Option<crate::segment::AppendReceipt>,
     chunks: Vec<String>,
     evicted: bool,
@@ -665,7 +664,7 @@ pub type RetentionWaker = Arc<dyn Fn() + Send + Sync>;
 pub struct Store {
     id: Arc<str>,
     role: Option<instance_role::InstanceRole>,
-    /// The segment store a scratch-role instance appends to. Absent on every other instance.
+    /// The segment store this instance appends to. Absent when none is configured.
     segments: Option<Arc<crate::segment::SegmentStore>>,
     /// The receipt time before which segment records were retired to the archive.
     segment_floor_ms: u64,
@@ -1017,7 +1016,7 @@ impl Catalog for Artifact {
             .with("record_ids", self.record_ids.clone())
             .with("chunks", self.chunks.clone())
             .with("evicted", self.evicted);
-        // A scratch acceptance records where its records sit in the segment store. Absent
+        // A segment acceptance records where its records sit in the segment store. Absent
         // keeps the row of every other acceptance, and of every row written before the field.
         let object = match self.segment_receipt.as_ref().and_then(segment_member) {
             Some(segment) => object.with("segment", segment),
@@ -2128,19 +2127,13 @@ impl Store {
         self.role
     }
 
-    /// Open the segment store in `dir`. Only a scratch-role instance opens one: a store of
-    /// any other role refuses, so production never holds a segment store.
+    /// Open the segment store in `dir`. Once it is open, every intake of this instance
+    /// appends to it instead of the database.
     ///
     /// # Errors
-    /// Fails when this instance is not a scratch instance, when a segment store is already
-    /// open, and when the directory cannot be opened as a segment store.
+    /// Fails when a segment store is already open and when the directory cannot be opened
+    /// as a segment store.
     pub fn open_segment_store(&mut self, dir: &std::path::Path) -> Result<(), Error> {
-        if self.role != Some(instance_role::InstanceRole::Scratch) {
-            return Err(Error::new(
-                "INVALID_ARGUMENT",
-                "a segment store is opened only by a scratch-role instance",
-            ));
-        }
         if self.segments.is_some() {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
@@ -2163,14 +2156,14 @@ impl Store {
         self.segment_floor_ms = floor_ms;
     }
 
-    /// The segment store this scratch instance appends to, if one is open.
+    /// The segment store this instance appends to, if one is open.
     #[must_use]
     pub fn segment_store(&self) -> Option<&Arc<crate::segment::SegmentStore>> {
         self.segments.as_ref()
     }
 
     /// The records of one segment whose ordinals lie in `first..end`, read from the segment
-    /// store this scratch instance holds.
+    /// store this instance holds.
     ///
     /// # Errors
     /// Fails with `INVALID_ARGUMENT` when no segment store is open on this instance, and with

@@ -98,7 +98,7 @@ pub struct SegmentSearch {
 }
 
 impl Store {
-    /// Search the segment store of this scratch instance by exhaustive scan.
+    /// Search the segment store of this instance by exhaustive scan.
     ///
     /// The scope's receipt interval, exact source and source alternatives select records;
     /// the query's text is an exact byte literal within one record, and at most one field

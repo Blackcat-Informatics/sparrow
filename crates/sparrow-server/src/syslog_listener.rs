@@ -1023,6 +1023,22 @@ async fn publish(
             Err(error) if store_wide(error.code) => return Ok(Attempt::Failed(error.to_string())),
             Err(error) => return Err(error),
         };
+        // A segment acceptance stores the packets' exact bytes and no interpreted record, so
+        // it has no protocol snapshot to count interpretation failures from.
+        if let Some(receipt) = &artifact.segment_receipt {
+            let stored: u64 = receipt
+                .ranges
+                .iter()
+                .map(|range| range.end.get() - range.start.get())
+                .sum();
+            if stored != count {
+                return Err(sparrow_core::Error::new(
+                    "STORAGE_FAILURE",
+                    "syslog segment append has a different record count than the drain",
+                ));
+            }
+            return Ok(Attempt::Stored { failed: 0, stamped });
+        }
         if artifact.record_ids.len() != slices.len() {
             return Err(sparrow_core::Error::new(
                 "STORAGE_FAILURE",

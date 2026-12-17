@@ -85,8 +85,8 @@ pub struct ServerConfig {
     /// `production` or `scratch`. Absent records nothing and accepts any store.
     #[serde(default, deserialize_with = "deserialize_instance_role")]
     pub instance_role: Option<sparrow_core::InstanceRole>,
-    /// Directory of the segment store that intake appends to. Only a scratch instance
-    /// (`instance_role = "scratch"`) takes it; any other role refuses to start with it set.
+    /// Directory of the segment store that intake appends to. When set, every intake of the
+    /// daemon, whatever its role, appends there instead of the database.
     #[serde(default)]
     pub segment_store_path: Option<PathBuf>,
     /// Receipt time in Unix milliseconds before which segment records were retired to the
@@ -968,10 +968,11 @@ mod tests {
         assert!(held.archive_state().unwrap().is_some());
     }
 
-    /// INVARIANT: `segment_store_path` opens a segment store only for a scratch daemon; a
-    /// production daemon, or one with no role, refuses to open its store with the key set.
+    /// INVARIANT: a daemon of any role with `segment_store_path` takes intake through its
+    /// segment store, so the accepted request carries a segment receipt and no record row; the
+    /// same daemon without the key takes intake through the database route.
     #[test]
-    fn a_segment_store_path_is_taken_only_by_a_scratch_daemon() {
+    fn segment_store_path_routes_a_production_daemon_through_its_segment_store() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("store");
         let config =
@@ -979,45 +980,23 @@ mod tests {
         let base = std::fs::read_to_string(&config).unwrap();
         let segments = dir.path().join("segments");
         std::fs::create_dir(&segments).unwrap();
-        let with = |role: &str| {
-            std::fs::write(
-                &config,
-                format!(
-                    "{base}{role}segment_store_path = \"{}\"\n",
-                    segments.display()
-                ),
-            )
-            .unwrap();
-            ServerConfig::read(&config).unwrap()
-        };
-        // Each case opens a fresh store: a store keeps the role it was created with.
-        for role in ["", "instance_role = \"production\"\n"] {
+        let role = "instance_role = \"production\"\n";
+        for with_segments in [true, false] {
             let _ = std::fs::remove_dir_all(&data);
-            assert!(with(role).open_store().is_err(), "{role}");
+            let key = if with_segments {
+                format!("segment_store_path = \"{}\"\n", segments.display())
+            } else {
+                String::new()
+            };
+            std::fs::write(&config, format!("{base}{role}{key}")).unwrap();
+            let store = ServerConfig::read(&config).unwrap().open_store().unwrap();
+            assert_eq!(store.segment_store().is_some(), with_segments);
+            let accepted = store
+                .ingest("request-1", "host.example", "log", b"one\ntwo\n", 1_000)
+                .unwrap();
+            assert_eq!(accepted.segment_receipt.is_some(), with_segments);
+            assert_eq!(accepted.record_ids.len(), if with_segments { 0 } else { 2 });
         }
-        let _ = std::fs::remove_dir_all(&data);
-        let scratch = with("instance_role = \"scratch\"\n").open_store().unwrap();
-        assert!(scratch.segment_store().is_some());
-    }
-
-    /// INVARIANT: a production daemon, which never opens a segment store, takes intake through
-    /// the database route: the accepted artifact is stored there and carries no segment receipt.
-    #[test]
-    fn a_production_daemon_takes_intake_through_the_database_route() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("store");
-        let config =
-            sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let base = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, format!("{base}instance_role = \"production\"\n")).unwrap();
-        let store = ServerConfig::read(&config).unwrap().open_store().unwrap();
-        assert!(store.segment_store().is_none());
-        let accepted = store
-            .ingest("request-1", "host.example", "log", b"one\ntwo\n", 1_000)
-            .unwrap();
-        assert!(accepted.segment_receipt.is_none());
-        assert_eq!(accepted.record_ids.len(), 2);
-        assert_eq!(store.artifact(&accepted.id).unwrap().id, accepted.id);
     }
 
     #[test]

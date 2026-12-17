@@ -38,10 +38,11 @@ line endings. Assign receipt time at intake. Keep a source timestamp when
 available and mark the receipt fallback otherwise. A late event can widen a
 shard's event range without changing its retention age.
 
-Use one bounded queue and one appender. The SDK and shippers send batches.
-The shipper tracks file identity, rotation and offsets at the source and sends
-records directly. Journal cursors belong to the forwarder. The daemon never
-needs ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
+Use one bounded queue and one appender. The SDK, the journal forwarders and
+the syslog listeners send batches. Text and JSONL files enter through tail
+watches, which track file identity, rotation and offsets at the file and send
+complete records directly. Journal cursors belong to the forwarder. The daemon
+never takes ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
 Give subscribers bounded independent queues. Slow queries, disconnected tails
 and archive I/O must stay outside the writer's critical section.
 

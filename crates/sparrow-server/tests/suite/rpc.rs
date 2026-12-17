@@ -1457,6 +1457,10 @@ async fn a_full_source_mapping_registry_still_takes_a_batch_and_status_names_the
         .await;
 }
 
+/// INVARIANT: a tail watch on a daemon whose intake appends to its segment store stores each
+/// complete line once, exactly as written: a partial line waits for its end, a rotated file is
+/// read to its end through the descriptor it was opened by, a restart resumes from the checkpoint
+/// without storing a line again, and a truncated file starts a new generation.
 #[tokio::test(flavor = "current_thread")]
 async fn active_tail_watches_preserve_partial_lines_rotated_descriptors_and_reopened_checkpoints() {
     tokio::task::LocalSet::new()
@@ -1475,8 +1479,16 @@ async fn active_tail_watches_preserve_partial_lines_rotated_descriptors_and_reop
             writer.sync_all().unwrap();
             let data = dir.path().join("store");
             let socket = data.join("rpc.sock");
-            let config = write_server_config(dir.path(), &data, &socket);
+            let (config, segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
             append_tail_config(&config, &root, "jsonl");
+            let stored = || -> Vec<Vec<u8>> {
+                sparrow_test_support::segments::segment_records(&segments)
+                    .into_iter()
+                    .filter(|record| record.source == "consume-acceptance")
+                    .map(|record| record.bytes)
+                    .collect()
+            };
             let daemon = start(&config, &socket).await;
             let client = sparrow_client::Client::connect(&socket).await.unwrap();
             watch_until(client.capability(), |watch| {
@@ -1518,8 +1530,18 @@ async fn active_tail_watches_preserve_partial_lines_rotated_descriptors_and_reop
                 watch.get_tail_checkpoint_records() == 4 && watch.get_tail_descriptors() == 2
             })
             .await;
-            let rows = cli(&socket, &["records", "--source", "consume-acceptance"])["rows"].clone();
-            assert_eq!(rows.as_array().unwrap().len(), 4);
+            let lines: Vec<Vec<u8>> = [
+                b"{\"n\":1}\r\n".as_slice(),
+                b"{\"n\":2}\n",
+                b"{\"n\":3}\n",
+                b"{\"n\":4}\n",
+            ]
+            .iter()
+            .map(|line| line.to_vec())
+            .collect();
+            let mut held = stored();
+            held.sort();
+            assert_eq!(held, lines);
             assert_eq!(
                 std::fs::read(&rotated).unwrap(),
                 b"{\"n\":1}\r\n{\"n\":2}\n{\"n\":3}\n"
@@ -1533,10 +1555,9 @@ async fn active_tail_watches_preserve_partial_lines_rotated_descriptors_and_reop
                 watch.get_tail_checkpoint_records() == 4 && watch.get_tail_descriptors() == 2
             })
             .await;
-            assert_eq!(
-                cli(&socket, &["records", "--source", "consume-acceptance"])["rows"],
-                rows
-            );
+            let mut held = stored();
+            held.sort();
+            assert_eq!(held, lines, "a restart stores no line again");
             let before = cli(&socket, &["status"]);
             let generation_ids = before["consume_watches"][0]["tail_generation_ids"]
                 .as_array()
@@ -1561,6 +1582,8 @@ async fn active_tail_watches_preserve_partial_lines_rotated_descriptors_and_reop
             assert_eq!(old["offset"].as_str(), Some("8"));
             assert_eq!(std::fs::read(&active).unwrap(), b"0\n");
             assert!(!root.join(".sparrow-inflight").exists());
+            assert_eq!(stored().last().map(Vec::as_slice), Some(b"0\n".as_slice()));
+            assert_eq!(stored().len(), 5);
             drop(client);
             drop(writer);
             drop(daemon);
@@ -2967,6 +2990,146 @@ async fn configured_syslog_listeners_publish_exact_packets_and_report_transport_
             assert_eq!(store.bytes(&rows[0].artifact_id, 0, expected.len(), now).unwrap(), expected);
         }
     }).await;
+}
+
+/// INVARIANT: on a daemon whose intake appends to its segment store, a burst of syslog packets
+/// is stored exactly as sent, and every packet is accounted for. Each UDP datagram is either
+/// accepted or counted by the kernel as dropped, and the segment store holds exactly the
+/// accepted ones. Each complete TCP frame is stored once, in order. A sender that disconnects
+/// mid-frame loses nothing: the bytes it sent are stored as they arrived and counted as a
+/// framing failure.
+#[tokio::test(flavor = "current_thread")]
+async fn a_syslog_burst_on_a_segment_daemon_stores_every_accepted_packet_and_counts_the_rest() {
+    use tokio::io::AsyncWriteExt;
+    const DATAGRAMS: u64 = 2_000;
+    const FRAMES: u64 = 500;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            append_syslog_config(
+                &config,
+                "burst-udp",
+                "127.0.0.1:0",
+                "burst-udp",
+                "udp",
+                None,
+            );
+            append_syslog_config(
+                &config,
+                "burst-tcp",
+                "127.0.0.1:0",
+                "burst-tcp",
+                "tcp",
+                Some("octet_counting"),
+            );
+            let daemon = start(&config, &socket).await;
+            let client = sparrow_client::Client::connect(&socket).await.unwrap();
+            let status = || async {
+                let response = client
+                    .capability()
+                    .status_request()
+                    .send()
+                    .promise
+                    .await
+                    .unwrap();
+                let status = rpc_ok(response.get().unwrap().get_result().unwrap());
+                let listeners = status.get_syslog_listeners().unwrap();
+                (0..listeners.len())
+                    .map(|index| {
+                        let listener = listeners.get(index);
+                        (
+                            listener.get_address().unwrap().to_str().unwrap().to_owned(),
+                            listener.get_accepted_messages(),
+                            listener.get_kernel_drops(),
+                            listener.get_framing_failures(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let addresses: Vec<std::net::SocketAddr> = status()
+                .await
+                .iter()
+                .map(|(address, ..)| address.parse().unwrap())
+                .collect();
+            let datagram = |index: u64| format!("<13>1 - host app - - - udp burst {index}");
+            let frame = |index: u64| format!("<13>1 - host app - - - tcp burst {index}");
+
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for index in 0..DATAGRAMS {
+                udp.send_to(datagram(index).as_bytes(), addresses[0])
+                    .await
+                    .unwrap();
+            }
+            let mut tcp = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
+            for index in 0..FRAMES {
+                let message = frame(index);
+                tcp.write_all(format!("{} {message}", message.len()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            // The sender goes away part way through the next frame.
+            tcp.write_all(b"100 <13>1 - host app - - - cut")
+                .await
+                .unwrap();
+            drop(tcp);
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let (udp_accepted, udp_dropped) = loop {
+                let listeners = status().await;
+                let (_, udp_accepted, udp_dropped, _) = listeners[0].clone();
+                let (_, tcp_accepted, _, tcp_framing) = listeners[1].clone();
+                if udp_accepted + udp_dropped == DATAGRAMS
+                    && tcp_accepted == FRAMES + 1
+                    && tcp_framing == 1
+                {
+                    break (udp_accepted, udp_dropped);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the burst was not accounted for: {listeners:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            drop(client);
+            drop(daemon);
+
+            let stored = sparrow_test_support::segments::segment_records(&segments);
+            let held = |source: &str| -> Vec<Vec<u8>> {
+                stored
+                    .iter()
+                    .filter(|record| record.source == source)
+                    .map(|record| record.bytes.clone())
+                    .collect()
+            };
+            let udp_held = held("burst-udp");
+            assert_eq!(udp_held.len() as u64, udp_accepted, "{udp_dropped} dropped");
+            let sent: std::collections::BTreeSet<Vec<u8>> = (0..DATAGRAMS)
+                .map(|index| datagram(index).into_bytes())
+                .collect();
+            let distinct: std::collections::BTreeSet<Vec<u8>> = udp_held.into_iter().collect();
+            assert_eq!(
+                distinct.len() as u64,
+                udp_accepted,
+                "no datagram is stored twice"
+            );
+            assert!(
+                distinct.is_subset(&sent),
+                "a stored datagram is exactly one sent"
+            );
+            let tcp_held = held("burst-tcp");
+            let mut frames: Vec<Vec<u8>> =
+                (0..FRAMES).map(|index| frame(index).into_bytes()).collect();
+            frames.push(b"100 <13>1 - host app - - - cut".to_vec());
+            assert_eq!(
+                tcp_held, frames,
+                "every frame is stored once, in order, and the cut one as it arrived"
+            );
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -8244,7 +8407,8 @@ impl Drop for Daemon {
 }
 
 /// Both spool modes preserve acknowledged offline input, cursor and span identity across
-/// SIGKILL. A new producer drains the exact prefix to a real daemon and reclaims its disk.
+/// SIGKILL. A new producer drains the exact prefix to a daemon that appends to its segment
+/// store, which then holds each spooled event once, and reclaims its disk.
 #[tokio::test(flavor = "current_thread")]
 async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
     use sparrow_client::{
@@ -8300,7 +8464,8 @@ async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let socket = store.join("rpc.sock");
-    let cfg = write_server_config(dir.path(), &store, &socket);
+    let (cfg, segments) =
+        sparrow_test_support::write_segment_server_config(dir.path(), &store, &socket);
     let _daemon = start(&cfg, &socket).await;
     for mode in ["lossless", "lossy"] {
         let marker = dir.path().join(format!("{mode}-ready"));
@@ -8335,21 +8500,29 @@ async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
         let disk = delivery.stats().unwrap().spool.unwrap();
         assert_eq!((disk.bytes, disk.segments), (0, 0));
     }
-    assert_eq!(
-        cli(&socket, &["status"])["live_records"].as_str(),
-        Some("24")
-    );
+    let stored = sparrow_test_support::segments::segment_records(&segments);
+    for mode in ["lossless", "lossy"] {
+        assert_eq!(
+            stored.iter().filter(|record| record.source == mode).count(),
+            12,
+            "{mode}"
+        );
+    }
+    assert_eq!(stored.len(), 24);
 }
 
-/// A full offline journal drops only frames exceeding its remaining physical capacity.
-/// Reopening drains that prefix to the daemon and reclaimed space admits the next sequence.
+/// A full offline journal drops only frames exceeding its remaining physical capacity, and
+/// counts each drop. Reopening drains that prefix to a daemon that appends to its segment
+/// store, which then holds every accepted event and none of the dropped ones, and reclaimed
+/// space admits the next sequence.
 #[tokio::test(flavor = "current_thread")]
 async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
     use sparrow_client::{Delivery, DeliveryConfig, DropReason, Endpoint, SpoolConfig};
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let socket = store.join("rpc.sock");
-    let daemon_config = write_server_config(dir.path(), &store, &socket);
+    let (daemon_config, segments) =
+        sparrow_test_support::write_segment_server_config(dir.path(), &store, &socket);
     let mut spool = SpoolConfig::new(dir.path().join("spool"));
     spool.max_bytes = 1 << 20;
     spool.segment_bytes = 64 << 10;
@@ -8402,6 +8575,9 @@ async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
             .durable_sequence,
         next.sequence
     );
+    let stored = sparrow_test_support::segments::segment_records(&segments);
+    assert_eq!(stored.len() as u64, accepted + 1);
+    assert!(stored.iter().all(|record| record.source == "full-offline"));
 }
 
 fn delivery_event(text: &str) -> sparrow_client::ProducerEvent {

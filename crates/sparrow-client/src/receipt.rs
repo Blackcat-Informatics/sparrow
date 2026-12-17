@@ -350,6 +350,20 @@ pub struct SegmentReceipt {
 }
 
 impl ArtifactReceipt {
+    /// The number of records the acceptance stored: the span of its segment ordinals when a
+    /// segment store holds it, otherwise its record identities. `None` for a segment receipt
+    /// whose last ordinal precedes its first.
+    #[must_use]
+    pub fn record_count(&self) -> Option<u64> {
+        match &self.segment_receipt {
+            Some(segment) => segment
+                .last_ordinal
+                .checked_sub(segment.first_ordinal)
+                .and_then(|span| span.checked_add(1)),
+            None => Some(self.record_ids.len() as u64),
+        }
+    }
+
     /// Require this inspection/acceptance receipt to belong to the discovered store.
     pub(crate) fn require_store(&self, discovery: &Discovery) -> Result<(), Error> {
         if self.store_id != discovery.store_id
@@ -473,7 +487,7 @@ impl ExpectedArtifact<'_> {
                 && receipt.durability != wire::Durability::Durable
             || self
                 .record_count
-                .is_some_and(|count| count != receipt.record_ids.len())
+                .is_some_and(|count| Some(count as u64) != receipt.record_count())
         {
             return Err(Error::Protocol(
                 "artifact acknowledgment does not certify the requested source, format, exact bytes, record count and durability",

@@ -48,10 +48,10 @@ allocation by reference to this document.
 
 ## 1. Status
 
-The stored format is fixed. A scratch-role daemon configured with `segment_store_path`
-takes its inline intake through this store alone, with no database row read or written and
-no writer lock, and its `sequenceRead` method reads from it; a production daemon never opens
-it and takes intake through the database. A retried request is appended again.
+The stored format is fixed. A daemon of any role configured with `segment_store_path` takes
+its inline intake through this store alone, with no database row read or written and no
+writer lock, and its `sequenceRead` method reads from it; a daemon without the key takes
+intake through the database. A retried request is appended again.
 
 Tail origins are the one exception to the no-database-write rule. The tail checkpoint is one
 shared database row that the tail reader and the replay check read, and the file forwarders
@@ -243,11 +243,21 @@ the tail's own state and is written only after the segment write that covers it.
 of the segment format. A restart reads from the last written offset, so a line may be stored
 again; a log store accepts that.
 
-Each record carries the source host and the receiving path as ordinary fields, which a search
-can filter on. No other provenance is stored with a record, and no chain of custody is kept.
+Each page carries its source label, and a search can filter on it. The label names the
+receiving path: a syslog listener's source, a tail watch's source, a journal instance or an
+SDK source. A record's host is the one its own bytes name, such as the syslog `HOSTNAME` or
+the journal's `_HOSTNAME`. No other provenance is stored: no peer address, no peer
+credentials, no producer or receiver position and no chain of custody.
 
 A record is stamped with its receipt time at admission. The archive fence is not part of the
 intake path, so a record is never refused or restamped for the archive's state.
+
+A syslog packet is stored exactly as received and is not interpreted at admission, so a
+segment acceptance adds nothing to a listener's interpretation failures. A listener's accepted
+count equals the records it appended. A UDP datagram that is not accepted is counted in the
+listener's kernel drops where the kernel reports them, or as lost at shutdown when the listener
+stops with it read. A TCP frame cut by its sender is stored as the bytes that arrived and counted as a
+framing failure.
 
 ## 5. Queue and appender
 
