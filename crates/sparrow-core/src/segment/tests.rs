@@ -907,6 +907,11 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     ];
     assert_eq!(pages, expected);
     assert_eq!(segment.pages[0].event_ms, Some((5, 9)));
+    // The file has no `sourceTimes` row, so every source time reads as absent.
+    assert!(segment.pages.iter().all(|page| {
+        (0..page.record_count())
+            .all(|record| usize::try_from(record).is_ok_and(|at| page.source_time_ns(at).is_none()))
+    }));
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(SEQUENCE.file_name());
     std::fs::write(&path, bytes).expect("the fixture is copied");
@@ -931,12 +936,12 @@ fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads
     let sources: Vec<SegmentSource> = (0..585)
         .map(|n| SegmentSource::new(&format!("s{n}")).expect("a source"))
         .collect();
-    let events = [Some(5_u64), Some(9)];
+    let events = [5_000_000_i64, 9_000_000];
     let batches: Vec<SegmentBatch<'_>> = sources
         .iter()
         .map(|source| {
             SegmentBatch::new(source, Format::Opaque, 7, b"abcde", &[2, 5])
-                .with_event_times(&events)
+                .with_source_times(&events)
         })
         .collect();
     writer

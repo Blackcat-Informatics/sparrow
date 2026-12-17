@@ -14,8 +14,8 @@ use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
 use purrdf_hash::mix::splitmix64_next;
 use sparrow_core::format::Format;
 use sparrow_core::{
-    Config, Error, Ordinal, SegmentBatch, SegmentEndState, SegmentError, SegmentRead,
-    SegmentSequence, SegmentSource, SegmentWriter, Store, read_segment,
+    Config, Error, NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentEndState, SegmentError,
+    SegmentRead, SegmentSequence, SegmentSource, SegmentWriter, Store, read_segment,
 };
 
 const SEQUENCE: SegmentSequence = SegmentSequence::new(1_700_000_000_123);
@@ -251,13 +251,15 @@ fn a_page_states_the_receipt_and_event_extrema_of_its_own_records() {
         Owned::new("host", Format::Opaque, 100, &[&small, &long]),
         Owned::new("host", Format::Opaque, 200, &[&tail]),
     ];
-    let first = [Some(5)];
-    let second = [Some(1), Some(7)];
-    let third = [None];
+    // The least and greatest event times are the source times rounded down to a
+    // millisecond.
+    let first = [5_999_999];
+    let second = [1_000_000, 7_000_000];
+    let third = [NO_SOURCE_TIME_NS];
     let flush = [
-        batches[0].view().with_event_times(&first),
-        batches[1].view().with_event_times(&second),
-        batches[2].view().with_event_times(&third),
+        batches[0].view().with_source_times(&first),
+        batches[1].view().with_source_times(&second),
+        batches[2].view().with_source_times(&third),
         SegmentBatch::new(&other, Format::Opaque, 50, b"z", &[1]),
     ];
     let ranges = writer.append(&flush).unwrap();
@@ -298,26 +300,45 @@ fn a_page_states_the_receipt_and_event_extrema_of_its_own_records() {
         (read.least_received_ms, read.greatest_received_ms),
         (Some(50), Some(300))
     );
+    // Each record keeps its own source time in nanoseconds, absent as `None`.
+    let times: Vec<Vec<Option<i64>>> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (0..page.record_count() as usize)
+                .map(|record| page.source_time_ns(record))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        times,
+        [
+            vec![Some(5_999_999), Some(1_000_000)],
+            vec![Some(7_000_000)],
+            vec![None],
+            vec![None],
+        ]
+    );
 }
 
-/// Event times are refused before any write when they do not match the records or
-/// pass the last admitted instant, and the writer stays usable.
+/// Source times are refused before any write when they do not match the records or
+/// precede the epoch, and the writer stays usable.
 #[test]
 fn bad_event_times_are_refused_before_any_write() {
-    const LAST_MS: u64 = 253_402_300_799_999;
+    const LAST_NS: i64 = i64::MAX;
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
     let batch = Owned::new("a", Format::Log, 1, &[b"x\n", b"y\n"]);
-    let short = [Some(1)];
-    let late = [Some(1), Some(LAST_MS + 1)];
-    let fine = [None, Some(LAST_MS)];
+    let short = [1];
+    let early = [1, -1];
+    let fine = [NO_SOURCE_TIME_NS, LAST_NS];
     let error = writer
-        .append(&[batch.view().with_event_times(&short)])
+        .append(&[batch.view().with_source_times(&short)])
         .unwrap_err();
     assert!(
         matches!(
             error,
-            SegmentError::EventTimeCount {
+            SegmentError::SourceTimeCount {
                 batch: 0,
                 found: 1,
                 records: 2
@@ -326,12 +347,12 @@ fn bad_event_times_are_refused_before_any_write() {
         "{error:?}"
     );
     let error = writer
-        .append(&[batch.view().with_event_times(&late)])
+        .append(&[batch.view().with_source_times(&early)])
         .unwrap_err();
     assert!(
         matches!(
             error,
-            SegmentError::EventTime {
+            SegmentError::SourceTime {
                 batch: 0,
                 record: 1,
                 ..
@@ -342,12 +363,15 @@ fn bad_event_times_are_refused_before_any_write() {
     assert_eq!(Error::from(error).code, "INVALID_ARGUMENT");
     assert_eq!(writer.records(), 0);
     writer
-        .append(&[batch.view().with_event_times(&fine)])
+        .append(&[batch.view().with_source_times(&fine)])
         .unwrap();
     writer.close().unwrap();
     let bytes = fs::read(segment_path(dir.path())).unwrap();
     let read = read_segment(&bytes, SEQUENCE).unwrap();
-    assert_eq!(read.pages[0].event_ms, Some((LAST_MS, LAST_MS)));
+    let last_ms = u64::try_from(LAST_NS).unwrap() / 1_000_000;
+    assert_eq!(read.pages[0].event_ms, Some((last_ms, last_ms)));
+    assert_eq!(read.pages[0].source_time_ns(0), None);
+    assert_eq!(read.pages[0].source_time_ns(1), Some(LAST_NS));
 }
 
 /// A page holds at most 16,384 bytes and 16,384 records; a longer record is a page
@@ -1160,8 +1184,8 @@ fn a_late_record_in_a_later_flush_keeps_its_own_page_and_ranges() {
     let first = [Owned::new("host", Format::Log, 5_000, &[b"on time\n"])];
     let late = [Owned::new("host", Format::Log, 1_000, &[b"late\n"])];
     let later = [Owned::new("host", Format::Log, 6_000, &[b"after\n"])];
-    let events = [Some(900)];
-    let late = [late[0].view().with_event_times(&events)];
+    let events = [900_000_000];
+    let late = [late[0].view().with_source_times(&events)];
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
     writer.append(&views(&first)).unwrap();

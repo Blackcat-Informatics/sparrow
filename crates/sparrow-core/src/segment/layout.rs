@@ -8,7 +8,7 @@ use std::{collections::HashMap, ops::Range};
 
 use super::{
     error::{EndsFault, SegmentError},
-    types::{Ordinal, SegmentBatch},
+    types::{NO_SOURCE_TIME_NS, Ordinal, SegmentBatch},
 };
 use crate::format::Format;
 
@@ -47,8 +47,8 @@ pub(super) struct PagePlan {
     /// The least and greatest receipt time of the page's records in Unix
     /// milliseconds.
     pub(super) received_ms: (u64, u64),
-    /// The least and greatest event time of the page's records in Unix
-    /// milliseconds, or `None` when no record has one.
+    /// The least and greatest source time of the page's records in Unix
+    /// milliseconds, rounded down, or `None` when no record has one.
     pub(super) event_ms: Option<(u64, u64)>,
 }
 
@@ -79,19 +79,19 @@ pub(super) fn check_batch(index: usize, batch: &SegmentBatch<'_>) -> Result<(), 
             received_at_ms: batch.received_at_ms,
         });
     }
-    if !batch.event_times_ms.is_empty() && batch.event_times_ms.len() != batch.ends.len() {
-        return Err(SegmentError::EventTimeCount {
+    if !batch.source_times_ns.is_empty() && batch.source_times_ns.len() != batch.ends.len() {
+        return Err(SegmentError::SourceTimeCount {
             batch: index,
-            found: batch.event_times_ms.len(),
+            found: batch.source_times_ns.len(),
             records: batch.ends.len(),
         });
     }
-    for (record, event) in batch.event_times_ms.iter().enumerate() {
-        if let Some(event_at_ms) = event.filter(|at| *at > RECEIVED_AT_MS_MAX) {
-            return Err(SegmentError::EventTime {
+    for (record, source_at_ns) in batch.source_times_ns.iter().copied().enumerate() {
+        if source_at_ns < 0 && source_at_ns != NO_SOURCE_TIME_NS {
+            return Err(SegmentError::SourceTime {
                 batch: index,
                 record,
-                event_at_ms,
+                source_at_ns,
             });
         }
     }
@@ -190,6 +190,24 @@ fn cut_pages(
     }
 }
 
+/// The source time of record `record` of `batch` in Unix milliseconds, rounded down, or
+/// `None` when the record has no source time.
+pub(super) fn source_time_ms(batch: &SegmentBatch<'_>, record: usize) -> Option<u64> {
+    let at = batch.source_times_ns.get(record).copied()?;
+    // A time before the epoch is refused by `check_batch`; only the absent value is negative.
+    u64::try_from(at).ok().map(|ns| ns / 1_000_000)
+}
+
+/// The source time of record `record` of `batch` in Unix nanoseconds, or
+/// [`NO_SOURCE_TIME_NS`] when the record has none.
+pub(super) fn source_time_ns(batch: &SegmentBatch<'_>, record: usize) -> i64 {
+    batch
+        .source_times_ns
+        .get(record)
+        .copied()
+        .unwrap_or(NO_SOURCE_TIME_NS)
+}
+
 /// Add the page of `range`, with the extrema of its records' receipt and event
 /// times.
 fn push_page(
@@ -209,7 +227,7 @@ fn push_page(
         received = Some(received.map_or((at, at), |(least, greatest)| {
             (least.min(at), greatest.max(at))
         }));
-        if let Some(at) = owner.event_times_ms.get(placed.record).copied().flatten() {
+        if let Some(at) = source_time_ms(owner, placed.record) {
             events = Some(events.map_or((at, at), |(least, greatest)| {
                 (least.min(at), greatest.max(at))
             }));

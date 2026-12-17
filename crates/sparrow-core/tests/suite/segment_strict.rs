@@ -47,6 +47,14 @@ struct Page {
     rows: Vec<Row>,
 }
 
+/// A `sourceTimes` value: each time as eight bytes, little-endian.
+fn times(values: &[i64]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
 fn subject(sequence: u64, number: u64) -> String {
     format!("urn:sparrow:page:{sequence:020}:{number:010}")
 }
@@ -301,6 +309,41 @@ fn each_envelope_rule_refuses_its_failing_input() {
                     .also("eventTo", Obj::Time(4, 0)),
             ],
             page_fault(0, PageFault::WrongObject("eventTo")),
+        ),
+        (
+            "source times with no event range".into(),
+            vec![first().also("sourceTimes", Obj::Octets(times(&[5_000_000, i64::MIN])))],
+            page_fault(0, PageFault::MissingRow("eventFrom")),
+        ),
+        (
+            "source times of the wrong length".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(0, 5_000_000))
+                    .also("eventTo", Obj::Time(0, 5_000_000))
+                    .also("sourceTimes", Obj::Octets(vec![0; 7])),
+            ],
+            page_fault(0, PageFault::WrongObject("sourceTimes")),
+        ),
+        (
+            "source times that disagree with the event range".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(0, 6_000_000))
+                    .also("eventTo", Obj::Time(0, 6_000_000))
+                    .also("sourceTimes", Obj::Octets(times(&[5_999_999, i64::MIN]))),
+            ],
+            page_fault(0, PageFault::WrongObject("sourceTimes")),
+        ),
+        (
+            "a source time before the epoch".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(0, 0))
+                    .also("eventTo", Obj::Time(0, 0))
+                    .also("sourceTimes", Obj::Octets(times(&[-1, i64::MIN]))),
+            ],
+            page_fault(0, PageFault::WrongObject("sourceTimes")),
         ),
         (
             "a records count of zero".into(),

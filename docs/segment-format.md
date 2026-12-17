@@ -129,11 +129,26 @@ and every predicate is under `urn:sparrow:vocab:`.
 | `format` | IRI `urn:sparrow:vocab:format:<label>` | always |
 | `receivedFrom` | time value, millisecond precision, not before the epoch: the least receipt time of the page's records | always |
 | `receivedTo` | time value of the same kind: the greatest receipt time, not before `receivedFrom` | always |
-| `eventFrom` | time value of the same kind: the least effective event time of the page's records | with `eventTo`, when at least one record has an event time |
-| `eventTo` | time value of the same kind: the greatest event time, not before `eventFrom` | with `eventFrom` |
+| `eventFrom` | time value of the same kind: the least source time of the page's records, rounded down to a millisecond | with `eventTo`, when at least one record has a source time |
+| `eventTo` | time value of the same kind: the greatest source time, rounded down to a millisecond, not before `eventFrom` | with `eventFrom` |
 | `first` | unsigned, the ordinal of the page's first record | always |
 | `records` | unsigned, the number of records in the page, at least one | always |
 | `lengths` | octets, the record lengths as unsigned little-endian base-128 integers | see section 6 |
+| `sourceTimes` | octets, the source time of each record in page order as eight bytes, little-endian, two's complement: UTC nanoseconds since the Unix epoch, or `i64::MIN` for a record with none | with `eventFrom` and `eventTo` |
+
+A source time is a record's own time, as the source stamped it. The writer refuses a
+batch that holds a present source time before the epoch, with the typed `SourceTime`
+error, and never stores such a time as absent. A caller with no valid time passes
+`i64::MIN`, the absent value. The greatest present time is `i64::MAX` nanoseconds, in
+the year 2262, inside the range of a time value. `eventFrom` and
+`eventTo` are the least and greatest present source time of the page, each divided by
+1,000,000 with the remainder dropped. The `sourceTimes` row has exactly eight bytes
+per record, at least one source time in it is present, every present source time is
+at least zero, and the extrema of the present values agree with `eventFrom` and
+`eventTo`; a reader refuses a page whose row breaks one of these rules, or that has
+the row without the event range. A page with no `sourceTimes` row, as every page
+written before the row existed, has no source time for any of its records, whatever
+event range it states.
 
 ## 6. Framing
 
@@ -163,7 +178,7 @@ The reader enforces these rules and not the writer's page bounds of section 4.
   bound is narrower than the 128 MiB atomic artifact bound of the present store.
 - The receipt time is Unix milliseconds, from 0 to 253,402,300,799,999
   (9999-12-31T23:59:59.999Z), the last instant PurRDF's `xsd:dateTime` writer
-  formats. The writer refuses a batch with a later receipt time or event time. A time value is
+  formats. The writer refuses a batch with a later receipt time. A time value is
   stored as seconds and nanoseconds, and a reader refuses a value finer than a
   millisecond.
 
@@ -183,9 +198,9 @@ received.
 - `append` takes one flush: an ordered list of batches, each a source, a format, a
   receipt time, bytes and the end offset of each record in the bytes. Record ends
   are non-decreasing and the last equals the length of the bytes. A batch may
-  also give one effective event time per record, or none for a record whose time
-  is unknown; the count must equal the record count and each time is within the
-  range of section 7. A batch with no
+  also give one source time per record in UTC nanoseconds since the Unix epoch, or
+  `i64::MIN` for a record whose time is unknown; the count must equal the record
+  count and each present time is at least zero. A batch with no
   bytes and no ends adds no record and receives an empty range. An empty flush
   writes nothing.
 - An input that breaks these rules, the record bound, the source bound or the
@@ -228,7 +243,8 @@ received.
 
 - `read_segment` takes the bytes of a segment file and its sequence. It returns the
   pages in page-number order, each with its source, format, receipt time range,
-  event time range if any, first ordinal, record count and records, the least and
+  event time range if any, first ordinal, record count, records and the source time of
+  each record (none for a record without one), the least and
   greatest receipt time, and the
   end of the file: PurRDF's end state, the trailing bytes and the number of blobs
   whose digest no returned page names.
@@ -278,8 +294,8 @@ failed is included.
 - Artifact boundaries: they survive only as the ranges `append` returns.
 - Intake identity, the syslog receiver observation, and producer and tail
   positions.
-- A receipt time or an event time per record: a record has the time ranges of its
-  page. Event time, host, severity and trace identifier are read from record bytes.
+- A receipt time per record: a record has the receipt range of its page. Host,
+  severity and trace identifier are read from record bytes.
 - The byte extent of each page in the file.
 
 A fact that belongs to a page and not to a record needs a new predicate and joins
@@ -288,6 +304,9 @@ the page key.
 ## 13. Compatibility, migration and rollback
 
 - Compatibility: PurRDF GTS v2, registry version 1, stream profile.
+- A file written before the `sourceTimes` predicate reads under the current reader with
+  every source time absent. A reader built before the predicate refuses a file that has
+  the row, by the rule of section 14.
 - Migration: none. Scratch segments are disposable and are not migrated.
 - Rollback: remove the `segment` module. No stored data depends on it. The
   `format` module stays as the home of the label set.
