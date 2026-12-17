@@ -4,9 +4,9 @@
 //! The `recordsSearch` answer of the segment route, built from one scan.
 //!
 //! A segment record has no stored row, so its identity is `segment:<sequence>:<ordinal>`
-//! and its artifact identity is the same string. The page has no cursor. A result over the
-//! scope's limit is cut at the limit and reported as limited and incomplete, with an unknown
-//! qualified count. When the query has text, the answer's text section states the match
+//! and its artifact identity is the same string. A result over the scope's limit is cut at
+//! the limit and reported as limited and incomplete, with an unknown qualified count; the
+//! page's next cursor is the identity of the first record over the limit. When the query has text, the answer's text section states the match
 //! kind: the profile `literal`, the analyzer `byte-literal` and the literal as the only
 //! term, with the span of its first occurrence in each record.
 
@@ -43,6 +43,10 @@ pub(crate) fn records_results(
     page.set_page_size(u32::try_from(scope.limit).unwrap_or(u32::MAX));
     page.set_scan_budget(u32::try_from(scope.scan_budget).unwrap_or(u32::MAX));
     page.set_scanned(search.visited);
+    match &search.next {
+        Some(next) => page.reborrow().init_next_cursor().set_value(next),
+        None => page.reborrow().init_next_cursor().set_absent(()),
+    }
     let mut rows = out.reborrow().init_rows(search.matches.len() as u32);
     for (index, found) in search.matches.iter().enumerate() {
         let mut row = rows.reborrow().get(index as u32);

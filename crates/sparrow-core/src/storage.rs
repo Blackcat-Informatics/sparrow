@@ -3139,6 +3139,9 @@ impl Store {
         if length > BYTE_READ_BYTES {
             return Err(Error::input_bound("byte reads are bounded to 1 MiB"));
         }
+        if id.starts_with("segment:") {
+            return self.segment_bytes(id, offset, length);
+        }
         let writer = self.lock()?;
         if id.starts_with("file-generation:") {
             return tail_ranges::bytes(&writer, id, offset, length, now);

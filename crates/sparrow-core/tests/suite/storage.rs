@@ -28476,6 +28476,52 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         .unwrap();
     assert_eq!((cut.matches.len(), cut.truncated), (5, true));
     assert_eq!(cut.matches, common.matches[..5]);
+    assert_eq!(cut.next.as_deref(), Some(common.matches[5].id.as_str()));
+
+    // Paging by the cursor yields the exhaustive answer once, in order, and a cursor that is
+    // not a record identity is refused.
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store
+            .segment_search_after(
+                &scope(7, 0, u64::MAX),
+                &text("disk error"),
+                cursor.as_deref(),
+            )
+            .unwrap();
+        paged.extend(page.matches);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(paged, common.matches);
+    for bad in [
+        "",
+        "segment:1:2",
+        "segment:00000000000000000001:x",
+        "record:1",
+    ] {
+        let error = store
+            .segment_search_after(&all, &text("disk error"), Some(bad))
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT", "{bad}");
+    }
+
+    // The artifact identity of a hit reads back the record's own bytes, and only a range
+    // inside the record.
+    assert_eq!(
+        store.bytes(&rare.matches[0].id, 6, 9, 0).unwrap(),
+        b"id-7f3a9c"
+    );
+    assert_eq!(
+        store
+            .bytes(&rare.matches[0].id, 0, 1 << 10, 0)
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
 
     let duplicate = store.segment_search(&all, &text("repeat me")).unwrap();
     assert_eq!(duplicate.matches.len(), 2);
@@ -28483,6 +28529,8 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
     let binary_hit = store.segment_search(&all, &text("needle-bin")).unwrap();
     assert_eq!(binary_hit.matches.len(), 1);
     assert_eq!(binary_hit.matches[0].length, binary.len() as u64);
+    let binary_id = binary_hit.matches[0].id.clone();
+    assert_eq!(store.bytes(&binary_id, 0, binary.len(), 0).unwrap(), binary);
     let escaped = store.segment_search(&all, &text("a\\u0041b")).unwrap();
     assert_eq!(escaped.matches.len(), 1);
     assert!(

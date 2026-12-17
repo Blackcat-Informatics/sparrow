@@ -607,7 +607,7 @@ impl SegmentStore {
         to_ms: u64,
     ) -> Result<Vec<ReceivedRecord>, Error> {
         let mut records = Vec::new();
-        self.scan_pages(|sequence, page| {
+        self.scan_pages(None, |sequence, page| {
             if (from_ms..to_ms).contains(&page.received_from_ms) {
                 for (index, record) in page.records().enumerate() {
                     records.push(ReceivedRecord {
@@ -632,7 +632,7 @@ impl SegmentStore {
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
     pub fn scan(&self, mut visit: impl FnMut(&TailRecord) -> ControlFlow<()>) -> Result<(), Error> {
-        self.scan_pages(|_, page| {
+        self.scan_pages(None, |_, page| {
             for (index, record) in page.records().enumerate() {
                 let record = TailRecord {
                     ordinal: Ordinal::new(page.first.get() + index as u64),
@@ -647,18 +647,28 @@ impl SegmentStore {
         })
     }
 
-    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record.
+    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record,
+    /// starting at the record `resume` names when it is given.
+    ///
+    /// Segments below `resume`'s sequence are not read, and the records of its segment
+    /// before its ordinal are not visited. A `resume` whose segment is no longer held starts
+    /// at the next segment held.
     ///
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
     pub fn scan_located(
         &self,
+        resume: Option<(SegmentSequence, Ordinal)>,
         mut visit: impl FnMut(SegmentSequence, &TailRecord) -> ControlFlow<()>,
     ) -> Result<(), Error> {
-        self.scan_pages(|sequence, page| {
+        self.scan_pages(resume.map(|(sequence, _)| sequence), |sequence, page| {
             for (index, record) in page.records().enumerate() {
+                let ordinal = Ordinal::new(page.first.get() + index as u64);
+                if resume.is_some_and(|resume| (sequence, ordinal) < resume) {
+                    continue;
+                }
                 let record = TailRecord {
-                    ordinal: Ordinal::new(page.first.get() + index as u64),
+                    ordinal,
                     source: page.source.clone(),
                     format: page.format,
                     received_at_ms: page.received_from_ms,
@@ -699,9 +709,13 @@ impl SegmentStore {
     /// pages in segment order.
     fn scan_pages(
         &self,
+        from: Option<SegmentSequence>,
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
         for sequence in directory::segment_sequences(&self.dir)? {
+            if from.is_some_and(|from| sequence < from) {
+                continue;
+            }
             let path = self.dir.join(sequence.file_name());
             let bytes = std::fs::read(&path).map_err(|source| {
                 Error::new(

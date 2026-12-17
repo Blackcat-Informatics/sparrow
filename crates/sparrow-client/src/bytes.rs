@@ -9,14 +9,16 @@ use crate::{Error, sparrow_capnp as wire};
 /// Store equality remains the caller's store-ownership check.
 pub fn decode_evidence(value: wire::evidence::Reader<'_>) -> capnp::Result<(String, String)> {
     let store = value.get_store_id()?;
-    let (id, prefix) = match value.which()? {
-        wire::evidence::Artifact(id) => (id?, "artifact:"),
-        wire::evidence::Record(id) => (id?, "record:"),
+    let (id, prefixes): (_, &[&str]) = match value.which()? {
+        wire::evidence::Artifact(id) => (id?, &["artifact:", "segment:"]),
+        wire::evidence::Record(id) => (id?, &["record:"]),
     };
+    let text = id.to_str()?;
     if store.len() > 128
         || id.len() > 128
-        || id.len() <= prefix.len()
-        || !id.to_str()?.starts_with(prefix)
+        || !prefixes
+            .iter()
+            .any(|prefix| text.len() > prefix.len() && text.starts_with(prefix))
     {
         return Err(capnp::Error::failed(
             "require a bounded store-scoped reference with the matching evidence kind".into(),
@@ -32,13 +34,13 @@ pub fn encode_evidence(
     id: &str,
 ) -> Result<(), Error> {
     target.set_store_id(store);
-    if id.starts_with("artifact:") {
+    if id.starts_with("artifact:") || id.starts_with("segment:") {
         target.set_artifact(id);
     } else if id.starts_with("record:") {
         target.set_record(id);
     } else {
         return Err(Error::InvalidArgument(
-            "evidence ID requires artifact: or record: prefix",
+            "evidence ID requires artifact:, segment: or record: prefix",
         ));
     }
     Ok(())
@@ -96,7 +98,11 @@ mod tests {
 
     #[test]
     fn evidence_reference_codec_round_trips_and_refuses_kind_mismatch_and_oversized_ids() {
-        for id in ["artifact:example", "record:example"] {
+        for id in [
+            "artifact:example",
+            "segment:00000000000000000001:3",
+            "record:example",
+        ] {
             let mut message = capnp::message::Builder::new_default();
             encode_evidence(
                 message.init_root::<wire::evidence::Builder<'_>>(),

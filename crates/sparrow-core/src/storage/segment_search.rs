@@ -23,6 +23,22 @@ pub fn segment_record_id(sequence: SegmentSequence, ordinal: Ordinal) -> String 
     format!("segment:{:020}:{}", sequence.get(), ordinal.get())
 }
 
+/// The segment and ordinal a record identity names, or `None` when `id` is not a
+/// [`segment_record_id`] of exactly 20 digits for the sequence and decimal digits for the
+/// ordinal.
+#[must_use]
+pub fn parse_segment_record_id(id: &str) -> Option<(SegmentSequence, Ordinal)> {
+    let (sequence, ordinal) = id.strip_prefix("segment:")?.split_once(':')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if sequence.len() != 20 || !digits(sequence) || !digits(ordinal) {
+        return None;
+    }
+    Some((
+        SegmentSequence::new(sequence.parse().ok()?),
+        Ordinal::new(ordinal.parse().ok()?),
+    ))
+}
+
 /// One record the scan selected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentMatch {
@@ -46,6 +62,9 @@ pub struct SegmentSearch {
     pub matches: Vec<SegmentMatch>,
     /// More records matched than the limit admits; the rest are not returned or counted.
     pub truncated: bool,
+    /// The identity of the first record over the limit, from which a continuation resumes,
+    /// when `truncated`.
+    pub next: Option<String>,
     /// The records the scan examined. A truncated scan stops at the first record over the
     /// limit.
     pub visited: u64,
@@ -72,6 +91,23 @@ impl Store {
         &self,
         scope: &QueryScope,
         query: &RecordQuery,
+    ) -> Result<SegmentSearch, Error> {
+        self.segment_search_after(scope, query, None)
+    }
+
+    /// As [`Store::segment_search`], resuming at the record `cursor` names: the `next` of a
+    /// truncated answer. The scan reads no segment below the cursor's, and the records it
+    /// selects follow the earlier answer's without repeating or skipping one. The cursor
+    /// does not bind the query: the caller repeats the scope and the query it truncated.
+    ///
+    /// # Errors
+    /// As [`Store::segment_search`], and `INVALID_ARGUMENT` when `cursor` is not a
+    /// [`segment_record_id`].
+    pub fn segment_search_after(
+        &self,
+        scope: &QueryScope,
+        query: &RecordQuery,
+        cursor: Option<&str>,
     ) -> Result<SegmentSearch, Error> {
         let segments = self.segments.as_ref().ok_or_else(|| {
             Error::new(
@@ -115,6 +151,16 @@ impl Store {
                 "a literal search needs at least one byte",
             ));
         }
+        let resume = cursor
+            .map(|cursor| {
+                parse_segment_record_id(cursor).ok_or_else(|| {
+                    Error::new(
+                        "INVALID_ARGUMENT",
+                        "the cursor is not a segment record identity",
+                    )
+                })
+            })
+            .transpose()?;
         let predicate: Option<JsonPredicate> =
             query.fields.first().map(|field| field.predicate.clone());
         let mut matcher = predicate
@@ -129,11 +175,12 @@ impl Store {
         let mut search = SegmentSearch {
             matches: Vec::new(),
             truncated: false,
+            next: None,
             visited: 0,
             literal: query.text.clone(),
         };
         let mut failure = None;
-        segments.scan_located(|sequence, record| {
+        segments.scan_located(resume, |sequence, record| {
             if !(scope.received_from..scope.received_before).contains(&record.received_at_ms)
                 || !scope.matches_source(record.source.as_str())
             {
@@ -159,6 +206,7 @@ impl Store {
             }
             if search.matches.len() == scope.limit {
                 search.truncated = true;
+                search.next = Some(segment_record_id(sequence, record.ordinal));
                 return ControlFlow::Break(());
             }
             search.matches.push(SegmentMatch {
@@ -173,6 +221,41 @@ impl Store {
         match failure {
             Some(error) => Err(error),
             None => Ok(search),
+        }
+    }
+
+    /// Read `length` bytes of the segment record `id` names, from `offset` within the record.
+    ///
+    /// This is the object lookup by the artifact identity a segment search returns.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` when no segment store is open on this instance, when `id` is not a
+    /// [`segment_record_id`] and when the range is outside the record; `NOT_FOUND` when the
+    /// store holds no such segment or the segment holds no such record; otherwise the
+    /// segment store's error when the segment cannot be read.
+    pub fn segment_bytes(&self, id: &str, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
+        let segments = self.segments.as_ref().ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "no segment store is open on this instance",
+            )
+        })?;
+        let (sequence, ordinal) = parse_segment_record_id(id)
+            .ok_or_else(|| Error::new("INVALID_ARGUMENT", "not a segment record identity"))?;
+        let (_, record) = segments
+            .records_between(sequence, ordinal.get(), ordinal.get().saturating_add(1))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::new("NOT_FOUND", format!("unknown evidence {id}")))?;
+        let start = usize::try_from(offset)
+            .ok()
+            .filter(|start| *start <= record.len());
+        match start.and_then(|start| Some(start..start.checked_add(length)?)) {
+            Some(range) if range.end <= record.len() => Ok(record[range].to_vec()),
+            _ => Err(Error::new(
+                "INVALID_ARGUMENT",
+                "byte range is outside evidence",
+            )),
         }
     }
 }

@@ -3390,22 +3390,20 @@ impl wire::sparrow::Server for Rpc {
             require_complete_index: input.get_require_complete_index(),
         };
         if self.store.segment_store().is_some() {
-            // The segment route answers from one scan: no cursor, no artifact groups.
+            // The segment route answers from one scan and resumes from its own cursor; it has no
+            // artifact groups.
             let answer = match scope {
                 Err(error) => Err(error),
                 Ok(_) if input.get_group_by_artifact() => Err(Error::new(
                     "INVALID_ARGUMENT",
                     "the segment route does not answer artifact grouping; use the database route",
                 )),
-                Ok(_) if optional(input.get_cursor()?)?.is_some() => Err(Error::new(
-                    "INVALID_ARGUMENT",
-                    "the segment route has no cursor; send the query without one",
-                )),
                 Ok(scope) => {
                     let wanted = scope.clone();
+                    let cursor = optional(input.get_cursor()?)?;
                     self.lookup(move |store, now| {
                         store
-                            .segment_search(&scope, &query)
+                            .segment_search_after(&scope, &query, cursor.as_deref())
                             .map(|found| (found, now))
                     })
                     .await
