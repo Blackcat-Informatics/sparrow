@@ -140,7 +140,7 @@ fn cli(socket: &Path, args: &[&str]) -> purrdf_lex::json::Value {
 /// The fixture index of every journal entry the daemon's segment store holds, in store order.
 fn stored_entries(segments: &Path) -> Vec<u64> {
     const MARK: &[u8] = b"s=synthetic;i=";
-    sparrow_test_support::segments::segment_records(segments)
+    sparrow_test_support::segments::stored_records(segments)
         .into_iter()
         .filter(|record| record.source == "journal.system")
         .map(|record| {

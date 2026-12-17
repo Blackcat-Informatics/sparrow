@@ -1483,7 +1483,7 @@ async fn active_tail_watches_preserve_partial_lines_rotated_descriptors_and_reop
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
             append_tail_config(&config, &root, "jsonl");
             let stored = || -> Vec<Vec<u8>> {
-                sparrow_test_support::segments::segment_records(&segments)
+                sparrow_test_support::segments::stored_records(&segments)
                     .into_iter()
                     .filter(|record| record.source == "consume-acceptance")
                     .map(|record| record.bytes)
@@ -3097,7 +3097,7 @@ async fn a_syslog_burst_on_a_segment_daemon_stores_every_accepted_packet_and_cou
             drop(client);
             drop(daemon);
 
-            let stored = sparrow_test_support::segments::segment_records(&segments);
+            let stored = sparrow_test_support::segments::stored_records(&segments);
             let held = |source: &str| -> Vec<Vec<u8>> {
                 stored
                     .iter()
@@ -8500,7 +8500,7 @@ async fn configured_spools_recover_after_producer_sigkill_and_drain_once() {
         let disk = delivery.stats().unwrap().spool.unwrap();
         assert_eq!((disk.bytes, disk.segments), (0, 0));
     }
-    let stored = sparrow_test_support::segments::segment_records(&segments);
+    let stored = sparrow_test_support::segments::stored_records(&segments);
     for mode in ["lossless", "lossy"] {
         assert_eq!(
             stored.iter().filter(|record| record.source == mode).count(),
@@ -8575,7 +8575,7 @@ async fn full_lossy_spool_recovers_drains_and_accepts_after_cleanup() {
             .durable_sequence,
         next.sequence
     );
-    let stored = sparrow_test_support::segments::segment_records(&segments);
+    let stored = sparrow_test_support::segments::stored_records(&segments);
     assert_eq!(stored.len() as u64, accepted + 1);
     assert!(stored.iter().all(|record| record.source == "full-offline"));
 }

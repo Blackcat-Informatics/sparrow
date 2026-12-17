@@ -24,7 +24,7 @@ pub struct StoredRecord {
 /// # Panics
 /// When `dir` cannot be listed or a segment file cannot be read or is damaged.
 #[must_use]
-pub fn segment_records(dir: &Path) -> Vec<StoredRecord> {
+pub fn stored_records(dir: &Path) -> Vec<StoredRecord> {
     let mut files: Vec<(SegmentSequence, std::path::PathBuf)> = std::fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("list {}: {error}", dir.display()))
         .map(|entry| entry.expect("segment directory entry").path())

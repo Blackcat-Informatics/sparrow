@@ -16,7 +16,7 @@ is required.
 
 | Operation | Contract |
 | --- | --- |
-| Search | Return complete matching records in a half-open time interval. Default to effective event time. Allow receipt time, provider inclusion or exclusion, host, severity, literal bytes and structured JSON field filters. |
+| Search | Return complete matching records in a half-open time interval. Default to effective event time. Allow receipt time, provider inclusion or exclusion, host, severity, literal bytes and structured JSON field filters. A journal entry replayed after a forwarder restart can be stored twice, so counts of entries from a replay span may exceed the journal. |
 | Context | Read an interval around an instant or an identified record across providers. A ten-minute interval around 22:30 runs from 22:25 inclusive to 22:35 exclusive in the supplied zone. |
 | Tail | Follow new receipts with server-side filters. Stream in the CLI and use bounded resumable windows in MCP. Report an explicit gap when a subscriber falls behind. |
 | Inspect | Retrieve an occurrence by identity with original bytes, provider, host, receipt time, effective event time, clock basis and local or archive origin. |

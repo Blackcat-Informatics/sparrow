@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/d8e316eef05219654b2bdbffbf3ef149b4eb2989a16ab5f2081c210ba60cbe9b>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/83017bd3dc50023cb830966d713ebafee7b8663ca8e7468ff2378e0050a16329>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
@@ -2957,8 +2957,8 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/d8e316eef05219
 <#job/segment-daemon-test-fixture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::write_segment_server_config" .
-<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(segment_records|write_segment_server_config|stored_segment_records)$" .
-<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::segments::segment_records" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(write_segment_server_config|stored_segment_records)$" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::segments::stored_records" .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#jobId> "segment-daemon-test-fixture" .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/segment-store.md: intake contracts; docs/segment-format.md: shard pages." .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#summary> "Integration scenarios share one dev-only configuration for a production daemon that appends to a segment store, and one reader of the records in its segment files while it runs." .
