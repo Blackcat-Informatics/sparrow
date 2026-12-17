@@ -13,6 +13,7 @@ mod diagnostics;
 pub mod floor_pause;
 pub mod journal_log;
 pub mod local_endpoint;
+pub mod segment_archive;
 mod segment_records;
 mod source_binding;
 mod source_file;

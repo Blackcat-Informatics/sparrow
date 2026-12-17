@@ -476,6 +476,13 @@ impl SegmentStore {
         self.lock_catalog().record_archive_copy(sequence, copy)
     }
 
+    /// The closed segments whose durability is known and whose archive copy is missing or
+    /// no longer matches the file's length, as `(sequence, path)` in sequence order.
+    #[must_use]
+    pub fn archive_candidates(&self) -> Vec<(SegmentSequence, std::path::PathBuf)> {
+        self.lock_catalog().archive_candidates()
+    }
+
     /// Delete each closed segment that is unpinned, archived at its current length and
     /// expired by the store's clock, whole. Returns the sequences deleted.
     ///
