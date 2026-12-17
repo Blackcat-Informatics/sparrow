@@ -854,3 +854,32 @@ mod recovery {
         assert_eq!(after, foreign);
     }
 }
+
+/// INVARIANT: a file written by an earlier PurRDF release reads to the pages and
+/// records it was written with, and recovery leaves it whole. The fixture
+/// `fixtures/written_5_1_1.gts` was written by this module's writer over purrdf-gts
+/// 5.1.1 from the two flushes below.
+#[test]
+fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
+    let bytes = include_bytes!("fixtures/written_5_1_1.gts");
+    let segment = read(bytes, SEQUENCE).expect("the fixture reads");
+    assert_eq!(segment.end.state, SegmentEndState::AtValidCommit);
+    assert_eq!(segment.end.trailing_bytes, 0);
+    let pages: Vec<(Format, Vec<&[u8]>)> = segment
+        .pages
+        .iter()
+        .map(|page| (page.format, page.records().collect()))
+        .collect();
+    let expected: Vec<(Format, Vec<&[u8]>)> = vec![
+        (Format::Log, vec![&b"one\n"[..], b"two\n", b"three\n"]),
+        (Format::Opaque, vec![&b"a\nb"[..], b"\0c\n", b"last"]),
+        (Format::Log, vec![&b"four\n"[..]]),
+    ];
+    assert_eq!(pages, expected);
+    assert_eq!(segment.pages[0].event_ms, Some((5, 9)));
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join(SEQUENCE.file_name());
+    std::fs::write(&path, bytes).expect("the fixture is copied");
+    let recovery = super::recover_pages(&path).expect("the fixture recovers");
+    assert!(recovery.is_whole(), "{recovery:?}");
+}
