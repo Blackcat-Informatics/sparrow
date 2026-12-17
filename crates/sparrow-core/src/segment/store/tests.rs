@@ -657,102 +657,80 @@ fn written_segment(dir: &Path, sequence: SegmentSequence) -> PathBuf {
     dir.join(sequence.file_name())
 }
 
-/// The side file of `sequence` in `dir`, as the store names it.
-fn side_file(dir: &Path, sequence: SegmentSequence) -> PathBuf {
-    dir.join(format!("{sequence}.tail"))
-}
-
-/// INVARIANT: a highest segment that ends in a torn frame or a header prefix opens, its
-/// bytes after the last valid frame move to the side file, and the segment and the side
-/// file together hold exactly the bytes the crash left.
+/// INVARIANT: a highest segment that ends in a torn frame, a header prefix or a zero
+/// tail opens, and its recovery truncates it to its whole pages: the file reads back
+/// the records it held before the cut, no byte follows its last frame, and nothing is
+/// written beside the segments.
 #[test]
-fn a_highest_segment_with_a_torn_end_is_truncated_and_its_tail_kept_aside() {
-    for cut in [10, 3] {
+fn a_highest_segment_with_a_torn_or_zero_tail_is_truncated_to_its_whole_pages() {
+    for (cut, expected) in [
+        (Cut::Header(10), 0),
+        (Cut::Torn(3), 1),
+        (Cut::Zeros(7), 1),
+        (Cut::Zeros(4096), 1),
+    ] {
         let dir = tempfile::tempdir().expect("a directory");
         let sequence = SegmentSequence::new(T0 - 5);
         let path = written_segment(dir.path(), sequence);
         let whole = fs::read(&path).expect("the file");
-        let kept = if cut == 10 { cut } else { whole.len() - cut };
-        fs::write(&path, &whole[..kept]).expect("the cut file");
+        let damaged = match cut {
+            Cut::Header(kept) => whole[..kept].to_vec(),
+            Cut::Torn(lost) => whole[..whole.len() - lost].to_vec(),
+            Cut::Zeros(count) => [whole.clone(), vec![0; count]].concat(),
+        };
+        fs::write(&path, &damaged).expect("the damaged file");
 
         let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
         let receipt = store.appender().append(request(&["a"])).expect("appended");
         assert!(seq(&receipt) > sequence);
         store.shutdown().expect("the store shuts down");
         let segment = fs::read(&path).expect("the segment");
-        let side = fs::read(side_file(dir.path(), sequence)).expect("the side file");
-        assert_eq!([segment, side].concat(), whole[..kept]);
-    }
-}
-
-/// INVARIANT: a highest segment followed by zero bytes, as a filesystem leaves a file
-/// whose size grew before its data reached disk, opens: the zero bytes move to the side
-/// file and the segment keeps its valid frames.
-#[test]
-fn a_highest_segment_with_a_zero_tail_is_truncated_and_the_zeros_kept_aside() {
-    for zeros in [1, 7, 4096] {
-        let dir = tempfile::tempdir().expect("a directory");
-        let sequence = SegmentSequence::new(T0 - 5);
-        let path = written_segment(dir.path(), sequence);
-        let whole = fs::read(&path).expect("the file");
-        let mut padded = whole.clone();
-        padded.resize(padded.len() + zeros, 0);
-        fs::write(&path, &padded).expect("the padded file");
-
-        let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
-        let receipt = store.appender().append(request(&["a"])).expect("appended");
-        assert!(seq(&receipt) > sequence);
-        store.shutdown().expect("the store shuts down");
-        assert_eq!(fs::read(&path).expect("the segment"), whole);
-        assert_eq!(
-            fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-            vec![0; zeros]
+        let read = read(&segment, sequence).expect("the kept prefix reads back");
+        assert_eq!(read.end.trailing_bytes, 0, "{cut:?}");
+        assert_eq!(read.pages.len(), expected, "{cut:?}");
+        assert!(whole.starts_with(&segment), "{cut:?}");
+        let names = entries(dir.path());
+        assert!(
+            names
+                .iter()
+                .all(|name| name.ends_with(".gts") || name == "lock" || name == "state"),
+            "{names:?}"
         );
     }
 }
 
-/// INVARIANT: a crash between the side-file copy and the truncate leaves the bytes in
-/// both places; the next open truncates the segment and does not rewrite the side file.
-#[test]
-fn a_crash_between_the_side_file_copy_and_the_truncate_is_recovered_at_open() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let sequence = SegmentSequence::new(T0 - 5);
-    let path = written_segment(dir.path(), sequence);
-    let whole = fs::read(&path).expect("the file");
-    let mut padded = whole.clone();
-    padded.resize(padded.len() + 16, 0);
-    fs::write(&path, &padded).expect("the padded file");
-    fs::write(side_file(dir.path(), sequence), vec![0; 16]).expect("the copied tail");
-
-    let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
-    store.shutdown().expect("the store shuts down");
-    assert_eq!(fs::read(&path).expect("the segment"), whole);
-    assert_eq!(
-        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-        vec![0; 16]
-    );
+/// How a segment is damaged in a test.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// The file is cut to this many bytes.
+    Header(usize),
+    /// This many bytes are cut off the end.
+    Torn(usize),
+    /// This many zero bytes follow the end.
+    Zeros(usize),
 }
 
-/// INVARIANT: a side file that holds other bytes is never overwritten; the open fails
-/// and names the side file.
+/// INVARIANT: a damaged frame before the cut refuses the open, names the file and
+/// leaves the file unchanged, so a torn tail is never truncated off a segment that
+/// holds damage.
 #[test]
-fn a_side_file_with_other_bytes_is_never_overwritten() {
+fn a_damaged_frame_before_a_torn_tail_refuses_the_open_and_leaves_the_file_unchanged() {
     let dir = tempfile::tempdir().expect("a directory");
     let sequence = SegmentSequence::new(T0 - 5);
     let path = written_segment(dir.path(), sequence);
-    let mut padded = fs::read(&path).expect("the file");
-    padded.resize(padded.len() + 4, 0);
-    fs::write(&path, &padded).expect("the padded file");
-    fs::write(side_file(dir.path(), sequence), b"kept").expect("the other side file");
+    let mut damaged = fs::read(&path).expect("the file");
+    damaged[40] ^= 0xFF;
+    damaged.resize(damaged.len() + 16, 0);
+    fs::write(&path, &damaged).expect("the damaged file");
 
     let error = SegmentStore::open(dir.path(), config(), TestClock::at(T0))
-        .expect_err("the open refuses the side file");
-    assert!(error.to_string().contains(".tail"), "{error}");
-    assert_eq!(fs::read(&path).expect("the segment"), padded);
-    assert_eq!(
-        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-        b"kept"
+        .expect_err("the open refuses the damage");
+    assert!(
+        error.message.contains(&path.display().to_string()),
+        "{}",
+        error.message
     );
+    assert_eq!(fs::read(&path).expect("the segment"), damaged);
 }
 
 /// INVARIANT: a segment the state file does not describe is read at open with the same
@@ -1953,33 +1931,9 @@ fn a_counted_subscription_keeps_the_records_it_dropped_after_it_is_closed() {
     assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
 
-/// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
-/// and no side file; the segment still holds its tail, so the next open writes the side
-/// file in full, removes the copy and truncates the segment.
-#[test]
-fn a_crash_while_the_side_file_is_written_is_completed_at_open() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let sequence = SegmentSequence::new(T0 - 5);
-    let path = written_segment(dir.path(), sequence);
-    let whole = fs::read(&path).expect("the file");
-    let mut padded = whole.clone();
-    padded.resize(padded.len() + 16, 0);
-    fs::write(&path, &padded).expect("the padded file");
-    fs::write(dir.path().join(format!("{sequence}.tail.tmp")), [0; 5]).expect("the partial copy");
-
-    let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
-    store.shutdown().expect("the store shuts down");
-    assert_eq!(fs::read(&path).expect("the segment"), whole);
-    assert_eq!(
-        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-        vec![0; 16]
-    );
-    assert!(!dir.path().join(format!("{sequence}.tail.tmp")).exists());
-}
-
 /// INVARIANT: the highest segment of unknown durability, whose close failed and whose
-/// state entry records its file length, has its bytes after the last valid frame moved
-/// aside at open, and its catalogued size becomes its size after the truncate, which is
+/// state entry records its file length, is truncated to its last whole page at
+/// open, and its catalogued size becomes its size after the truncate, which is
 /// smaller than the recorded size.
 #[test]
 fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
@@ -2002,8 +1956,7 @@ fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
     let store = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens");
     store.shutdown().expect("the store shuts down");
     let segment = fs::read(&path).expect("the segment");
-    let side = fs::read(side_file(&dir, failed)).expect("the side file");
-    assert_eq!([segment.clone(), side].concat(), zeroed);
+    assert!(zeroed.starts_with(&segment));
     assert!(segment.len() < recorded.len());
     let reopened = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens again");
     assert_eq!(
