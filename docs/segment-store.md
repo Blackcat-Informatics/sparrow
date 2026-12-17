@@ -100,8 +100,9 @@ file at a time. The anchor's segment is read once for both directions. Every rec
 shares its source and receipt time, so the walk selects whole pages and copies only the
 records it returns. A closed segment whose catalogued receipt range misses the scope's interval
 is not read. Each direction reads at most the scope's scan budget of segment files and stops at
-the retention floor, so its memory is bounded by the largest segment and the returned records,
-and its reads by the budget, not by the size of the store.
+the retention floor. The anchor's segment stays in memory while one other segment is read, so
+its memory is bounded by two of the largest segments and the returned records, and its reads by
+the budget, not by the size of the store.
 
 The segment route's wire contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76). The

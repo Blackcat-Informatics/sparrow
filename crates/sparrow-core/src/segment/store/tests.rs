@@ -2181,6 +2181,15 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
         "r0 was retired"
     );
 
+    // A page before the anchor that lies below the floor does not end the later walk.
+    let above_r2 = NeighborBounds {
+        floor_ms: T0 + 3,
+        ..open.clone()
+    };
+    let (_, later) = walk(anchors[3], (0, 1), &above_r2);
+    assert_eq!(text(&later), ["r4"]);
+    assert_eq!(later.frontier, NeighborFrontier::RequestedCount);
+
     // A record outside the receipt window is neither returned nor counted.
     let windowed = NeighborBounds {
         received: (T0 + 1)..(T0 + 4),

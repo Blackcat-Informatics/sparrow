@@ -305,9 +305,6 @@ impl Walk<'_> {
             {
                 continue;
             }
-            if page.received_from_ms < self.bounds.floor_ms {
-                return Some(NeighborFrontier::Limited);
-            }
             let mut held: Vec<(usize, &[u8])> = page
                 .records()
                 .enumerate()
@@ -318,6 +315,13 @@ impl Walk<'_> {
                             .holds(page.first.get() + *index as u64, self.anchor.1)
                 })
                 .collect();
+            // Only a page on this side of the anchor can end the walk at the floor.
+            if held.is_empty() {
+                continue;
+            }
+            if page.received_from_ms < self.bounds.floor_ms {
+                return Some(NeighborFrontier::Limited);
+            }
             if self.side == Side::Earlier {
                 held.reverse();
             }
