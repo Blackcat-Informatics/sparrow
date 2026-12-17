@@ -16,7 +16,7 @@ export STAGE_CARGO_TMPDIR := $(shell realpath -m "$${STAGE_CARGO_TMPDIR:-/bt}")
 # lock. `check` is the full gate (hook-check first, so a checkout without the
 # hook cannot pass silently); it must pass on a change's head before merge.
 precommit: tools-check fmt-check lint
-check: check-compile test census-check
+check: census-check check-compile test
 check-compile: hook-check tools-check fmt-check lint check-shipped
 
 hook-check:

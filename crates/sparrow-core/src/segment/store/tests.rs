@@ -657,22 +657,6 @@ fn written_segment(dir: &Path, sequence: SegmentSequence) -> PathBuf {
     dir.join(sequence.file_name())
 }
 
-/// The names in `dir`, sorted.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("the directory lists")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 /// INVARIANT: a highest segment that ends in a torn frame, a header prefix or a zero
 /// tail opens, and its recovery truncates it to its whole pages: the file reads back
 /// the records it held before the cut, no byte follows its last frame, and nothing is
@@ -705,7 +689,7 @@ fn a_highest_segment_with_a_torn_or_zero_tail_is_truncated_to_its_whole_pages() 
         assert_eq!(read.end.trailing_bytes, 0, "{cut:?}");
         assert_eq!(read.pages.len(), expected, "{cut:?}");
         assert!(whole.starts_with(&segment), "{cut:?}");
-        let names = names_in(dir.path());
+        let names = entries(dir.path());
         assert!(
             names
                 .iter()
