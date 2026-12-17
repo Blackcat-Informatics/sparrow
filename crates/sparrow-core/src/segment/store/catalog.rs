@@ -244,6 +244,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// The least and greatest receipt time of the closed segment `sequence`: `None` when the
+    /// catalogue holds no closed segment `sequence`, and `Some(None)` for a closed segment
+    /// with no record.
+    pub(super) fn received_range(&self, sequence: SegmentSequence) -> Option<Option<(u64, u64)>> {
+        let entry = self.entries.get(&sequence)?;
+        Some(entry.least_received_ms.zip(entry.greatest_received_ms))
+    }
+
     /// The sum of the closed segments' file lengths.
     pub(super) fn bytes(&self) -> u64 {
         self.entries.values().map(|entry| entry.bytes).sum()

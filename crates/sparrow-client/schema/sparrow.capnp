@@ -1129,7 +1129,7 @@ interface Sparrow {
   # firstOrdinal..endOrdinal (end exclusive), in ordinal order. A store with no such segment
   # answers NOT_FOUND.
   sequenceRead @58 (query :SequenceReadQuery) -> (result :Result(SequenceReadPage));
-  # Schema 76 additive: follow the records a scratch instance accepts after the call, filtered at
+  # Schema 76 additive: follow the records an instance with a segment store accepts after the call, filtered at
   # the server. The server hands each matching flush, and each gap, to `callback` in order and
   # returns once the follow is subscribed. Calling `end` on the returned `follow` or releasing it
   # ends the follow, as does the callback failing. A daemon with no segment store answers UNSUPPORTED.

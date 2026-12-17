@@ -3156,7 +3156,7 @@ present, it must match that HTTP origin.
 | `records_search` | Scope, text and/or filters, cursor, page size | Matching record summaries, text evidence, scores when applicable, and read receipt. |
 | `keys_list` | Scope, field/path restriction, cursor, page size | Observed diagnostic fields and JSON pointers, kinds, record-presence counts, and read receipt. |
 | `values_search` | Scope, optional JSON pointer/kind/lexical/decoded text, cursor, page size | Exact matching value occurrences and parent evidence IDs/spans, with read receipt. |
-| `records_context` | Record ID, scope, ordering basis, bounded before/after counts | Retained source-local neighbors, gap information, and read receipt. |
+| `records_context` | Record ID, scope, ordering basis, bounded before/after counts | Retained neighbors (source-local on the database route, across sources on the segment route), gap information, and read receipt. |
 | `artifact_get` | Artifact ID | Metadata and availability, including retained-record-only provenance after parent expiry. |
 | `record_get` | Record ID | Record metadata, parsed fields, projection/profile references, and source spans. |
 | `bytes_read` | Artifact/record/completed-generation ID, offset, length, encoding | Exact bounded bytes with original offset/length. Refuse an unavailable complete representation rather than substitute surviving partial bytes. |
@@ -3481,7 +3481,7 @@ checks also apply. A refusal returns nonretryable `PERMISSION_DENIED`
 with the source label and producer class. No evidence is staged or
 published by the refused operation.
 
-### Scratch segment receipt and read-back (schemas 75 and 76)
+### Segment receipt, read-back and context (schemas 75 and 76)
 
 The `Artifact` result of `ingest`, `eventsIngest` and `sealedEventsIngest` gains the
 field `segmentReceipt @12 :OptionalSegmentReceipt`, after `intake @11`. Its value is a
@@ -3512,7 +3512,7 @@ because the older catalogue scanner rejects the `segment` member of an artifact 
 
 Schema 77 adds `archiveCoverage` (field 11) to `RecordsResults`, set by the segment route and
 absent from the database route's answer. `origin` is `local`: the search reads only the
-scratch segment store and no archive. `floor` is the daemon's `segment_retention_floor_ms`,
+segment store and no archive. `floor` is the daemon's `segment_retention_floor_ms`,
 the receipt time before which segment records were retired to the archive. When the scope's
 receipt interval starts before the floor, `gap` is true and `[gapFrom, gapBefore)` is the part
 of the request that no search covered, and the receipt's certainty and the event coverage
@@ -3522,11 +3522,35 @@ The agent's `records_search` output (CLI and MCP) renders it as `archive_coverag
 A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
 repeats the query with that value as the cursor. The agent's ingest output renders the
 acceptance's `segmentReceipt` as `segment_receipt` (`sequence`, `received_at`, `first_ordinal`,
-`last_ordinal`), from which a scratch caller reads the `segment:<sequence>:<ordinal>` identities
+`last_ordinal`), from which a caller reads the `segment:<sequence>:<ordinal>` identities
 of its records, and `null` where the daemon sent none.
 Rollback to a binary before schema 77 loses the field only.
 
-`tailFollow` (method 59) follows the records a scratch instance accepts after the call.
+`recordsContext` with a `segment:<sequence>:<ordinal>` anchor on an instance with a segment
+store reads the segment route. The neighbors are the records adjacent to the anchor in the
+store's receipt order, segments by sequence and records by ordinal, across every source. The
+scope's receipt interval, exact source and source alternatives select the anchor and its
+neighbors; a record they reject is neither returned nor counted, and an anchor they reject
+answers `NOT_FOUND`. A selection other than the live store, a diagnostic scope filter and
+`requireCompleteIndex` are refused with `INVALID_ARGUMENT`, and `before + after + 1` must not
+exceed the scope's limit. `scope.scanBudget` is the most segment files one direction reads;
+a closed segment whose catalogued receipt range misses the scope's interval is skipped without
+being read or counted. A direction that reaches that budget or a record before the retention
+floor, an earlier direction that runs out of segments while the scope's interval starts before
+the floor, and a direction that finds a segment retired during the read report the `scanBudget`
+frontier. The receipt then reports limited execution and incomplete certainty, since nearer
+records may be missing from the answer. A segment or record the store does not hold answers
+`NOT_FOUND`. The
+capture's `directionVisits` is that segment budget; its catalog, reply and membership
+allowances are zero because the walk reads no catalog and admits no selection. Each row's
+record and artifact identity is the segment record identity, and its event time is the
+record's source time with the profile bound to its source. A segment record has no retention
+deadline of its own, because the archive pass retires whole segments, so `expiresAt` carries
+its receipt time. A caller reads the record's bytes through `sequenceRead` with the identity's
+sequence and ordinal. The CLI `context` and MCP `records_context` accept a segment
+record identity as the anchor and render the answer as on the database route.
+
+`tailFollow` (method 59) follows the records an instance with a segment store accepts after the call.
 It takes a `TailQuery` (the store id, a `TailFilter` and a `capacity` in records, zero
 for the default of 65,536 and at most 1,048,576) and a `TailCallback` capability, and
 returns once the follow is subscribed, with a `TailFollow` capability. Calling `end` on

@@ -330,12 +330,12 @@ pub struct ArtifactReceipt {
     pub record_ids: Vec<String>,
     /// Acknowledged write durability.
     pub durability: wire::Durability,
-    /// The segment that holds this acceptance on a scratch instance; absent on a production
-    /// instance and on an acceptance that appended nothing.
+    /// The segment that holds this acceptance; absent on an instance with no segment store
+    /// and on an acceptance that appended nothing.
     pub segment_receipt: Option<SegmentReceipt>,
 }
 
-/// Where a scratch instance appended an acceptance: the segment, its receipt time and the
+/// Where an instance appended an acceptance: the segment, its receipt time and the
 /// ordinals of its first and last record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentReceipt {

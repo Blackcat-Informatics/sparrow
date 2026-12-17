@@ -2067,3 +2067,184 @@ fn an_interrupted_copy_is_replaced_by_the_next_pass() {
         fs::read(fixture.dir.path().join(older.file_name())).expect("the segment"),
     );
 }
+
+/// INVARIANT: the neighbors of a record are the records adjacent to it in receipt order across
+/// every source, oldest first, from the anchor's own segment and the segments around it; a walk
+/// stops at the boundary of the store, at its segment budget, at the retention floor, and at the
+/// receipt window, and reports which.
+#[test]
+fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
+    use crate::segment::{NeighborBounds, NeighborFrontier};
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    // Five records of two sources, one per flush, each received at its own instant, so the
+    // segments hold [r0 r1] [r2 r3] [r4].
+    let mut anchors = Vec::new();
+    for (index, source) in ["a", "b", "a", "b", "a"].iter().enumerate() {
+        fixture.clock.set(T0 + index as u64);
+        let batch = StoreBatch::new(
+            SegmentSource::new(source).expect("a valid source"),
+            Format::Log,
+            format!("r{index}\n").into_bytes(),
+            vec![3],
+        );
+        let receipt = fixture
+            .store
+            .appender()
+            .append(vec![batch])
+            .expect("appended");
+        anchors.push((
+            seq(&receipt),
+            crate::segment::Ordinal::new(receipt.ranges[0].start.get()),
+        ));
+        fixture.store.tick();
+    }
+    let open = NeighborBounds {
+        received: 0..u64::MAX,
+        floor_ms: 0,
+        max_segments: 16,
+    };
+    let text = |side: &crate::segment::NeighborSide| -> Vec<String> {
+        side.records
+            .iter()
+            .map(|record| {
+                String::from_utf8(record.bytes.clone())
+                    .expect("utf8")
+                    .trim()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let walk = |anchor, counts, bounds: &NeighborBounds| {
+        let found = fixture
+            .store
+            .neighbors(anchor, counts, bounds, &|_| true)
+            .expect("neighbors");
+        (found.earlier, found.later)
+    };
+
+    // r2 lies in the middle segment: the earlier side reads its own segment and the first one.
+    let (earlier, later) = walk(anchors[2], (3, 3), &open);
+    assert_eq!(
+        text(&earlier),
+        ["r0", "r1"],
+        "oldest first, across the segment boundary"
+    );
+    assert_eq!(earlier.frontier, NeighborFrontier::ScopeBoundary);
+    assert_eq!(text(&later), ["r3", "r4"]);
+    assert_eq!(later.frontier, NeighborFrontier::ScopeBoundary);
+    let sources: Vec<&str> = earlier
+        .records
+        .iter()
+        .map(|record| record.source.as_str())
+        .collect();
+    assert_eq!(sources, ["a", "b"], "the walk does not filter by source");
+
+    // A request for fewer records than exist is satisfied from the nearest of them.
+    let (earlier, later) = walk(anchors[2], (1, 1), &open);
+    assert_eq!(text(&earlier), ["r1"]);
+    assert_eq!(earlier.frontier, NeighborFrontier::RequestedCount);
+    assert_eq!(text(&later), ["r3"]);
+    assert_eq!(later.frontier, NeighborFrontier::RequestedCount);
+
+    // The first record has no earlier neighbor, and the last has no later one.
+    let (earlier, _) = walk(anchors[0], (2, 0), &open);
+    assert!(earlier.records.is_empty());
+    assert_eq!(earlier.frontier, NeighborFrontier::ScopeBoundary);
+    let (_, later) = walk(anchors[4], (0, 2), &open);
+    assert!(later.records.is_empty());
+
+    // A segment budget of one reads only the anchor's segment, and reports the gap it leaves.
+    let one = NeighborBounds {
+        max_segments: 1,
+        ..open.clone()
+    };
+    let (earlier, _) = walk(anchors[2], (2, 0), &one);
+    assert!(
+        earlier.records.is_empty(),
+        "the anchor's segment holds no record before r2"
+    );
+    assert_eq!(earlier.frontier, NeighborFrontier::Limited);
+
+    // The retention floor stops the walk before the records it retired.
+    let floored = NeighborBounds {
+        floor_ms: T0 + 1,
+        ..open.clone()
+    };
+    let (earlier, _) = walk(anchors[2], (3, 0), &floored);
+    assert_eq!(text(&earlier), ["r1"]);
+    assert_eq!(
+        earlier.frontier,
+        NeighborFrontier::Limited,
+        "r0 was retired"
+    );
+
+    // A page before the anchor that lies below the floor does not end the later walk.
+    let above_r2 = NeighborBounds {
+        floor_ms: T0 + 3,
+        ..open.clone()
+    };
+    let (_, later) = walk(anchors[3], (0, 1), &above_r2);
+    assert_eq!(text(&later), ["r4"]);
+    assert_eq!(later.frontier, NeighborFrontier::RequestedCount);
+
+    // A record outside the receipt window is neither returned nor counted.
+    let windowed = NeighborBounds {
+        received: (T0 + 1)..(T0 + 4),
+        ..open.clone()
+    };
+    let (earlier, later) = walk(anchors[2], (3, 3), &windowed);
+    assert_eq!(text(&earlier), ["r1"]);
+    assert_eq!(text(&later), ["r3"]);
+
+    // A closed segment whose catalogued receipt range misses the window is not read, and the
+    // answer stays exact.
+    let later_window = NeighborBounds {
+        received: (T0 + 2)..u64::MAX,
+        ..open.clone()
+    };
+    let (earlier, _) = walk(anchors[3], (3, 0), &later_window);
+    assert_eq!(text(&earlier), ["r2"]);
+    assert_eq!(earlier.segments_read, 1, "the first segment is not read");
+    assert_eq!(earlier.frontier, NeighborFrontier::ScopeBoundary);
+
+    // A source selection narrows the neighbors and must select the anchor.
+    let only_a = fixture
+        .store
+        .neighbors(anchors[2], (3, 3), &open, &|source| source == "a")
+        .expect("neighbors");
+    assert_eq!(text(&only_a.earlier), ["r0"]);
+    assert_eq!(text(&only_a.later), ["r4"]);
+    let error = fixture
+        .store
+        .neighbors(anchors[3], (1, 1), &open, &|source| source == "a")
+        .expect_err("r3 is of source b");
+    assert_eq!(error.code, "NOT_FOUND");
+
+    // An anchor the store does not hold is not found, not a storage failure.
+    let (sequence, ordinal) = anchors[4];
+    let missing_ordinal = (sequence, crate::segment::Ordinal::new(ordinal.get() + 1));
+    let absent_segment = (SegmentSequence::new(sequence.get() + 100), ordinal);
+    for anchor in [missing_ordinal, absent_segment] {
+        let error = fixture
+            .store
+            .neighbors(anchor, (1, 1), &open, &|_| true)
+            .expect_err("no such record");
+        assert_eq!(error.code, "NOT_FOUND");
+    }
+
+    // Once the retention pass has deleted the segments below the floor, a walk that runs out
+    // of segments while its interval reaches below the floor reports the retired records.
+    fs::remove_file(fixture.dir.path().join(anchors[0].0.file_name())).expect("retired");
+    let (earlier, _) = walk(anchors[2], (3, 0), &floored);
+    assert!(earlier.records.is_empty());
+    assert_eq!(earlier.frontier, NeighborFrontier::Limited);
+    let (earlier, _) = walk(anchors[2], (3, 0), &open);
+    assert_eq!(
+        earlier.frontier,
+        NeighborFrontier::ScopeBoundary,
+        "without a floor the store's boundary is the scope's"
+    );
+}

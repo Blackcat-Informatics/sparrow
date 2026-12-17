@@ -81,7 +81,7 @@ fn render_receipt(artifact: sparrow_client::ArtifactReceipt) -> Result<Value> {
         .into_iter()
         .map(Value::from)
         .collect::<Vec<_>>();
-    // The segment that holds the acceptance on a scratch instance. A scratch caller reads the
+    // The segment that holds the acceptance on an instance with a segment store. A caller reads the
     // record identities `segment:<sequence>:<ordinal>` from its sequence and ordinal range.
     let segment = match &artifact.segment_receipt {
         Some(receipt) => Object::new()

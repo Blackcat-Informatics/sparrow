@@ -1211,7 +1211,7 @@ fn artifact(
     Ok(())
 }
 
-/// The typed form of the segment a scratch instance appended an acceptance to. A request
+/// The typed form of the segment an instance appended an acceptance to. A request
 /// that held no record has no sequence and its receipt is absent. A sequence with no
 /// record range is an impossible state, so it is refused rather than sent.
 fn segment_receipt(
@@ -1566,18 +1566,20 @@ fn pin_summary(mut out: wire::pin_summary::Builder<'_>, pin: &PinSummary) {
     out.init_expires_at().set_unix_millis(pin.expires_at);
 }
 
-fn context_capture(
+/// The capture of one context read, on either route: its frozen scope receipt, read identity,
+/// membership instant and limits.
+pub(crate) fn context_capture(
     mut out: wire::context_capture::Builder<'_>,
-    value: &sparrow_core::Context,
+    scope: &Value,
+    snapshot_id: &str,
+    as_of: u64,
+    limits: &sparrow_core::ContextLimits,
 ) -> capnp::Result<()> {
-    query_scope_receipt(out.reborrow().init_scope(), &value.scope)?;
-    out.set_snapshot_id(&value.snapshot_id);
-    out.reborrow()
-        .init_as_of()
-        .set_unix_millis(value.membership_at);
+    query_scope_receipt(out.reborrow().init_scope(), scope)?;
+    out.set_snapshot_id(snapshot_id);
+    out.reborrow().init_as_of().set_unix_millis(as_of);
     out.set_host_profile(sparrow_core::CONTEXT_CAPTURE_PROFILE);
     out.reborrow().init_native_governor().set_absent(());
-    let limits = &value.limits;
     let mut target = out.init_limits();
     target.set_direction_visits(limits.direction_visits);
     target.set_catalog_bytes(limits.catalog_bytes);
@@ -2824,7 +2826,7 @@ impl wire::sparrow::Server for Rpc {
             let segments = self.store.segment_store().ok_or_else(|| {
                 Error::new(
                     "UNSUPPORTED",
-                    "the live tail needs a scratch instance with a segment store",
+                    "the live tail needs an instance with a segment store",
                 )
             })?;
             let filter = request.filter;
@@ -3123,6 +3125,44 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let input = params.get()?.get_query()?;
         let anchor = input.get_anchor()?;
+        if self.store.segment_store().is_some()
+            && anchor.get_id()?.to_str()?.starts_with("segment:")
+        {
+            // The segment route: the anchor is a segment record identity, and the neighbors
+            // are read from the segment store in receipt order across every source.
+            let store_id = anchor.get_store_id()?.to_str()?.to_owned();
+            let id = anchor.get_id()?.to_str()?.to_owned();
+            let neighbors = (input.get_before() as usize, input.get_after() as usize);
+            let scope = scope(input.get_scope()?, &self)?;
+            let ordering = input.get_ordering().map_err(invalid);
+            let answer = match (self.check_store(&store_id), scope, ordering) {
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+                (Ok(()), Ok(scope), Ok(wire::ContextOrder::ReceivedAtRecordId)) => {
+                    self.lookup(move |store, now| {
+                        store
+                            .segment_context(&id, &scope, neighbors)
+                            .map(|context| (context, now))
+                    })
+                    .await
+                }
+            };
+            match answer {
+                Err(error) => failure(results.get().init_result(), error),
+                Ok((context, now)) => {
+                    let store_id = self
+                        .store
+                        .store_id()
+                        .map_err(|error| capnp::Error::failed(error.to_string()))?;
+                    crate::segment_records::context_results(
+                        results.get().init_result().init_ok(),
+                        &store_id,
+                        now,
+                        &context,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let reference = self.reference(
             anchor.get_store_id()?.to_str()?,
             anchor.get_id()?.to_str()?,
@@ -3153,7 +3193,13 @@ impl wire::sparrow::Server for Rpc {
                 let mut out = results.get().init_result().init_ok();
                 out.set_ordering(wire::ContextOrder::ReceivedAtRecordId);
                 out.set_continuity_unknown(true);
-                context_capture(out.reborrow().init_capture(), &value)?;
+                context_capture(
+                    out.reborrow().init_capture(),
+                    &value.scope,
+                    &value.snapshot_id,
+                    value.membership_at,
+                    &value.limits,
+                )?;
                 let mut receipt = out.reborrow().init_receipt();
                 receipt.set_store_id(&value.store_id);
                 receipt

@@ -12,6 +12,7 @@
 mod catalog;
 mod directory;
 mod flush;
+mod neighbors;
 mod queue;
 mod seal;
 mod stats;
@@ -31,6 +32,7 @@ use std::{
     time::Duration,
 };
 
+pub use self::neighbors::{Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood};
 pub use self::stats::{RollCounts, StoreStats};
 pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};
 use self::{

@@ -328,3 +328,175 @@ impl Store {
         }
     }
 }
+
+/// One record of a segment context with its source time read as the source's bound time
+/// profile reads it: the instant in Unix milliseconds and the profile's identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextRow {
+    /// The record, with its segment, ordinal, receipt time and bytes.
+    pub neighbor: crate::segment::Neighbor,
+    /// The source time in Unix milliseconds and the identity of the profile that read it, when
+    /// the record has one.
+    pub event: Option<(u64, String)>,
+}
+
+/// One direction of a segment context, nearest record last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentContextSide {
+    /// The neighbors, oldest first.
+    pub rows: Vec<ContextRow>,
+    /// The segment files read in this direction.
+    pub segments_read: u64,
+    /// Why the walk stopped.
+    pub frontier: crate::segment::NeighborFrontier,
+}
+
+/// The answer of one segment context: the anchor and its receipt-order neighbors on both sides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentContext {
+    /// The anchor record.
+    pub anchor: ContextRow,
+    /// The records received before the anchor.
+    pub before: SegmentContextSide,
+    /// The records received after the anchor.
+    pub after: SegmentContextSide,
+    /// The retention floor in Unix milliseconds: records received before it were retired to the
+    /// archive and are not read.
+    pub floor_ms: u64,
+    /// The frozen receipt of the scope that selected the anchor and its neighbors.
+    pub scope: super::Value,
+    /// The identity of this read.
+    pub snapshot_id: String,
+    /// The limits the read ran under: `direction_visits` is the most segment files one
+    /// direction may read, and the catalog, reply and membership allowances are zero because
+    /// the walk reads no catalog and admits no selection.
+    pub limits: crate::ContextLimits,
+}
+
+impl Store {
+    /// Read the records adjacent to the segment record `id` in receipt order across every
+    /// source. The scope's receipt interval, exact source and source alternatives select the
+    /// anchor and its neighbors, `scope.limit` must exceed the requested neighbors, and
+    /// `scope.scan_budget` is the most segment files one direction may read.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` when no segment store is open on this instance, when `id` is not a
+    /// segment record identity, when the scope is invalid or holds a part the walk does not
+    /// answer (a selection other than the live store, diagnostic scope dimensions,
+    /// `require_complete_index`), or when the requested neighbors do not fit the scope's limit;
+    /// `NOT_FOUND` when the anchor is not held or the scope does not select it; and the segment
+    /// store's error when a segment cannot be read.
+    pub fn segment_context(
+        &self,
+        id: &str,
+        scope: &QueryScope,
+        (before, after): (usize, usize),
+    ) -> Result<SegmentContext, Error> {
+        let segments = self.segments.as_ref().ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "no segment store is open on this instance",
+            )
+        })?;
+        let (sequence, ordinal) = parse_segment_record_id(id).ok_or_else(|| {
+            Error::new(
+                "INVALID_ARGUMENT",
+                "a segment context anchor is a segment record identity",
+            )
+        })?;
+        scope.validate()?;
+        let refuse = |part: &str| {
+            Err(Error::new(
+                "INVALID_ARGUMENT",
+                format!("the segment route does not answer {part}; use the database route"),
+            ))
+        };
+        if !matches!(scope.selection, QuerySelection::Live) {
+            return refuse("an evidence or pin selection");
+        }
+        if !scope.diagnostics.is_empty() {
+            return refuse("a diagnostic scope filter");
+        }
+        if scope.require_complete_index {
+            return refuse("require_complete_index");
+        }
+        if before.saturating_add(after) >= scope.limit {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "the requested neighbors and the anchor exceed the scope's limit",
+            ));
+        }
+        let scope_receipt = super::scope_receipt::capture(&self.store_id()?, scope, None)?;
+        let bounds = crate::segment::NeighborBounds {
+            received: scope.received_from..scope.received_before,
+            floor_ms: self.segment_floor_ms,
+            max_segments: scope.scan_budget,
+        };
+        let crate::segment::Neighborhood {
+            anchor,
+            earlier,
+            later,
+        } = segments.neighbors((sequence, ordinal), (before, after), &bounds, &|source| {
+            scope.matches_source(source)
+        })?;
+        let mut profiles = std::collections::HashMap::new();
+        let anchor_event = self.context_event(&mut profiles, &anchor)?;
+        let mut rows = |side: crate::segment::NeighborSide| -> Result<SegmentContextSide, Error> {
+            let mut out = Vec::with_capacity(side.records.len());
+            for neighbor in side.records {
+                let event = self.context_event(&mut profiles, &neighbor)?;
+                out.push(ContextRow { neighbor, event });
+            }
+            Ok(SegmentContextSide {
+                rows: out,
+                segments_read: side.segments_read,
+                frontier: side.frontier,
+            })
+        };
+        Ok(SegmentContext {
+            anchor: ContextRow {
+                neighbor: anchor,
+                event: anchor_event,
+            },
+            before: rows(earlier)?,
+            after: rows(later)?,
+            floor_ms: self.segment_floor_ms,
+            scope: scope_receipt,
+            snapshot_id: super::random_id("context-read")?,
+            limits: crate::ContextLimits {
+                direction_visits: scope.scan_budget as u64,
+                catalog_bytes: 0,
+                response_bytes: 0,
+                output_records: scope.limit as u32,
+                requested_before: before as u32,
+                requested_after: after as u32,
+                membership_member_visits: 0,
+                membership_record_visits: 0,
+                scope_receipt_bytes: super::QUERY_SCOPE_WORKSPACE_BYTES as u64,
+            },
+        })
+    }
+
+    /// The source time of `neighbor` in milliseconds with the identity of the profile bound to
+    /// its source, or `None` when the record has no source time.
+    fn context_event(
+        &self,
+        profiles: &mut std::collections::HashMap<String, Option<String>>,
+        neighbor: &crate::segment::Neighbor,
+    ) -> Result<Option<(u64, String)>, Error> {
+        let Some(millis) = neighbor
+            .source_time_ns
+            .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+        else {
+            return Ok(None);
+        };
+        if !profiles.contains_key(&neighbor.source) {
+            let id = self.segment_time_profile_id(&neighbor.source)?;
+            profiles.insert(neighbor.source.clone(), id);
+        }
+        Ok(profiles
+            .get(&neighbor.source)
+            .and_then(Clone::clone)
+            .map(|profile| (millis, profile)))
+    }
+}

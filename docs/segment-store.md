@@ -95,8 +95,17 @@ for a literal that matches none reached a peak resident size of 306 MiB in 1.3 s
 is about 1.2 times the largest segment file. The peak grows with the largest segment, not with
 the number of segments or the result.
 
-The scratch contract, including its at-least-once
-acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
+A context read walks outward from the anchor's segment in each direction, one whole segment
+file at a time. The anchor's segment is read once for both directions. Every record of a page
+shares its source and receipt time, so the walk selects whole pages and copies only the
+records it returns. A closed segment whose catalogued receipt range misses the scope's interval
+is not read. Each direction reads at most the scope's scan budget of segment files and stops at
+the retention floor. The anchor's segment stays in memory while one other segment is read, so
+its memory is bounded by two of the largest segments and the returned records, and its reads by
+the budget, not by the size of the store.
+
+The segment route's wire contract, including its at-least-once
+acceptance, is in [Interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76). The
 default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
 retention (section 4). It enforces no disk budget: the catalogue reports the bytes.
