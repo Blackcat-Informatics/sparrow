@@ -76,7 +76,10 @@ repeating or skipping a record; the cursor does not bind the query, and a cursor
 a record identity is refused with `INVALID_ARGUMENT`. The text section names the match:
 profile `literal`, analyzer `byte-literal`. `bytesRead` of an artifact identity of the form
 `segment:<sequence>:<ordinal>` returns a range of that record's bytes; the range must lie
-within the record. A daemon without a segment store answers from the database.
+within the record. The answer's `archiveCoverage` names the origin (`local`) and the configured retention floor
+`segment_retention_floor_ms`; a scope that starts before the floor reports the interval before
+it as a gap that no search covered, and the answer is incomplete. No archive is read.
+A daemon without a segment store answers from the database.
 
 The scan holds one segment at a time: it reads the file whole, visits its records and
 releases it before the next. On a store of one default-size segment (256 MiB, 3.1 million

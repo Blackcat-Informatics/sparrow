@@ -133,7 +133,7 @@ pub use replay::{ReplayReceipt, replay_quarantine};
 pub use sparrow_capnp::{Durability, EventKind, EventLevel, Format};
 
 /// Exact schema version used by query and administrative clients.
-pub const SCHEMA_VERSION: u32 = 76;
+pub const SCHEMA_VERSION: u32 = 77;
 /// Ingestion and durability profile advertised across compatible schema versions.
 pub const PRODUCER_PROFILE: &str = "sparrow-producer/1";
 /// Fixed upload unit admitted by the schema's private staging contract.
@@ -562,7 +562,7 @@ impl Client {
 /// needs a new row for the version that carries it, so a published version keeps the
 /// schema it declares.
 #[cfg(test)]
-const RELEASED_SCHEMAS: &[(&str, u32)] = &[("0.4.0", 74), ("0.5.0", 76)];
+const RELEASED_SCHEMAS: &[(&str, u32)] = &[("0.4.0", 74), ("0.5.0", 76), ("0.6.0", 77)];
 
 #[cfg(test)]
 #[test]

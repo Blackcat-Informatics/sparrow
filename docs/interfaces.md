@@ -3509,11 +3509,20 @@ come from one snapshot and take no writer lock; only a scratch instance reads th
 whose ordinals lie in `firstOrdinal..endOrdinal` (end exclusive), in ordinal order, with
 their bytes. `artifactGet` on a scratch instance also returns the artifact's location. A sequence the store does not hold
 answers `NOT_FOUND`. A read serves only the records the segment file holds as complete
-pages; a segment still being written returns its complete pages. `SCHEMA_VERSION` is 76; a client on an earlier
-schema is refused by a daemon on 76, as for every additive schema change. A replayed
+pages; a segment still being written returns its complete pages. `SCHEMA_VERSION` is 77; a client on an earlier
+schema is refused by a daemon on 77, as for every additive schema change. A replayed
 acceptance's receipt omits `segmentReceipt`; its location is read through `payloadLookup`.
 Rollback to a binary before schema 76 is possible only if the scratch store is discarded,
 because the older catalogue scanner rejects the `segment` member of an artifact row.
+
+Schema 77 adds `archiveCoverage` (field 11) to `RecordsResults`, set by the segment route and
+absent from the database route's answer. `origin` is `local`: the search reads only the
+scratch segment store and no archive. `floor` is the daemon's `segment_retention_floor_ms`,
+the receipt time before which segment records were retired to the archive. When the scope's
+receipt interval starts before the floor, `gap` is true and `[gapFrom, gapBefore)` is the part
+of the request that no search covered, and the receipt's certainty and the event coverage
+report the answer as incomplete. A request that starts at or after the floor has no gap.
+Rollback to a binary before schema 77 loses the field only.
 
 `tailFollow` (method 59) follows the records a scratch instance accepts after the call.
 It takes a `TailQuery` (the store id, a `TailFilter` and a `capacity` in records, zero

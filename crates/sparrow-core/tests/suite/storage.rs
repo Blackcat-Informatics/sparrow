@@ -28585,6 +28585,25 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
             .all(|found| !flush_ids.contains(&found.id))
     );
 
+    // A floor above the request's start leaves the part of the request before it as a gap,
+    // and no gap when the request starts at or after the floor.
+    assert_eq!(common.gap, None);
+    store.set_segment_retention_floor(at);
+    let gapped = store
+        .segment_search(&scope(1000, 0, u64::MAX), &text("disk error"))
+        .unwrap();
+    assert_eq!((gapped.floor_ms, gapped.gap), (at, Some((0, at))));
+    assert_eq!(gapped.matches, common.matches);
+    let partial = store
+        .segment_search(&scope(1000, at - 10, at + 300_000), &RecordQuery::default())
+        .unwrap();
+    assert_eq!(partial.gap, Some((at - 10, at)));
+    let covered = store
+        .segment_search(&scope(1000, at, u64::MAX), &RecordQuery::default())
+        .unwrap();
+    assert_eq!(covered.gap, None);
+    store.set_segment_retention_floor(0);
+
     for refused in [
         RecordQuery {
             event_interval: Some(sparrow_core::EventInterval { from: 0, before: 1 }),

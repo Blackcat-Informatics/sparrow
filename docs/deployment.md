@@ -126,6 +126,10 @@ scratch daemon appends accepted records to, in addition to its store. Only a
 daemon whose role is `scratch` takes it: with any other role the daemon refuses to
 open the store and stops, saying that only a scratch instance opens one. The directory must exist and
 hold its segment files beside the store's `lock` and `state` files. A production daemon never opens a segment store.
+`segment_retention_floor_ms` (an integer in Unix milliseconds, default 0, read only with
+`segment_store_path`) is the receipt time before which segment records were retired to the
+archive. A search that starts before it reports the interval before the floor as an
+unsearched gap.
 
 #### Stamp the role
 

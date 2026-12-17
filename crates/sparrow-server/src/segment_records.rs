@@ -6,9 +6,12 @@
 //! A segment record has no stored row, so its identity is `segment:<sequence>:<ordinal>`
 //! and its artifact identity is the same string. A result over the scope's limit is cut at
 //! the limit and reported as limited and incomplete, with an unknown qualified count; the
-//! page's next cursor is the identity of the first record over the limit. When the query has text, the answer's text section states the match
-//! kind: the profile `literal`, the analyzer `byte-literal` and the literal as the only
-//! term, with the span of its first occurrence in each record.
+//! page's next cursor is the identity of the first record over the limit. The answer's
+//! archive coverage names the origin, the retention floor and, when the scope starts before
+//! the floor, the receipt interval no search covered; such an answer is incomplete. When the
+//! query has text, the answer's text section states the match kind: the profile `literal`,
+//! the analyzer `byte-literal` and the literal as the only term, with the span of its first
+//! occurrence in each record.
 
 use crate::sparrow_capnp as wire;
 use sparrow_core::{QueryScope, SegmentSearch};
@@ -32,7 +35,7 @@ pub(crate) fn records_results(
     out.set_time_basis(wire::TimeBasis::ReceivedAt);
     out.reborrow()
         .init_event_coverage()
-        .set_membership_complete(!search.truncated);
+        .set_membership_complete(!search.truncated && search.gap.is_none());
     let mut page = out.reborrow().init_page();
     page.set_store_id(store_id);
     page.set_snapshot_id("segment-scan");
@@ -46,6 +49,20 @@ pub(crate) fn records_results(
     match &search.next {
         Some(next) => page.reborrow().init_next_cursor().set_value(next),
         None => page.reborrow().init_next_cursor().set_absent(()),
+    }
+    let mut coverage = out.reborrow().init_archive_coverage();
+    coverage.set_origin("local");
+    coverage
+        .reborrow()
+        .init_floor()
+        .set_unix_millis(search.floor_ms);
+    if let Some((from, before)) = search.gap {
+        coverage.set_gap(true);
+        coverage.reborrow().init_gap_from().set_unix_millis(from);
+        coverage
+            .reborrow()
+            .init_gap_before()
+            .set_unix_millis(before);
     }
     let mut rows = out.reborrow().init_rows(search.matches.len() as u32);
     for (index, found) in search.matches.iter().enumerate() {
@@ -106,7 +123,7 @@ fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search
     } else {
         wire::Execution::Complete
     });
-    out.set_certainty(if search.truncated {
+    out.set_certainty(if search.truncated || search.gap.is_some() {
         wire::Certainty::Incomplete
     } else {
         wire::Certainty::Exact

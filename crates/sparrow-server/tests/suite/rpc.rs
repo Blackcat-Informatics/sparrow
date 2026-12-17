@@ -17935,6 +17935,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         "segment_store_path = \"{}\"\n",
                         segments.display()
                     ));
+                    text.push_str("segment_retention_floor_ms = 1000\n");
                 }
                 std::fs::write(&config, text).unwrap();
                 let _daemon = start(&config, &socket).await;
@@ -17980,6 +17981,18 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                     assert!(matches!(
                         results.get_receipt().unwrap().get_execution().unwrap(),
                         wire::Execution::Complete
+                    ));
+                    // The scope starts at 0 and the floor is 1000: the first thousand
+                    // milliseconds are reported as a gap and the answer as incomplete.
+                    let coverage = results.get_archive_coverage().unwrap();
+                    assert_eq!(coverage.get_origin().unwrap().to_str().unwrap(), "local");
+                    assert_eq!(coverage.get_floor().unwrap().get_unix_millis(), 1000);
+                    assert!(coverage.get_gap());
+                    assert_eq!(coverage.get_gap_from().unwrap().get_unix_millis(), 0);
+                    assert_eq!(coverage.get_gap_before().unwrap().get_unix_millis(), 1000);
+                    assert!(matches!(
+                        results.get_receipt().unwrap().get_certainty().unwrap(),
+                        wire::Certainty::Incomplete
                     ));
                     let cut = search(&client, "needle-1", 1, None).await;
                     let cut = rpc_ok(cut.get().unwrap().get_result().unwrap());

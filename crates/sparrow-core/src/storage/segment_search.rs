@@ -70,6 +70,12 @@ pub struct SegmentSearch {
     pub visited: u64,
     /// The literal the scan matched, as the query gave it.
     pub literal: Option<String>,
+    /// The configured retention floor in Unix milliseconds: the receipt time before which
+    /// segment records were retired to the archive and are not searched.
+    pub floor_ms: u64,
+    /// The receipt interval, half-open in Unix milliseconds, that the request asked for and
+    /// the scan did not cover because it lies before the floor.
+    pub gap: Option<(u64, u64)>,
 }
 
 impl Store {
@@ -178,6 +184,11 @@ impl Store {
             next: None,
             visited: 0,
             literal: query.text.clone(),
+            floor_ms: self.segment_floor_ms,
+            gap: {
+                let end = scope.received_before.min(self.segment_floor_ms);
+                (scope.received_from < end).then_some((scope.received_from, end))
+            },
         };
         let mut failure = None;
         segments.scan_located(resume, |sequence, record| {

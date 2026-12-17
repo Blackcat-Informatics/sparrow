@@ -667,6 +667,8 @@ pub struct Store {
     role: Option<instance_role::InstanceRole>,
     /// The segment store a scratch-role instance appends to. Absent on every other instance.
     segments: Option<Arc<crate::segment::SegmentStore>>,
+    /// The receipt time before which segment records were retired to the archive.
+    segment_floor_ms: u64,
     open_files: open_files::OpenFiles,
     space: space::SpaceFloor,
     inner: Arc<Mutex<Writer>>,
@@ -2002,6 +2004,7 @@ impl Store {
             id: Arc::from(id.as_str()),
             role,
             segments: None,
+            segment_floor_ms: 0,
             open_files,
             space: space.clone(),
             unlocked: Arc::new(Unlocked {
@@ -2151,6 +2154,13 @@ impl Store {
         )?;
         self.segments = Some(Arc::new(store));
         Ok(())
+    }
+
+    /// Set the receipt time, in Unix milliseconds, before which segment records were retired
+    /// to the archive. The segment search reports a request that starts before it as having
+    /// an unsearched gap. Zero, the default, states that nothing was retired.
+    pub fn set_segment_retention_floor(&mut self, floor_ms: u64) {
+        self.segment_floor_ms = floor_ms;
     }
 
     /// The segment store this scratch instance appends to, if one is open.
