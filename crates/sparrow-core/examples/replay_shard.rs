@@ -31,8 +31,8 @@
 //! before and after, wall time, CPU time of this process and its children from
 //! `/proc/self/stat` (10 ms resolution), peak resident memory (`VmHWM`) and the
 //! per-source records and bytes. `segments` and `pages` replace `rotations`.
-//! The stored size is the writer's output as written; no compaction or other
-//! compression pass runs after the writer.
+//! The stored size is the writer's output as written, with its page compression;
+//! no compaction or other pass runs after the writer.
 
 use std::{
     cmp::Reverse,
