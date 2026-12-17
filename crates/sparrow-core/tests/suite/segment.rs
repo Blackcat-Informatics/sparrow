@@ -222,7 +222,13 @@ fn every_record_reads_back_exactly_and_ranges_name_the_records() {
     assert_eq!(read.end.state, SegmentEndState::AtValidCommit);
     assert_eq!(read.end.trailing_bytes, 0);
     assert_eq!(read.end.unnamed_blobs, 0);
-    assert!(read.pages.iter().all(|page| page.is_borrowed()));
+    // A payload under 64 bytes is stored plain, so its page borrows the file bytes.
+    assert!(
+        read.pages
+            .iter()
+            .filter(|page| page.bytes().len() < 64)
+            .all(|page| page.is_borrowed())
+    );
     // Records of one key are laid out together in flush order, whatever the input
     // order: the late alpha/log/1000 batch follows the first one.
     assert_eq!(ranges_one[0].end, ranges_one[8].start);

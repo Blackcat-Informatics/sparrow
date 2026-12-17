@@ -560,7 +560,17 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
     let source = SegmentSource::new("s").unwrap();
-    let record: Vec<u8> = (0..5_000_000_u32).map(|n| (n % 251) as u8).collect();
+    // Bytes that compression does not shrink, so the record's frame and the parity
+    // after it keep their size.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let record: Vec<u8> = (0..5_000_000_u32)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[3]
+        })
+        .collect();
     let ends = [record.len()];
     let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);
     writer.append(&[batch]).unwrap();
