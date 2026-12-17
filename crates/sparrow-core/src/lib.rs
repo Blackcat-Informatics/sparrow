@@ -23,13 +23,13 @@ pub use query::{
 };
 pub use segment::{
     AppendReceipt, Clock, CompactError, CompactionBudget, CutBack, Delivery, EndsFault,
-    FramingFault, Ordinal, PageFault, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES,
-    SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState,
-    SegmentError, SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentRecovery,
-    SegmentSequence, SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender,
-    StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SyncReport, SystemClock,
-    TailFlush, TailRecord, compact as compact_segment_bytes, read as read_segment,
-    recover_pages as recover_segment_pages,
+    FramingFault, NO_SOURCE_TIME_NS, Ordinal, PageFault, RecoverError, RollCounts, RowFault,
+    SUBSCRIBER_HELD_BYTES, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage,
+    SegmentEnd, SegmentEndState, SegmentError, SegmentPage, SegmentPosition, SegmentRead,
+    SegmentRecords, SegmentRecovery, SegmentSequence, SegmentSource, SegmentStore,
+    SegmentSyncHandle, SegmentWriter, StoreAppender, StoreBatch, StoreConfig, StoreShutdown,
+    StoreStats, Subscription, SyncReport, SystemClock, TailFlush, TailRecord,
+    compact as compact_segment_bytes, read as read_segment, recover_pages as recover_segment_pages,
 };
 pub use storage::archive::{
     ARCHIVE_MAX_SEGMENT_BYTES, ARCHIVE_MIN_SEGMENT_BYTES, ARCHIVE_SEGMENT_BYTES,

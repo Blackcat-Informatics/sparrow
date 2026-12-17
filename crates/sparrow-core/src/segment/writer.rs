@@ -14,12 +14,14 @@ use std::{
 };
 
 use purrdf::{
-    gts::v2::{Line, RdfFold, SegmentWriter as Encoder, Term, TermId, TypedValue},
+    gts::v2::{
+        FrameCompression, Line, RdfFold, SegmentWriter as Encoder, Term, TermId, TypedValue,
+    },
     xsd::datatype::XSD_STRING,
 };
 
 use super::{
-    envelope::{Predicate, encode_lengths, format_iri, page_subject},
+    envelope::{Predicate, encode_lengths, encode_source_times, format_iri, page_subject},
     error::{CutBack, SegmentError, SyncReport},
     layout::{self, GROUP_PAGES_MAX, Layout, PagePlan, line_framed},
     sink::{Backing, FlushBuffer, Shared, Syncer},
@@ -28,6 +30,10 @@ use super::{
 
 /// The largest buffer the writer keeps between flushes.
 const RETAINED_BUFFER_BYTES: usize = 16 << 20;
+
+/// The zstd level at which a page's blob is stored. PurRDF stores a payload compressed only
+/// when it is at least 64 bytes and the frame saves more than 16 bytes.
+pub(super) const PAYLOAD_ZSTD_LEVEL: i32 = 3;
 
 /// A failure while PurRDF encodes a flush.
 type EncodeFault = Box<dyn StdError + Send + Sync>;
@@ -149,7 +155,8 @@ fn fail_sync(shared: &Shared, source: io::Error) -> SegmentError {
 /// pages, with an envelope per page, ending in a commit. The format is in
 /// `docs/segment-format.md`.
 ///
-/// The writer is [`Send`] and has one owner. A write error fails it: the file is
+/// A writer is built and used on one thread: its encoder cannot move between threads.
+/// It has one owner. A write error fails it: the file is
 /// cut back to the last complete flush and every later call returns the first
 /// failure.
 #[derive(Debug)]
@@ -169,7 +176,6 @@ pub struct SegmentWriter {
 
 const _: () = {
     const fn is_send<T: Send>() {}
-    is_send::<SegmentWriter>();
     is_send::<SegmentSyncHandle>();
 };
 
@@ -223,7 +229,8 @@ impl SegmentWriter {
         sequence: SegmentSequence,
     ) -> io::Result<Self> {
         let buffer = FlushBuffer::default();
-        let encoder = Encoder::new_live(buffer.clone())?;
+        let compression = FrameCompression::level(PAYLOAD_ZSTD_LEVEL).map_err(io::Error::other)?;
+        let encoder = Encoder::new_live(buffer.clone())?.compressed(compression);
         let header = buffer.take();
         backing.write_all(&header)?;
         backing.sync_all()?;
@@ -288,8 +295,8 @@ impl SegmentWriter {
     /// # Errors
     /// Returns a refusal before anything is written, with no ordinal assigned and
     /// the writer usable, when a batch's record ends are inconsistent with its
-    /// bytes, a record is over 64 MiB, a receipt time or event time is after
-    /// 9999-12-31T23:59:59.999Z or a batch's event times do not match its records. Returns
+    /// bytes, a record is over 64 MiB, a receipt time is after 9999-12-31T23:59:59.999Z,
+    /// a source time is before the epoch or a batch's source times do not match its records. Returns
     /// [`SegmentError::Exhausted`] when a count would pass its range. Returns the
     /// writer's first failure, without writing, when it is failed. Returns [`SegmentError::Encode`] when
     /// PurRDF cannot encode the flush and [`SegmentError::Write`] when the write
@@ -640,6 +647,23 @@ fn group_rows(
         } else {
             None
         };
+        let source_times = if page.event_ms.is_some() {
+            let records = layout
+                .records
+                .get(page.records.clone())
+                .ok_or("a page names records outside the layout")?;
+            let mut times = Vec::with_capacity(records.len());
+            for record in records {
+                let batch = flush
+                    .get(record.batch)
+                    .ok_or("a record names a missing batch")?;
+                times.push(layout::source_time_ns(batch, record.record));
+            }
+            let value = encode_source_times(times.into_iter());
+            Some(fold.intern_literal_value(TypedValue::Octets(&value))?)
+        } else {
+            None
+        };
         let mut rows = PageRows {
             fold: &mut fold,
             vocabulary: &vocabulary,
@@ -658,6 +682,9 @@ fn group_rows(
         rows.add(Predicate::Records, records)?;
         if let Some(lengths) = lengths {
             rows.add(Predicate::Lengths, lengths)?;
+        }
+        if let Some(source_times) = source_times {
+            rows.add(Predicate::SourceTimes, source_times)?;
         }
     }
     Ok(fold)

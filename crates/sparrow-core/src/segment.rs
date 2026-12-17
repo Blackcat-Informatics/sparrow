@@ -36,5 +36,7 @@ pub use store::{
     StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush,
     TailRecord,
 };
-pub use types::{Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource};
+pub use types::{
+    NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource,
+};
 pub use writer::{SegmentCloseFailure, SegmentClosed, SegmentSyncHandle, SegmentWriter};

@@ -40,10 +40,10 @@ The segment store is a directory of live segments written by one writer thread.
 `SegmentStore` in `sparrow-core` takes requests from any number of
 `StoreAppender` handles through a bounded queue, appends them to the one open
 segment with `SegmentWriter`, and rolls the segment on records, bytes or age. A sync
-thread syncs the open segment on a timer, and a seal thread closes each rolled
-segment. This document is the contract of the store. The stored format of each
+thread syncs the open segment on a timer, and the writer thread closes each rolled
+segment itself. This document is the contract of the store. The stored format of each
 segment is in [Segment format](segment-format.md); the [glossary](glossary.md)
-defines the terms segment store, queue, sync thread, seal thread and sequence
+defines the terms segment store, queue, sync thread and sequence
 allocation by reference to this document.
 
 ## 1. Status
@@ -223,8 +223,8 @@ sequence still yields a higher sequence.
   Requests are admitted in arrival order, so a smaller request does not pass a waiting
   larger one.
 - Control messages between the threads are not held behind these bounds. The writer
-  thread waits on the seal thread only at the bound of pending seals, described in
-  section 7, and at shutdown.
+  thread waits for the fsync of a rolled segment, described in section 7, and at
+  shutdown.
 - A request after shutdown returns `SHUTTING_DOWN`, which is retryable. A request
   that is queued when the writer thread stops for any reason receives an error.
 
@@ -244,12 +244,12 @@ sequence still yields a higher sequence.
 - A segment's age runs from the receipt time of its first flush. A clock reading
   earlier than that is an age of zero. A segment with no record does not roll.
 - Roll: when its records or its file length reach their bounds after a flush, or its
-  age reaches its bound at any wake, the writer thread hands the segment to the seal
-  thread. A roll only hands over: the next flush creates the next segment. The answers
-  to a flush go out before the roll's fsync. The writer thread waits only while
-  `MAX_PENDING_SEALS` rolled segments await their seal; it then takes intake again.
-  `roll_time` counts the time the seal thread spends closing each rolled segment, and
-  the closes the writer thread runs itself when a segment cannot be handed over.
+  age reaches its bound at any wake, the writer thread closes the segment itself. The
+  next flush creates the next segment. The answers to a flush go out before the roll's
+  fsync. The writer thread waits for that fsync before it takes the next request, so
+  intake stops for its length; this cost is accepted only once the measured stall at a
+  roll is on record. `roll_time` counts the time the writer thread spends closing each
+  rolled segment.
 - A segment whose counter would pass its range returns `Exhausted`. The store closes
   the segment and appends the flush to the next one. Any other refusal of a gathered
   flush breaks an invariant of the store: its requests receive the error and the
@@ -285,54 +285,50 @@ with a bounded capacity, filters each flush on a thread of its own and hands the
 records to the caller's callback. A callback that stalls leaves that thread waiting, so
 the follow's subscription fills and drops; the publish path never waits on it.
 
-## 7. Sync and seal threads
+## 7. Sync thread and roll close
 
 - The sync thread owns the sync handle of the open segment. Every `sync_interval` (two
   seconds by default) it syncs the segment through the handle. On a roll, the writer
   thread hands it the next segment's handle when that segment is created, and the
-  thread drops the old handle then. The old segment may still await its seal; the seal
-  closes it through the segment's own file, so dropping the handle does not end the seal.
+  thread drops the old handle then. The old segment is closed by the writer thread through the segment's own file, so
+  dropping the handle does not end the close.
 - A sync that fails is reported to the writer thread as a failure of that segment. The
   sync thread makes no further fsync of that segment's file. A report about a segment
-  that is not the open one is ignored: that segment has rolled and is awaiting or has
-  completed its seal.
+  that is not the open one is ignored: that segment has rolled and is closed or closing.
 - The syncs of one segment, through the handle and in `close`, run one at a time;
   an append never waits for a sync.
 - Recording a close writes the state file under the catalogue lock: the segment's fsync,
   then the state file's fsync, rename and directory sync. Retention holds that lock across
-  its unlinks and their directory sync. The writer thread does not take the lock, but it
-  waits for the seal thread at the pending bound, so a long save or retention can hold
-  intake there.
+  its unlinks and their directory sync. The writer thread records each close itself, so a long save
+  or retention holds intake at a roll.
 - A close that reports a failed sync, or covers fewer records than it wrote, is recorded
   with unknown durability (section 4.1). It is never eligible for archive, however the
   close reports its records.
-- The seal thread closes each rolled segment, in the order the segments were rolled.
-  Closing a segment syncs it and waits for any sync in flight on its handle. A rolled
-  segment is not reported sealed, durable or eligible for archive until that close
-  completes without a failure of its own fsync. A receipt-holder never observes a
+- The writer thread closes each rolled segment, in the order the segments were rolled.
+  A writer holds an encoder that cannot move between threads, so the thread that built a
+  writer closes it. Closing a segment syncs it and waits for any sync in flight on its
+  handle. The writer thread waits for that fsync before it takes the next request. A
+  rolled segment is not reported sealed, durable or eligible for archive until that
+  close completes without a failure of its own fsync. A receipt-holder never observes a
   durability point beyond a rolled segment whose fsync is pending or failed.
-- At most `MAX_PENDING_SEALS` (two) rolled segments await their seal. The writer thread
-  waits before it hands over another, so intake is held at that bound and the queue's
-  bounds apply behind it.
 - Shutdown closes the open segment on the writer thread, so the final close is
-  synchronous. Shutdown ends after the seal thread has sealed every rolled segment.
+  synchronous.
 
 ## 8. Failures
 
 - A failed write or encoding fails the open segment. The writer cuts the flush back
   out of the file. The requests of that flush receive `STORAGE_PRESSURE`, which is
-  retryable. The writer thread hands the segment to the seal thread and takes its next
-  request; the seal thread closes the segment and logs the close report. The next flush
+  retryable. The writer thread closes the segment and logs the close report, then takes its next
+  request. The next flush
   creates a new segment.
-- A failed fsync of a rolled segment, made by the seal thread, fails that segment and no
-  request. The failure is counted and logged on the seal thread, as a failed sync, with
-  the segment's records of unknown durability. It is not retried: the seal thread makes
-  one close, and no fsync of that segment's file is made after it.
-- A close that panics on the seal thread is caught. The segment is counted as a failed
+- A failed fsync of a rolled segment fails that segment and no request. The failure is
+  counted and logged on the writer thread, as a failed sync, with the segment's records
+  of unknown durability. It is not retried: the writer thread makes one close, and no fsync of that segment's file is made after it.
+- A close that panics is caught. The segment is counted as a failed
   sync, all of its written records are counted as unknown durability, and the panic is
-  logged. The seal thread continues with the next rolled segment.
+  logged. The writer thread continues with the next request.
 - A failed sync fails the open segment and no request. On the report, the writer
-  thread hands the segment to the seal thread before it takes another request. A flush that the failed
+  thread closes the segment before it takes another request. A flush that the failed
   segment refuses with the standing sync failure wrote nothing, so the writer thread
   appends it to the next segment, and its request succeeds. A flush moves once: a
   second refusal fails its requests with `STORAGE_PRESSURE`.
@@ -354,9 +350,7 @@ the follow's subscription fills and drops; the publish path never waits on it.
 `stats` returns a snapshot of: the requests, records and record bytes appended; the
 flushes; the pages written; the most records in one flush; the segments closed before
 shutdown by cause (records, bytes, age, exhausted, failure); the roll time, which is
-the time spent closing rolled segments, as section 6 states; the seal wait, which is the
-time the writer thread spends in admission before it hands over a segment, including
-the lock overhead when it does not wait; the syncs and their total time; the requests
+the time the writer thread spends closing rolled segments, as section 6 states; the syncs and their total time; the requests
 refused for a record over the record bound; the segments
 failed by a write or an encoding; the segments counted as failed syncs; and the records
 of unknown durability.
@@ -375,7 +369,6 @@ of unknown durability.
 | age of a segment | 1 hour |
 | retention of a closed segment after its greatest receipt time | 30 days |
 | sync interval | 2 seconds |
-| rolled segments awaiting their seal | 2 |
 | requests in the queue | 256 |
 | record bytes in the queue | 64 MiB |
 | wait for room in the queue | 5 s |
