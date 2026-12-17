@@ -164,6 +164,8 @@ pub struct SegmentWriter {
     least_received_ms: Option<u64>,
     greatest_received_ms: Option<u64>,
     scratch: Vec<u8>,
+    /// The most pages in a row group; a test lowers or raises it.
+    group_pages_max: usize,
 }
 
 const _: () = {
@@ -240,7 +242,14 @@ impl SegmentWriter {
             least_received_ms: None,
             greatest_received_ms: None,
             scratch: Vec::new(),
+            group_pages_max: GROUP_PAGES_MAX,
         })
+    }
+
+    /// Set the most pages of a row group, to write a group the bound forbids.
+    #[cfg(test)]
+    pub(super) fn set_group_pages_max(&mut self, pages: usize) {
+        self.group_pages_max = pages;
     }
 
     /// The sequence of the segment.
@@ -373,7 +382,7 @@ impl SegmentWriter {
     /// Encode the flush into the buffer: row groups of whole pages, then a commit.
     fn encode(&mut self, flush: &[SegmentBatch<'_>], layout: &Layout) -> Result<(), EncodeFault> {
         let mut number = self.pages;
-        for group in layout.pages.chunks(GROUP_PAGES_MAX) {
+        for group in layout.pages.chunks(self.group_pages_max) {
             let mut digests = Vec::with_capacity(group.len());
             for page in group {
                 let bytes = page_bytes(flush, layout, page, &mut self.scratch)?;
