@@ -3389,6 +3389,44 @@ impl wire::sparrow::Server for Rpc {
             fields,
             require_complete_index: input.get_require_complete_index(),
         };
+        if self.store.segment_store().is_some() {
+            // The segment route answers from one scan: no cursor, no artifact groups.
+            let answer = match scope {
+                Err(error) => Err(error),
+                Ok(_) if input.get_group_by_artifact() => Err(Error::new(
+                    "INVALID_ARGUMENT",
+                    "the segment route does not answer artifact grouping; use the database route",
+                )),
+                Ok(_) if optional(input.get_cursor()?)?.is_some() => Err(Error::new(
+                    "INVALID_ARGUMENT",
+                    "the segment route has no cursor; send the query without one",
+                )),
+                Ok(scope) => {
+                    let wanted = scope.clone();
+                    self.lookup(move |store, now| {
+                        store
+                            .segment_search(&scope, &query)
+                            .map(|found| (found, now))
+                    })
+                    .await
+                    .map(|(found, now)| (wanted, found, now))
+                }
+            };
+            match answer {
+                Err(error) => failure(results.get().init_result(), error),
+                Ok((scope, found, now)) => crate::segment_records::records_results(
+                    results.get().init_result().init_ok(),
+                    &self
+                        .store
+                        .store_id()
+                        .map_err(|e| capnp::Error::failed(e.to_string()))?,
+                    now,
+                    &scope,
+                    &found,
+                )?,
+            }
+            return Ok(());
+        }
         let cursor = query_text(input.get_cursor()?, 160, "query cursor exceeds 160 bytes");
         let operation = if input.get_group_by_artifact() {
             sparrow_core::RecordOperation::ArtifactGroups

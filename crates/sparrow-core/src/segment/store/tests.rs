@@ -863,6 +863,159 @@ fn shutdown_appends_what_is_queued_and_then_refuses_requests() {
     assert_eq!(error.code, "SHUTTING_DOWN");
 }
 
+/// INVARIANT: a request that finds the queue full for the whole admission wait is
+/// refused with a retryable `RESOURCE_LIMIT` and counted, none of its records is
+/// stored, and the requests behind and after it are still admitted.
+#[test]
+fn a_request_waiting_past_the_admission_wait_is_refused_as_retryable_overload() {
+    let fixture = Fixture::new(StoreConfig {
+        queue_requests: 1,
+        admit_wait: Duration::from_millis(100),
+        ..config()
+    });
+    let appender = fixture.store.appender();
+    fixture.append(&["w"]).expect("appended");
+    let (entered, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    fixture.plan.faults(0).on_write.set(move || {
+        entered.send(()).expect("the test listens");
+        released.recv().expect("the test releases the write");
+    });
+    let queue = Arc::clone(&appender.queue);
+    let receipts = thread::scope(|scope| {
+        let held_flush = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["a"])))
+        };
+        held.recv().expect("the first flush is held in its write");
+        let queued = {
+            let appender = appender.clone();
+            scope.spawn(move || appender.append(request(&["b"])))
+        };
+        wait_for("the request to queue", || queue.queued() == 1);
+        let refused = appender
+            .append(request(&["c"]))
+            .expect_err("the queue stays full");
+        assert_eq!(refused.code, "RESOURCE_LIMIT");
+        assert!(refused.is_retryable(), "{refused}");
+        release.send(()).expect("the write waits");
+        [held_flush, queued].map(|handle| handle.join().expect("an appender").expect("appended"))
+    });
+    let late = fixture.append(&["d"]).expect("admitted after a refusal");
+    assert_eq!(fixture.store.stats().refused_overloaded, 1);
+    assert_eq!(seq(&receipts[0]), seq(&late));
+    let mut texts = fixture.stored(seq(&late));
+    texts.sort();
+    assert_eq!(
+        texts,
+        ["a", "b", "d", "w"],
+        "the refused request stored nothing"
+    );
+}
+
+/// INVARIANT: the scan yields every record of the store, the live prefix included, with its
+/// source, format and receipt time, and a rare exact literal selects exactly the records that
+/// hold it.
+#[test]
+fn a_scan_finds_a_rare_exact_literal_among_many_records() {
+    let fixture = Fixture::new(config());
+    let lines: Vec<String> = (0..300).map(|index| format!("event {index} ok")).collect();
+    let mut texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    texts.insert(137, "event rare-token-7f3a failed");
+    let receipt = fixture.append(&texts).expect("appended");
+    let found = fixture
+        .store
+        .scan_literal(b"rare-token-7f3a")
+        .expect("the scan runs");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].bytes, b"event rare-token-7f3a failed\n");
+    assert_eq!(found[0].ordinal.get(), 137);
+    assert_eq!(found[0].source, source());
+    assert_eq!(found[0].format, Format::Log);
+    assert_eq!(found[0].received_at_ms, receipt.received_at_ms);
+    let mut all = 0;
+    fixture
+        .store
+        .scan(|_| {
+            all += 1;
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("the scan runs");
+    assert_eq!(all, texts.len());
+    assert!(
+        fixture
+            .store
+            .scan_literal(b"")
+            .expect_err("an empty literal")
+            .code
+            == "INVALID_ARGUMENT"
+    );
+}
+
+/// INVARIANT: the records a common phrase selects, across several flushes, are exactly the
+/// records an independent exhaustive pass over the same records selects.
+#[test]
+fn a_common_phrase_selects_what_an_exhaustive_pass_selects() {
+    let fixture = Fixture::new(config());
+    let phrase = "disk error";
+    let mut expected = Vec::new();
+    for flush in 0..4 {
+        let lines: Vec<String> = (0..120)
+            .map(|index| match (flush + index) % 3 {
+                0 => format!("{flush}:{index} disk error on sda"),
+                1 => format!("{flush}:{index} disk errors"),
+                _ => format!("{flush}:{index} diskerror disk  error"),
+            })
+            .collect();
+        let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+        fixture.append(&texts).expect("appended");
+        expected.extend(lines.iter().filter(|line| line.contains(phrase)).cloned());
+    }
+    let found: Vec<String> = fixture
+        .store
+        .scan_literal(phrase.as_bytes())
+        .expect("the scan runs")
+        .iter()
+        .map(|record| String::from_utf8_lossy(&record.bytes).trim_end().to_owned())
+        .collect();
+    let exhaustive: Vec<String> = fixture
+        .store
+        .records_received_between(0, u64::MAX)
+        .expect("the exhaustive read")
+        .iter()
+        .map(|record| String::from_utf8_lossy(&record.bytes).trim_end().to_owned())
+        .filter(|line| line.contains(phrase))
+        .collect();
+    assert!(found.len() > 100, "the phrase is common: {}", found.len());
+    assert_eq!(found, exhaustive);
+    assert_eq!(found, expected);
+}
+
+/// INVARIANT: a literal never matches across two records, nor in the page framing: a
+/// literal that spans the end of one record and the start of the next selects neither.
+#[test]
+fn a_literal_spanning_two_records_is_not_matched() {
+    let fixture = Fixture::new(config());
+    fixture
+        .append(&["xx need", "le yy", "plain"])
+        .expect("appended");
+    let spans = fixture
+        .store
+        .scan_literal(b"need\nle")
+        .expect("the scan runs");
+    assert!(spans.is_empty());
+    assert!(
+        fixture
+            .store
+            .scan_literal(b"needle")
+            .expect("the scan runs")
+            .is_empty()
+    );
+    let inside = fixture.store.scan_literal(b"need").expect("the scan runs");
+    assert_eq!(inside.len(), 1);
+    assert_eq!(inside[0].ordinal.get(), 0);
+}
+
 /// INVARIANT: a request that is queued when the writer thread stops receives an
 /// error instead of waiting for ever, and admission is closed afterwards.
 #[test]

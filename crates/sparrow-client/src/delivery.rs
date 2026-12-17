@@ -489,6 +489,10 @@ pub struct DeliveryStats {
     pub store_mismatch: Option<String>,
     /// Configured disk intake and recovery progress.
     pub spool: Option<crate::SpoolStats>,
+    /// Progress of the spool's backlog scan while the producer is
+    /// [`ProducerState::Recovering`], and its final values afterwards. `None` for a
+    /// producer without a spool.
+    pub recovery: Option<crate::RecoveryProgress>,
     /// Confirmed-offer refusals indexed by [`Refusal`]. These never represent lost accepted events.
     pub refused_by_reason: [u64; 5],
     /// Failure currently holding the disk prefix pending. Its request number is in
@@ -627,6 +631,7 @@ impl State {
 struct Shared {
     request_prefix: String,
     spool: Option<Arc<Mutex<crate::spool::Log>>>,
+    scan: Option<Arc<crate::spool::ScanProgress>>,
     intake_work: Condvar,
     intake_room: Arc<tokio::sync::Notify>,
     refusals: [AtomicU64; 5],
@@ -1244,6 +1249,7 @@ impl Shared {
         };
         Arc::new(Self {
             request_prefix: format!("events:{}:", purrdf_hash::hex::encode(&instance)),
+            scan: spool.as_ref().map(|log| log.progress.clone()),
             spool: spool.map(|log| Arc::new(Mutex::new(log))),
             intake_work: Condvar::new(),
             intake_room: Arc::default(),
@@ -1374,6 +1380,7 @@ impl Shared {
             last_refusal: state.lossy.refusal.clone(),
             store_mismatch: state.lossy.mismatch.clone(),
             spool: state.spool.clone(),
+            recovery: self.scan.as_ref().map(|scan| scan.snapshot()),
             refused_by_reason: std::array::from_fn(|i| self.refusals[i].load(Ordering::Relaxed)),
             held: state.held.clone(),
             dropped_by_reason,
@@ -2560,6 +2567,57 @@ mod tests {
             delivery.send(named("after")).await.unwrap(),
             Emitted::Spooled(SpoolReceipt { sequence: 4, .. })
         ));
+    }
+
+    /// INVARIANT: while the backlog scan is part-way through its segments, the producer is
+    /// `Recovering` and `DeliveryStats::recovery` reports the segments and bytes read so far
+    /// out of the segments the scan covers, without waiting for the scan; after the scan the
+    /// producer is `Ready` and the counts are complete.
+    #[tokio::test]
+    async fn stats_report_scan_progress_while_the_spool_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spool = crate::SpoolConfig::new(dir.path().join("spool"));
+        spool.segment_bytes = 64 << 10;
+        let config = DeliveryConfig::lossless(
+            crate::Endpoint::Unix(dir.path().join("absent.sock")),
+            "recovery",
+            spool,
+        );
+        leave_backlog(&config, 700).await;
+        let (delivery, open) = start_gated(config).await;
+        let (reached, at_boundary) = std::sync::mpsc::channel::<()>();
+        let (resume, held) = std::sync::mpsc::channel::<()>();
+        let mut hold = Some((reached, held));
+        delivery
+            .shared
+            .spool
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .after_segment = Some(Box::new(move |_| {
+            if let Some((reached, held)) = hold.take() {
+                reached.send(()).unwrap();
+                held.recv().unwrap();
+            }
+        }));
+        let before = delivery.stats().unwrap().recovery.unwrap();
+        assert_eq!(before.segments_scanned, 0);
+        open.send(()).unwrap();
+        tokio::task::spawn_blocking(move || at_boundary.recv().unwrap())
+            .await
+            .unwrap();
+        let stats = delivery.stats().unwrap();
+        let part = stats.recovery.unwrap();
+        assert!(matches!(stats.producer, ProducerState::Recovering));
+        assert_eq!(part.segments_scanned, 1);
+        assert!(part.segments_total > 1, "{part:?}");
+        assert!(part.bytes_scanned > 0 && part.bytes_scanned < part.bytes_total);
+        resume.send(()).unwrap();
+        delivery.ready().await.unwrap();
+        let done = delivery.stats().unwrap().recovery.unwrap();
+        assert_eq!(done.segments_scanned, done.segments_total);
+        assert_eq!(done.bytes_scanned, done.bytes_total);
     }
 
     /// INVARIANT: events emitted while the spool recovers wait in arrival order, are reported

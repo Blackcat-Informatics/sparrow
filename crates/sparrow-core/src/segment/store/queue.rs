@@ -4,7 +4,7 @@
 //! The bounded queue between the appenders and the writer thread.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, Instant},
 };
@@ -69,6 +69,8 @@ struct State {
     next_ticket: u64,
     /// The ticket that may be admitted now.
     serving: u64,
+    /// Tickets whose appender gave up waiting before its turn; serving skips them.
+    abandoned: BTreeSet<u64>,
     control: VecDeque<Control>,
 }
 
@@ -77,6 +79,7 @@ struct State {
 struct Limits {
     requests: usize,
     bytes: usize,
+    admit_wait: Duration,
     flush_records: usize,
     flush_bytes: usize,
 }
@@ -106,6 +109,7 @@ impl Queue {
                 pending_bytes: 0,
                 next_ticket: 0,
                 serving: 0,
+                abandoned: BTreeSet::new(),
                 control: VecDeque::new(),
             }),
             work: Condvar::new(),
@@ -113,6 +117,7 @@ impl Queue {
             limits: Limits {
                 requests: config.queue_requests,
                 bytes: config.queue_bytes,
+                admit_wait: config.admit_wait,
                 flush_records: config.flush_records,
                 flush_bytes: config.flush_bytes,
             },
@@ -137,34 +142,77 @@ impl Queue {
                     .is_some_and(|total| total <= self.limits.bytes))
     }
 
-    /// Queue `request`, waiting for room and for the requests that arrived first.
+    /// Queue `request`, waiting up to the admission wait for room and for the
+    /// requests that arrived first.
     ///
     /// # Errors
     /// `SHUTTING_DOWN` when admission has stopped, also for a request that was
-    /// waiting when it stopped.
+    /// waiting when it stopped. A retryable `RESOURCE_LIMIT` when the wait ends
+    /// first; nothing of the request is queued.
     pub(super) fn admit(&self, request: Request) -> Result<(), Error> {
+        let deadline = Instant::now().checked_add(self.limits.admit_wait);
         let mut state = self.lock();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         loop {
             if !state.admitting {
+                Self::give_up(&mut state, ticket);
                 return Err(shutting_down());
             }
             if state.serving == ticket && self.fits(&state, &request) {
                 break;
             }
-            state = self
-                .space
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                Self::give_up(&mut state, ticket);
+                drop(state);
+                self.space.notify_all();
+                return Err(Error::new(
+                    "RESOURCE_LIMIT",
+                    format!(
+                        "the segment store's queue stayed full for {} ms; retry the request",
+                        self.limits.admit_wait.as_millis()
+                    ),
+                ));
+            }
+            state = match left {
+                Some(left) => {
+                    self.space
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .space
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
         state.pending_bytes += request.bytes;
         state.pending.push_back(request);
-        state.serving += 1;
+        Self::advance(&mut state, ticket);
         drop(state);
         self.work.notify_one();
         self.space.notify_all();
         Ok(())
+    }
+
+    /// Move `serving` past the served `ticket` and past every abandoned ticket after it.
+    fn advance(state: &mut State, ticket: u64) {
+        debug_assert_eq!(state.serving, ticket);
+        state.serving += 1;
+        while state.abandoned.remove(&state.serving) {
+            state.serving += 1;
+        }
+    }
+
+    /// Leave the line: the tickets behind `ticket` are served without it.
+    fn give_up(state: &mut State, ticket: u64) {
+        if state.serving == ticket {
+            Self::advance(state, ticket);
+        } else {
+            state.abandoned.insert(ticket);
+        }
     }
 
     /// Send a control message to the writer thread.

@@ -17889,6 +17889,117 @@ async fn a_scratch_daemon_returns_the_segment_receipt_of_an_inline_ingest() {
         .await;
 }
 
+/// Value: `recordsSearch` on a daemon with a segment store answers from a scan of that store
+/// and `recordsSearch` on a daemon without one answers from the database. Protects: a literal
+/// selects the segment records that hold it, each with a segment identity, the text section
+/// names the byte-literal match, a result over the limit is reported as limited and
+/// incomplete with an unknown count, and the database route keeps its record identities.
+#[tokio::test(flavor = "current_thread")]
+async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store_is_open() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            async fn search(
+                client: &wire::sparrow::Client,
+                literal: &str,
+                limit: u32,
+            ) -> capnp::capability::Response<wire::sparrow::records_search_results::Owned>
+            {
+                let mut request = client.records_search_request();
+                let mut query = request.get().init_query();
+                query.reborrow().init_text().set_value(literal);
+                let mut scope = query.init_scope();
+                scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
+                scope.set_limit(limit);
+                scope.init_received_before().set_unix_millis(u64::MAX);
+                request.send().promise.await.unwrap()
+            }
+            for segmented in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let data = dir.path().join("store");
+                let socket = data.join("rpc.sock");
+                let segments = dir.path().join("segments");
+                std::fs::create_dir(&segments).unwrap();
+                let config = write_server_config(dir.path(), &data, &socket);
+                let mut text = std::fs::read_to_string(&config).unwrap();
+                text.push_str(if segmented {
+                    "instance_role = \"scratch\"\n"
+                } else {
+                    "instance_role = \"production\"\n"
+                });
+                if segmented {
+                    text.push_str(&format!(
+                        "segment_store_path = \"{}\"\n",
+                        segments.display()
+                    ));
+                }
+                std::fs::write(&config, text).unwrap();
+                let _daemon = start(&config, &socket).await;
+                let connection = connect(&socket).await.unwrap();
+                let client = connection.client.clone();
+                let mut request = client.ingest_request();
+                let mut input = request.get().init_request();
+                input.set_request_id("search-1");
+                input.set_source("search");
+                input.set_format(wire::Format::Log);
+                input.set_bytes(b"alpha needle-1\nbeta\nneedle-1 again\n");
+                let response = request.send().promise.await.unwrap();
+                rpc_ok(response.get().unwrap().get_result().unwrap());
+
+                let answer = search(&client, "needle-1", 100).await;
+                let results = rpc_ok(answer.get().unwrap().get_result().unwrap());
+                let rows = results.get_rows().unwrap();
+                assert_eq!(rows.len(), 2);
+                let id = rows
+                    .get(0)
+                    .get_record_id()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                if segmented {
+                    assert!(id.starts_with("segment:"), "{id}");
+                    assert!(id.ends_with(":0"), "{id}");
+                    let literal = match results.get_text().unwrap().which().unwrap() {
+                        wire::optional_text_results::Value(value) => value.unwrap(),
+                        wire::optional_text_results::Absent(()) => panic!("no match kind"),
+                    };
+                    assert_eq!(
+                        literal
+                            .get_ranking()
+                            .unwrap()
+                            .get_analyzer()
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        "byte-literal"
+                    );
+                    assert!(matches!(
+                        results.get_receipt().unwrap().get_execution().unwrap(),
+                        wire::Execution::Complete
+                    ));
+                    let cut = search(&client, "needle-1", 1).await;
+                    let cut = rpc_ok(cut.get().unwrap().get_result().unwrap());
+                    assert_eq!(cut.get_rows().unwrap().len(), 1);
+                    assert!(matches!(
+                        cut.get_receipt().unwrap().get_execution().unwrap(),
+                        wire::Execution::Limited
+                    ));
+                    assert!(matches!(
+                        cut.get_receipt().unwrap().get_certainty().unwrap(),
+                        wire::Certainty::Incomplete
+                    ));
+                    assert!(matches!(
+                        cut.get_qualified_records().unwrap().which().unwrap(),
+                        wire::count::Unknown(())
+                    ));
+                } else {
+                    assert!(id.starts_with("record:"), "{id}");
+                }
+            }
+        })
+        .await;
+}
+
 /// Value (#377): `discover` answers on the ingest socket with the store id and the instance role,
 /// the one guard a sender has against sending test cruft to the live store. A store created with
 /// `instance_role = "scratch"` reads `scratch` there; a store with no role reads `unspecified`,
@@ -20010,12 +20121,11 @@ async fn client_cut_parts_are_accepted_by_the_daemon_and_one_more_unit_is_refuse
         .await;
 }
 
-/// Value: a record accepted by a scratch daemon reads back through `payloadLookup` with
-/// its segment location, and through `sequenceRead` by ordinal range with its bytes. Protects:
-/// the payload entry names the segment and ordinals that hold the accepted records, and a
-/// range read returns exactly those records' bytes in order.
+/// Value: a record accepted by a scratch daemon reads back through `sequenceRead` by the
+/// ordinal range its receipt names. Protects: the receipt names the segment and ordinals that
+/// hold the accepted records, and a range read returns exactly those records' bytes in order.
 #[tokio::test(flavor = "current_thread")]
-async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
+async fn a_scratch_daemon_reads_a_record_back_by_ordinal() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let dir = tempfile::tempdir().unwrap();
@@ -20047,12 +20157,6 @@ async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
                 .to_str()
                 .unwrap()
                 .to_owned();
-            let payload_id = artifact
-                .get_payload_id()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned();
             let receipt = match artifact.get_segment_receipt().unwrap().which().unwrap() {
                 wire::optional_segment_receipt::Value(value) => value.unwrap(),
                 wire::optional_segment_receipt::Absent(()) => {
@@ -20060,23 +20164,7 @@ async fn a_scratch_daemon_reads_a_record_back_by_payload_and_by_ordinal() {
                 }
             };
 
-            let mut lookup = client.payload_lookup_request();
-            let mut query = lookup.get().init_query();
-            query.set_store_id(&store_id);
-            query.set_schema_version(sparrow_client::SCHEMA_VERSION);
-            query.set_payload_id(&payload_id);
-            query.set_page_size(10);
-            let response = lookup.send().promise.await.unwrap();
-            let page = rpc_ok(response.get().unwrap().get_result().unwrap());
-            let located = page.get_segment_receipts().unwrap();
-            assert_eq!(located.len(), 1);
-            let location = match located.get(0).which().unwrap() {
-                wire::optional_segment_receipt::Value(value) => value.unwrap(),
-                wire::optional_segment_receipt::Absent(()) => {
-                    panic!("the payload lookup names the segment that holds the record")
-                }
-            };
-            assert_eq!(location.get_sequence(), receipt.get_sequence());
+            let location = receipt;
             assert_eq!(location.get_first_ordinal(), 0);
             assert_eq!(location.get_last_ordinal(), 1);
 

@@ -13,6 +13,7 @@ mod diagnostics;
 pub mod floor_pause;
 pub mod journal_log;
 pub mod local_endpoint;
+mod segment_records;
 mod source_binding;
 mod source_file;
 pub use source_binding::SourceBindings;

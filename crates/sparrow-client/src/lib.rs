@@ -114,7 +114,7 @@ pub use delivery::{
     FlushError, ProducerState, Refusal, SendError, SpoolReceipt,
 };
 pub use logging::TracingLayer;
-pub use spool::{DeliveryMode, SpoolConfig, SpoolStats};
+pub use spool::{DeliveryMode, RecoveryProgress, SpoolConfig, SpoolStats};
 
 #[doc(hidden)]
 pub use tracing as __tracing;

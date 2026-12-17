@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The `recordsSearch` answer of the segment route, built from one scan.
+//!
+//! A segment record has no stored row, so its identity is `segment:<sequence>:<ordinal>`
+//! and its artifact identity is the same string. The page has no cursor. A result over the
+//! scope's limit is cut at the limit and reported as limited and incomplete, with an unknown
+//! qualified count. When the query has text, the answer's text section states the match
+//! kind: the profile `literal`, the analyzer `byte-literal` and the literal as the only
+//! term, with the span of its first occurrence in each record.
+
+use crate::sparrow_capnp as wire;
+use sparrow_core::{QueryScope, SegmentSearch};
+
+/// Encode `search`, answered for `scope` at `now` by the store `store_id`.
+pub(crate) fn records_results(
+    mut out: wire::records_results::Builder<'_>,
+    store_id: &str,
+    now: u64,
+    scope: &QueryScope,
+    search: &SegmentSearch,
+) -> capnp::Result<()> {
+    receipt(out.reborrow().init_receipt(), store_id, now, search);
+    let count = search.matches.len() as u64;
+    if search.truncated {
+        out.reborrow().init_qualified_records().set_unknown(());
+    } else {
+        out.reborrow().init_qualified_records().set_known(count);
+    }
+    out.set_known_qualified_records(count);
+    out.set_time_basis(wire::TimeBasis::ReceivedAt);
+    out.reborrow()
+        .init_event_coverage()
+        .set_membership_complete(!search.truncated);
+    let mut page = out.reborrow().init_page();
+    page.set_store_id(store_id);
+    page.set_snapshot_id("segment-scan");
+    page.reborrow().init_as_of().set_unix_millis(now);
+    page.reborrow().init_lease_expires_at().set_unix_millis(now);
+    page.set_total_items(count);
+    page.set_page_start(0);
+    page.set_page_size(u32::try_from(scope.limit).unwrap_or(u32::MAX));
+    page.set_scan_budget(u32::try_from(scope.scan_budget).unwrap_or(u32::MAX));
+    page.set_scanned(search.visited);
+    let mut rows = out.reborrow().init_rows(search.matches.len() as u32);
+    for (index, found) in search.matches.iter().enumerate() {
+        let mut row = rows.reborrow().get(index as u32);
+        row.set_record_id(&found.id);
+        row.set_artifact_id(&found.id);
+        row.set_source(&found.source);
+        row.reborrow()
+            .init_received_at()
+            .set_unix_millis(found.received_at_ms);
+        row.set_byte_start(0);
+        row.set_byte_end(found.length);
+        let mut unknown = row.reborrow().init_event_time().init_unknown();
+        unknown.set_reason(wire::UnknownTimeReason::NoProfile);
+        unknown
+            .init_fallback()
+            .set_unix_millis(found.received_at_ms);
+    }
+    if let Some(literal) = &search.literal {
+        let mut text = out.init_text().init_value();
+        receipt(text.reborrow().init_receipt(), store_id, now, search);
+        let mut ranking = text.reborrow().init_ranking();
+        ranking.set_profile("literal");
+        ranking.set_analyzer("byte-literal");
+        ranking.set_documents(search.visited);
+        ranking.set_membership_complete(!search.truncated);
+        ranking.reborrow().init_terms(1).set(0, literal);
+        let mut rows = text.init_rows(search.matches.len() as u32);
+        for (index, found) in search.matches.iter().enumerate() {
+            let mut row = rows.reborrow().get(index as u32);
+            row.set_record_id(&found.id);
+            row.set_artifact_id(&found.id);
+            row.set_source(&found.source);
+            row.reborrow()
+                .init_received_at()
+                .set_unix_millis(found.received_at_ms);
+            row.set_score("0");
+            if let Some((start, end)) = found.literal_span {
+                let mut evidence = row.init_evidence(1).get(0);
+                evidence.set_term(literal);
+                evidence.set_source_start(start);
+                evidence.set_source_end(end);
+                evidence.set_basis(wire::TextBasis::RawRecord);
+                let mut span = evidence.init_contributors(1).get(0);
+                span.set_start(start);
+                span.set_end(end);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search: &SegmentSearch) {
+    out.set_store_id(store_id);
+    out.reborrow().init_membership_at().set_unix_millis(now);
+    out.set_execution(if search.truncated {
+        wire::Execution::Limited
+    } else {
+        wire::Execution::Complete
+    });
+    out.set_certainty(if search.truncated {
+        wire::Certainty::Incomplete
+    } else {
+        wire::Certainty::Exact
+    });
+    let mut coverage = out.init_coverage();
+    coverage.set_visited(search.visited);
+    coverage
+        .reborrow()
+        .init_eligible_records()
+        .set_known(search.visited);
+    coverage.set_known_eligible_records(search.visited);
+    coverage
+        .init_diagnostic_scope()
+        .set_membership_complete(!search.truncated);
+}
