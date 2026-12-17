@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use purrdf::gts::v2::{Line, RdfFold, SegmentWriter as Encoder, Term, TypedValue};
+use purrdf_hash::mix::splitmix64_next;
 use sparrow_core::format::Format;
 use sparrow_core::{
     Error, FramingFault, PageFault, RowFault, SegmentBatch, SegmentDamage, SegmentError,
@@ -607,12 +608,7 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     // after it keep their size.
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     let record: Vec<u8> = (0..5_000_000_u32)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[3]
-        })
+        .map(|_| splitmix64_next(&mut state).to_le_bytes()[0])
         .collect();
     let ends = [record.len()];
     let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);

@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use purrdf_hash::mix::splitmix64_next;
 use tempfile::TempDir;
 
 use super::{
@@ -205,12 +206,7 @@ fn sized(length: usize) -> Vec<StoreBatch> {
 fn incompressible(length: usize) -> Vec<StoreBatch> {
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     let mut bytes: Vec<u8> = (0..length)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[3]
-        })
+        .map(|_| splitmix64_next(&mut state).to_le_bytes()[0])
         .collect();
     bytes.push(b'\n');
     let ends = vec![bytes.len()];
