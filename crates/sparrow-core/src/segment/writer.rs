@@ -14,7 +14,9 @@ use std::{
 };
 
 use purrdf::{
-    gts::v2::{Line, RdfFold, SegmentWriter as Encoder, Term, TermId, TypedValue},
+    gts::v2::{
+        FrameCompression, Line, RdfFold, SegmentWriter as Encoder, Term, TermId, TypedValue,
+    },
     xsd::datatype::XSD_STRING,
 };
 
@@ -28,6 +30,10 @@ use super::{
 
 /// The largest buffer the writer keeps between flushes.
 const RETAINED_BUFFER_BYTES: usize = 16 << 20;
+
+/// The zstd level at which a page's blob is stored. PurRDF stores a payload compressed only
+/// when it is at least 64 bytes and the frame saves more than 16 bytes.
+pub(super) const PAYLOAD_ZSTD_LEVEL: i32 = 3;
 
 /// A failure while PurRDF encodes a flush.
 type EncodeFault = Box<dyn StdError + Send + Sync>;
@@ -223,7 +229,8 @@ impl SegmentWriter {
         sequence: SegmentSequence,
     ) -> io::Result<Self> {
         let buffer = FlushBuffer::default();
-        let encoder = Encoder::new_live(buffer.clone())?;
+        let compression = FrameCompression::level(PAYLOAD_ZSTD_LEVEL).map_err(io::Error::other)?;
+        let encoder = Encoder::new_live(buffer.clone())?.compressed(compression);
         let header = buffer.take();
         backing.write_all(&header)?;
         backing.sync_all()?;

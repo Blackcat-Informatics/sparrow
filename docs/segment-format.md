@@ -76,6 +76,11 @@ labels in `sparrow_core::format`, which the ingestion path parses through.
   registry version 1, stream profile. It writes the segment header, the frames of
   each flush and a commit that ends each flush. PurRDF also writes a commit after
   every 200 non-commit frames and a parity frame after each 4 MiB span.
+- The writer compresses frame payloads at zstd level 3, through PurRDF's
+  `FrameCompression::level`. PurRDF stores a payload compressed only when it is at
+  least 64 bytes and the compressed frame saves more than 16 bytes; parity frames and
+  empty payloads are stored plain. Compression is a choice of the writer and not part
+  of the file's contract: a reader reads a segment the same at any level or with none.
 - The reader refuses a file whose stream-profile check fails. The check covers two
   things: more than 200 frames without a valid commit, and a due 4 MiB span without
   usable parity once a later ordinary frame follows it. A file cut before a cadence

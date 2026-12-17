@@ -200,6 +200,23 @@ fn sized(length: usize) -> Vec<StoreBatch> {
     vec![StoreBatch::new(source(), Format::Log, bytes, ends)]
 }
 
+/// One batch holding a single record of `length` bytes that compression does not shrink,
+/// so a segment's file length follows the record bytes.
+fn incompressible(length: usize) -> Vec<StoreBatch> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut bytes: Vec<u8> = (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[3]
+        })
+        .collect();
+    bytes.push(b'\n');
+    let ends = vec![bytes.len()];
+    vec![StoreBatch::new(source(), Format::Log, bytes, ends)]
+}
+
 /// The records of one segment file, read back as text.
 fn stored(dir: &Path, sequence: SegmentSequence) -> Vec<String> {
     let bytes = fs::read(dir.join(sequence.file_name())).expect("the segment file");
@@ -273,24 +290,24 @@ fn a_segment_rolls_when_it_reaches_the_byte_bound() {
         segment_bytes: 50_000,
         ..config()
     });
-    let first = fixture.append_sized(10_000);
+    let first = fixture.append_incompressible(10_000);
     fixture.store.tick();
     assert_eq!(fixture.store.stats().rolls.bytes, 0, "below the bound");
-    let second = fixture.append_sized(60_000);
+    let second = fixture.append_incompressible(60_000);
     assert_eq!(seq(&second), seq(&first));
     fixture.store.tick();
     let stats = fixture.store.stats();
     assert_eq!(stats.rolls.bytes, 1);
     assert_eq!(stats.rolls.records + stats.rolls.age, 0);
-    let third = fixture.append_sized(100);
+    let third = fixture.append_incompressible(100);
     assert!(seq(&third) > seq(&first));
 }
 
 impl Fixture {
-    fn append_sized(&self, length: usize) -> AppendReceipt {
+    fn append_incompressible(&self, length: usize) -> AppendReceipt {
         self.store
             .appender()
-            .append(sized(length))
+            .append(incompressible(length))
             .expect("appended")
     }
 }

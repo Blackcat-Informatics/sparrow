@@ -386,6 +386,26 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
     );
 }
 
+/// INVARIANT: a page's blob is stored compressed, and the segment reads back to the
+/// records that were appended.
+#[test]
+fn a_page_of_repeating_records_is_stored_compressed_and_reads_back() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    let line = "2026-12-17T00:00:00Z level=info msg=\"request served\" path=/health status=200";
+    let lines = vec![line; 100];
+    append(&mut writer, 1, &lines).expect("a flush");
+    writer.close().expect("the segment closes");
+    let bytes = file_bytes(dir.path());
+    let raw = (line.len() + 1) * lines.len();
+    assert!(
+        bytes.len() < raw / 2,
+        "{} stored bytes for {raw} record bytes",
+        bytes.len()
+    );
+    assert_eq!(records_of(&bytes), vec![line.to_owned(); 100]);
+}
+
 /// The records of the file bytes, as text.
 fn records_of(bytes: &[u8]) -> Vec<String> {
     let read = read(bytes, SEQUENCE).expect("the file reads");
