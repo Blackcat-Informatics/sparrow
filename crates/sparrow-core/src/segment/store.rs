@@ -6,7 +6,7 @@
 //! [`SegmentStore`] owns a directory, appends the requests of every
 //! [`StoreAppender`] through a bounded queue to one open segment, and rolls the
 //! segment on records, bytes or age. A sync thread syncs the open segment on a
-//! timer, and a seal thread closes each rolled segment. The contract is in
+//! timer. The writer thread closes each rolled segment itself. The contract is in
 //! `docs/segment-store.md`.
 
 mod catalog;
@@ -37,7 +37,6 @@ use self::{
     catalog::Catalog,
     flush::{CloseResult, Core, Create, Wiring},
     queue::{Queue, Request},
-    seal::Gate,
     stats::SharedStats,
     syncer::SyncCommand,
     tail::Tail,
@@ -291,7 +290,6 @@ impl StoreAppender {
 struct Running {
     writer: JoinHandle<Option<CloseResult>>,
     syncer: JoinHandle<()>,
-    sealer: JoinHandle<()>,
     sync: mpsc::Sender<SyncCommand>,
     lock: File,
 }
@@ -392,49 +390,25 @@ impl SegmentStore {
                 syncer::run(&commands, config.sync_interval, queue, stats);
             })?
         };
-        let (seals, sealed) = mpsc::channel();
-        let gate = Arc::new(Gate::default());
-        let sealer = {
-            let (stats, gate, catalog) =
-                (Arc::clone(&stats), Arc::clone(&gate), Arc::clone(&catalog));
-            match spawn("sparrow-segment-seal", move || {
-                seal::run(sealed, stats, gate, catalog);
-            }) {
-                Ok(sealer) => sealer,
-                Err(error) => {
-                    // No segment exists yet; stop the sync thread the way a failed
-                    // writer spawn does.
-                    drop(sync.send(SyncCommand::Stop));
-                    drop(syncer.join());
-                    return Err(error);
-                }
-            }
-        };
         let wiring = Wiring {
             queue: Arc::clone(&queue),
             sync: sync.clone(),
             stats: Arc::clone(&stats),
-            seals,
-            gate,
             catalog: Arc::clone(&catalog),
             tail: Arc::clone(&tail),
         };
-        let core = Core::new(
-            dir.to_path_buf(),
-            &config,
-            highest,
-            Arc::clone(&clock),
-            create,
-            wiring,
-        );
-        let writer = match spawn("sparrow-segment-writer", move || core.run()) {
+        // The writer thread builds the core, and so every segment writer, where it
+        // runs: a writer holds an encoder that cannot move between threads.
+        let writer_dir = dir.to_path_buf();
+        let writer_clock = Arc::clone(&clock);
+        let writer = match spawn("sparrow-segment-writer", move || {
+            Core::new(writer_dir, &config, highest, writer_clock, create, wiring).run()
+        }) {
             Ok(writer) => writer,
             Err(error) => {
-                // The sync thread has no segment yet; stop it. The writer's closure, which
-                // held the sending end of the seal channel, was dropped with the failed spawn.
+                // The sync thread has no segment yet; stop it.
                 drop(sync.send(SyncCommand::Stop));
                 drop(syncer.join());
-                drop(sealer.join());
                 return Err(error);
             }
         };
@@ -448,7 +422,6 @@ impl SegmentStore {
             running: Some(Running {
                 writer,
                 syncer,
-                sealer,
                 sync,
                 lock,
             }),
@@ -750,7 +723,7 @@ impl SegmentStore {
     /// A request that arrives after this call starts returns `SHUTTING_DOWN`.
     ///
     /// # Errors
-    /// Fails when the writer, sync or seal thread panicked. A segment that
+    /// Fails when the writer or sync thread panicked. A segment that
     /// fails to close is not an error here: the final counters and the failure are
     /// returned in [`StoreShutdown`].
     pub fn shutdown(mut self) -> Result<StoreShutdown, Error> {
@@ -771,9 +744,6 @@ impl SegmentStore {
         // The writer thread stops the sync thread itself unless it panicked.
         drop(running.sync.send(SyncCommand::Stop));
         let synced = running.syncer.join();
-        // The writer has dropped the seal channel's sender, so the seal thread ends once
-        // every rolled segment is sealed.
-        let sealed = running.sealer.join();
         if let Err(error) = running.lock.unlock() {
             // Closing the descriptor releases the lock all the same.
             tracing::warn!(%error, "the segment directory lock could not be released explicitly");
@@ -788,12 +758,6 @@ impl SegmentStore {
             Error::new(
                 "STORAGE_FAILURE",
                 "the segment store's sync thread panicked",
-            )
-        })?;
-        sealed.map_err(|_| {
-            Error::new(
-                "STORAGE_FAILURE",
-                "the segment store's seal thread panicked",
             )
         })?;
         Ok(StoreShutdown {

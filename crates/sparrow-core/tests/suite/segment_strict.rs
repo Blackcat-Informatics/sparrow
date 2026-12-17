@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use purrdf::gts::v2::{Line, RdfFold, SegmentWriter as Encoder, Term, TypedValue};
+use purrdf_hash::mix::splitmix64_next;
 use sparrow_core::format::Format;
 use sparrow_core::{
     Error, FramingFault, PageFault, RowFault, SegmentBatch, SegmentDamage, SegmentError,
@@ -45,6 +46,14 @@ struct Page {
     subject: String,
     blob: Option<Vec<u8>>,
     rows: Vec<Row>,
+}
+
+/// A `sourceTimes` value: each time as eight bytes, little-endian.
+fn times(values: &[i64]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn subject(sequence: u64, number: u64) -> String {
@@ -301,6 +310,41 @@ fn each_envelope_rule_refuses_its_failing_input() {
                     .also("eventTo", Obj::Time(4, 0)),
             ],
             page_fault(0, PageFault::WrongObject("eventTo")),
+        ),
+        (
+            "source times with no event range".into(),
+            vec![first().also("sourceTimes", Obj::Octets(times(&[5_000_000, i64::MIN])))],
+            page_fault(0, PageFault::MissingRow("eventFrom")),
+        ),
+        (
+            "source times of the wrong length".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(0, 5_000_000))
+                    .also("eventTo", Obj::Time(0, 5_000_000))
+                    .also("sourceTimes", Obj::Octets(vec![0; 7])),
+            ],
+            page_fault(0, PageFault::WrongObject("sourceTimes")),
+        ),
+        (
+            "source times that disagree with the event range".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(0, 6_000_000))
+                    .also("eventTo", Obj::Time(0, 6_000_000))
+                    .also("sourceTimes", Obj::Octets(times(&[5_999_999, i64::MIN]))),
+            ],
+            page_fault(0, PageFault::WrongObject("sourceTimes")),
+        ),
+        (
+            "a source time before the epoch".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(0, 0))
+                    .also("eventTo", Obj::Time(0, 0))
+                    .also("sourceTimes", Obj::Octets(times(&[-1, i64::MIN]))),
+            ],
+            page_fault(0, PageFault::WrongObject("sourceTimes")),
         ),
         (
             "a records count of zero".into(),
@@ -560,7 +604,13 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
     let source = SegmentSource::new("s").unwrap();
-    let record: Vec<u8> = (0..5_000_000_u32).map(|n| (n % 251) as u8).collect();
+    // Bytes that compression does not shrink, so the record's frame and the parity
+    // after it keep their size.
+    let mut state = 1_u64;
+    let record: Vec<u8> = std::iter::repeat_with(|| splitmix64_next(&mut state).to_le_bytes())
+        .flatten()
+        .take(5_000_000)
+        .collect();
     let ends = [record.len()];
     let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);
     writer.append(&[batch]).unwrap();

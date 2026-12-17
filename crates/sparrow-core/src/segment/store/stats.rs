@@ -66,12 +66,8 @@ pub struct StoreStats {
     pub largest_flush_records: u64,
     /// Segments closed before shutdown, by cause.
     pub rolls: RollCounts,
-    /// The time spent closing segments that rolled: on the seal thread, or on the
-    /// writer thread for a segment that could not be handed over.
+    /// The time the writer thread spent closing segments that rolled, fsync included.
     pub roll_time: Duration,
-    /// The time the writer thread waited for a rolled segment's seal before it could
-    /// hand over the next one: the wait at the bound of pending seals.
-    pub seal_wait: Duration,
     /// Syncs the sync thread ran.
     pub syncs: u64,
     /// The time spent in those syncs.

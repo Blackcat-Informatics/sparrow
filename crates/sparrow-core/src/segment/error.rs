@@ -247,23 +247,23 @@ pub enum SegmentError {
         /// The length of the record.
         length: usize,
     },
-    /// A batch gives event times for some number of records other than its own.
-    EventTimeCount {
+    /// A batch gives source times for some number of records other than its own.
+    SourceTimeCount {
         /// The index of the batch in the flush.
         batch: usize,
-        /// The event times the batch gives.
+        /// The source times the batch gives.
         found: usize,
         /// The records the batch holds.
         records: usize,
     },
-    /// A record's event time is after the last admitted instant.
-    EventTime {
+    /// A record's source time is before the Unix epoch.
+    SourceTime {
         /// The index of the batch in the flush.
         batch: usize,
         /// The index of the record in the batch.
         record: usize,
-        /// The event time in Unix milliseconds.
-        event_at_ms: u64,
+        /// The source time in Unix nanoseconds.
+        source_at_ns: i64,
     },
     /// A batch's receipt time is past the last instant a time value holds.
     ReceiptTime {
@@ -373,22 +373,21 @@ impl fmt::Display for SegmentError {
                 "record {record} of batch {batch} is {length} bytes, over the {} byte record bound",
                 super::layout::RECORD_BYTES_MAX
             ),
-            Self::EventTimeCount {
+            Self::SourceTimeCount {
                 batch,
                 found,
                 records,
             } => write!(
                 f,
-                "batch {batch} gives {found} event times for {records} records"
+                "batch {batch} gives {found} source times for {records} records"
             ),
-            Self::EventTime {
+            Self::SourceTime {
                 batch,
                 record,
-                event_at_ms,
+                source_at_ns,
             } => write!(
                 f,
-                "record {record} of batch {batch} has event time {event_at_ms} ms, over the last admitted instant of {} ms",
-                super::layout::RECEIVED_AT_MS_MAX
+                "record {record} of batch {batch} has source time {source_at_ns} ns, before the Unix epoch"
             ),
             Self::ReceiptTime {
                 batch,
@@ -434,8 +433,8 @@ impl StdError for SegmentError {
             Self::SourceBound { .. }
             | Self::RecordEnds { .. }
             | Self::RecordTooLong { .. }
-            | Self::EventTimeCount { .. }
-            | Self::EventTime { .. }
+            | Self::SourceTimeCount { .. }
+            | Self::SourceTime { .. }
             | Self::ReceiptTime { .. }
             | Self::Exhausted { .. }
             | Self::Damaged(_) => None,
@@ -492,8 +491,8 @@ impl From<SegmentError> for Error {
             }
             SegmentError::SourceBound { .. }
             | SegmentError::RecordEnds { .. }
-            | SegmentError::EventTimeCount { .. }
-            | SegmentError::EventTime { .. }
+            | SegmentError::SourceTimeCount { .. }
+            | SegmentError::SourceTime { .. }
             | SegmentError::ReceiptTime { .. } => Self::new("INVALID_ARGUMENT", message),
             SegmentError::RecordTooLong { .. } => Self::input_bound(message),
             SegmentError::Exhausted { .. }
