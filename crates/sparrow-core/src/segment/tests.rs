@@ -919,15 +919,78 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     assert!(recovery.is_whole(), "{recovery:?}");
 }
 
+/// The end offset of each `Quads` frame of the file bytes.
+fn quads_frame_ends(bytes: &[u8]) -> Vec<u64> {
+    use purrdf::gts::v2::{
+        ReadCapacity,
+        forward::{Event, Stream},
+    };
+    let mut ends = Vec::new();
+    Stream::new(ReadCapacity::default())
+        .feed(bytes, |event| {
+            if let Event::Frame {
+                frame_type: Some(2),
+                offset,
+                length,
+                ..
+            } = event
+            {
+                ends.push(offset + length);
+            }
+        })
+        .expect("the file walks");
+    ends
+}
+
+/// Append one flush of `pages` pages of the most rows a page has: two records that are
+/// not line framed, a source time and its own source, which gives 11 rows.
+fn append_pages_of_eleven_rows(writer: &mut SegmentWriter, pages: usize) {
+    let sources: Vec<SegmentSource> = (0..pages)
+        .map(|n| SegmentSource::new(&format!("s{n}")).expect("a source"))
+        .collect();
+    let times = [5_000_000_i64, 9_000_000];
+    let batches: Vec<SegmentBatch<'_>> = sources
+        .iter()
+        .map(|source| {
+            SegmentBatch::new(source, Format::Opaque, 7, b"abcde", &[2, 5])
+                .with_source_times(&times)
+        })
+        .collect();
+    writer.append(&batches).expect("one flush");
+}
+
+/// INVARIANT: the pages of one row group, at the most 11 rows each, are written as
+/// exactly one `Quads` frame. PurRDF starts a second frame past 4,095 rows, as observed
+/// on purrdf-gts 5.1.1 and confirmed here on the locked release: a group of one more
+/// page than the bound holds 373 x 11 = 4,103 rows and is written as two.
+#[test]
+fn the_most_pages_of_a_row_group_fit_one_quads_frame() {
+    use super::layout::GROUP_PAGES_MAX;
+    assert_eq!(GROUP_PAGES_MAX, 372);
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append_pages_of_eleven_rows(&mut writer, GROUP_PAGES_MAX);
+    let bytes = file_bytes(dir.path());
+    assert_eq!(quads_frame_ends(&bytes).len(), 1, "one frame at the bound");
+    let read = read(&bytes, SEQUENCE).expect("the file reads");
+    assert_eq!(read.pages.len(), GROUP_PAGES_MAX);
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    writer.set_group_pages_max(GROUP_PAGES_MAX + 1);
+    append_pages_of_eleven_rows(&mut writer, GROUP_PAGES_MAX + 1);
+    assert_eq!(
+        quads_frame_ends(&file_bytes(dir.path())).len(),
+        2,
+        "two frames one page past the bound"
+    );
+}
+
 /// INVARIANT: a cut that ends after the first of two `Quads` frames of one row group
 /// ends inside a page's rows. Recovery drops that frame and leaves a file that reads,
 /// where it used to report the cut whole.
 #[test]
 fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads() {
-    use purrdf::gts::v2::{
-        ReadCapacity,
-        forward::{Event, Stream},
-    };
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
     // The writer's own bound keeps a group under one frame; raise it to write the
@@ -946,22 +1009,9 @@ fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads
         .collect();
     writer
         .append(&batches)
-        .expect("one flush of pages of ten rows");
+        .expect("one flush of pages of eleven rows");
     let bytes = file_bytes(dir.path());
-    let mut ends = Vec::new();
-    Stream::new(ReadCapacity::default())
-        .feed(&bytes, |event| {
-            if let Event::Frame {
-                frame_type: Some(2),
-                offset,
-                length,
-                ..
-            } = event
-            {
-                ends.push(offset + length);
-            }
-        })
-        .expect("the file walks");
+    let ends = quads_frame_ends(&bytes);
     assert_eq!(ends.len(), 2, "PurRDF splits the group in two frames");
     let first = usize::try_from(ends[0]).expect("an offset");
     assert!(

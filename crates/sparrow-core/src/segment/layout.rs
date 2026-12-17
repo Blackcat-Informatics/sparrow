@@ -16,9 +16,10 @@ use crate::format::Format;
 pub(super) const PAGE_BYTES_MAX: usize = 16_384;
 /// The most records a page holds.
 pub(super) const PAGE_RECORDS_MAX: usize = 16_384;
-/// The most pages in one row group. Seven rows each, so a group's fold holds at
-/// most 4,095 rows and PurRDF writes it as one `Quads` frame.
-pub(super) const GROUP_PAGES_MAX: usize = 585;
+/// The most pages in one row group. A page has at most 11 rows, so a group's fold
+/// holds at most 372 x 11 = 4,092 rows, under the 4,095 rows at which PurRDF starts a
+/// second `Quads` frame, and is written as one.
+pub(super) const GROUP_PAGES_MAX: usize = 372;
 /// The longest record the writer accepts: PurRDF's default reader admits this
 /// many stored bytes in one frame.
 pub(super) const RECORD_BYTES_MAX: usize = 1 << 26;

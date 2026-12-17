@@ -410,10 +410,10 @@ fn pages_hold_at_most_the_byte_and_record_bounds() {
     assert_eq!(count_pages, [16_384, 3_616]);
 }
 
-/// A flush of more than 585 pages is written as row groups of at most 585 pages,
+/// A flush of more than 372 pages is written as row groups of at most 372 pages,
 /// one `Quads` frame each, and reads back exactly.
 #[test]
-fn a_flush_of_more_than_585_pages_reads_back_in_row_groups() {
+fn a_flush_of_more_than_372_pages_reads_back_in_row_groups() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
     let texts: Vec<Vec<u8>> = (0..1_500_u64)
@@ -435,7 +435,10 @@ fn a_flush_of_more_than_585_pages_reads_back_in_row_groups() {
         .iter()
         .filter(|span| span.kind == Some(FrameType::Quads))
         .count();
-    assert_eq!(quads, 3, "585, 585 and 330 pages make three row groups");
+    assert_eq!(
+        quads, 5,
+        "four groups of 372 pages and one of 12 make five row groups"
+    );
     assert_eq!(read.end.state, SegmentEndState::AtValidCommit);
 }
 
@@ -656,7 +659,7 @@ fn every_prefix_reads_as_the_row_groups_whose_quads_frame_is_complete() {
     let mut groups: Vec<u64> = Vec::new();
     for (flush, row_groups) in [
         (&small, vec![2_u64]),
-        (&many, vec![585, 5]),
+        (&many, vec![372, 218]),
         (&last, vec![1]),
     ] {
         writer.append(&views(flush)).unwrap();
@@ -692,7 +695,7 @@ fn every_prefix_reads_as_the_row_groups_whose_quads_frame_is_complete() {
     let item_ends: Vec<usize> = spans.iter().map(|span| span.end).collect();
     let header_len = header_len as usize;
     // Pages per row group: the small flush holds two pages in one group.
-    let pages_in_group: Vec<usize> = vec![2, 585, 5, 1];
+    let pages_in_group: Vec<usize> = vec![2, 372, 218, 1];
 
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
     let cuts = cut_offsets(&lengths, &item_ends);
@@ -719,7 +722,7 @@ fn every_prefix_reads_as_the_row_groups_whose_quads_frame_is_complete() {
                             commits,
                             item_ends,
                             pages_in_group,
-                            records_in_group: &[4, 585, 5, 1],
+                            records_in_group: &[4, 372, 218, 1],
                         },
                     );
                 }

@@ -96,10 +96,15 @@ A flush is the set of records one `append` call stores. The writer encodes the
 whole flush in memory and writes it to the file with one write.
 
 A flush is written as one or more row groups and ends with one commit. A row group
-is the `Blob` frames of at most 585 whole pages followed by one fold that holds
-exactly those pages' rows. Each page has at most seven rows, so a fold holds at
-most 4,095 rows and PurRDF writes it as one `Quads` frame. A file cut inside a
-flush therefore never holds a page with some of its rows.
+is the `Blob` frames of at most 372 whole pages followed by one fold that holds
+exactly those pages' rows. A page has at most 11 rows: `digest`, `source`, `format`,
+`receivedFrom`, `receivedTo`, `eventFrom`, `eventTo`, `first`, `records`, `lengths`
+and `sourceTimes`. A fold therefore holds at most 372 x 11 = 4,092 rows, and PurRDF
+writes it as one `Quads` frame. PurRDF starts a second `Quads` frame for a fold of
+more than 4,095 rows. That is observed behaviour, measured on purrdf-gts 5.1.1 and
+confirmed on 5.1.2 by the test that writes 372 pages of 11 rows as one frame and 373
+as two; no constant in PurRDF states it. A file cut inside a flush therefore never
+holds a page with some of its rows.
 
 ## 4. Page
 
