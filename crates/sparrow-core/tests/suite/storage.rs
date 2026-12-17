@@ -28758,3 +28758,185 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         "INVALID_ARGUMENT"
     );
 }
+
+/// The string member `key` of a single-line JSON record with no escapes.
+fn json_member<'a>(record: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!("\"{key}\":\"");
+    let start = record.find(&marker)? + marker.len();
+    let end = record[start..].find('"')? + start;
+    Some(&record[start..end])
+}
+
+/// Value: a caller's request identifier reaches the attempts of its job through exact field
+/// lookups over synthetic Brainstem and Decodes records. Protects: exact field equality where
+/// a literal search also matches a longer identifier, the join from request to job to
+/// attempts, a retried job's both attempts, an attempt of another request excluded, and a
+/// record received after the others selected by its job.
+#[test]
+fn a_caller_identifier_reaches_its_attempts_through_exact_field_lookup() {
+    use sparrow_core::{
+        FieldConstraint, InstanceRole, JsonPredicate, QueryScope, QuerySelection, RecordQuery,
+        SegmentSearch,
+    };
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    store
+        .ingest(
+            "brainstem-1",
+            "brainstem.audit",
+            "jsonl",
+            b"{\"event\":\"job-submitted\",\"request_identity\":\"req-A\",\"job\":\"job-1\"}\n\
+              {\"event\":\"job-attempt-started\",\"job\":\"job-1\",\"attempt_identity\":\"att-1\"}\n\
+              {\"event\":\"job-attempt-lost\",\"job\":\"job-1\",\"attempt_identity\":\"att-1\"}\n\
+              {\"event\":\"job-attempt-started\",\"job\":\"job-1\",\"attempt_identity\":\"att-2\"}\n\
+              {\"event\":\"job-submitted\",\"request_identity\":\"req-B\",\"job\":\"job-2\"}\n\
+              {\"event\":\"job-attempt-started\",\"job\":\"job-2\",\"attempt_identity\":\"att-10\"}\n",
+            10,
+        )
+        .unwrap();
+    store
+        .ingest(
+            "decodes-1",
+            "lillith_decodes",
+            "jsonl",
+            b"{\"event\":\"request\",\"request_identity\":\"req-A\",\"message\":\"sent\"}\n\
+              {\"event\":\"request\",\"request_identity\":\"req-A-2\",\"message\":\"other\"}\n",
+            11,
+        )
+        .unwrap();
+    store
+        .ingest(
+            "late-1",
+            "brainstem.audit",
+            "jsonl",
+            b"{\"event\":\"job-attempt-lost\",\"job\":\"job-1\",\"attempt_identity\":\"att-2\"}\n",
+            50,
+        )
+        .unwrap();
+
+    let scope = QueryScope {
+        selection: QuerySelection::Live,
+        source: None,
+        sources: None,
+        diagnostics: Default::default(),
+        require_complete_index: false,
+        received_from: 0,
+        received_before: u64::MAX,
+        limit: 1000,
+        scan_budget: 100_000,
+    };
+    let exact = |path: &str, value: &str| RecordQuery {
+        fields: vec![FieldConstraint {
+            predicate: JsonPredicate {
+                path: Some(path.into()),
+                decoded: Some(value.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..RecordQuery::default()
+    };
+    let texts = |store: &Store, found: &SegmentSearch| -> Vec<String> {
+        found
+            .matches
+            .iter()
+            .map(|found| {
+                let bytes = store
+                    .segment_bytes(&found.id, 0, found.length as usize)
+                    .unwrap();
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect()
+    };
+
+    // The request identifier selects its Brainstem submission and its Decodes record, and
+    // the submission names the job. The Decodes record of the longer identifier is excluded.
+    let by_request = store
+        .segment_search(&scope, &exact("/request_identity", "req-A"))
+        .unwrap();
+    let request_texts = texts(&store, &by_request);
+    assert_eq!(request_texts.len(), 2, "{request_texts:?}");
+    assert!(
+        request_texts
+            .iter()
+            .all(|text| json_member(text, "request_identity") == Some("req-A"))
+    );
+    let jobs: BTreeSet<&str> = request_texts
+        .iter()
+        .filter_map(|text| json_member(text, "job"))
+        .collect();
+    assert_eq!(jobs, BTreeSet::from(["job-1"]));
+
+    // A literal search for the same identifier also matches the longer one.
+    let literal = store
+        .segment_search(
+            &scope,
+            &RecordQuery {
+                text: Some("req-A".into()),
+                ..RecordQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(literal.matches.len(), 3, "the literal also matches req-A-2");
+
+    // The job's records give both attempts of the retried job, including the record received
+    // after the others, and no attempt of the other request.
+    let by_job = store
+        .segment_search(&scope, &exact("/job", "job-1"))
+        .unwrap();
+    let job_texts = texts(&store, &by_job);
+    let attempts: BTreeSet<&str> = job_texts
+        .iter()
+        .filter(|text| json_member(text, "event").is_some_and(|e| e.starts_with("job-attempt")))
+        .filter_map(|text| json_member(text, "attempt_identity"))
+        .collect();
+    assert_eq!(attempts, BTreeSet::from(["att-1", "att-2"]));
+    let received = |event: &str| -> Vec<u64> {
+        by_job
+            .matches
+            .iter()
+            .zip(&job_texts)
+            .filter(|(_, text)| {
+                json_member(text, "attempt_identity") == Some("att-2")
+                    && json_member(text, "event") == Some(event)
+            })
+            .map(|(found, _)| found.received_at_ms)
+            .collect()
+    };
+    let (started, late) = (
+        received("job-attempt-started"),
+        received("job-attempt-lost"),
+    );
+    assert_eq!((started.len(), late.len()), (1, 1), "one record per event");
+    assert!(
+        late[0] > started[0],
+        "the record received after the others is selected by its job"
+    );
+
+    // A literal search for the first attempt matches the longer attempt of another request.
+    let literal_attempt = store
+        .segment_search(
+            &scope,
+            &RecordQuery {
+                text: Some("att-1".into()),
+                ..RecordQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        literal_attempt.matches.len(),
+        3,
+        "the literal also matches att-10"
+    );
+}
