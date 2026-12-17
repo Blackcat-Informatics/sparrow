@@ -634,7 +634,8 @@ impl SegmentStore {
     }
 
     /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record,
-    /// starting at the record `resume` names when it is given.
+    /// starting at the record `resume` names when it is given. The visitor also receives the
+    /// record's source time in UTC nanoseconds, or `None` when the record has none.
     ///
     /// Segments below `resume`'s sequence are not read, and the records of its segment
     /// before its ordinal are not visited. A `resume` whose segment is no longer held starts
@@ -645,7 +646,7 @@ impl SegmentStore {
     pub fn scan_located(
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
-        mut visit: impl FnMut(SegmentSequence, &TailRecord) -> ControlFlow<()>,
+        mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
         self.scan_pages(resume.map(|(sequence, _)| sequence), |sequence, page| {
             for (index, record) in page.records().enumerate() {
@@ -660,7 +661,7 @@ impl SegmentStore {
                     received_at_ms: page.received_from_ms,
                     bytes: record.to_vec(),
                 };
-                visit(sequence, &record)?;
+                visit(sequence, &record, page.source_time_ns(index))?;
             }
             ControlFlow::Continue(())
         })

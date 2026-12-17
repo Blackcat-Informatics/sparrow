@@ -2326,6 +2326,15 @@ impl Store {
         Ok(Some(segments.appender().append(vec![batch])?))
     }
 
+    /// The identity of the time profile bound to `source`, if any, read from a snapshot.
+    fn segment_time_profile_id(&self, source: &str) -> Result<Option<String>, Error> {
+        let snapshot = self.unlocked.db.snapshot();
+        Ok(
+            source_time::time_profile(&store_counters::Reader::snapshot(&snapshot), source)?
+                .map(|profile| profile.id),
+        )
+    }
+
     /// The source time of each record of an acceptance, in Unix nanoseconds, as the source's
     /// bound time profile reads it from the record as it arrives. A record with no time, or a
     /// source with no profile, has [`NO_SOURCE_TIME_NS`](crate::NO_SOURCE_TIME_NS). The

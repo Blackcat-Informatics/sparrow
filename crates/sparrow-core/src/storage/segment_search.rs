@@ -53,6 +53,22 @@ pub struct SegmentMatch {
     /// The byte range of the first occurrence of the literal in the record, when the query
     /// has one.
     pub literal_span: Option<(u64, u64)>,
+    /// The record's source time in Unix milliseconds and the identity of the time profile
+    /// that read it, when the record has a source time.
+    pub source_time: Option<(u64, String)>,
+}
+
+/// The records in the receipt and source scope of a query with an event interval, by how
+/// their source time compares with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventWindow {
+    /// The records in scope.
+    pub evaluated: u64,
+    /// The records with no source time. They never match and are never placed by receipt
+    /// time.
+    pub unknown: u64,
+    /// The records with a source time outside the half-open interval.
+    pub outside: u64,
 }
 
 /// The answer of one scan.
@@ -70,6 +86,9 @@ pub struct SegmentSearch {
     pub visited: u64,
     /// The literal the scan matched, as the query gave it.
     pub literal: Option<String>,
+    /// How the records in the receipt and source scope fared against the event interval, when
+    /// the query has one.
+    pub event: Option<EventWindow>,
     /// The configured retention floor in Unix milliseconds: the receipt time before which
     /// segment records were retired to the archive and are not searched.
     pub floor_ms: u64,
@@ -90,9 +109,8 @@ impl Store {
     /// # Errors
     /// `INVALID_ARGUMENT` when no segment store is open on this instance, when the scope or
     /// query is invalid, and for each part the scan does not answer: a selection other than
-    /// the live store, diagnostic scope dimensions, `require_complete_index`, an event
-    /// interval, more than one field constraint, a parent binding or path, and an empty
-    /// text. Otherwise the segment store's error when a segment cannot be read.
+    /// the live store, diagnostic scope dimensions, `require_complete_index`, more than one
+    /// field constraint, a parent binding or path, and an empty text. Otherwise the segment store's error when a segment cannot be read.
     pub fn segment_search(
         &self,
         scope: &QueryScope,
@@ -138,9 +156,6 @@ impl Store {
         if scope.require_complete_index || query.require_complete_index {
             return refuse("require_complete_index");
         }
-        if query.event_interval.is_some() {
-            return refuse("an event interval");
-        }
         if query.fields.len() > 1 {
             return refuse("more than one field constraint");
         }
@@ -182,6 +197,7 @@ impl Store {
             matches: Vec::new(),
             truncated: false,
             next: None,
+            event: query.event_interval.map(|_| EventWindow::default()),
             visited: 0,
             literal: query.text.clone(),
             floor_ms: self.segment_floor_ms,
@@ -191,11 +207,29 @@ impl Store {
             },
         };
         let mut failure = None;
-        segments.scan_located(resume, |sequence, record| {
+        let mut profiles: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        segments.scan_located(resume, |sequence, record, source_time_ns| {
             if !(scope.received_from..scope.received_before).contains(&record.received_at_ms)
                 || !scope.matches_source(record.source.as_str())
             {
                 return ControlFlow::Continue(());
+            }
+            if let (Some(window), Some(counts)) = (query.event_interval, search.event.as_mut()) {
+                counts.evaluated += 1;
+                // The interval is half-open in source milliseconds. A record with no source
+                // time is counted and never matches; its receipt time is not substituted.
+                match source_time_ns.and_then(|ns| u64::try_from(ns / 1_000_000).ok()) {
+                    None => {
+                        counts.unknown += 1;
+                        return ControlFlow::Continue(());
+                    }
+                    Some(ms) if !(window.from..window.before).contains(&ms) => {
+                        counts.outside += 1;
+                        return ControlFlow::Continue(());
+                    }
+                    Some(_) => {}
+                }
             }
             search.visited += 1;
             let span = match literal {
@@ -220,12 +254,36 @@ impl Store {
                 search.next = Some(segment_record_id(sequence, record.ordinal));
                 return ControlFlow::Break(());
             }
+            let source_time = match source_time_ns.and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+            {
+                None => None,
+                Some(millis) => {
+                    let source = record.source.as_str();
+                    if !profiles.contains_key(source) {
+                        match self.segment_time_profile_id(source) {
+                            Ok(id) => {
+                                profiles.insert(source.to_owned(), id);
+                            }
+                            Err(error) => {
+                                failure = Some(error);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                    profiles
+                        .get(source)
+                        .cloned()
+                        .flatten()
+                        .map(|id| (millis, id))
+                }
+            };
             search.matches.push(SegmentMatch {
                 id: segment_record_id(sequence, record.ordinal),
                 source: record.source.as_str().to_owned(),
                 received_at_ms: record.received_at_ms,
                 length: record.bytes.len() as u64,
                 literal_span: span,
+                source_time,
             });
             ControlFlow::Continue(())
         })?;

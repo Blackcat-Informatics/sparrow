@@ -65,7 +65,14 @@ A scratch daemon answers `recordsSearch` by an exhaustive scan of its segment st
 segment at a time, with no index. A record's identity is `segment:<sequence>:<ordinal>`, the
 sequence as 20 decimal digits. The query text is an exact byte literal verified within each
 record; at most one field constraint without a parent binding applies; the receipt interval
-and sources select records. An event interval, a second field, a parent binding, a selection
+and sources select records; an event interval selects by the record's source time, half-open
+in milliseconds. A record with no source time never matches an event interval and is never placed
+by its receipt time: the answer counts it as unknown in the event coverage and is incomplete
+while any is in scope. Intake takes a record's source time from the time profile bound to its
+source when it arrives; a source without a profile, a record the profile cannot read and every
+segment written before this field have none. Equal source times are ordered by record identity. A matched row with a source time reports it as a known event time with the profile's
+identity; its `occurrence`, `sourceStart` and `sourceEnd` are unset, not observed, because the
+segment keeps the time and not the evidence span, so zero there is not a span. A second field, a parent binding, a selection
 other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
 grouping are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
 caps the rows; a result over it is cut at the limit, reported as limited and incomplete with

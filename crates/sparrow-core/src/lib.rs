@@ -118,7 +118,7 @@ pub use storage::retention_metrics::{RetentionMetrics, RetentionReadLimits};
 #[cfg(feature = "test-support")]
 pub use storage::retire_artifact_rdf_for_legacy_fixture;
 pub use storage::segment_search::{
-    SegmentMatch, SegmentSearch, parse_segment_record_id, segment_record_id,
+    EventWindow, SegmentMatch, SegmentSearch, parse_segment_record_id, segment_record_id,
 };
 pub use storage::source_read::{
     SourcePageBody, SourceRead, SourceReadPage, SourceSelector, SourceSummary, SourceSyslogBinding,

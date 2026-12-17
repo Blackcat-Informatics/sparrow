@@ -28436,6 +28436,94 @@ fn a_scratch_segment_stores_the_source_time_each_record_arrives_with() {
     );
 }
 
+/// Value: a scratch segment store takes each record's source time from its source's time
+/// profile when the record arrives, and an event interval selects by it. Protects: the
+/// half-open interval in source milliseconds, equal times kept in record order, and a record
+/// with no source time (no field, or a source with no profile) counted as unknown, never
+/// matched and never placed by its receipt time.
+#[test]
+fn a_segment_event_window_selects_by_the_captured_source_time() {
+    use sparrow_core::{
+        EventInterval, InstanceRole, QueryScope, QuerySelection, RecordQuery, TimeRepresentation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    store
+        .define_time_profile("timed", "/t", TimeRepresentation::UnixMillis)
+        .unwrap();
+    store
+        .ingest(
+            "window-1",
+            "timed",
+            "jsonl",
+            b"{\"t\":1000,\"n\":0}\n{\"t\":1000,\"n\":1}\n{\"t\":2999,\"n\":2}\n{\"t\":3000,\"n\":3}\n{\"n\":4}\n",
+            1,
+        )
+        .unwrap();
+    store
+        .ingest("window-2", "untimed", "jsonl", b"{\"t\":1500}\n", 2)
+        .unwrap();
+    let scope = QueryScope {
+        selection: QuerySelection::Live,
+        source: None,
+        sources: None,
+        diagnostics: Default::default(),
+        require_complete_index: false,
+        received_from: 0,
+        received_before: u64::MAX,
+        limit: 1000,
+        scan_budget: 100_000,
+    };
+    let window = |from, before| RecordQuery {
+        event_interval: Some(EventInterval { from, before }),
+        ..RecordQuery::default()
+    };
+
+    let found = store.segment_search(&scope, &window(1000, 3000)).unwrap();
+    let ordinals: Vec<_> = found
+        .matches
+        .iter()
+        .map(|found| found.id.rsplit(':').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ordinals,
+        ["0", "1", "2"],
+        "the tie at 1000 keeps record order"
+    );
+    let window_counts = found.event.expect("an event interval reports its counts");
+    assert_eq!(
+        (
+            window_counts.evaluated,
+            window_counts.unknown,
+            window_counts.outside
+        ),
+        (6, 2, 1),
+        "the record with no field and the unprofiled source have no time"
+    );
+    // The window before the first time holds nothing, and the unknown records still do not
+    // match it through their receipt times (1 and 2 ms).
+    let early = store.segment_search(&scope, &window(0, 1000)).unwrap();
+    assert!(early.matches.is_empty());
+    assert_eq!(early.event.unwrap().unknown, 2);
+    // Without an event interval there are no counts.
+    assert_eq!(
+        store
+            .segment_search(&scope, &RecordQuery::default())
+            .unwrap()
+            .event,
+        None
+    );
+}
+
 /// Value: the segment route's search answers a rare literal, a common phrase and a receipt
 /// window as an exhaustive pass over the same records does. Protects: exact byte literals
 /// within one record (binary bytes, duplicate content and raw JSON escapes included),
@@ -28656,19 +28744,12 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
     assert_eq!(covered.gap, None);
     store.set_segment_retention_floor(0);
 
-    for refused in [
-        RecordQuery {
-            event_interval: Some(sparrow_core::EventInterval { from: 0, before: 1 }),
-            ..RecordQuery::default()
-        },
-        RecordQuery {
-            fields: vec![FieldConstraint::default(), FieldConstraint::default()],
-            ..RecordQuery::default()
-        },
-    ] {
-        let error = store.segment_search(&all, &refused).unwrap_err();
-        assert_eq!(error.code, "INVALID_ARGUMENT", "{error}");
-    }
+    let refused = RecordQuery {
+        fields: vec![FieldConstraint::default(), FieldConstraint::default()],
+        ..RecordQuery::default()
+    };
+    let error = store.segment_search(&all, &refused).unwrap_err();
+    assert_eq!(error.code, "INVALID_ARGUMENT", "{error}");
 
     let production = tempfile::tempdir().unwrap();
     let plain = Store::open(production.path(), config()).unwrap();
