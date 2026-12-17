@@ -397,7 +397,7 @@ impl Store {
             },
         )?;
         let next = more.then(|| artifacts.last().cloned()).flatten();
-        // Only a scratch instance holds segments, so only it reads the rows. The locations
+        // Only an instance with a segment store holds segments, so only it reads the rows. The locations
         // come from the same snapshot as the ids, so a row evicted since the scan is not
         // read as a failure.
         let segments = artifacts

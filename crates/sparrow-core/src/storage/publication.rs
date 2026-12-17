@@ -567,13 +567,13 @@ impl ImportOperation<'_> {
         if let Some((_, artifact)) = published(&writer, id, now)? {
             return Ok(artifact);
         }
-        // A scratch instance appends accepted records to its segment store only on the
+        // An instance with a segment store appends accepted records to it only on the
         // inline ingest path. Publishing a staged import would store records no segment
         // holds, so it is refused before any record is read.
         if store.segment_store().is_some() {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
-                "a scratch instance takes inline ingest requests only; send the artifact in one request of at most 16 MiB",
+                "an instance with a segment store takes inline ingest requests only; send the artifact in one request of at most 16 MiB",
             ));
         }
         let mut manifest: ImportManifest = writer.get(id)?;

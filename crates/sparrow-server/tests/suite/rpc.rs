@@ -20457,3 +20457,94 @@ fn same_artifact_on_retry(
         same_artifact_after_upgrade(buffered, retried);
     }
 }
+
+/// INVARIANT: a context read on a daemon whose intake reaches its segment store returns the
+/// records adjacent to the anchor in receipt order across every source, oldest first, with each
+/// neighbor's source and event time, and the anchor's identity is the segment record identity its
+/// ingest receipt named.
+#[tokio::test(flavor = "current_thread")]
+async fn a_segment_context_returns_receipt_order_neighbors_across_sources() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let _daemon = start(&config, &socket).await;
+            let client = sparrow_client::Client::connect(&socket).await.unwrap();
+            let mut ids = Vec::new();
+            for (index, source) in ["context-a", "context-b", "context-a"].iter().enumerate() {
+                let mut request = client.capability().ingest_request();
+                let mut input = request.get().init_request();
+                input.set_request_id(format!("context-{index}"));
+                input.set_source(source);
+                input.set_format(wire::Format::Log);
+                input.set_bytes(format!("line {index}\n").as_bytes());
+                let response = request.send().promise.await.unwrap();
+                let artifact = rpc_ok(response.get().unwrap().get_result().unwrap());
+                let receipt = match artifact.get_segment_receipt().unwrap().which().unwrap() {
+                    wire::optional_segment_receipt::Value(value) => value.unwrap(),
+                    wire::optional_segment_receipt::Absent(()) => {
+                        panic!("a segment daemon acceptance carries its receipt")
+                    }
+                };
+                ids.push(format!(
+                    "segment:{:020}:{}",
+                    receipt.get_sequence(),
+                    receipt.get_first_ordinal()
+                ));
+            }
+            let store_id = client.discovery().store_id.clone();
+            let mut request = client.capability().records_context_request();
+            let mut query = request.get().init_query();
+            let mut anchor = query.reborrow().init_anchor();
+            anchor.set_store_id(&store_id);
+            anchor.set_id(&ids[1]);
+            query.set_before(2);
+            query.set_after(2);
+            let mut scope = query.init_scope();
+            scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
+            scope.set_limit(10);
+            scope.init_received_before().set_unix_millis(u64::MAX);
+            let response = request.send().promise.await.unwrap();
+            let context = rpc_ok(response.get().unwrap().get_result().unwrap());
+            assert_eq!(
+                context
+                    .get_anchor()
+                    .unwrap()
+                    .get_id()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                ids[1]
+            );
+            let rows = |side: wire::context_side::Reader<'_>| -> Vec<(String, String)> {
+                side.get_rows()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.get_id().unwrap().to_str().unwrap().to_owned(),
+                            row.get_source().unwrap().to_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                rows(context.get_before().unwrap()),
+                [(ids[0].clone(), "context-a".to_owned())],
+                "the earlier neighbor is the first record, from another source"
+            );
+            assert_eq!(
+                rows(context.get_after().unwrap()),
+                [(ids[2].clone(), "context-a".to_owned())],
+            );
+            assert_eq!(
+                context.get_before().unwrap().get_frontier().unwrap(),
+                wire::ContextFrontier::ScopeBoundary,
+                "the store holds no record before the first one"
+            );
+        })
+        .await;
+}

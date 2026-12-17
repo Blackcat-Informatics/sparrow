@@ -17,11 +17,13 @@ pub(crate) struct Input {
 impl Input {
     pub(super) fn validate(&self) -> Result<()> {
         self.options.validate()?;
-        if !self.id.starts_with("record:")
+        let anchor = self.id.starts_with("record:")
+            || sparrow_core::parse_segment_record_id(&self.id).is_some();
+        if !anchor
             || u64::from(self.before) + u64::from(self.after) >= u64::from(self.options.limit)
         {
             return Err(invalid(
-                "context requires a record ID and before + after + 1 <= limit",
+                "context requires a record or segment record ID and before + after + 1 <= limit",
             ));
         }
         Ok(())

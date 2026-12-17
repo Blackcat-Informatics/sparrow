@@ -34,9 +34,9 @@ pub use error::{
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
 pub use recover::{RecoverError, SegmentRecovery, recover_pages};
 pub use store::{
-    AppendReceipt, Clock, Delivery, RollCounts, SUBSCRIBER_HELD_BYTES, SegmentStore, StoreAppender,
-    StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush,
-    TailRecord,
+    AppendReceipt, Clock, Delivery, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide,
+    RollCounts, SUBSCRIBER_HELD_BYTES, SegmentStore, StoreAppender, StoreBatch, StoreConfig,
+    StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush, TailRecord,
 };
 pub use types::{
     NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource,

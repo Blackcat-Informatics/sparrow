@@ -121,12 +121,14 @@ async fn loopback_http_mcp_discovers_and_searches_logs() {
         .await;
 }
 
-/// The CLI and the MCP records search answer a segment-route literal search as an exhaustive
-/// pass over the ingested lines does. Protects: both front ends return the same record ids in
-/// the same order as the exhaustive filter, the same byte-literal match kind, and the same
-/// explicit truncation (limited execution, incomplete certainty, unknown count) at a limit.
+/// The CLI and the MCP records search and records context answer on the segment route as an
+/// exhaustive pass over the ingested lines does. Protects: both front ends return the same
+/// record ids in the same order as the exhaustive filter, the same byte-literal match kind, the
+/// same explicit truncation (limited execution, incomplete certainty, unknown count) at a
+/// limit, and the same context neighbors as the lines adjacent to the anchor.
 #[tokio::test(flavor = "current_thread")]
-async fn cli_and_mcp_records_search_agree_with_the_exhaustive_scan_on_the_segment_route() {
+async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_on_the_segment_route()
+ {
     tokio::task::LocalSet::new()
         .run_until(async {
             let dir = tempfile::tempdir().unwrap();
@@ -160,6 +162,7 @@ async fn cli_and_mcp_records_search_agree_with_the_exhaustive_scan_on_the_segmen
             input.set_bytes(body.as_bytes());
             let response = request.send().promise.await.unwrap();
             let artifact = super::rpc_ok(response.get().unwrap().get_result().unwrap());
+            let store_id = artifact.get_store_id().unwrap().to_str().unwrap().to_owned();
             let sequence = match artifact.get_segment_receipt().unwrap().which().unwrap() {
                 wire::optional_segment_receipt::Value(value) => value.unwrap().get_sequence(),
                 wire::optional_segment_receipt::Absent(()) => panic!("no segment receipt"),
@@ -192,11 +195,11 @@ async fn cli_and_mcp_records_search_agree_with_the_exhaustive_scan_on_the_segmen
             let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
                 .strip_suffix("/mcp").unwrap().parse().unwrap();
             let host = address.to_string();
-            let call = |arguments: String| {
+            let call = |tool: &'static str, arguments: String| {
                 let host = host.clone();
                 async move {
                     let body = format!(
-                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"records_search","arguments":{arguments}}}}}"#
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
                     );
                     let (status, _, body) = exchange(address, "POST", &host, "MCP-Protocol-Version: 2025-11-25\r\n", &body).await;
                     assert_eq!(status, 200);
@@ -217,7 +220,7 @@ async fn cli_and_mcp_records_search_agree_with_the_exhaustive_scan_on_the_segmen
                     &socket,
                     &["records", "--source", "agree", "--text", literal, "--limit", &limit_text],
                 );
-                let mcp = call(format!(
+                let mcp = call("records_search", format!(
                     r#"{{"source":"agree","text":"{literal}","limit":{limit}}}"#
                 ))
                 .await;
@@ -235,6 +238,26 @@ async fn cli_and_mcp_records_search_agree_with_the_exhaustive_scan_on_the_segmen
                 assert_eq!(cli["rows"], mcp["rows"]);
                 assert_eq!(cli["qualified_records"], mcp["qualified_records"]);
                 assert_eq!(cli["receipt"]["execution"], mcp["receipt"]["execution"]);
+            }
+
+            let anchor = format!("segment:{sequence:020}:41");
+            let side = |ordinals: std::ops::Range<usize>| -> Vec<String> {
+                ordinals.map(|ordinal| format!("segment:{sequence:020}:{ordinal}")).collect()
+            };
+            let cli = cli(&socket, &["context", &store_id, &anchor, "--before", "2", "--after", "2", "--limit", "5"]);
+            let mcp = call(
+                "records_context",
+                format!(r#"{{"store_id":"{store_id}","id":"{anchor}","before":2,"after":2,"limit":5}}"#),
+            )
+            .await;
+            for answer in [&cli, &mcp] {
+                assert_eq!(answer["anchor"]["record_id"].as_str(), Some(anchor.as_str()));
+                assert_eq!(ids(&answer["before"]), side(39..41));
+                assert_eq!(ids(&answer["after"]), side(42..44));
+                assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
+            }
+            for key in ["anchor", "before", "after", "ordering", "continuity_unknown"] {
+                assert_eq!(cli[key], mcp[key], "{key}");
             }
             child.kill().await.unwrap();
         })

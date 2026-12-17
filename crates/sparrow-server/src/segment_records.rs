@@ -16,7 +16,7 @@
 //! occurrence in each record.
 
 use crate::sparrow_capnp as wire;
-use sparrow_core::{QueryScope, SegmentSearch};
+use sparrow_core::{ContextRow, QueryScope, SegmentContextSide, SegmentSearch};
 
 /// Encode `search`, answered for `scope` at `now` by the store `store_id`.
 ///
@@ -171,4 +171,114 @@ fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search
     coverage
         .init_diagnostic_scope()
         .set_membership_complete(!search.truncated);
+}
+
+/// Encode a segment context answer for `scope`, answered at `now` by the store `store_id`.
+///
+/// The anchor and each neighbor are rows of the same shape as a search row. Execution is
+/// limited, and the certainty incomplete, when a direction stopped at its segment budget or
+/// at the retention floor: nearer records may then be missing.
+pub(crate) fn context_results(
+    mut out: wire::context::Builder<'_>,
+    store_id: &str,
+    now: u64,
+    context: &sparrow_core::SegmentContext,
+) -> capnp::Result<()> {
+    let limited = [context.before.frontier, context.after.frontier]
+        .contains(&sparrow_core::NeighborFrontier::Limited);
+    out.set_ordering(wire::ContextOrder::ReceivedAtRecordId);
+    out.set_continuity_unknown(true);
+    crate::rpc::context_capture(
+        out.reborrow().init_capture(),
+        &context.scope,
+        &context.snapshot_id,
+        now,
+        &context.limits,
+    )?;
+    let mut receipt = out.reborrow().init_receipt();
+    receipt.set_store_id(store_id);
+    receipt.reborrow().init_membership_at().set_unix_millis(now);
+    receipt.set_execution(if limited {
+        wire::Execution::Limited
+    } else {
+        wire::Execution::Complete
+    });
+    receipt.set_certainty(if limited {
+        wire::Certainty::Incomplete
+    } else {
+        wire::Certainty::Exact
+    });
+    let mut coverage = receipt.init_coverage();
+    let visited = (1 + context.before.rows.len() + context.after.rows.len()) as u64;
+    coverage.set_visited(visited);
+    coverage
+        .reborrow()
+        .init_eligible_records()
+        .set_known(visited);
+    coverage.set_known_eligible_records(visited);
+    coverage
+        .init_diagnostic_scope()
+        .set_membership_complete(!limited);
+    row(out.reborrow().init_anchor(), store_id, &context.anchor)?;
+    side(out.reborrow().init_before(), store_id, &context.before)?;
+    side(out.reborrow().init_after(), store_id, &context.after)?;
+    Ok(())
+}
+
+fn side(
+    mut out: wire::context_side::Builder<'_>,
+    store_id: &str,
+    side: &SegmentContextSide,
+) -> capnp::Result<()> {
+    let mut rows = out.reborrow().init_rows(side.rows.len() as u32);
+    for (index, found) in side.rows.iter().enumerate() {
+        row(rows.reborrow().get(index as u32), store_id, found)?;
+    }
+    out.set_visited(side.rows.len() as u64);
+    out.set_retired(0);
+    out.set_frontier(match side.frontier {
+        sparrow_core::NeighborFrontier::RequestedCount => wire::ContextFrontier::RequestedCount,
+        sparrow_core::NeighborFrontier::ScopeBoundary => wire::ContextFrontier::ScopeBoundary,
+        sparrow_core::NeighborFrontier::Limited => wire::ContextFrontier::ScanBudget,
+    });
+    Ok(())
+}
+
+/// One record as a row: its segment identity, source, receipt time and event time.
+fn row(
+    mut out: wire::record::Builder<'_>,
+    store_id: &str,
+    found: &ContextRow,
+) -> capnp::Result<()> {
+    let neighbor = &found.neighbor;
+    let id = sparrow_core::segment_record_id(neighbor.sequence, neighbor.ordinal);
+    out.set_store_id(store_id);
+    out.set_id(&id);
+    out.set_artifact_id(&id);
+    out.set_source(&neighbor.source);
+    out.reborrow()
+        .init_received_at()
+        .set_unix_millis(neighbor.received_at_ms);
+    // A segment record has no retention deadline of its own: the archive pass retires whole
+    // segments. The required field carries the receipt time, as the interface states.
+    out.reborrow()
+        .init_expires_at()
+        .set_unix_millis(neighbor.received_at_ms);
+    out.set_byte_start(0);
+    out.set_byte_end(neighbor.bytes.len() as u64);
+    match &found.event {
+        Some((millis, profile_id)) => {
+            let mut known = out.reborrow().init_event_time().init_known();
+            known.reborrow().init_instant().set_unix_millis(*millis);
+            known.set_profile_id(profile_id);
+        }
+        None => {
+            let mut unknown = out.reborrow().init_event_time().init_unknown();
+            unknown.set_reason(wire::UnknownTimeReason::NoProfile);
+            unknown
+                .init_fallback()
+                .set_unix_millis(neighbor.received_at_ms);
+        }
+    }
+    Ok(())
 }
