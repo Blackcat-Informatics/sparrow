@@ -65,12 +65,35 @@ A scratch daemon answers `recordsSearch` by an exhaustive scan of its segment st
 segment at a time, with no index. A record's identity is `segment:<sequence>:<ordinal>`, the
 sequence as 20 decimal digits. The query text is an exact byte literal verified within each
 record; at most one field constraint without a parent binding applies; the receipt interval
-and sources select records. An event interval, a second field, a parent binding, a selection
+and sources select records; an event interval selects by the record's source time, half-open
+in milliseconds. A record with no source time never matches an event interval and is never placed
+by its receipt time: the answer counts it as unknown in the event coverage and is incomplete
+while any is in scope. Intake takes a record's source time from the time profile bound to its
+source when it arrives; a source without a profile, a record the profile cannot read and every
+segment written before this field have none. Equal source times are ordered by record identity. A matched row with a source time reports it as a known event time with the profile's
+identity; its `occurrence`, `sourceStart` and `sourceEnd` are unset, not observed, because the
+segment keeps the time and not the evidence span, so zero there is not a span. A second field, a parent binding, a selection
 other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
-grouping and a cursor are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
+grouping are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
 caps the rows; a result over it is cut at the limit, reported as limited and incomplete with
-an unknown qualified count. The text section names the match: profile `literal`, analyzer
-`byte-literal`. A daemon without a segment store answers from the database.
+an unknown qualified count. The page's next cursor is then the identity of the first record
+over the limit. A request that repeats the scope and the query with that cursor resumes at
+that record, reads no segment below its sequence and continues the earlier answer without
+repeating or skipping a record; the cursor does not bind the query, and a cursor that is not
+a record identity is refused with `INVALID_ARGUMENT`. The text section names the match:
+profile `literal`, analyzer `byte-literal`. `bytesRead` of an artifact identity of the form
+`segment:<sequence>:<ordinal>` returns a range of that record's bytes; the range must lie
+within the record. The answer's `archiveCoverage` names the origin (`local`) and the configured retention floor
+`segment_retention_floor_ms`; a scope that starts before the floor reports the interval before
+it as a gap that no search covered, and the answer is incomplete. No archive is read.
+A daemon without a segment store answers from the database.
+
+The scan holds one segment at a time: it reads the file whole, visits its records and
+releases it before the next. On a store of one default-size segment (256 MiB, 3.1 million
+records of about 96 bytes) and a second 55 MiB segment, a release build scanning every record
+for a literal that matches none reached a peak resident size of 306 MiB in 1.3 seconds, which
+is about 1.2 times the largest segment file. The peak grows with the largest segment, not with
+the number of segments or the result.
 
 The scratch contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The

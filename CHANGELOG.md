@@ -5,6 +5,18 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
+## 0.6.0 - unreleased
+
+### Changed
+
+- `sparrow-client` declares `SCHEMA_VERSION` 77. `RecordsResults.archiveCoverage` reports
+  the origin of a segment-route answer, the daemon's retention floor and the receipt interval
+  before the floor that no search covered. Version 0.5.0 declares 76; a client on 0.5.0 is
+  refused by a daemon on 77.
+- A segment-route `recordsSearch` that is cut at the limit returns the identity of the first
+  record over it as the next cursor, and `bytesRead` reads a range of a record by its
+  `segment:` artifact identity.
+
 ## 0.5.0 - unreleased
 
 ### Changed

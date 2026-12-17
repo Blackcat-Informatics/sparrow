@@ -17902,11 +17902,15 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                 client: &wire::sparrow::Client,
                 literal: &str,
                 limit: u32,
+                cursor: Option<&str>,
             ) -> capnp::capability::Response<wire::sparrow::records_search_results::Owned>
             {
                 let mut request = client.records_search_request();
                 let mut query = request.get().init_query();
                 query.reborrow().init_text().set_value(literal);
+                if let Some(cursor) = cursor {
+                    query.reborrow().init_cursor().set_value(cursor);
+                }
                 let mut scope = query.init_scope();
                 scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
                 scope.set_limit(limit);
@@ -17931,6 +17935,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         "segment_store_path = \"{}\"\n",
                         segments.display()
                     ));
+                    text.push_str("segment_retention_floor_ms = 1000\n");
                 }
                 std::fs::write(&config, text).unwrap();
                 let _daemon = start(&config, &socket).await;
@@ -17945,7 +17950,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                 let response = request.send().promise.await.unwrap();
                 rpc_ok(response.get().unwrap().get_result().unwrap());
 
-                let answer = search(&client, "needle-1", 100).await;
+                let answer = search(&client, "needle-1", 100, None).await;
                 let results = rpc_ok(answer.get().unwrap().get_result().unwrap());
                 let rows = results.get_rows().unwrap();
                 assert_eq!(rows.len(), 2);
@@ -17977,7 +17982,19 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         results.get_receipt().unwrap().get_execution().unwrap(),
                         wire::Execution::Complete
                     ));
-                    let cut = search(&client, "needle-1", 1).await;
+                    // The scope starts at 0 and the floor is 1000: the first thousand
+                    // milliseconds are reported as a gap and the answer as incomplete.
+                    let coverage = results.get_archive_coverage().unwrap();
+                    assert_eq!(coverage.get_origin().unwrap().to_str().unwrap(), "local");
+                    assert_eq!(coverage.get_floor().unwrap().get_unix_millis(), 1000);
+                    assert!(coverage.get_gap());
+                    assert_eq!(coverage.get_gap_from().unwrap().get_unix_millis(), 0);
+                    assert_eq!(coverage.get_gap_before().unwrap().get_unix_millis(), 1000);
+                    assert!(matches!(
+                        results.get_receipt().unwrap().get_certainty().unwrap(),
+                        wire::Certainty::Incomplete
+                    ));
+                    let cut = search(&client, "needle-1", 1, None).await;
                     let cut = rpc_ok(cut.get().unwrap().get_result().unwrap());
                     assert_eq!(cut.get_rows().unwrap().len(), 1);
                     assert!(matches!(
@@ -17992,6 +18009,47 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         cut.get_qualified_records().unwrap().which().unwrap(),
                         wire::count::Unknown(())
                     ));
+                    // The cut's cursor resumes at the record over the limit: the second page
+                    // holds the second record and no cursor, and that record's artifact
+                    // identity reads back its bytes.
+                    let next = match cut.get_page().unwrap().get_next_cursor().unwrap().which() {
+                        Ok(wire::optional_text::Value(value)) => {
+                            value.unwrap().to_str().unwrap().to_owned()
+                        }
+                        _ => panic!("a cut answer carries a cursor"),
+                    };
+                    let resumed = search(&client, "needle-1", 1, Some(&next)).await;
+                    let resumed = rpc_ok(resumed.get().unwrap().get_result().unwrap());
+                    let second = resumed.get_rows().unwrap();
+                    assert_eq!(second.len(), 1);
+                    let second_id = second.get(0).get_artifact_id().unwrap().to_str().unwrap();
+                    assert_eq!(second_id, next);
+                    assert_ne!(second_id, id);
+                    assert!(matches!(
+                        resumed
+                            .get_page()
+                            .unwrap()
+                            .get_next_cursor()
+                            .unwrap()
+                            .which(),
+                        Ok(wire::optional_text::Absent(()))
+                    ));
+                    let (_, bytes) = sparrow_client::read_bytes(
+                        &client,
+                        results
+                            .get_receipt()
+                            .unwrap()
+                            .get_store_id()
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        second_id,
+                        0,
+                        second.get(0).get_byte_end() as u32,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bytes, b"needle-1 again\n");
                 } else {
                     assert!(id.starts_with("record:"), "{id}");
                 }

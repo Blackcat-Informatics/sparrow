@@ -28384,6 +28384,146 @@ fn a_tail_batch_through_the_segment_route_advances_its_checkpoint_once() {
     assert_eq!(records(), 3);
 }
 
+/// Value: a scratch segment store records each record's source time as the source's time
+/// profile reads it when the record arrives. Protects: a JSON field mapped in Unix
+/// milliseconds is stored in nanoseconds, a record whose field is missing and every record
+/// of a source with no profile store no time, and the pages hold one entry per record.
+#[test]
+fn a_scratch_segment_stores_the_source_time_each_record_arrives_with() {
+    use sparrow_core::{InstanceRole, SegmentSequence, TimeRepresentation, read_segment};
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    store
+        .define_time_profile("timed", "/t", TimeRepresentation::UnixMillis)
+        .unwrap();
+    let ingest = |request: &str, source: &str, body: &[u8]| {
+        store.ingest(request, source, "jsonl", body, 1).unwrap();
+    };
+    ingest(
+        "intake-1",
+        "timed",
+        b"{\"t\":1500}\n{\"n\":1}\n{\"t\":2000}\n",
+    );
+    ingest("intake-2", "untimed", b"{\"t\":1500}\n");
+
+    let file = std::fs::read_dir(segments.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "gts"))
+        .unwrap();
+    let sequence: u64 = file.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let read = read_segment(&bytes, SegmentSequence::new(sequence)).unwrap();
+    let times: Vec<Option<i64>> = read
+        .pages
+        .iter()
+        .flat_map(|page| {
+            (0..page.record_count() as usize).map(move |record| page.source_time_ns(record))
+        })
+        .collect();
+    assert_eq!(
+        times,
+        [Some(1_500_000_000), None, Some(2_000_000_000), None]
+    );
+}
+
+/// Value: a scratch segment store takes each record's source time from its source's time
+/// profile when the record arrives, and an event interval selects by it. Protects: the
+/// half-open interval in source milliseconds, equal times kept in record order, and a record
+/// with no source time (no field, or a source with no profile) counted as unknown, never
+/// matched and never placed by its receipt time.
+#[test]
+fn a_segment_event_window_selects_by_the_captured_source_time() {
+    use sparrow_core::{
+        EventInterval, InstanceRole, QueryScope, QuerySelection, RecordQuery, TimeRepresentation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    store
+        .define_time_profile("timed", "/t", TimeRepresentation::UnixMillis)
+        .unwrap();
+    store
+        .ingest(
+            "window-1",
+            "timed",
+            "jsonl",
+            b"{\"t\":1000,\"n\":0}\n{\"t\":1000,\"n\":1}\n{\"t\":2999,\"n\":2}\n{\"t\":3000,\"n\":3}\n{\"n\":4}\n",
+            1,
+        )
+        .unwrap();
+    store
+        .ingest("window-2", "untimed", "jsonl", b"{\"t\":1500}\n", 2)
+        .unwrap();
+    let scope = QueryScope {
+        selection: QuerySelection::Live,
+        source: None,
+        sources: None,
+        diagnostics: Default::default(),
+        require_complete_index: false,
+        received_from: 0,
+        received_before: u64::MAX,
+        limit: 1000,
+        scan_budget: 100_000,
+    };
+    let window = |from, before| RecordQuery {
+        event_interval: Some(EventInterval { from, before }),
+        ..RecordQuery::default()
+    };
+
+    let found = store.segment_search(&scope, &window(1000, 3000)).unwrap();
+    let ordinals: Vec<_> = found
+        .matches
+        .iter()
+        .map(|found| found.id.rsplit(':').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ordinals,
+        ["0", "1", "2"],
+        "the tie at 1000 keeps record order"
+    );
+    let window_counts = found.event.expect("an event interval reports its counts");
+    assert_eq!(
+        (
+            window_counts.evaluated,
+            window_counts.unknown,
+            window_counts.outside
+        ),
+        (6, 2, 1),
+        "the record with no field and the unprofiled source have no time"
+    );
+    // The window before the first time holds nothing, and the unknown records still do not
+    // match it through their receipt times (1 and 2 ms).
+    let early = store.segment_search(&scope, &window(0, 1000)).unwrap();
+    assert!(early.matches.is_empty());
+    assert_eq!(early.event.unwrap().unknown, 2);
+    // Without an event interval there are no counts.
+    assert_eq!(
+        store
+            .segment_search(&scope, &RecordQuery::default())
+            .unwrap()
+            .event,
+        None
+    );
+}
+
 /// Value: the segment route's search answers a rare literal, a common phrase and a receipt
 /// window as an exhaustive pass over the same records does. Protects: exact byte literals
 /// within one record (binary bytes, duplicate content and raw JSON escapes included),
@@ -28476,6 +28616,52 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         .unwrap();
     assert_eq!((cut.matches.len(), cut.truncated), (5, true));
     assert_eq!(cut.matches, common.matches[..5]);
+    assert_eq!(cut.next.as_deref(), Some(common.matches[5].id.as_str()));
+
+    // Paging by the cursor yields the exhaustive answer once, in order, and a cursor that is
+    // not a record identity is refused.
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store
+            .segment_search_after(
+                &scope(7, 0, u64::MAX),
+                &text("disk error"),
+                cursor.as_deref(),
+            )
+            .unwrap();
+        paged.extend(page.matches);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(paged, common.matches);
+    for bad in [
+        "",
+        "segment:1:2",
+        "segment:00000000000000000001:x",
+        "record:1",
+    ] {
+        let error = store
+            .segment_search_after(&all, &text("disk error"), Some(bad))
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT", "{bad}");
+    }
+
+    // The artifact identity of a hit reads back the record's own bytes, and only a range
+    // inside the record.
+    assert_eq!(
+        store.bytes(&rare.matches[0].id, 6, 9, 0).unwrap(),
+        b"id-7f3a9c"
+    );
+    assert_eq!(
+        store
+            .bytes(&rare.matches[0].id, 0, 1 << 10, 0)
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
 
     let duplicate = store.segment_search(&all, &text("repeat me")).unwrap();
     assert_eq!(duplicate.matches.len(), 2);
@@ -28483,6 +28669,8 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
     let binary_hit = store.segment_search(&all, &text("needle-bin")).unwrap();
     assert_eq!(binary_hit.matches.len(), 1);
     assert_eq!(binary_hit.matches[0].length, binary.len() as u64);
+    let binary_id = binary_hit.matches[0].id.clone();
+    assert_eq!(store.bytes(&binary_id, 0, binary.len(), 0).unwrap(), binary);
     let escaped = store.segment_search(&all, &text("a\\u0041b")).unwrap();
     assert_eq!(escaped.matches.len(), 1);
     assert!(
@@ -28537,19 +28725,31 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
             .all(|found| !flush_ids.contains(&found.id))
     );
 
-    for refused in [
-        RecordQuery {
-            event_interval: Some(sparrow_core::EventInterval { from: 0, before: 1 }),
-            ..RecordQuery::default()
-        },
-        RecordQuery {
-            fields: vec![FieldConstraint::default(), FieldConstraint::default()],
-            ..RecordQuery::default()
-        },
-    ] {
-        let error = store.segment_search(&all, &refused).unwrap_err();
-        assert_eq!(error.code, "INVALID_ARGUMENT", "{error}");
-    }
+    // A floor above the request's start leaves the part of the request before it as a gap,
+    // and no gap when the request starts at or after the floor.
+    assert_eq!(common.gap, None);
+    store.set_segment_retention_floor(at);
+    let gapped = store
+        .segment_search(&scope(1000, 0, u64::MAX), &text("disk error"))
+        .unwrap();
+    assert_eq!((gapped.floor_ms, gapped.gap), (at, Some((0, at))));
+    assert_eq!(gapped.matches, common.matches);
+    let partial = store
+        .segment_search(&scope(1000, at - 10, at + 300_000), &RecordQuery::default())
+        .unwrap();
+    assert_eq!(partial.gap, Some((at - 10, at)));
+    let covered = store
+        .segment_search(&scope(1000, at, u64::MAX), &RecordQuery::default())
+        .unwrap();
+    assert_eq!(covered.gap, None);
+    store.set_segment_retention_floor(0);
+
+    let refused = RecordQuery {
+        fields: vec![FieldConstraint::default(), FieldConstraint::default()],
+        ..RecordQuery::default()
+    };
+    let error = store.segment_search(&all, &refused).unwrap_err();
+    assert_eq!(error.code, "INVALID_ARGUMENT", "{error}");
 
     let production = tempfile::tempdir().unwrap();
     let plain = Store::open(production.path(), config()).unwrap();

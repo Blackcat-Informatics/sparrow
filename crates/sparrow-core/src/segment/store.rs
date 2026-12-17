@@ -169,6 +169,7 @@ pub struct StoreBatch {
     format: Format,
     bytes: Vec<u8>,
     ends: Vec<usize>,
+    source_times_ns: Vec<i64>,
 }
 
 impl StoreBatch {
@@ -186,7 +187,18 @@ impl StoreBatch {
             format,
             bytes,
             ends,
+            source_times_ns: Vec::new(),
         }
+    }
+
+    /// The source time of each record: UTC nanoseconds since the Unix epoch, or
+    /// [`NO_SOURCE_TIME_NS`](super::NO_SOURCE_TIME_NS) for a record whose time is unknown.
+    /// The store checks the count and the values when the request is appended. A batch
+    /// without this call has no source times.
+    #[must_use]
+    pub fn with_source_times(mut self, source_times_ns: Vec<i64>) -> Self {
+        self.source_times_ns = source_times_ns;
+        self
     }
 
     /// The batch as the segment writer takes it, received at `received_at_ms`.
@@ -198,6 +210,7 @@ impl StoreBatch {
             &self.bytes,
             &self.ends,
         )
+        .with_source_times(&self.source_times_ns)
     }
 
     fn records(&self) -> usize {
@@ -580,7 +593,7 @@ impl SegmentStore {
         to_ms: u64,
     ) -> Result<Vec<ReceivedRecord>, Error> {
         let mut records = Vec::new();
-        self.scan_pages(|sequence, page| {
+        self.scan_pages(None, |sequence, page| {
             if (from_ms..to_ms).contains(&page.received_from_ms) {
                 for (index, record) in page.records().enumerate() {
                     records.push(ReceivedRecord {
@@ -605,7 +618,7 @@ impl SegmentStore {
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
     pub fn scan(&self, mut visit: impl FnMut(&TailRecord) -> ControlFlow<()>) -> Result<(), Error> {
-        self.scan_pages(|_, page| {
+        self.scan_pages(None, |_, page| {
             for (index, record) in page.records().enumerate() {
                 let record = TailRecord {
                     ordinal: Ordinal::new(page.first.get() + index as u64),
@@ -620,24 +633,35 @@ impl SegmentStore {
         })
     }
 
-    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record.
+    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record,
+    /// starting at the record `resume` names when it is given. The visitor also receives the
+    /// record's source time in UTC nanoseconds, or `None` when the record has none.
+    ///
+    /// Segments below `resume`'s sequence are not read, and the records of its segment
+    /// before its ordinal are not visited. A `resume` whose segment is no longer held starts
+    /// at the next segment held.
     ///
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
     pub fn scan_located(
         &self,
-        mut visit: impl FnMut(SegmentSequence, &TailRecord) -> ControlFlow<()>,
+        resume: Option<(SegmentSequence, Ordinal)>,
+        mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
-        self.scan_pages(|sequence, page| {
+        self.scan_pages(resume.map(|(sequence, _)| sequence), |sequence, page| {
             for (index, record) in page.records().enumerate() {
+                let ordinal = Ordinal::new(page.first.get() + index as u64);
+                if resume.is_some_and(|resume| (sequence, ordinal) < resume) {
+                    continue;
+                }
                 let record = TailRecord {
-                    ordinal: Ordinal::new(page.first.get() + index as u64),
+                    ordinal,
                     source: page.source.clone(),
                     format: page.format,
                     received_at_ms: page.received_from_ms,
                     bytes: record.to_vec(),
                 };
-                visit(sequence, &record)?;
+                visit(sequence, &record, page.source_time_ns(index))?;
             }
             ControlFlow::Continue(())
         })
@@ -672,9 +696,13 @@ impl SegmentStore {
     /// pages in segment order.
     fn scan_pages(
         &self,
+        from: Option<SegmentSequence>,
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
         for sequence in directory::segment_sequences(&self.dir)? {
+            if from.is_some_and(|from| sequence < from) {
+                continue;
+            }
             let path = self.dir.join(sequence.file_name());
             let bytes = std::fs::read(&path).map_err(|source| {
                 Error::new(

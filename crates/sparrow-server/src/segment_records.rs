@@ -4,16 +4,27 @@
 //! The `recordsSearch` answer of the segment route, built from one scan.
 //!
 //! A segment record has no stored row, so its identity is `segment:<sequence>:<ordinal>`
-//! and its artifact identity is the same string. The page has no cursor. A result over the
-//! scope's limit is cut at the limit and reported as limited and incomplete, with an unknown
-//! qualified count. When the query has text, the answer's text section states the match
-//! kind: the profile `literal`, the analyzer `byte-literal` and the literal as the only
-//! term, with the span of its first occurrence in each record.
+//! and its artifact identity is the same string. A result over the scope's limit is cut at
+//! the limit and reported as limited and incomplete, with an unknown qualified count; the
+//! page's next cursor is the identity of the first record over the limit. The answer's
+//! archive coverage names the origin, the retention floor and, when the scope starts before
+//! the floor, the receipt interval no search covered; such an answer is incomplete. A query
+//! with an event interval counts the records in scope that have no source time as unknown and
+//! never matches them; an answer with any is incomplete. When the
+//! query has text, the answer's text section states the match kind: the profile `literal`,
+//! the analyzer `byte-literal` and the literal as the only term, with the span of its first
+//! occurrence in each record.
 
 use crate::sparrow_capnp as wire;
 use sparrow_core::{QueryScope, SegmentSearch};
 
 /// Encode `search`, answered for `scope` at `now` by the store `store_id`.
+///
+/// A row whose record has a source time carries it as a known event time: the instant and the
+/// identity of the time profile that read it. The segment keeps the time, not the evidence
+/// span, so the row's `occurrence`, `sourceStart` and `sourceEnd` are unset, not observed: a
+/// zero there is not a span in the record. A row whose record has no source time is unknown,
+/// with its receipt time as the fallback placement.
 pub(crate) fn records_results(
     mut out: wire::records_results::Builder<'_>,
     store_id: &str,
@@ -29,10 +40,19 @@ pub(crate) fn records_results(
         out.reborrow().init_qualified_records().set_known(count);
     }
     out.set_known_qualified_records(count);
-    out.set_time_basis(wire::TimeBasis::ReceivedAt);
-    out.reborrow()
-        .init_event_coverage()
-        .set_membership_complete(!search.truncated);
+    let unknown = search.event.map_or(0, |window| window.unknown);
+    out.set_time_basis(if search.event.is_some() {
+        wire::TimeBasis::EventTime
+    } else {
+        wire::TimeBasis::ReceivedAt
+    });
+    let mut event = out.reborrow().init_event_coverage();
+    if let Some(window) = search.event {
+        event.set_evaluated(window.evaluated);
+        event.set_unknown(window.unknown);
+        event.set_outside_interval(window.outside);
+    }
+    event.set_membership_complete(!search.truncated && search.gap.is_none() && unknown == 0);
     let mut page = out.reborrow().init_page();
     page.set_store_id(store_id);
     page.set_snapshot_id("segment-scan");
@@ -43,6 +63,24 @@ pub(crate) fn records_results(
     page.set_page_size(u32::try_from(scope.limit).unwrap_or(u32::MAX));
     page.set_scan_budget(u32::try_from(scope.scan_budget).unwrap_or(u32::MAX));
     page.set_scanned(search.visited);
+    match &search.next {
+        Some(next) => page.reborrow().init_next_cursor().set_value(next),
+        None => page.reborrow().init_next_cursor().set_absent(()),
+    }
+    let mut coverage = out.reborrow().init_archive_coverage();
+    coverage.set_origin("local");
+    coverage
+        .reborrow()
+        .init_floor()
+        .set_unix_millis(search.floor_ms);
+    if let Some((from, before)) = search.gap {
+        coverage.set_gap(true);
+        coverage.reborrow().init_gap_from().set_unix_millis(from);
+        coverage
+            .reborrow()
+            .init_gap_before()
+            .set_unix_millis(before);
+    }
     let mut rows = out.reborrow().init_rows(search.matches.len() as u32);
     for (index, found) in search.matches.iter().enumerate() {
         let mut row = rows.reborrow().get(index as u32);
@@ -54,11 +92,22 @@ pub(crate) fn records_results(
             .set_unix_millis(found.received_at_ms);
         row.set_byte_start(0);
         row.set_byte_end(found.length);
-        let mut unknown = row.reborrow().init_event_time().init_unknown();
-        unknown.set_reason(wire::UnknownTimeReason::NoProfile);
-        unknown
-            .init_fallback()
-            .set_unix_millis(found.received_at_ms);
+        match &found.source_time {
+            // The segment keeps the time, not the evidence span that read it, so the span
+            // and occurrence are zero.
+            Some((millis, profile_id)) => {
+                let mut known = row.reborrow().init_event_time().init_known();
+                known.reborrow().init_instant().set_unix_millis(*millis);
+                known.set_profile_id(profile_id);
+            }
+            None => {
+                let mut unknown = row.reborrow().init_event_time().init_unknown();
+                unknown.set_reason(wire::UnknownTimeReason::NoProfile);
+                unknown
+                    .init_fallback()
+                    .set_unix_millis(found.received_at_ms);
+            }
+        }
     }
     if let Some(literal) = &search.literal {
         let mut text = out.init_text().init_value();
@@ -102,11 +151,16 @@ fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search
     } else {
         wire::Execution::Complete
     });
-    out.set_certainty(if search.truncated {
-        wire::Certainty::Incomplete
-    } else {
-        wire::Certainty::Exact
-    });
+    out.set_certainty(
+        if search.truncated
+            || search.gap.is_some()
+            || search.event.is_some_and(|window| window.unknown > 0)
+        {
+            wire::Certainty::Incomplete
+        } else {
+            wire::Certainty::Exact
+        },
+    );
     let mut coverage = out.init_coverage();
     coverage.set_visited(search.visited);
     coverage

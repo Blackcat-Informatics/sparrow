@@ -908,6 +908,16 @@ struct RecordsResults {
   # Schema 69: qualified records placed on the event timeline by receipt time; zero for
   # a receipt-time read.
   eventTimeFallback @10 :UInt64;
+  # Schema 77 additive: where the answer was read and which interval it did not search. Absent
+  # on the database route. A reader that does not know this field sees no coverage.
+  archiveCoverage @11 :ArchiveCoverage;
+}
+# Schema 77: `origin` names the store the rows were read from, "local" for the scratch
+# segment store. `floor` is the receipt time before which segment records were retired to the
+# archive and are not searched; 0 when none is configured. When the scope starts before the
+# floor, `gap` is true and [gapFrom, gapBefore) is the receipt interval no search covered.
+struct ArchiveCoverage {
+  origin @0 :Text; floor @1 :Instant; gap @2 :Bool; gapFrom @3 :Instant; gapBefore @4 :Instant;
 }
 struct ArtifactMatchGroup { artifactId @0 :Text; capturedMatches @1 :UInt64; pageIndices @2 :List(UInt32); }
 struct OptionalArtifactMatchGroups { union { absent @0 :Void; value @1 :List(ArtifactMatchGroup); } }

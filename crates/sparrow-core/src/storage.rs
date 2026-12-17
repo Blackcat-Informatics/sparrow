@@ -667,6 +667,8 @@ pub struct Store {
     role: Option<instance_role::InstanceRole>,
     /// The segment store a scratch-role instance appends to. Absent on every other instance.
     segments: Option<Arc<crate::segment::SegmentStore>>,
+    /// The receipt time before which segment records were retired to the archive.
+    segment_floor_ms: u64,
     open_files: open_files::OpenFiles,
     space: space::SpaceFloor,
     inner: Arc<Mutex<Writer>>,
@@ -2002,6 +2004,7 @@ impl Store {
             id: Arc::from(id.as_str()),
             role,
             segments: None,
+            segment_floor_ms: 0,
             open_files,
             space: space.clone(),
             unlocked: Arc::new(Unlocked {
@@ -2151,6 +2154,13 @@ impl Store {
         )?;
         self.segments = Some(Arc::new(store));
         Ok(())
+    }
+
+    /// Set the receipt time, in Unix milliseconds, before which segment records were retired
+    /// to the archive. The segment search reports a request that starts before it as having
+    /// an unsearched gap. Zero, the default, states that nothing was retired.
+    pub fn set_segment_retention_floor(&mut self, floor_ms: u64) {
+        self.segment_floor_ms = floor_ms;
     }
 
     /// The segment store this scratch instance appends to, if one is open.
@@ -2310,8 +2320,74 @@ impl Store {
             )
         })?;
         let source = crate::segment::SegmentSource::new(source)?;
-        let batch = crate::segment::StoreBatch::new(source, format, bytes.to_vec(), ends);
+        let times = self.segment_source_times(source.as_str(), format, bytes, &ends)?;
+        let batch = crate::segment::StoreBatch::new(source, format, bytes.to_vec(), ends)
+            .with_source_times(times);
         Ok(Some(segments.appender().append(vec![batch])?))
+    }
+
+    /// The identity of the time profile bound to `source`, if any, read from a snapshot.
+    fn segment_time_profile_id(&self, source: &str) -> Result<Option<String>, Error> {
+        let snapshot = self.unlocked.db.snapshot();
+        Ok(
+            source_time::time_profile(&store_counters::Reader::snapshot(&snapshot), source)?
+                .map(|profile| profile.id),
+        )
+    }
+
+    /// The source time of each record of an acceptance, in Unix nanoseconds, as the source's
+    /// bound time profile reads it from the record as it arrives. A record with no time, or a
+    /// source with no profile, has [`NO_SOURCE_TIME_NS`](crate::NO_SOURCE_TIME_NS). The
+    /// profile is read from a snapshot, so no writer lock is taken.
+    fn segment_source_times(
+        &self,
+        source: &str,
+        format: crate::format::Format,
+        bytes: &[u8],
+        ends: &[usize],
+    ) -> Result<Vec<i64>, Error> {
+        let snapshot = self.unlocked.db.snapshot();
+        let profile =
+            source_time::time_profile(&store_counters::Reader::snapshot(&snapshot), source)?;
+        let Some(profile) = profile else {
+            return Ok(vec![crate::NO_SOURCE_TIME_NS; ends.len()]);
+        };
+        let json = if profile.log_capture.is_none()
+            && matches!(
+                format,
+                crate::format::Format::Jsonl | crate::format::Format::Json
+            ) {
+            Some(crate::projection::json_profile()?)
+        } else {
+            None
+        };
+        let name = format.to_string();
+        let mut start = 0;
+        ends.iter()
+            .map(|&end| {
+                let record = &bytes[start..end];
+                start = end;
+                let length = record.len() as u64;
+                let facts = json
+                    .as_ref()
+                    .map(|json| {
+                        crate::projection::json_facts(Some(record), length, "segment", json)
+                            .map(|(facts, _)| facts)
+                    })
+                    .transpose()?;
+                let time = source_time::capture(
+                    Some(&profile),
+                    facts.as_ref(),
+                    (name.as_str(), Some(record)),
+                    0,
+                    length,
+                )?;
+                Ok(time
+                    .millis()
+                    .and_then(|millis| i64::try_from(millis).ok()?.checked_mul(1_000_000))
+                    .unwrap_or(crate::NO_SOURCE_TIME_NS))
+            })
+            .collect()
     }
 
     /// The descriptor limit at open and the table cache bound derived from it.
@@ -3138,6 +3214,9 @@ impl Store {
     pub fn bytes(&self, id: &str, offset: u64, length: usize, now: u64) -> Result<Vec<u8>, Error> {
         if length > BYTE_READ_BYTES {
             return Err(Error::input_bound("byte reads are bounded to 1 MiB"));
+        }
+        if id.starts_with("segment:") {
+            return self.segment_bytes(id, offset, length);
         }
         let writer = self.lock()?;
         if id.starts_with("file-generation:") {

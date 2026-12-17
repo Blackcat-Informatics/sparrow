@@ -89,6 +89,11 @@ pub struct ServerConfig {
     /// (`instance_role = "scratch"`) takes it; any other role refuses to start with it set.
     #[serde(default)]
     pub segment_store_path: Option<PathBuf>,
+    /// Receipt time in Unix milliseconds before which segment records were retired to the
+    /// archive. A search that starts before it reports the interval as an unsearched gap.
+    /// Read only with `segment_store_path`; zero states that nothing was retired.
+    #[serde(default)]
+    pub segment_retention_floor_ms: u64,
 }
 
 fn deserialize_instance_role<'de, D>(
@@ -680,6 +685,7 @@ impl ServerConfig {
         };
         if let Some(dir) = &self.segment_store_path {
             store.open_segment_store(dir)?;
+            store.set_segment_retention_floor(self.segment_retention_floor_ms);
         }
         // The daemon's group may traverse to the socket it binds here (mode 0660); it can
         // neither list nor read the store, whose files the unit's umask keeps owner-only.

@@ -24,11 +24,12 @@ impl Input {
             ));
         }
         if !args[1].starts_with("artifact:")
+            && !args[1].starts_with("segment:")
             && !args[1].starts_with("record:")
             && !args[1].starts_with("file-generation:")
         {
             return Err(invalid(
-                "byte target requires artifact:, record:, or file-generation: prefix",
+                "byte target requires artifact:, segment:, record:, or file-generation: prefix",
             ));
         }
         let offset = args[2]
