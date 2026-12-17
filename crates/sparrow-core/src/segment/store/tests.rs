@@ -2248,3 +2248,57 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
         "without a floor the store's boundary is the scope's"
     );
 }
+
+/// INVARIANT: a neighbors walk completes while another thread holds the catalogue lock, which
+/// a writer holds across the I/O of a segment close, so a read never waits on the writer.
+#[test]
+fn a_neighbors_walk_does_not_wait_on_the_catalogue_lock() {
+    use crate::segment::{NeighborBounds, Ordinal};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    let mut anchors = Vec::new();
+    for index in 0..3_u64 {
+        fixture.clock.set(T0 + index);
+        let batch = StoreBatch::new(
+            SegmentSource::new("a").expect("a valid source"),
+            Format::Log,
+            format!("r{index}\n").into_bytes(),
+            vec![3],
+        );
+        let receipt = fixture
+            .store
+            .appender()
+            .append(vec![batch])
+            .expect("appended");
+        anchors.push((seq(&receipt), Ordinal::new(receipt.ranges[0].start.get())));
+        fixture.store.tick();
+    }
+    let open = NeighborBounds {
+        received: 0..u64::MAX,
+        floor_ms: 0,
+        max_segments: 16,
+    };
+    let held = fixture.store.lock_catalog();
+    let (sent, received) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let answer = fixture
+                .store
+                .neighbors(anchors[2], (1, 1), &open, &|_| true)
+                .map(|found| found.earlier.records.len());
+            // A receiver dropped after a timeout is the failure below, not a panic here.
+            let _ = sent.send(answer);
+        });
+        let answer = received.recv_timeout(Duration::from_secs(10));
+        // Release the lock before the scope joins, so a regression fails rather than hangs.
+        drop(held);
+        assert!(
+            matches!(answer, Ok(Ok(1))),
+            "the walk waited on the catalogue lock or failed: {answer:?}"
+        );
+    });
+}

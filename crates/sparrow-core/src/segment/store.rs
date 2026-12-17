@@ -327,6 +327,7 @@ pub struct SegmentStore {
     stats: Arc<SharedStats>,
     running: Option<Running>,
     catalog: Arc<Mutex<Catalog>>,
+    ranges: catalog::Ranges,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
     tail: Arc<Tail>,
@@ -394,6 +395,7 @@ impl SegmentStore {
         if let Some((sequence, length)) = recovered {
             catalog.set_length(sequence, length)?;
         }
+        let ranges = catalog.ranges();
         let catalog = Arc::new(Mutex::new(catalog));
         let stats = Arc::new(SharedStats::default());
         let tail = Arc::new(Tail::default());
@@ -441,6 +443,7 @@ impl SegmentStore {
                 lock,
             }),
             catalog,
+            ranges,
             clock,
             retention_ms,
             tail,

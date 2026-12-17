@@ -213,13 +213,19 @@ impl SegmentStore {
         })
     }
 
-    /// Whether the catalogue shows that the closed segment `sequence` holds no record received
-    /// within `received`. The open segment is not catalogued and is always read.
+    /// Whether the published range of the closed segment `sequence` shows that it holds no
+    /// record received within `received`. The open segment has no published range and is
+    /// always read. The ranges lock is never held across I/O, so a walk never waits on a
+    /// writer.
     fn misses(&self, sequence: SegmentSequence, received: &Range<u64>) -> bool {
-        match self.lock_catalog().received_range(sequence) {
+        let ranges = self
+            .ranges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match ranges.get(&sequence) {
             None => false,
             Some(None) => true,
-            Some(Some((least, greatest))) => greatest < received.start || least >= received.end,
+            Some(Some((least, greatest))) => *greatest < received.start || *least >= received.end,
         }
     }
 
