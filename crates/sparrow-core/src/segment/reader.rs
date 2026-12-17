@@ -17,9 +17,9 @@ use purrdf::{
 };
 
 use super::{
-    envelope::{Predicate, decode_lengths, parse_format_iri, parse_subject},
+    envelope::{Predicate, decode_lengths, decode_source_times, parse_format_iri, parse_subject},
     error::{FramingFault, PageFault, RowFault, SegmentDamage, SegmentError},
-    types::{Ordinal, SegmentSequence, SegmentSource},
+    types::{NO_SOURCE_TIME_NS, Ordinal, SegmentSequence, SegmentSource},
 };
 use crate::format::Format;
 
@@ -47,8 +47,8 @@ pub struct SegmentPage<'a> {
     pub received_from_ms: u64,
     /// The greatest receipt time of any record in the page, in Unix milliseconds.
     pub received_to_ms: u64,
-    /// The least and greatest effective event time of the page's records in Unix
-    /// milliseconds, or `None` when no record has one.
+    /// The least and greatest source time of the page's records in Unix
+    /// milliseconds, rounded down, or `None` when no record has one.
     pub event_ms: Option<(u64, u64)>,
     /// The ordinal of the page's first record. The records have consecutive
     /// ordinals from it.
@@ -56,6 +56,7 @@ pub struct SegmentPage<'a> {
     records: u64,
     bytes: Cow<'a, [u8]>,
     framing: Framing,
+    source_times: Option<Vec<i64>>,
 }
 
 impl SegmentPage<'_> {
@@ -76,6 +77,19 @@ impl SegmentPage<'_> {
     #[must_use]
     pub const fn is_borrowed(&self) -> bool {
         matches!(self.bytes, Cow::Borrowed(_))
+    }
+
+    /// The source time of the record at `record` in the page: UTC nanoseconds since the
+    /// Unix epoch, or `None` when the record has none. A page without a `sourceTimes`
+    /// row, such as one written before the row existed, has no source time for any
+    /// record, and `None` is also returned for an index past the page's records.
+    #[must_use]
+    pub fn source_time_ns(&self, record: usize) -> Option<i64> {
+        self.source_times
+            .as_ref()?
+            .get(record)
+            .copied()
+            .filter(|at| *at != NO_SOURCE_TIME_NS)
     }
 
     /// The records in order, each exactly as it was appended.
@@ -173,7 +187,7 @@ impl SegmentRead<'_> {
 }
 
 /// The header the writer emits.
-fn live_header() -> Result<Vec<u8>, SegmentError> {
+pub(super) fn live_header() -> Result<Vec<u8>, SegmentError> {
     let mut header = Vec::new();
     Encoder::new_live(&mut header).map_err(|source| SegmentError::Unreadable {
         source: std::sync::Arc::new(source),
@@ -280,7 +294,7 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
 /// A PurRDF read error, kept as text because the library's error is a plain
 /// debug value.
 #[derive(Debug)]
-struct ReadFailure(String);
+pub(super) struct ReadFailure(pub(super) String);
 
 impl std::fmt::Display for ReadFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -423,6 +437,7 @@ struct Envelope<'g> {
     first: u64,
     records: u64,
     lengths: Option<&'g [u8]>,
+    source_times: Option<Vec<i64>>,
 }
 
 /// What the graph says an object is.
@@ -530,6 +545,33 @@ impl<'g> Objects<'g, '_> {
         if records == 0 {
             return Err(PageFault::NoRecords);
         }
+        let source_times = match object(Predicate::SourceTimes) {
+            None => None,
+            Some(id) => {
+                let times = self
+                    .octets(Some(id))
+                    .and_then(|value| decode_source_times(value, records))
+                    .ok_or_else(|| wrong(Predicate::SourceTimes))?;
+                let Some(extrema) = event_ms else {
+                    return Err(PageFault::MissingRow(Predicate::EventFrom.name()));
+                };
+                // Every present time is at or after the epoch, and the page's event
+                // extrema are the least and greatest of them rounded down.
+                let present = times.iter().filter(|at| **at != NO_SOURCE_TIME_NS);
+                let mut least_greatest: Option<(u64, u64)> = None;
+                for at in present {
+                    let ms =
+                        u64::try_from(*at).map_err(|_| wrong(Predicate::SourceTimes))? / 1_000_000;
+                    least_greatest = Some(least_greatest.map_or((ms, ms), |(least, greatest)| {
+                        (least.min(ms), greatest.max(ms))
+                    }));
+                }
+                if least_greatest != Some(extrema) {
+                    return Err(wrong(Predicate::SourceTimes));
+                }
+                Some(times)
+            }
+        };
         let lengths = match object(Predicate::Lengths) {
             None => None,
             Some(id) => Some(
@@ -546,6 +588,7 @@ impl<'g> Objects<'g, '_> {
             first,
             records,
             lengths,
+            source_times,
         })
     }
 }
@@ -635,6 +678,7 @@ fn pages_of<'a>(
                 records: envelope.records,
                 bytes,
                 framing,
+                source_times: envelope.source_times,
             },
         ));
     }

@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use purrdf_hash::mix::splitmix64_next;
 use tempfile::TempDir;
 
 use super::{
@@ -25,7 +26,6 @@ use super::{
     catalog::Catalog,
     flush::{Core, Create, Wiring},
     queue::{Queue, Request},
-    seal::{self, Gate},
     stats::SharedStats,
     syncer::SyncCommand,
 };
@@ -201,6 +201,19 @@ fn sized(length: usize) -> Vec<StoreBatch> {
     vec![StoreBatch::new(source(), Format::Log, bytes, ends)]
 }
 
+/// One batch holding a single record of `length` bytes that compression does not shrink,
+/// so a segment's file length follows the record bytes.
+fn incompressible(length: usize) -> Vec<StoreBatch> {
+    let mut state = 1_u64;
+    let mut bytes: Vec<u8> = std::iter::repeat_with(|| splitmix64_next(&mut state).to_le_bytes())
+        .flatten()
+        .take(length)
+        .collect();
+    bytes.push(b'\n');
+    let ends = vec![bytes.len()];
+    vec![StoreBatch::new(source(), Format::Log, bytes, ends)]
+}
+
 /// The records of one segment file, read back as text.
 fn stored(dir: &Path, sequence: SegmentSequence) -> Vec<String> {
     let bytes = fs::read(dir.join(sequence.file_name())).expect("the segment file");
@@ -274,24 +287,24 @@ fn a_segment_rolls_when_it_reaches_the_byte_bound() {
         segment_bytes: 50_000,
         ..config()
     });
-    let first = fixture.append_sized(10_000);
+    let first = fixture.append_incompressible(10_000);
     fixture.store.tick();
     assert_eq!(fixture.store.stats().rolls.bytes, 0, "below the bound");
-    let second = fixture.append_sized(60_000);
+    let second = fixture.append_incompressible(60_000);
     assert_eq!(seq(&second), seq(&first));
     fixture.store.tick();
     let stats = fixture.store.stats();
     assert_eq!(stats.rolls.bytes, 1);
     assert_eq!(stats.rolls.records + stats.rolls.age, 0);
-    let third = fixture.append_sized(100);
+    let third = fixture.append_incompressible(100);
     assert!(seq(&third) > seq(&first));
 }
 
 impl Fixture {
-    fn append_sized(&self, length: usize) -> AppendReceipt {
+    fn append_incompressible(&self, length: usize) -> AppendReceipt {
         self.store
             .appender()
-            .append(sized(length))
+            .append(incompressible(length))
             .expect("appended")
     }
 }
@@ -452,7 +465,7 @@ fn a_failed_write_fails_its_requests_and_the_next_request_uses_a_new_segment() {
     let next = fixture.append(&["delta"]).expect("appended");
     assert!(seq(&next) > seq(&first));
     let dir = fixture.dir.path().to_path_buf();
-    // The failed segment closes on the seal thread; shutdown waits for that close
+    // The failed segment closes on the writer thread; shutdown waits for that close
     // before it returns the counters.
     let stats = fixture
         .store
@@ -511,18 +524,10 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     let catalog = Arc::new(Mutex::new(
         Catalog::load(dir.path(), &[]).expect("an empty catalogue loads"),
     ));
-    let (seals, sealed) = mpsc::channel();
-    let gate = Arc::new(Gate::default());
-    let sealer = {
-        let (stats, gate, catalog) = (Arc::clone(&stats), Arc::clone(&gate), Arc::clone(&catalog));
-        thread::spawn(move || seal::run(sealed, stats, gate, catalog))
-    };
     let wiring = Wiring {
         queue,
         sync,
         stats: Arc::clone(&stats),
-        seals,
-        gate,
         catalog: Arc::clone(&catalog),
         tail: Arc::new(super::tail::Tail::default()),
     };
@@ -551,9 +556,7 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     assert!(seq(&second) > seq(&first));
     assert_eq!(stored(dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(dir.path(), seq(&second)), ["c"]);
-    // Dropping the core ends the seal channel, so the seal thread finishes the roll.
     drop(core);
-    sealer.join().expect("the seal thread ends");
     let counted = stats.snapshot();
     assert_eq!(counted.failed_syncs, 1);
     assert_eq!(counted.unknown_durability_records, 2);
@@ -574,7 +577,7 @@ fn a_failed_write_and_a_failed_closing_sync_count_the_records_past_the_last_sync
 
     let error = fixture.append(&["f"]).expect_err("the write fails");
     assert_eq!(error.code, "STORAGE_PRESSURE");
-    // The failed segment is closed on the seal thread; shutdown waits for that close
+    // The failed segment is closed on the writer thread; shutdown waits for that close
     // before it returns the counters.
     let shutdown = fixture.store.shutdown().expect("the store shuts down");
     let stats = shutdown.stats;
@@ -657,102 +660,80 @@ fn written_segment(dir: &Path, sequence: SegmentSequence) -> PathBuf {
     dir.join(sequence.file_name())
 }
 
-/// The side file of `sequence` in `dir`, as the store names it.
-fn side_file(dir: &Path, sequence: SegmentSequence) -> PathBuf {
-    dir.join(format!("{sequence}.tail"))
-}
-
-/// INVARIANT: a highest segment that ends in a torn frame or a header prefix opens, its
-/// bytes after the last valid frame move to the side file, and the segment and the side
-/// file together hold exactly the bytes the crash left.
+/// INVARIANT: a highest segment that ends in a torn frame, a header prefix or a zero
+/// tail opens, and its recovery truncates it to its whole pages: the file reads back
+/// the records it held before the cut, no byte follows its last frame, and nothing is
+/// written beside the segments.
 #[test]
-fn a_highest_segment_with_a_torn_end_is_truncated_and_its_tail_kept_aside() {
-    for cut in [10, 3] {
+fn a_highest_segment_with_a_torn_or_zero_tail_is_truncated_to_its_whole_pages() {
+    for (cut, expected) in [
+        (Cut::Header(10), 0),
+        (Cut::Torn(3), 1),
+        (Cut::Zeros(7), 1),
+        (Cut::Zeros(4096), 1),
+    ] {
         let dir = tempfile::tempdir().expect("a directory");
         let sequence = SegmentSequence::new(T0 - 5);
         let path = written_segment(dir.path(), sequence);
         let whole = fs::read(&path).expect("the file");
-        let kept = if cut == 10 { cut } else { whole.len() - cut };
-        fs::write(&path, &whole[..kept]).expect("the cut file");
+        let damaged = match cut {
+            Cut::Header(kept) => whole[..kept].to_vec(),
+            Cut::Torn(lost) => whole[..whole.len() - lost].to_vec(),
+            Cut::Zeros(count) => [whole.clone(), vec![0; count]].concat(),
+        };
+        fs::write(&path, &damaged).expect("the damaged file");
 
         let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
         let receipt = store.appender().append(request(&["a"])).expect("appended");
         assert!(seq(&receipt) > sequence);
         store.shutdown().expect("the store shuts down");
         let segment = fs::read(&path).expect("the segment");
-        let side = fs::read(side_file(dir.path(), sequence)).expect("the side file");
-        assert_eq!([segment, side].concat(), whole[..kept]);
-    }
-}
-
-/// INVARIANT: a highest segment followed by zero bytes, as a filesystem leaves a file
-/// whose size grew before its data reached disk, opens: the zero bytes move to the side
-/// file and the segment keeps its valid frames.
-#[test]
-fn a_highest_segment_with_a_zero_tail_is_truncated_and_the_zeros_kept_aside() {
-    for zeros in [1, 7, 4096] {
-        let dir = tempfile::tempdir().expect("a directory");
-        let sequence = SegmentSequence::new(T0 - 5);
-        let path = written_segment(dir.path(), sequence);
-        let whole = fs::read(&path).expect("the file");
-        let mut padded = whole.clone();
-        padded.resize(padded.len() + zeros, 0);
-        fs::write(&path, &padded).expect("the padded file");
-
-        let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
-        let receipt = store.appender().append(request(&["a"])).expect("appended");
-        assert!(seq(&receipt) > sequence);
-        store.shutdown().expect("the store shuts down");
-        assert_eq!(fs::read(&path).expect("the segment"), whole);
-        assert_eq!(
-            fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-            vec![0; zeros]
+        let read = read(&segment, sequence).expect("the kept prefix reads back");
+        assert_eq!(read.end.trailing_bytes, 0, "{cut:?}");
+        assert_eq!(read.pages.len(), expected, "{cut:?}");
+        assert!(whole.starts_with(&segment), "{cut:?}");
+        let names = entries(dir.path());
+        assert!(
+            names
+                .iter()
+                .all(|name| name.ends_with(".gts") || name == "lock" || name == "state"),
+            "{names:?}"
         );
     }
 }
 
-/// INVARIANT: a crash between the side-file copy and the truncate leaves the bytes in
-/// both places; the next open truncates the segment and does not rewrite the side file.
-#[test]
-fn a_crash_between_the_side_file_copy_and_the_truncate_is_recovered_at_open() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let sequence = SegmentSequence::new(T0 - 5);
-    let path = written_segment(dir.path(), sequence);
-    let whole = fs::read(&path).expect("the file");
-    let mut padded = whole.clone();
-    padded.resize(padded.len() + 16, 0);
-    fs::write(&path, &padded).expect("the padded file");
-    fs::write(side_file(dir.path(), sequence), vec![0; 16]).expect("the copied tail");
-
-    let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
-    store.shutdown().expect("the store shuts down");
-    assert_eq!(fs::read(&path).expect("the segment"), whole);
-    assert_eq!(
-        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-        vec![0; 16]
-    );
+/// How a segment is damaged in a test.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// The file is cut to this many bytes.
+    Header(usize),
+    /// This many bytes are cut off the end.
+    Torn(usize),
+    /// This many zero bytes follow the end.
+    Zeros(usize),
 }
 
-/// INVARIANT: a side file that holds other bytes is never overwritten; the open fails
-/// and names the side file.
+/// INVARIANT: a damaged frame before the cut refuses the open, names the file and
+/// leaves the file unchanged, so a torn tail is never truncated off a segment that
+/// holds damage.
 #[test]
-fn a_side_file_with_other_bytes_is_never_overwritten() {
+fn a_damaged_frame_before_a_torn_tail_refuses_the_open_and_leaves_the_file_unchanged() {
     let dir = tempfile::tempdir().expect("a directory");
     let sequence = SegmentSequence::new(T0 - 5);
     let path = written_segment(dir.path(), sequence);
-    let mut padded = fs::read(&path).expect("the file");
-    padded.resize(padded.len() + 4, 0);
-    fs::write(&path, &padded).expect("the padded file");
-    fs::write(side_file(dir.path(), sequence), b"kept").expect("the other side file");
+    let mut damaged = fs::read(&path).expect("the file");
+    damaged[40] ^= 0xFF;
+    damaged.resize(damaged.len() + 16, 0);
+    fs::write(&path, &damaged).expect("the damaged file");
 
     let error = SegmentStore::open(dir.path(), config(), TestClock::at(T0))
-        .expect_err("the open refuses the side file");
-    assert!(error.to_string().contains(".tail"), "{error}");
-    assert_eq!(fs::read(&path).expect("the segment"), padded);
-    assert_eq!(
-        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-        b"kept"
+        .expect_err("the open refuses the damage");
+    assert!(
+        error.message.contains(&path.display().to_string()),
+        "{}",
+        error.message
     );
+    assert_eq!(fs::read(&path).expect("the segment"), damaged);
 }
 
 /// INVARIANT: a segment the state file does not describe is read at open with the same
@@ -1135,11 +1116,11 @@ fn a_clock_past_the_receipt_time_limit_refuses_a_request_with_no_record() {
     assert!(matches!(shutdown.closed, Ok(None)));
 }
 
-/// INVARIANT: a rolled segment whose fsync is held open does not stop intake: the
-/// next segment takes appends, and the roll is not counted as sealed until its own
-/// fsync completes.
+/// INVARIANT: the writer thread closes a rolled segment itself, so a roll is
+/// acknowledged before its fsync, the next append waits for the fsync, and the roll is
+/// counted once the fsync completes.
 #[test]
-fn appends_continue_while_a_rolled_segments_fsync_is_held_open() {
+fn a_rolled_segments_fsync_runs_on_the_writer_thread_after_the_roll_is_acknowledged() {
     let fixture = Fixture::new(StoreConfig {
         segment_records: 2,
         ..config()
@@ -1163,17 +1144,29 @@ fn appends_continue_while_a_rolled_segments_fsync_is_held_open() {
     let second = fixture.append(&["b"]).expect("the roll is acknowledged");
     assert_eq!(seq(&second), seq(&first));
     wait_held.recv().expect("the roll's fsync is held");
-    let third = fixture
-        .append(&["c"])
-        .expect("appended while the fsync is held");
-    assert!(seq(&third) > seq(&second));
     assert_eq!(
         fixture.store.stats().rolls.records,
         0,
-        "a roll whose fsync is pending is not counted as sealed"
+        "a roll whose fsync is pending is not counted"
     );
+    let appender = fixture.store.appender();
+    let queue = Arc::clone(&appender.queue);
+    let third = thread::scope(|scope| {
+        let next = scope.spawn(move || appender.append(request(&["c"])));
+        wait_for("the next request to queue behind the fsync", || {
+            queue.queued() == 1
+        });
+        assert_eq!(
+            fixture.store.stats().requests,
+            2,
+            "the writer takes no request"
+        );
+        release.send(()).expect("the fsync resumes");
+        next.join().expect("the append thread ends")
+    })
+    .expect("appended once the fsync completed");
+    assert!(seq(&third) > seq(&second));
 
-    release.send(()).expect("the fsync resumes");
     let shutdown = fixture.store.shutdown().expect("the store shuts down");
     assert_eq!(shutdown.stats.rolls.records, 1);
     assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
@@ -1213,12 +1206,11 @@ fn a_failed_deferred_fsync_is_counted_and_the_next_segment_takes_the_appends() {
     assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
 }
 
-/// INVARIANT: a close that panics on the seal thread does not stop the seal thread.
-/// The panicking segment is counted as a failed sync with all its records of unknown
-/// durability, and the segments after it are still sealed, so a later roll does not
-/// wait for a seal that can never finish.
+/// INVARIANT: a close that panics does not stop the writer thread. The panicking
+/// segment is counted as a failed sync with all its records of unknown durability, and
+/// the segments after it are still closed.
 #[test]
-fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_seal() {
+fn a_close_that_panics_is_counted_and_later_segments_still_close() {
     let fixture = Fixture::new(StoreConfig {
         segment_records: 2,
         ..config()
@@ -1247,69 +1239,6 @@ fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_se
     assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(fixture.dir.path(), seq(&second)), ["c", "d"]);
 }
-/// INVARIANT: with `MAX_PENDING_SEALS` rolled segments awaiting their seal, the writer
-/// thread waits before it hands over another. Intake behind it waits, and once a seal
-/// completes the writer resumes and every record is stored in its segment.
-#[test]
-fn the_writer_waits_at_the_pending_seal_bound_and_resumes_with_every_record() {
-    let fixture = Fixture::new(StoreConfig {
-        segment_records: 2,
-        ..config()
-    });
-    let appender = fixture.store.appender();
-    let queue = Arc::clone(&appender.queue);
-    fixture.append(&["a"]).expect("appended");
-    let (held, wait_held) = mpsc::channel();
-    let (release, gate) = mpsc::channel::<()>();
-    fixture.plan.faults(0).on_sync_all.set(move || {
-        held.send(()).expect("the test waits for the seal");
-        gate.recv().expect("the test releases the seal");
-    });
-
-    // Seal 1 of segment 0 blocks; segment 1 rolls behind it, filling the bound.
-    let second = fixture
-        .append(&["b"])
-        .expect("the first roll is acknowledged");
-    wait_held.recv().expect("the first seal is held");
-    fixture
-        .append(&["c", "d"])
-        .expect("the second segment rolls");
-    // Segment 2 rolls a third time: its roll waits at the bound, after its answer.
-    fixture.append(&["e"]).expect("appended");
-    let third_roll = fixture
-        .append(&["f"])
-        .expect("the third roll is acknowledged");
-
-    // The writer is at the bound and takes no further request.
-    let blocked = thread::scope(|scope| {
-        let next = {
-            let appender = appender.clone();
-            scope.spawn(move || appender.append(request(&["g"])))
-        };
-        wait_for("the next request to queue", || queue.queued() == 1);
-        assert_eq!(
-            fixture.store.stats().requests,
-            5,
-            "no request past the bound is taken"
-        );
-        release.send(()).expect("the seal resumes");
-        next.join().expect("the append thread ends")
-    });
-    let fourth = blocked.expect("the request behind the bound is appended after the seal");
-    assert!(seq(&fourth) > seq(&third_roll));
-
-    let shutdown = fixture.store.shutdown().expect("the store shuts down");
-    assert_eq!(shutdown.stats.rolls.records, 3);
-    assert_eq!(shutdown.stats.requests, 6);
-    assert!(
-        shutdown.stats.seal_wait > Duration::ZERO,
-        "the writer's wait at the bound is counted"
-    );
-    assert_eq!(stored(fixture.dir.path(), seq(&second)), ["a", "b"]);
-    assert_eq!(stored(fixture.dir.path(), seq(&third_roll)), ["e", "f"]);
-    assert_eq!(stored(fixture.dir.path(), seq(&fourth)), ["g"]);
-}
-
 /// The bounds for retention tests: a segment closes after one record, and a closed
 /// segment is expired one minute after its receipt time.
 fn retention_config() -> StoreConfig {
@@ -1327,11 +1256,11 @@ fn file_len(dir: &Path, sequence: SegmentSequence) -> u64 {
         .len()
 }
 
-/// Wait until the catalogue holds `bytes` of closed segments. The seal thread records a
+/// Wait until the catalogue holds `bytes` of closed segments. The writer thread records a
 /// close after the writer has handed the segment over, so a test reads the catalogue
 /// only once it has that segment's entry.
 fn wait_for_catalog(store: &SegmentStore, bytes: u64) {
-    wait_for("the seal thread to record its close", || {
+    wait_for("the writer thread to record its close", || {
         store.catalog_bytes() == bytes
     });
 }
@@ -1953,33 +1882,9 @@ fn a_counted_subscription_keeps_the_records_it_dropped_after_it_is_closed() {
     assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
 
-/// INVARIANT: a crash while a side file's copy is being written leaves a temporary copy
-/// and no side file; the segment still holds its tail, so the next open writes the side
-/// file in full, removes the copy and truncates the segment.
-#[test]
-fn a_crash_while_the_side_file_is_written_is_completed_at_open() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let sequence = SegmentSequence::new(T0 - 5);
-    let path = written_segment(dir.path(), sequence);
-    let whole = fs::read(&path).expect("the file");
-    let mut padded = whole.clone();
-    padded.resize(padded.len() + 16, 0);
-    fs::write(&path, &padded).expect("the padded file");
-    fs::write(dir.path().join(format!("{sequence}.tail.tmp")), [0; 5]).expect("the partial copy");
-
-    let store = SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("opens");
-    store.shutdown().expect("the store shuts down");
-    assert_eq!(fs::read(&path).expect("the segment"), whole);
-    assert_eq!(
-        fs::read(side_file(dir.path(), sequence)).expect("the side file"),
-        vec![0; 16]
-    );
-    assert!(!dir.path().join(format!("{sequence}.tail.tmp")).exists());
-}
-
 /// INVARIANT: the highest segment of unknown durability, whose close failed and whose
-/// state entry records its file length, has its bytes after the last valid frame moved
-/// aside at open, and its catalogued size becomes its size after the truncate, which is
+/// state entry records its file length, is truncated to its last whole page at
+/// open, and its catalogued size becomes its size after the truncate, which is
 /// smaller than the recorded size.
 #[test]
 fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
@@ -2002,8 +1907,7 @@ fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
     let store = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens");
     store.shutdown().expect("the store shuts down");
     let segment = fs::read(&path).expect("the segment");
-    let side = fs::read(side_file(&dir, failed)).expect("the side file");
-    assert_eq!([segment.clone(), side].concat(), zeroed);
+    assert!(zeroed.starts_with(&segment));
     assert!(segment.len() < recorded.len());
     let reopened = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens again");
     assert_eq!(

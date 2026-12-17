@@ -9,11 +9,10 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::Ordering,
-        mpsc::{self, RecvTimeoutError},
+        atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
-    time::Duration,
 };
 
 use super::{
@@ -296,21 +295,29 @@ fn close_claims_nothing_past_a_failed_sync_hidden_by_a_write_failure() {
     let covered = handle.sync().expect("a healthy sync");
     append(&mut writer, 2, &["c", "d", "e"]).expect("a healthy flush");
 
-    // The write fails while the handle's sync is in flight, then the sync fails.
-    let (give, take) = mpsc::channel();
+    // The write fails while the handle's sync is in flight, then the sync fails. The
+    // sync runs on its own thread: the writer stays on this one.
+    let (in_flight, flying) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
     faults.write.store(WRITE_REFUSED, Ordering::SeqCst);
     faults.sync_data.store(true, Ordering::SeqCst);
     faults.on_sync_data.set(move || {
-        let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
-        assert!(matches!(error, SegmentError::Write { .. }));
-        give.send(writer).expect("the writer returns");
+        in_flight.send(()).expect("the test listens");
+        released.recv().expect("the test releases the sync");
     });
-    let error = handle.sync().expect_err("the sync fails");
+    let syncing = thread::spawn(move || handle.sync());
+    flying.recv().expect("the sync is in flight");
+    let error = append(&mut writer, 3, &["f"]).expect_err("the write fails");
+    assert!(matches!(error, SegmentError::Write { .. }));
+    release.send(()).expect("the sync waits");
+    let error = syncing
+        .join()
+        .expect("the sync thread")
+        .expect_err("the sync fails");
     assert!(
         matches!(error, SegmentError::Write { .. }),
         "the first failure stands: {error:?}"
     );
-    let writer = take.recv().expect("the writer");
 
     faults.sync_data.store(false, Ordering::SeqCst);
     let failure = writer.close().expect_err("close reports the write failure");
@@ -345,28 +352,31 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
     let syncing = thread::spawn(move || handle.sync());
     flying.recv().expect("the sync is in flight");
 
-    let (closed, closing) = mpsc::channel();
-    let closer = thread::spawn(move || closed.send(writer.close()).expect("the test listens"));
-    // With the turn this wait always runs out; without it `close` returns at once.
+    // The releaser frees the sync only once told that `close` is about to run, and
+    // records that it did so first. `close`, on this thread, can return only after the
+    // release, so it must see the flag set.
+    let (go, going) = mpsc::channel::<()>();
+    let freed = Arc::new(AtomicBool::new(false));
+    let releaser = thread::spawn({
+        let freed = Arc::clone(&freed);
+        move || {
+            going.recv().expect("the test starts the close");
+            freed.store(true, Ordering::SeqCst);
+            release.send(()).expect("the sync waits");
+        }
+    });
+    go.send(()).expect("the releaser listens");
+    let failure = writer.close().expect_err("close reports the sync failure");
     assert!(
-        matches!(
-            closing.recv_timeout(Duration::from_millis(100)),
-            Err(RecvTimeoutError::Timeout)
-        ),
-        "close waits for the sync in flight"
+        freed.load(Ordering::SeqCst),
+        "close returned before the sync in flight was released"
     );
-
-    release.send(()).expect("the sync waits");
+    releaser.join().expect("the release thread");
     let error = syncing
         .join()
         .expect("the sync thread")
         .expect_err("the sync fails");
     assert_eq!(error.unknown_records(), Some(3));
-    let failure = closing
-        .recv()
-        .expect("close returns")
-        .expect_err("close reports the sync failure");
-    closer.join().expect("the close thread");
     assert!(matches!(failure.error, SegmentError::Sync { .. }));
     assert_eq!(failure.error.unknown_records(), Some(3));
     assert_eq!(failure.written.records, 5);
@@ -374,6 +384,26 @@ fn close_waits_for_the_sync_in_flight_and_reports_its_failure() {
         failure.covered, covered,
         "the difference is not claimed durable"
     );
+}
+
+/// INVARIANT: a page's blob is stored compressed, and the segment reads back to the
+/// records that were appended.
+#[test]
+fn a_page_of_repeating_records_is_stored_compressed_and_reads_back() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    let line = "2026-12-17T00:00:00Z level=info msg=\"request served\" path=/health status=200";
+    let lines = vec![line; 100];
+    append(&mut writer, 1, &lines).expect("a flush");
+    writer.close().expect("the segment closes");
+    let bytes = file_bytes(dir.path());
+    let raw = (line.len() + 1) * lines.len();
+    assert!(
+        bytes.len() < raw / 2,
+        "{} stored bytes for {raw} record bytes",
+        bytes.len()
+    );
+    assert_eq!(records_of(&bytes), vec![line.to_owned(); 100]);
 }
 
 /// The records of the file bytes, as text.
@@ -724,5 +754,285 @@ fn a_line_bound_below_the_segments_labelling_size_is_refused_for_labelling_size(
             })
         ),
         "{refused:?}"
+    );
+}
+
+/// Recovery of a file cut at an arbitrary byte keeps the whole pages, drops the
+/// rest and names the loss.
+mod recovery {
+    use std::path::PathBuf;
+
+    use super::{
+        super::{RecoverError, SegmentRecovery, recover_pages},
+        SEQUENCE, append, file_bytes, read, writer_in,
+    };
+
+    /// A file of two flushes, and the length after the first.
+    fn two_flushes() -> (Vec<u8>, usize) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (mut writer, _faults) = writer_in(dir.path());
+        append(&mut writer, 1, &["alpha", "beta"]).expect("the first flush");
+        let first = usize::try_from(writer.bytes()).expect("a length");
+        append(&mut writer, 2, &["gamma", "delta"]).expect("the second flush");
+        (file_bytes(dir.path()), first)
+    }
+
+    /// Recover a file holding `bytes`; return the outcome and the file afterwards.
+    fn recover(bytes: &[u8]) -> (Result<SegmentRecovery, RecoverError>, Vec<u8>) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path: PathBuf = dir.path().join(SEQUENCE.file_name());
+        std::fs::write(&path, bytes).expect("the cut file");
+        let outcome = recover_pages(&path);
+        (outcome, std::fs::read(&path).expect("the recovered file"))
+    }
+
+    fn records_of(bytes: &[u8]) -> u64 {
+        let segment = read(bytes, SEQUENCE).expect("the recovered file reads");
+        assert_eq!(
+            segment.end.trailing_bytes, 0,
+            "no byte follows the last frame"
+        );
+        segment.records()
+    }
+
+    /// INVARIANT: a file that ends at a flush boundary, and a whole file, lose
+    /// nothing and are not rewritten.
+    #[test]
+    fn a_file_cut_at_a_flush_boundary_or_whole_loses_nothing() {
+        let (full, first) = two_flushes();
+        for (cut, records) in [(first, 2), (full.len(), 4)] {
+            let (outcome, after) = recover(&full[..cut]);
+            let recovery = outcome.expect("a whole file recovers");
+            assert!(recovery.is_whole(), "{recovery:?}");
+            assert_eq!(recovery.kept_bytes, u64::try_from(cut).expect("a length"));
+            assert_eq!((recovery.units_lost, recovery.torn_bytes), (0, 0));
+            assert_eq!(after, &full[..cut]);
+            assert_eq!(records_of(&after), records);
+        }
+    }
+
+    /// INVARIANT: a cut at any byte of a flush leaves a file that reads whole. The
+    /// pages whose envelope frame is whole stay, every byte after them goes, and the
+    /// bytes kept and dropped add to the length cut. The units written without their
+    /// envelope are counted as the loss.
+    #[test]
+    fn a_cut_inside_a_flush_keeps_only_pages_with_a_whole_envelope_and_counts_the_loss() {
+        let (full, first) = two_flushes();
+        // The envelope frame ends where the second page first reads back: the least
+        // cut that keeps four records, found by bisection because a kept count only
+        // grows with the cut.
+        let keeps_page = |cut: usize| records_of(&recover(&full[..cut]).1) == 4;
+        let (mut low, mut high) = (first, full.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if keeps_page(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        for cut in (first..full.len()).step_by(7).chain([low]) {
+            let (outcome, after) = recover(&full[..cut]);
+            let recovery = outcome.expect("a cut file recovers");
+            assert_eq!(
+                recovery.kept_bytes + recovery.dropped_bytes,
+                u64::try_from(cut).expect("a length")
+            );
+            assert_eq!(after.len() as u64, recovery.kept_bytes);
+            assert!(recovery.units_lost <= 1, "{cut}: {recovery:?}");
+            let records = records_of(&after);
+            assert_eq!(records, if cut >= low { 4 } else { 2 }, "{cut}");
+            assert_eq!(recovery.records_lost_at_least(), recovery.units_lost);
+        }
+        // Cut one byte short of the second page's envelope frame: its unit is whole,
+        // so one page is lost, and the cut frame's bytes are reported.
+        let envelope_end = low;
+        let (outcome, after) = recover(&full[..envelope_end - 1]);
+        let recovery = outcome.expect("a cut file recovers");
+        assert_eq!(after.len(), first);
+        assert_eq!(recovery.units_lost, 1);
+        assert!(recovery.torn_bytes > 0, "{recovery:?}");
+        // A cut inside the first unit's frame drops only that frame's bytes.
+        let (outcome, after) = recover(&full[..first + 5]);
+        let recovery = outcome.expect("a cut file recovers");
+        assert_eq!(
+            (after.len(), recovery.dropped_bytes, recovery.torn_bytes),
+            (first, 5, 5)
+        );
+        assert_eq!(recovery.units_lost, 0);
+    }
+
+    /// INVARIANT: an empty file is a segment whose creation was cut and loses
+    /// nothing; a prefix of the header is dropped whole, and bytes that are not
+    /// the header are refused and left in place.
+    #[test]
+    fn a_file_cut_inside_or_before_its_header_recovers_to_nothing() {
+        let (full, _) = two_flushes();
+        let (outcome, after) = recover(&[]);
+        let recovery = outcome.expect("an empty file recovers");
+        assert!(recovery.is_whole() && after.is_empty(), "{recovery:?}");
+        let (outcome, after) = recover(&full[..5]);
+        let recovery = outcome.expect("a header prefix recovers");
+        assert_eq!((recovery.kept_bytes, recovery.dropped_bytes), (0, 5));
+        assert!(after.is_empty());
+        let foreign = b"not a segment, but long enough to pass the header length";
+        let (outcome, after) = recover(foreign);
+        assert!(
+            matches!(outcome, Err(RecoverError::Damaged(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(after, foreign);
+    }
+}
+
+/// INVARIANT: a file written by an earlier PurRDF release reads to the pages and
+/// records it was written with, and recovery leaves it whole. The fixture
+/// `fixtures/written_5_1_1.gts` was written by this module's writer over purrdf-gts
+/// 5.1.1 from the two flushes below.
+#[test]
+fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
+    let bytes = include_bytes!("fixtures/written_5_1_1.gts");
+    let segment = read(bytes, SEQUENCE).expect("the fixture reads");
+    assert_eq!(segment.end.state, SegmentEndState::AtValidCommit);
+    assert_eq!(segment.end.trailing_bytes, 0);
+    let pages: Vec<(Format, Vec<&[u8]>)> = segment
+        .pages
+        .iter()
+        .map(|page| (page.format, page.records().collect()))
+        .collect();
+    let expected: Vec<(Format, Vec<&[u8]>)> = vec![
+        (Format::Log, vec![&b"one\n"[..], b"two\n", b"three\n"]),
+        (Format::Opaque, vec![&b"a\nb"[..], b"\0c\n", b"last"]),
+        (Format::Log, vec![&b"four\n"[..]]),
+    ];
+    assert_eq!(pages, expected);
+    assert_eq!(segment.pages[0].event_ms, Some((5, 9)));
+    // The file has no `sourceTimes` row, so every source time reads as absent.
+    assert!(segment.pages.iter().all(|page| {
+        (0..page.record_count())
+            .all(|record| usize::try_from(record).is_ok_and(|at| page.source_time_ns(at).is_none()))
+    }));
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join(SEQUENCE.file_name());
+    std::fs::write(&path, bytes).expect("the fixture is copied");
+    let recovery = super::recover_pages(&path).expect("the fixture recovers");
+    assert!(recovery.is_whole(), "{recovery:?}");
+}
+
+/// The end offset of each `Quads` frame of the file bytes.
+fn quads_frame_ends(bytes: &[u8]) -> Vec<u64> {
+    use purrdf::gts::v2::{
+        ReadCapacity,
+        forward::{Event, Stream},
+    };
+    let mut ends = Vec::new();
+    Stream::new(ReadCapacity::default())
+        .feed(bytes, |event| {
+            if let Event::Frame {
+                frame_type: Some(2),
+                offset,
+                length,
+                ..
+            } = event
+            {
+                ends.push(offset + length);
+            }
+        })
+        .expect("the file walks");
+    ends
+}
+
+/// Append one flush of `pages` pages of the most rows a page has: two records that are
+/// not line framed, a source time and its own source, which gives 11 rows.
+fn append_pages_of_eleven_rows(writer: &mut SegmentWriter, pages: usize) {
+    let sources: Vec<SegmentSource> = (0..pages)
+        .map(|n| SegmentSource::new(&format!("s{n}")).expect("a source"))
+        .collect();
+    let times = [5_000_000_i64, 9_000_000];
+    let batches: Vec<SegmentBatch<'_>> = sources
+        .iter()
+        .map(|source| {
+            SegmentBatch::new(source, Format::Opaque, 7, b"abcde", &[2, 5])
+                .with_source_times(&times)
+        })
+        .collect();
+    writer.append(&batches).expect("one flush");
+}
+
+/// INVARIANT: the pages of one row group, at the most 11 rows each, are written as
+/// exactly one `Quads` frame. PurRDF starts a second frame past 4,095 rows, as observed
+/// on purrdf-gts 5.1.1 and confirmed here on the locked release: a group of one more
+/// page than the bound holds 373 x 11 = 4,103 rows and is written as two.
+#[test]
+fn the_most_pages_of_a_row_group_fit_one_quads_frame() {
+    use super::layout::GROUP_PAGES_MAX;
+    assert_eq!(GROUP_PAGES_MAX, 372);
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append_pages_of_eleven_rows(&mut writer, GROUP_PAGES_MAX);
+    let bytes = file_bytes(dir.path());
+    assert_eq!(quads_frame_ends(&bytes).len(), 1, "one frame at the bound");
+    let read = read(&bytes, SEQUENCE).expect("the file reads");
+    assert_eq!(read.pages.len(), GROUP_PAGES_MAX);
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    writer.set_group_pages_max(GROUP_PAGES_MAX + 1);
+    append_pages_of_eleven_rows(&mut writer, GROUP_PAGES_MAX + 1);
+    assert_eq!(
+        quads_frame_ends(&file_bytes(dir.path())).len(),
+        2,
+        "two frames one page past the bound"
+    );
+}
+
+/// INVARIANT: a cut that ends after the first of two `Quads` frames of one row group
+/// ends inside a page's rows. Recovery drops that frame and leaves a file that reads,
+/// where it used to report the cut whole.
+#[test]
+fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    // The writer's own bound keeps a group under one frame; raise it to write the
+    // group PurRDF splits.
+    writer.set_group_pages_max(585);
+    let sources: Vec<SegmentSource> = (0..585)
+        .map(|n| SegmentSource::new(&format!("s{n}")).expect("a source"))
+        .collect();
+    let events = [5_000_000_i64, 9_000_000];
+    let batches: Vec<SegmentBatch<'_>> = sources
+        .iter()
+        .map(|source| {
+            SegmentBatch::new(source, Format::Opaque, 7, b"abcde", &[2, 5])
+                .with_source_times(&events)
+        })
+        .collect();
+    writer
+        .append(&batches)
+        .expect("one flush of pages of eleven rows");
+    let bytes = file_bytes(dir.path());
+    let ends = quads_frame_ends(&bytes);
+    assert_eq!(ends.len(), 2, "PurRDF splits the group in two frames");
+    let first = usize::try_from(ends[0]).expect("an offset");
+    assert!(
+        read(&bytes[..first], SEQUENCE).is_err(),
+        "the cut splits a page"
+    );
+
+    let path = dir.path().join("cut.gts");
+    std::fs::write(&path, &bytes[..first]).expect("the cut file");
+    let recovery = super::recover_pages(&path).expect("the cut recovers");
+    let after = std::fs::read(&path).expect("the recovered file");
+    assert_eq!(
+        recovery.kept_bytes,
+        u64::try_from(after.len()).expect("a length")
+    );
+    assert!(recovery.dropped_bytes > 0, "{recovery:?}");
+    assert_eq!(
+        read(&after, SEQUENCE)
+            .expect("the recovered file reads")
+            .pages
+            .len(),
+        0
     );
 }

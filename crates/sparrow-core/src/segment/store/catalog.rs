@@ -192,8 +192,8 @@ impl Catalog {
                 "a segment the state file does not describe is read to its last valid frame"
             );
         }
-        let length = if recover && trailing > 0 {
-            super::directory::recover_tail(&self.dir, sequence, &bytes, trailing)?
+        let length = if recover && (trailing > 0 || segment.end.unnamed_blobs > 0) {
+            super::directory::recover_torn_tail(&self.dir, sequence)?
         } else {
             u64::try_from(bytes.len()).map_err(|_| {
                 Error::new(
@@ -222,7 +222,7 @@ impl Catalog {
     }
 
     /// Set the catalogued size of the described segment `sequence` to `length` after the
-    /// open recovered its tail. Its records and receipt range are unchanged: the moved
+    /// open recovered its tail. Its records and receipt range are unchanged: the dropped
     /// bytes held no complete frame.
     ///
     /// # Errors

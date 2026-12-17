@@ -28,10 +28,11 @@ pub(super) enum Predicate {
     First,
     Records,
     Lengths,
+    SourceTimes,
 }
 
 impl Predicate {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Digest,
         Self::Source,
         Self::Format,
@@ -42,6 +43,7 @@ impl Predicate {
         Self::First,
         Self::Records,
         Self::Lengths,
+        Self::SourceTimes,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -56,6 +58,7 @@ impl Predicate {
             Self::First => "first",
             Self::Records => "records",
             Self::Lengths => "lengths",
+            Self::SourceTimes => "sourceTimes",
         }
     }
 
@@ -162,4 +165,27 @@ pub(super) fn decode_lengths(
         return Err(FramingFault::LengthsSum { sum, blob });
     }
     Ok(ends)
+}
+
+/// The `sourceTimes` value for these source times: each as eight bytes, little-endian.
+pub(super) fn encode_source_times(times: impl Iterator<Item = i64>) -> Vec<u8> {
+    times.flat_map(i64::to_le_bytes).collect()
+}
+
+/// The source times of a `sourceTimes` value of `records` records.
+///
+/// Returns `None` when the value is not exactly eight bytes per record.
+pub(super) fn decode_source_times(value: &[u8], records: u64) -> Option<Vec<i64>> {
+    if u64::try_from(value.len()).ok()? != records.checked_mul(8)? {
+        return None;
+    }
+    Some(
+        value
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(i64::from_le_bytes)
+            .collect(),
+    )
 }

@@ -13,6 +13,7 @@ mod envelope;
 mod error;
 mod layout;
 mod reader;
+mod recover;
 mod sink;
 mod store;
 pub(crate) use store::find;
@@ -29,10 +30,13 @@ pub use error::{
     CutBack, EndsFault, FramingFault, PageFault, RowFault, SegmentDamage, SegmentError, SyncReport,
 };
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
+pub use recover::{RecoverError, SegmentRecovery, recover_pages};
 pub use store::{
     AppendReceipt, Clock, Delivery, RollCounts, SUBSCRIBER_HELD_BYTES, SegmentStore, StoreAppender,
     StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush,
     TailRecord,
 };
-pub use types::{Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource};
+pub use types::{
+    NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource,
+};
 pub use writer::{SegmentCloseFailure, SegmentClosed, SegmentSyncHandle, SegmentWriter};
