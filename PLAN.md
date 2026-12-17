@@ -27,6 +27,15 @@ replacement isolated from deployed stores until the [clean installation](MIGRATI
 | 7. Simplify | Make shards the sole production path. Remove the database, artifact RPCs, import journals, projections, postings, pins, archive encoder and their maintenance jobs. | Production callers and packages use one implementation. No conversion, backfill, old-store reader or dual-write path ships. |
 | 8. Qualify | Rehearse an empty installation at service limits. Run the full replay and then activate sources in cohorts. | Meet the workload checks below before live use. Verify coverage and resource counters at each cohort before expanding. |
 
+## Test fate
+
+A test that asserts only the database format's internal shape (artifact rows, publication states,
+handoff phases, pins, watermarks, graph forms) is removed with the route it tests. A test that
+asserts what the log service owes whatever the format (nothing lost, nothing duplicated, search
+finds a record, the archive holds it, a forwarder resumes without loss) is rewritten against the
+segment route in the stage that builds its feature. The number of tests that fail before stage 7
+is not the work owed.
+
 ## Measurement contract
 
 Use identical input, arrival order, hardware, filesystem, service limits and

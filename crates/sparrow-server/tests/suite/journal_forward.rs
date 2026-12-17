@@ -201,10 +201,41 @@ fn forwarder_command(dir: &Path, last: Option<u64>, gate: Option<&Path>) -> Comm
     command
 }
 
-fn run_forwarder(dir: &Path, last: Option<u64>) -> Child {
-    forwarder_command(dir, last, None)
-        .spawn()
-        .expect("start the forwarder child")
+/// A forwarder child that is SIGKILLed with its process group and reaped when the guard drops,
+/// so a test that panics before its explicit kill leaves no forwarder running.
+struct Forwarder(Child);
+
+impl std::ops::Deref for Forwarder {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Forwarder {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let pid = rustix::process::Pid::from_child(&self.0);
+            // Best effort during unwinding: the group may already have exited, and a panic
+            // in drop would abort the test binary.
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn run_forwarder(dir: &Path, last: Option<u64>) -> Forwarder {
+    Forwarder(
+        forwarder_command(dir, last, None)
+            .spawn()
+            .expect("start the forwarder child"),
+    )
 }
 
 /// SIGKILL the forwarder's whole process group, including its `journalctl`.

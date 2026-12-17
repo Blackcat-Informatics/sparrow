@@ -236,6 +236,19 @@ local. A `.partial` file from an interrupted copy is overwritten by the next pas
 to run when the archive directory is not on its own mount, and then copies and deletes nothing.
 A scratch-role daemon runs the pass into `segments/<store id>` under its archive directory.
 
+### 4.4 Intake contracts
+
+The tail of a file keeps one fact per file: how far it has read. The offset is stored beside
+the tail's own state and is written only after the segment write that covers it. It is not part
+of the segment format. A restart reads from the last written offset, so a line may be stored
+again; a log store accepts that.
+
+Each record carries the source host and the receiving path as ordinary fields, which a search
+can filter on. No other provenance is stored with a record, and no chain of custody is kept.
+
+A record is stamped with its receipt time at admission. The archive fence is not part of the
+intake path, so a record is never refused or restamped for the archive's state.
+
 ## 5. Queue and appender
 
 - `StoreAppender` is cloneable. `append` takes the owned batches of one request (a
