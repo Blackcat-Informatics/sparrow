@@ -2320,8 +2320,65 @@ impl Store {
             )
         })?;
         let source = crate::segment::SegmentSource::new(source)?;
-        let batch = crate::segment::StoreBatch::new(source, format, bytes.to_vec(), ends);
+        let times = self.segment_source_times(source.as_str(), format, bytes, &ends)?;
+        let batch = crate::segment::StoreBatch::new(source, format, bytes.to_vec(), ends)
+            .with_source_times(times);
         Ok(Some(segments.appender().append(vec![batch])?))
+    }
+
+    /// The source time of each record of an acceptance, in Unix nanoseconds, as the source's
+    /// bound time profile reads it from the record as it arrives. A record with no time, or a
+    /// source with no profile, has [`NO_SOURCE_TIME_NS`](crate::NO_SOURCE_TIME_NS). The
+    /// profile is read from a snapshot, so no writer lock is taken.
+    fn segment_source_times(
+        &self,
+        source: &str,
+        format: crate::format::Format,
+        bytes: &[u8],
+        ends: &[usize],
+    ) -> Result<Vec<i64>, Error> {
+        let snapshot = self.unlocked.db.snapshot();
+        let profile =
+            source_time::time_profile(&store_counters::Reader::snapshot(&snapshot), source)?;
+        let Some(profile) = profile else {
+            return Ok(vec![crate::NO_SOURCE_TIME_NS; ends.len()]);
+        };
+        let json = if profile.log_capture.is_none()
+            && matches!(
+                format,
+                crate::format::Format::Jsonl | crate::format::Format::Json
+            ) {
+            Some(crate::projection::json_profile()?)
+        } else {
+            None
+        };
+        let name = format.to_string();
+        let mut start = 0;
+        ends.iter()
+            .map(|&end| {
+                let record = &bytes[start..end];
+                start = end;
+                let length = record.len() as u64;
+                let facts = json
+                    .as_ref()
+                    .map(|json| {
+                        crate::projection::json_facts(Some(record), length, "segment", json)
+                            .map(|(facts, _)| facts)
+                    })
+                    .transpose()?;
+                let time = source_time::capture(
+                    Some(&profile),
+                    facts.as_ref(),
+                    (name.as_str(), Some(record)),
+                    0,
+                    length,
+                )?;
+                Ok(time
+                    .millis()
+                    .and_then(|millis| i64::try_from(millis).ok()?.checked_mul(1_000_000))
+                    .unwrap_or(crate::NO_SOURCE_TIME_NS))
+            })
+            .collect()
     }
 
     /// The descriptor limit at open and the table cache bound derived from it.

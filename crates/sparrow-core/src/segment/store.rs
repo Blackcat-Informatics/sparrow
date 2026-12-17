@@ -169,6 +169,7 @@ pub struct StoreBatch {
     format: Format,
     bytes: Vec<u8>,
     ends: Vec<usize>,
+    source_times_ns: Vec<i64>,
 }
 
 impl StoreBatch {
@@ -186,7 +187,18 @@ impl StoreBatch {
             format,
             bytes,
             ends,
+            source_times_ns: Vec::new(),
         }
+    }
+
+    /// The source time of each record: UTC nanoseconds since the Unix epoch, or
+    /// [`NO_SOURCE_TIME_NS`](super::NO_SOURCE_TIME_NS) for a record whose time is unknown.
+    /// The store checks the count and the values when the request is appended. A batch
+    /// without this call has no source times.
+    #[must_use]
+    pub fn with_source_times(mut self, source_times_ns: Vec<i64>) -> Self {
+        self.source_times_ns = source_times_ns;
+        self
     }
 
     /// The batch as the segment writer takes it, received at `received_at_ms`.
@@ -198,6 +210,7 @@ impl StoreBatch {
             &self.bytes,
             &self.ends,
         )
+        .with_source_times(&self.source_times_ns)
     }
 
     fn records(&self) -> usize {

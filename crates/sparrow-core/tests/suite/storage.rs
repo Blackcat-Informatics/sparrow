@@ -28384,6 +28384,58 @@ fn a_tail_batch_through_the_segment_route_advances_its_checkpoint_once() {
     assert_eq!(records(), 3);
 }
 
+/// Value: a scratch segment store records each record's source time as the source's time
+/// profile reads it when the record arrives. Protects: a JSON field mapped in Unix
+/// milliseconds is stored in nanoseconds, a record whose field is missing and every record
+/// of a source with no profile store no time, and the pages hold one entry per record.
+#[test]
+fn a_scratch_segment_stores_the_source_time_each_record_arrives_with() {
+    use sparrow_core::{InstanceRole, SegmentSequence, TimeRepresentation, read_segment};
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        dir.path(),
+        Config {
+            instance_role: Some(InstanceRole::Scratch),
+            ..config()
+        },
+    )
+    .unwrap();
+    store.open_segment_store(segments.path()).unwrap();
+    store
+        .define_time_profile("timed", "/t", TimeRepresentation::UnixMillis)
+        .unwrap();
+    let ingest = |request: &str, source: &str, body: &[u8]| {
+        store.ingest(request, source, "jsonl", body, 1).unwrap();
+    };
+    ingest(
+        "intake-1",
+        "timed",
+        b"{\"t\":1500}\n{\"n\":1}\n{\"t\":2000}\n",
+    );
+    ingest("intake-2", "untimed", b"{\"t\":1500}\n");
+
+    let file = std::fs::read_dir(segments.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "gts"))
+        .unwrap();
+    let sequence: u64 = file.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let read = read_segment(&bytes, SegmentSequence::new(sequence)).unwrap();
+    let times: Vec<Option<i64>> = read
+        .pages
+        .iter()
+        .flat_map(|page| {
+            (0..page.record_count() as usize).map(move |record| page.source_time_ns(record))
+        })
+        .collect();
+    assert_eq!(
+        times,
+        [Some(1_500_000_000), None, Some(2_000_000_000), None]
+    );
+}
+
 /// Value: the segment route's search answers a rare literal, a common phrase and a receipt
 /// window as an exhaustive pass over the same records does. Protects: exact byte literals
 /// within one record (binary bytes, duplicate content and raw JSON escapes included),
