@@ -15,7 +15,7 @@ use std::{
 
 use purrdf::gts::v2::{
     FrameType, ReadCapacity,
-    forward::{Event, Stream},
+    forward::{ArrivalKind, Event, Stream, Value},
 };
 
 use super::{
@@ -118,9 +118,18 @@ impl From<RecoverError> for SegmentError {
     }
 }
 
+/// The most rows PurRDF writes in one `Quads` frame. A longer row group is split
+/// into frames of this many rows, so a frame of exactly this many rows may end in
+/// the middle of a page's rows. Observed in purrdf-gts 5.1: a row group of pages of
+/// ten rows splits at 410 pages, which is 4,100 rows.
+const QUADS_FRAME_ROWS: u64 = 4095;
+
 /// Where the last complete page ends, and what follows it.
 #[derive(Debug)]
 struct Scan {
+    /// The end and row count of the last `Quads` frame, until the frame after it
+    /// shows whether it ended its row group.
+    open_quads: Option<(u64, u64)>,
     keep: u64,
     frames_end: u64,
     units_lost: u64,
@@ -128,14 +137,36 @@ struct Scan {
 }
 
 impl Scan {
+    /// A `Quads` frame ends its row group, and so every page in it is whole, when it
+    /// holds fewer rows than a frame takes or the frame after it is not a `Quads`
+    /// frame. Keep it then.
+    fn settle_quads(&mut self, next_is_quads: bool) {
+        if let Some((end, rows)) = self.open_quads.take()
+            && (rows < QUADS_FRAME_ROWS || !next_is_quads)
+        {
+            self.keep = end;
+            self.units_lost = 0;
+        }
+    }
+
+    /// The end of the stream: the last `Quads` frame ends its group only when it is
+    /// short.
+    fn finish(&mut self) {
+        if let Some((end, rows)) = self.open_quads.take()
+            && rows < QUADS_FRAME_ROWS
+        {
+            self.keep = end;
+            self.units_lost = 0;
+        }
+    }
+
     fn frame(&mut self, kind: Option<u64>, offset: u64, length: u64) {
         let end = offset.saturating_add(length);
         self.frames_end = self.frames_end.max(end);
-        match kind.and_then(FrameType::from_code) {
-            Some(FrameType::Quads) => {
-                self.keep = end;
-                self.units_lost = 0;
-            }
+        let kind = kind.and_then(FrameType::from_code);
+        self.settle_quads(kind == Some(FrameType::Quads));
+        match kind {
+            Some(FrameType::Quads) => self.open_quads = Some((end, 0)),
             // The commit that closes a flush is kept with the pages it commits.
             Some(FrameType::Commit) if offset == self.keep => self.keep = end,
             Some(FrameType::Blob) => self.units_lost += 1,
@@ -149,7 +180,8 @@ impl Scan {
 /// The file is read once in chunks of 64 KiB, so the recovery holds no more of it
 /// than PurRDF's forward reader does. A page is complete when the row group that
 /// carries its envelope is whole: the recovery keeps every page whose envelope
-/// frame is whole and drops every byte after the last one, including units whose
+/// frame is whole, where a frame of 4,095 rows counts only when a
+/// frame other than a `Quads` frame follows it, and drops every byte after the last one, including units whose
 /// envelope was cut. When bytes are dropped the file is truncated and synced; a
 /// whole file is not written.
 ///
@@ -201,6 +233,7 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
         });
     }
     let mut scan = Scan {
+        open_quads: None,
         keep: header_length,
         frames_end: header_length,
         units_lost: 0,
@@ -224,6 +257,7 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
                 source: Arc::new(ReadFailure(format!("{error:?}"))),
             })?;
     }
+    scan.finish();
     if scan.unclean_frames != 0 {
         return Err(RecoverError::Damaged(SegmentDamage::FrameFailures {
             count: scan.unclean_frames,
@@ -272,6 +306,11 @@ fn observe(scan: &mut Scan, event: Event<'_>) {
             }
         }
         Event::Content { checks, .. } if checks.unit_mismatches != 0 => scan.unclean_frames += 1,
+        Event::Arrival(arrival, Value::Row(_)) if arrival.kind == ArrivalKind::Row => {
+            if let Some((_, rows)) = &mut scan.open_quads {
+                *rows += 1;
+            }
+        }
         _ => {}
     }
 }
