@@ -854,3 +854,71 @@ mod recovery {
         assert_eq!(after, foreign);
     }
 }
+
+/// INVARIANT: a cut that ends after the first of two `Quads` frames of one row group
+/// ends inside a page's rows. Recovery drops that frame and leaves a file that reads,
+/// where it used to report the cut whole.
+#[test]
+fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads() {
+    use purrdf::gts::v2::{
+        ReadCapacity,
+        forward::{Event, Stream},
+    };
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    // The writer's own bound keeps a group under one frame; raise it to write the
+    // group PurRDF splits.
+    writer.set_group_pages_max(585);
+    let sources: Vec<SegmentSource> = (0..585)
+        .map(|n| SegmentSource::new(&format!("s{n}")).expect("a source"))
+        .collect();
+    let events = [Some(5_u64), Some(9)];
+    let batches: Vec<SegmentBatch<'_>> = sources
+        .iter()
+        .map(|source| {
+            SegmentBatch::new(source, Format::Opaque, 7, b"abcde", &[2, 5])
+                .with_event_times(&events)
+        })
+        .collect();
+    writer
+        .append(&batches)
+        .expect("one flush of pages of ten rows");
+    let bytes = file_bytes(dir.path());
+    let mut ends = Vec::new();
+    Stream::new(ReadCapacity::default())
+        .feed(&bytes, |event| {
+            if let Event::Frame {
+                frame_type: Some(2),
+                offset,
+                length,
+                ..
+            } = event
+            {
+                ends.push(offset + length);
+            }
+        })
+        .expect("the file walks");
+    assert_eq!(ends.len(), 2, "PurRDF splits the group in two frames");
+    let first = usize::try_from(ends[0]).expect("an offset");
+    assert!(
+        read(&bytes[..first], SEQUENCE).is_err(),
+        "the cut splits a page"
+    );
+
+    let path = dir.path().join("cut.gts");
+    std::fs::write(&path, &bytes[..first]).expect("the cut file");
+    let recovery = super::recover_pages(&path).expect("the cut recovers");
+    let after = std::fs::read(&path).expect("the recovered file");
+    assert_eq!(
+        recovery.kept_bytes,
+        u64::try_from(after.len()).expect("a length")
+    );
+    assert!(recovery.dropped_bytes > 0, "{recovery:?}");
+    assert_eq!(
+        read(&after, SEQUENCE)
+            .expect("the recovered file reads")
+            .pages
+            .len(),
+        0
+    );
+}
