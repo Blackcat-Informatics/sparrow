@@ -608,14 +608,19 @@ fn a_segment_closed_past_the_roll_threshold_by_one_flush_compacts() {
 
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
-    let source = SegmentSource::new("unit").expect("a valid source");
+    let sources: Vec<SegmentSource> = (0..5)
+        .map(|index| SegmentSource::new(&format!("unit{index}")).expect("a valid source"))
+        .collect();
     let words = ["alpha\n", "beta\n", "gamma\n", "delta\n", "omega\n"];
     let ends: Vec<[usize; 1]> = words.iter().map(|word| [word.len()]).collect();
     let batches: Vec<SegmentBatch<'_>> = words
         .iter()
         .zip(&ends)
+        .zip(&sources)
         .zip(1..)
-        .map(|((word, end), at)| SegmentBatch::new(&source, Format::Log, at, word.as_bytes(), end))
+        .map(|(((word, end), source), at)| {
+            SegmentBatch::new(source, Format::Log, at, word.as_bytes(), end)
+        })
         .collect();
     writer.append(&batches).expect("one flush");
     writer.close().expect("the segment closes");
@@ -625,7 +630,7 @@ fn a_segment_closed_past_the_roll_threshold_by_one_flush_compacts() {
         .expect("the file reads")
         .pages
         .len();
-    assert_eq!(pages, 5, "five receipt times are five pages");
+    assert_eq!(pages, 5, "five sources are five pages");
 
     let threshold_only = compact(
         &original,

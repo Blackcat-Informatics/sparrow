@@ -121,6 +121,126 @@ async fn loopback_http_mcp_discovers_and_searches_logs() {
         .await;
 }
 
+/// The CLI and the MCP records search answer a segment-route literal search as an exhaustive
+/// pass over the ingested lines does. Protects: both front ends return the same record ids in
+/// the same order as the exhaustive filter, the same byte-literal match kind, and the same
+/// explicit truncation (limited execution, incomplete certainty, unknown count) at a limit.
+#[tokio::test(flavor = "current_thread")]
+async fn cli_and_mcp_records_search_agree_with_the_exhaustive_scan_on_the_segment_route() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let segments = dir.path().join("segments");
+            std::fs::create_dir(&segments).unwrap();
+            let config = write_server_config(dir.path(), &data, &socket);
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "instance_role = \"scratch\"\nsegment_store_path = \"{}\"\n",
+                segments.display()
+            ));
+            std::fs::write(&config, text).unwrap();
+            let _daemon = start(&config, &socket).await;
+
+            let lines: Vec<String> = (0..60)
+                .map(|index| match index {
+                    41 => "event id-7f3a9c failed".to_owned(),
+                    index if index % 4 == 0 => format!("event {index} disk error"),
+                    index => format!("event {index} ok"),
+                })
+                .collect();
+            let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            let connection = sparrow_server::connect(&socket).await.unwrap();
+            let mut request = connection.client.ingest_request();
+            let mut input = request.get().init_request();
+            input.set_request_id("agree-1");
+            input.set_source("agree");
+            input.set_format(wire::Format::Log);
+            input.set_bytes(body.as_bytes());
+            let response = request.send().promise.await.unwrap();
+            let artifact = super::rpc_ok(response.get().unwrap().get_result().unwrap());
+            let sequence = match artifact.get_segment_receipt().unwrap().which().unwrap() {
+                wire::optional_segment_receipt::Value(value) => value.unwrap().get_sequence(),
+                wire::optional_segment_receipt::Absent(()) => panic!("no segment receipt"),
+            };
+            let expected = |literal: &str, limit: usize| -> Vec<String> {
+                lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line.contains(literal))
+                    .take(limit)
+                    .map(|(ordinal, _)| format!("segment:{sequence:020}:{ordinal}"))
+                    .collect()
+            };
+
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+                .arg(&socket)
+                .args(["mcp", "--http", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .admitted_spawn()
+                .unwrap();
+            let mut ready = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
+            )
+            .await
+            .expect("HTTP MCP startup timed out")
+            .unwrap();
+            let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
+                .strip_suffix("/mcp").unwrap().parse().unwrap();
+            let host = address.to_string();
+            let call = |arguments: String| {
+                let host = host.clone();
+                async move {
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"records_search","arguments":{arguments}}}}}"#
+                    );
+                    let (status, _, body) = exchange(address, "POST", &host, "MCP-Protocol-Version: 2025-11-25\r\n", &body).await;
+                    assert_eq!(status, 200);
+                    let response = decode(&body);
+                    assert_eq!(response["result"]["isError"].as_bool(), Some(false), "{response:?}");
+                    response["result"]["structuredContent"].clone()
+                }
+            };
+            let ids = |answer: &Value| -> Vec<String> {
+                answer["rows"].as_array().unwrap().iter()
+                    .map(|row| row["record_id"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+
+            for (literal, limit, truncated) in [("id-7f3a9c", 100, false), ("disk error", 100, false), ("disk error", 3, true)] {
+                let limit_text = limit.to_string();
+                let cli = cli(
+                    &socket,
+                    &["records", "--source", "agree", "--text", literal, "--limit", &limit_text],
+                );
+                let mcp = call(format!(
+                    r#"{{"source":"agree","text":"{literal}","limit":{limit}}}"#
+                ))
+                .await;
+                let want = expected(literal, limit);
+                assert_eq!(ids(&cli), want, "{literal} cli");
+                assert_eq!(ids(&mcp), want, "{literal} mcp");
+                for answer in [&cli, &mcp] {
+                    assert_eq!(answer["text"]["ranking"]["analyzer"].as_str(), Some("byte-literal"));
+                    assert_eq!(answer["text"]["ranking"]["terms"][0].as_str(), Some(literal));
+                    let (execution, certainty) = if truncated { ("limited", "incomplete") } else { ("complete", "exact") };
+                    assert_eq!(answer["receipt"]["execution"].as_str(), Some(execution), "{literal}");
+                    assert_eq!(answer["receipt"]["certainty"].as_str(), Some(certainty), "{literal}");
+                    assert_eq!(answer["qualified_records"].is_null(), truncated, "{literal}");
+                }
+                assert_eq!(cli["rows"], mcp["rows"]);
+                assert_eq!(cli["qualified_records"], mcp["qualified_records"]);
+                assert_eq!(cli["receipt"]["execution"], mcp["receipt"]["execution"]);
+            }
+            child.kill().await.unwrap();
+        })
+        .await;
+}
+
 async fn exchange(
     address: SocketAddr,
     method: &str,

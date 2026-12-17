@@ -49,8 +49,30 @@ allocation by reference to this document.
 ## 1. Status
 
 The stored format is fixed. A scratch-role daemon configured with `segment_store_path`
-appends its inline intake to this store, and its `sequenceRead` method reads from it; a
-production daemon never opens it. The scratch contract, including its at-least-once
+takes its inline intake through this store alone, with no database row read or written and
+no writer lock, and its `sequenceRead` method reads from it; a production daemon never opens
+it and takes intake through the database. A retried request is appended again.
+
+Tail origins are the one exception to the no-database-write rule. The tail checkpoint is one
+shared database row that the tail reader and the replay check read, and the file forwarders
+carry most of the traffic, so a tail batch is appended to the segment store first and its
+checkpoint row is committed to the database after the append. A batch the checkpoint refuses,
+a replay among them, is refused with `CONFLICT` before anything is appended. A crash between
+the append and the commit leaves the checkpoint behind the segment, and the retry appends the
+records again.
+
+A scratch daemon answers `recordsSearch` by an exhaustive scan of its segment store, one
+segment at a time, with no index. A record's identity is `segment:<sequence>:<ordinal>`, the
+sequence as 20 decimal digits. The query text is an exact byte literal verified within each
+record; at most one field constraint without a parent binding applies; the receipt interval
+and sources select records. An event interval, a second field, a parent binding, a selection
+other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
+grouping and a cursor are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
+caps the rows; a result over it is cut at the limit, reported as limited and incomplete with
+an unknown qualified count. The text section names the match: profile `literal`, analyzer
+`byte-literal`. A daemon without a segment store answers from the database.
+
+The scratch contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#scratch-segment-receipt-and-read-back-schemas-75-and-76). The
 default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
@@ -197,10 +219,13 @@ sequence still yields a higher sequence.
 - Each batch is checked by the segment writer's own input check before the request is
   queued, so a refused request fails only itself, with `INVALID_ARGUMENT` for
   inconsistent record ends and `RESOURCE_LIMIT`, not retryable, for a record over the
-  record bound of the segment format. A request never reaches a flush it could fail.
+  record bound of the segment format. Each request refused for the record bound is
+  counted once in `refused_over_limit`. A request never reaches a flush it could fail.
 - The queue is bounded by the number of requests and by the bytes of their records. A
-  full queue blocks the caller: that is the store's back pressure, and neither bound
-  refuses a request. A request larger than the byte bound joins an empty queue.
+  full queue holds the caller for at most `admit_wait` (default 5 s). When the wait
+  ends the request is refused with `RESOURCE_LIMIT`, which is retryable, and counted in
+  `refused_overloaded`; none of its records is stored and the requests behind it keep
+  their order. A request larger than the byte bound joins an empty queue.
   Requests are admitted in arrival order, so a smaller request does not pass a waiting
   larger one.
 - Control messages between the threads are not held behind these bounds. The writer
@@ -337,7 +362,8 @@ flushes; the pages written; the most records in one flush; the segments closed b
 shutdown by cause (records, bytes, age, exhausted, failure); the roll time, which is
 the time spent closing rolled segments, as section 6 states; the seal wait, which is the
 time the writer thread spends in admission before it hands over a segment, including
-the lock overhead when it does not wait; the syncs and their total time; the segments
+the lock overhead when it does not wait; the syncs and their total time; the requests
+refused for a record over the record bound; the segments
 failed by a write or an encoding; the segments counted as failed syncs; and the records
 of unknown durability.
 
@@ -358,6 +384,7 @@ of unknown durability.
 | rolled segments awaiting their seal | 2 |
 | requests in the queue | 256 |
 | record bytes in the queue | 64 MiB |
+| wait for room in the queue | 5 s |
 | records in a flush | 65,536 |
 | record bytes in a flush | 16 MiB |
 | record bytes one subscriber holds | 64 MiB |

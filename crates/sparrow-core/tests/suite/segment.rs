@@ -68,7 +68,6 @@ impl Owned {
 struct Found {
     source: String,
     format: Format,
-    at: u64,
     bytes: Vec<u8>,
 }
 
@@ -84,7 +83,6 @@ fn found_records(read: &SegmentRead<'_>) -> Vec<Found> {
             found.push(Found {
                 source: page.source.to_string(),
                 format: page.format,
-                at: page.received_at_ms,
                 bytes: record.to_vec(),
             });
         }
@@ -104,7 +102,6 @@ fn assert_ranges(found: &[Found], flush: &[Owned], ranges: &[Range<Ordinal>]) {
             .map(|bytes| Found {
                 source: batch.source.to_string(),
                 format: batch.format,
-                at: batch.at,
                 bytes: bytes.to_vec(),
             })
             .collect();
@@ -233,6 +230,120 @@ fn every_record_reads_back_exactly_and_ranges_name_the_records() {
     assert_eq!(ranges_two[0].end, ranges_two[2].start);
 }
 
+/// A page takes the records of one source and format whatever their receipt
+/// times, cut at the byte bound, an oversize record alone. Its envelope states the
+/// least and greatest receipt time and event time of its own records, and no event
+/// time when none of them has one. The record bytes read back exactly.
+#[test]
+fn a_page_states_the_receipt_and_event_extrema_of_its_own_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    let (small, long, tail) = (vec![b'a'; 8_000], vec![b'b'; 20_000], vec![b'c'; 100]);
+    let other = SegmentSource::new("other").unwrap();
+    let batches = [
+        Owned::new("host", Format::Opaque, 300, &[&small]),
+        Owned::new("host", Format::Opaque, 100, &[&small, &long]),
+        Owned::new("host", Format::Opaque, 200, &[&tail]),
+    ];
+    let first = [Some(5)];
+    let second = [Some(1), Some(7)];
+    let third = [None];
+    let flush = [
+        batches[0].view().with_event_times(&first),
+        batches[1].view().with_event_times(&second),
+        batches[2].view().with_event_times(&third),
+        SegmentBatch::new(&other, Format::Opaque, 50, b"z", &[1]),
+    ];
+    let ranges = writer.append(&flush).unwrap();
+    writer.close().unwrap();
+    let bytes = fs::read(segment_path(dir.path())).unwrap();
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    let found = found_records(&read);
+    for (batch, range) in batches.iter().zip(&ranges) {
+        let (start, end) = (range.start.get() as usize, range.end.get() as usize);
+        let stored: Vec<&[u8]> = found[start..end]
+            .iter()
+            .map(|f| f.bytes.as_slice())
+            .collect();
+        assert_eq!(stored, batch.records());
+    }
+    let pages: Vec<_> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.source.to_string(),
+                page.record_count(),
+                (page.received_from_ms, page.received_to_ms),
+                page.event_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            ("host".to_owned(), 2, (100, 300), Some((1, 5))),
+            ("host".to_owned(), 1, (100, 100), Some((7, 7))),
+            ("host".to_owned(), 1, (200, 200), None),
+            ("other".to_owned(), 1, (50, 50), None),
+        ]
+    );
+    assert_eq!(
+        (read.least_received_ms, read.greatest_received_ms),
+        (Some(50), Some(300))
+    );
+}
+
+/// Event times are refused before any write when they do not match the records or
+/// pass the last admitted instant, and the writer stays usable.
+#[test]
+fn bad_event_times_are_refused_before_any_write() {
+    const LAST_MS: u64 = 253_402_300_799_999;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    let batch = Owned::new("a", Format::Log, 1, &[b"x\n", b"y\n"]);
+    let short = [Some(1)];
+    let late = [Some(1), Some(LAST_MS + 1)];
+    let fine = [None, Some(LAST_MS)];
+    let error = writer
+        .append(&[batch.view().with_event_times(&short)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SegmentError::EventTimeCount {
+                batch: 0,
+                found: 1,
+                records: 2
+            }
+        ),
+        "{error:?}"
+    );
+    let error = writer
+        .append(&[batch.view().with_event_times(&late)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SegmentError::EventTime {
+                batch: 0,
+                record: 1,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(Error::from(error).code, "INVALID_ARGUMENT");
+    assert_eq!(writer.records(), 0);
+    writer
+        .append(&[batch.view().with_event_times(&fine)])
+        .unwrap();
+    writer.close().unwrap();
+    let bytes = fs::read(segment_path(dir.path())).unwrap();
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    assert_eq!(read.pages[0].event_ms, Some((LAST_MS, LAST_MS)));
+}
+
 /// A page holds at most 16,384 bytes and 16,384 records; a longer record is a page
 /// of its own.
 #[test]
@@ -281,7 +392,7 @@ fn a_flush_of_more_than_585_pages_reads_back_in_row_groups() {
     let flush: Vec<Owned> = texts
         .iter()
         .enumerate()
-        .map(|(n, text)| Owned::new("many", Format::Log, n as u64, &[text]))
+        .map(|(n, text)| Owned::new(&format!("many{n}"), Format::Log, n as u64, &[text]))
         .collect();
     let ranges = writer.append(&views(&flush)).unwrap();
     writer.close().unwrap();
@@ -501,7 +612,14 @@ fn every_prefix_reads_as_the_row_groups_whose_quads_frame_is_complete() {
         Owned::new("b", Format::Syslog, 10, &[b"<1>x", b"<2>y"]),
     ];
     let many: Vec<Owned> = (0..590_u64)
-        .map(|n| Owned::new("m", Format::Opaque, 100 + n, &[format!("{n}").as_bytes()]))
+        .map(|n| {
+            Owned::new(
+                &format!("m{n}"),
+                Format::Opaque,
+                100 + n,
+                &[format!("{n}").as_bytes()],
+            )
+        })
         .collect();
     let last = vec![Owned::new("c", Format::Log, 900, &[b"tail\n"])];
     let mut lengths = vec![header_len];
@@ -640,6 +758,10 @@ fn check_cut(cut: &[u8], expected: &Expectation<'_>) {
     let trailing = at - complete_end;
     assert_eq!(read.end.trailing_bytes, trailing, "trailing bytes at {at}");
     assert_eq!(read.pages.len(), pages, "pages at {at}");
+    assert!(
+        read.pages.iter().all(|page| page.is_borrowed()),
+        "a cut file's pages borrow the input, so no cut copies more than it holds, at {at}"
+    );
     let found = found_records(&read);
     let records: usize = expected
         .records_in_group
@@ -830,6 +952,10 @@ fn a_file_holding_parity_cut_near_each_parity_frame_reads_as_its_prefix() {
         let read =
             read_segment(cut, SEQUENCE).unwrap_or_else(|error| panic!("cut at {at}: {error:?}"));
         let groups = quads.iter().filter(|end| **end <= at).count();
+        assert!(
+            read.pages.iter().all(|page| page.is_borrowed()),
+            "borrowed at {at}"
+        );
         let found = found_records(&read);
         assert_eq!(found.len(), groups * PAGES_PER_FLUSH, "records at {at}");
         for (record, bytes) in found.iter().zip(&expected) {
@@ -930,4 +1056,171 @@ fn ingestion_accepts_the_six_labels_and_refuses_any_other_with_the_same_error() 
             "format must be jsonl, log, json, markdown, opaque, or syslog"
         );
     }
+}
+
+/// Write `flush` and return the closed file's bytes with the ordinals `append`
+/// returned.
+fn write_flushes(flushes: &[&[Owned]]) -> (Vec<u8>, Vec<Vec<Range<Ordinal>>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    let ranges = flushes
+        .iter()
+        .map(|flush| writer.append(&views(flush)).unwrap())
+        .collect();
+    writer.close().unwrap();
+    (fs::read(segment_path(dir.path())).unwrap(), ranges)
+}
+
+/// A record over the page bound is a page of its own between pages of its
+/// neighbours, a record of exactly the bound shares a page, and every record reads
+/// back byte for byte.
+#[test]
+fn a_record_over_the_page_bound_is_a_page_alone_and_reads_back_exactly() {
+    let (before, over, exact, after) = (
+        vec![b'b'; 100],
+        vec![b'o'; 16_385],
+        vec![b'e'; 16_384],
+        vec![b'a'; 100],
+    );
+    let flush = [
+        Owned::new("big", Format::Opaque, 1, &[&before, &over, &after]),
+        Owned::new("exact", Format::Opaque, 1, &[&exact, &after]),
+    ];
+    let (bytes, ranges) = write_flushes(&[&flush]);
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    assert_ranges(&found_records(&read), &flush, &ranges[0]);
+    let shapes: Vec<(String, u64, usize)> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.source.to_string(),
+                page.record_count(),
+                page.bytes().len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            ("big".to_owned(), 1, 100),
+            ("big".to_owned(), 1, 16_385),
+            ("big".to_owned(), 1, 100),
+            ("exact".to_owned(), 1, 16_384),
+            ("exact".to_owned(), 1, 100),
+        ],
+        "a record that fills or passes the bound leaves no room for another"
+    );
+}
+
+/// Identical records keep one occurrence each: within a batch, across batches of
+/// one page, across sources and across flushes. Every occurrence has its own
+/// ordinal and is read back, and each page keeps its own bytes.
+#[test]
+fn identical_records_keep_every_occurrence() {
+    let first = [
+        Owned::new("dup", Format::Log, 1, &[b"same\n", b"same\n", b"same\n"]),
+        Owned::new("dup", Format::Log, 2, &[b"same\n"]),
+        Owned::new("other", Format::Log, 1, &[b"same\n", b"same\n"]),
+    ];
+    let second = [Owned::new("dup", Format::Log, 3, &[b"same\n", b"same\n"])];
+    let (bytes, ranges) = write_flushes(&[&first, &second]);
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    let found = found_records(&read);
+    assert_eq!(found.len(), 8, "no occurrence is dropped");
+    assert!(found.iter().all(|record| record.bytes == b"same\n"));
+    assert_ranges(&found, &first, &ranges[0]);
+    assert_ranges(&found, &second, &ranges[1]);
+    let counts: Vec<(String, u64)> = read
+        .pages
+        .iter()
+        .map(|page| (page.source.to_string(), page.record_count()))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("dup".to_owned(), 4),
+            ("other".to_owned(), 2),
+            ("dup".to_owned(), 2)
+        ]
+    );
+}
+
+/// A record received earlier than the records already stored, in a later flush,
+/// is a page of its own with its own receipt range and the ordinals that follow;
+/// the earlier pages keep their ranges.
+#[test]
+fn a_late_record_in_a_later_flush_keeps_its_own_page_and_ranges() {
+    let first = [Owned::new("host", Format::Log, 5_000, &[b"on time\n"])];
+    let late = [Owned::new("host", Format::Log, 1_000, &[b"late\n"])];
+    let later = [Owned::new("host", Format::Log, 6_000, &[b"after\n"])];
+    let events = [Some(900)];
+    let late = [late[0].view().with_event_times(&events)];
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
+    writer.append(&views(&first)).unwrap();
+    let late_ranges = writer.append(&late).unwrap();
+    writer.append(&views(&later)).unwrap();
+    writer.close().unwrap();
+    let bytes = fs::read(segment_path(dir.path())).unwrap();
+    let read = read_segment(&bytes, SEQUENCE).unwrap();
+    assert_eq!(
+        (late_ranges[0].start.get(), late_ranges[0].end.get()),
+        (1, 2)
+    );
+    let pages: Vec<_> = read
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.first.get(),
+                page.record_count(),
+                (page.received_from_ms, page.received_to_ms),
+                page.event_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            (0, 1, (5_000, 5_000), None),
+            (1, 1, (1_000, 1_000), Some((900, 900))),
+            (2, 1, (6_000, 6_000), None),
+        ]
+    );
+    assert_eq!(
+        (read.least_received_ms, read.greatest_received_ms),
+        (Some(1_000), Some(6_000))
+    );
+    let found = found_records(&read);
+    assert_eq!(found[1].bytes, b"late\n");
+}
+
+/// The shard write path emits envelope rows per page and no row per record: the
+/// graph's statement count depends on the pages alone, however many records the
+/// pages hold, and a row group is one `Quads` frame.
+#[test]
+fn pages_are_written_as_frames_with_no_rdf_statement_per_record() {
+    let lines: Vec<Vec<u8>> = (0..5_000_u32)
+        .map(|n| format!("line {n}\n").into_bytes())
+        .collect();
+    let slices: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
+    let few = [Owned::new("rows", Format::Log, 1, &slices[..10])];
+    let many = [Owned::new("rows", Format::Log, 1, &slices)];
+    let statements = |flush: &[Owned]| {
+        let (bytes, _) = write_flushes(&[flush]);
+        let read = read_segment(&bytes, SEQUENCE).unwrap();
+        let Ok(ReadGraph::Second(graph)) = read_gts(&bytes, ReadCapacity::default()) else {
+            panic!("a generation 2 graph");
+        };
+        (graph.rdf.lines().count(), read.pages.len(), read.records())
+    };
+    let (rows_few, pages_few, records_few) = statements(&few);
+    let (rows_many, pages_many, records_many) = statements(&many);
+    assert_eq!((records_few, records_many), (10, 5_000));
+    assert!(pages_many > pages_few, "the larger flush needs more pages");
+    // A line-framed page states seven rows: digest, source, format, two receipt
+    // times, first ordinal and record count.
+    assert_eq!(rows_few, 7 * pages_few);
+    assert_eq!(rows_many, 7 * pages_many);
 }

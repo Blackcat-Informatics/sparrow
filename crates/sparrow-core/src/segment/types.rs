@@ -119,6 +119,7 @@ pub struct SegmentBatch<'a> {
     pub(super) received_at_ms: u64,
     pub(super) bytes: &'a [u8],
     pub(super) ends: &'a [usize],
+    pub(super) event_times_ms: &'a [Option<u64>],
 }
 
 impl<'a> SegmentBatch<'a> {
@@ -141,7 +142,20 @@ impl<'a> SegmentBatch<'a> {
             received_at_ms,
             bytes,
             ends,
+            event_times_ms: &[],
         }
+    }
+
+    /// The effective event time of each record in Unix milliseconds, or `None`
+    /// for a record whose time is unknown. The slice holds one entry per record.
+    /// A batch without this call has no event times.
+    ///
+    /// The writer refuses a slice of another length and a time after
+    /// 9999-12-31T23:59:59.999Z.
+    #[must_use]
+    pub const fn with_event_times(mut self, event_times_ms: &'a [Option<u64>]) -> Self {
+        self.event_times_ms = event_times_ms;
+        self
     }
 }
 

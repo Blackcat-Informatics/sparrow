@@ -24,7 +24,7 @@ mod tests;
 use std::{
     fmt,
     fs::File,
-    ops::Range,
+    ops::{ControlFlow, Range},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread::{self, JoinHandle},
@@ -43,8 +43,8 @@ use self::{
     tail::Tail,
 };
 use super::{
-    Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentSequence, SegmentSource,
-    SegmentWriter, layout::check_batch,
+    Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
+    SegmentSource, SegmentWriter, layout::check_batch,
 };
 use crate::{Error, format::Format};
 
@@ -93,6 +93,9 @@ pub struct StoreConfig {
     /// The most bytes of records the queue holds. A request larger than this joins
     /// an empty queue.
     pub queue_bytes: usize,
+    /// How long a request waits for room in the queue, and for the requests that
+    /// arrived before it, before the store refuses it as overloaded.
+    pub admit_wait: Duration,
     /// The most records one flush takes from the queue, unless one request holds
     /// more.
     pub flush_records: usize,
@@ -113,6 +116,7 @@ impl Default for StoreConfig {
             sync_interval: Duration::from_secs(2),
             queue_requests: 256,
             queue_bytes: 64 << 20,
+            admit_wait: Duration::from_secs(5),
             flush_records: 64 << 10,
             flush_bytes: 16 << 20,
             retention: Duration::from_secs(30 * 24 * 60 * 60),
@@ -129,6 +133,7 @@ impl StoreConfig {
             ("sync_interval", self.sync_interval.is_zero()),
             ("queue_requests", self.queue_requests == 0),
             ("queue_bytes", self.queue_bytes == 0),
+            ("admit_wait", self.admit_wait.is_zero()),
             ("flush_records", self.flush_records == 0),
             ("flush_bytes", self.flush_bytes == 0),
             ("retention", self.retention.is_zero()),
@@ -235,20 +240,22 @@ pub struct ReceivedRecord {
 #[derive(Clone, Debug)]
 pub struct StoreAppender {
     queue: Arc<Queue>,
+    stats: Arc<SharedStats>,
 }
 
 impl StoreAppender {
     /// Append `batches` as one request and wait until the flush that holds them is
     /// written and handed to the kernel. Durability follows the next sync.
     ///
-    /// The call waits while the queue is full, and requests are admitted in the
-    /// order they arrive.
+    /// The call waits while the queue is full, for at most the configured
+    /// `admit_wait`, and requests are admitted in the order they arrive.
     ///
     /// # Errors
     /// Fails only this request, without writing any of its records, with
     /// `INVALID_ARGUMENT` or `RESOURCE_LIMIT` when a batch's record ends are
-    /// inconsistent or a record is over the record bound, and with `SHUTTING_DOWN`
-    /// after shutdown. A flush that fails answers each of its requests with
+    /// inconsistent or a record is over the record bound, with a retryable
+    /// `RESOURCE_LIMIT` when the queue stays full for the whole `admit_wait`
+    /// (counted as `refused_overloaded`), and with `SHUTTING_DOWN` after shutdown. A flush that fails answers each of its requests with
     /// `STORAGE_PRESSURE`, which is retryable, when a write, an encoding or a
     /// segment create fails, and with `STORAGE_FAILURE` when the clock reads past
     /// the format's last receipt time or the sequence space is exhausted.
@@ -256,10 +263,20 @@ impl StoreAppender {
         for (index, batch) in batches.iter().enumerate() {
             // The receipt time is stamped when the flush is taken, so the check runs
             // with none.
-            check_batch(index, &batch.view(0))?;
+            if let Err(error) = check_batch(index, &batch.view(0)) {
+                if matches!(error, SegmentError::RecordTooLong { .. }) {
+                    self.stats.update(|stats| stats.refused_over_limit += 1);
+                }
+                return Err(error.into());
+            }
         }
         let (reply, answer) = mpsc::channel();
-        self.queue.admit(Request::new(batches, reply))?;
+        if let Err(error) = self.queue.admit(Request::new(batches, reply)) {
+            if error.code == "RESOURCE_LIMIT" {
+                self.stats.update(|stats| stats.refused_overloaded += 1);
+            }
+            return Err(error);
+        }
         answer.recv().unwrap_or_else(|_| {
             Err(Error::new(
                 "STORAGE_FAILURE",
@@ -425,7 +442,10 @@ impl SegmentStore {
         };
         Ok(Self {
             dir: dir.to_path_buf(),
-            appender: StoreAppender { queue },
+            appender: StoreAppender {
+                queue,
+                stats: Arc::clone(&stats),
+            },
             stats,
             running: Some(Running {
                 writer,
@@ -588,9 +608,102 @@ impl SegmentStore {
         from_ms: u64,
         to_ms: u64,
     ) -> Result<Vec<ReceivedRecord>, Error> {
-        let sequences = directory::segment_sequences(&self.dir)?;
         let mut records = Vec::new();
-        for sequence in sequences {
+        self.scan_pages(|sequence, page| {
+            if (from_ms..to_ms).contains(&page.received_from_ms) {
+                for (index, record) in page.records().enumerate() {
+                    records.push(ReceivedRecord {
+                        sequence,
+                        ordinal: Ordinal::new(page.first.get() + index as u64),
+                        received_at_ms: page.received_from_ms,
+                        bytes: record.to_vec(),
+                    });
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(records)
+    }
+
+    /// Visit every record the store holds, in segment order and then ordinal order, as a
+    /// subscriber to the tail receives it: with its source, format, receipt time and bytes.
+    /// The open segment is read up to its last complete page, so the scan covers the live
+    /// prefix and every closed segment. No index is consulted. The scan ends when `visit`
+    /// returns [`ControlFlow::Break`].
+    ///
+    /// # Errors
+    /// As [`SegmentStore::records_received_between`].
+    pub fn scan(&self, mut visit: impl FnMut(&TailRecord) -> ControlFlow<()>) -> Result<(), Error> {
+        self.scan_pages(|_, page| {
+            for (index, record) in page.records().enumerate() {
+                let record = TailRecord {
+                    ordinal: Ordinal::new(page.first.get() + index as u64),
+                    source: page.source.clone(),
+                    format: page.format,
+                    received_at_ms: page.received_from_ms,
+                    bytes: record.to_vec(),
+                };
+                visit(&record)?;
+            }
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record.
+    ///
+    /// # Errors
+    /// As [`SegmentStore::records_received_between`].
+    pub fn scan_located(
+        &self,
+        mut visit: impl FnMut(SegmentSequence, &TailRecord) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        self.scan_pages(|sequence, page| {
+            for (index, record) in page.records().enumerate() {
+                let record = TailRecord {
+                    ordinal: Ordinal::new(page.first.get() + index as u64),
+                    source: page.source.clone(),
+                    format: page.format,
+                    received_at_ms: page.received_from_ms,
+                    bytes: record.to_vec(),
+                };
+                visit(sequence, &record)?;
+            }
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// The records that contain `literal` as a byte substring, in scan order.
+    ///
+    /// The literal is verified within each record's own bytes: a match never spans two
+    /// records, and the page framing is never searched. A record is returned once however
+    /// often the literal occurs in it.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` for an empty literal, and as [`SegmentStore::scan`].
+    pub fn scan_literal(&self, literal: &[u8]) -> Result<Vec<TailRecord>, Error> {
+        if literal.is_empty() {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a literal search needs at least one byte",
+            ));
+        }
+        let mut found = Vec::new();
+        self.scan(|record| {
+            if find(&record.bytes, literal).is_some() {
+                found.push(record.clone());
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(found)
+    }
+
+    /// Read every segment file whole through the segment reader and visit its complete
+    /// pages in segment order.
+    fn scan_pages(
+        &self,
+        mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        for sequence in directory::segment_sequences(&self.dir)? {
             let path = self.dir.join(sequence.file_name());
             let bytes = std::fs::read(&path).map_err(|source| {
                 Error::new(
@@ -605,20 +718,12 @@ impl SegmentStore {
                 )
             })?;
             for page in &read.pages {
-                if !(from_ms..to_ms).contains(&page.received_at_ms) {
-                    continue;
-                }
-                for (index, record) in page.records().enumerate() {
-                    records.push(ReceivedRecord {
-                        sequence,
-                        ordinal: Ordinal::new(page.first.get() + index as u64),
-                        received_at_ms: page.received_at_ms,
-                        bytes: record.to_vec(),
-                    });
+                if visit(sequence, page).is_break() {
+                    return Ok(());
                 }
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     /// The counters now.
@@ -714,6 +819,21 @@ impl Drop for SegmentStore {
             tracing::warn!(%error, "the segment store did not stop cleanly");
         }
     }
+}
+
+/// The offset of the first occurrence of `needle`, a nonempty byte string, in `haystack`
+/// as a contiguous run.
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (first, rest) = needle.split_first()?;
+    let mut from = 0;
+    while let Some(at) = haystack[from..].iter().position(|byte| byte == first) {
+        let start = from + at + 1;
+        if haystack[start..].starts_with(rest) {
+            return Some(from + at);
+        }
+        from = start;
+    }
+    None
 }
 
 /// Start a named thread.

@@ -66,7 +66,8 @@ impl Page {
                 row("digest", Obj::Digest),
                 row("source", Obj::Typed("src".into(), STRING.into())),
                 row("format", Obj::Iri(format!("{VOCAB}format:log"))),
-                row("receivedAt", Obj::Time(10, 0)),
+                row("receivedFrom", Obj::Time(10, 0)),
+                row("receivedTo", Obj::Time(10, 0)),
                 row("first", Obj::Unsigned(first)),
                 row("records", Obj::Unsigned(records)),
             ],
@@ -184,7 +185,7 @@ fn the_forged_baseline_reads() {
     assert_eq!(read.records(), 3);
     assert_eq!(read.pages[0].source.as_str(), "src");
     assert_eq!(read.pages[0].format, Format::Log);
-    assert_eq!(read.pages[0].received_at_ms, 10_000);
+    assert_eq!(read.pages[0].received_from_ms, 10_000);
 }
 
 /// The reader names the page and the fact for each row outside the envelope, each
@@ -283,6 +284,25 @@ fn each_envelope_rule_refuses_its_failing_input() {
             ),
         ),
         (
+            "an event range with no end".into(),
+            vec![first().also("eventFrom", Obj::Time(5, 0))],
+            page_fault(0, PageFault::MissingRow("eventTo")),
+        ),
+        (
+            "an event range with no start".into(),
+            vec![first().also("eventTo", Obj::Time(5, 0))],
+            page_fault(0, PageFault::MissingRow("eventFrom")),
+        ),
+        (
+            "an event range that ends before it starts".into(),
+            vec![
+                first()
+                    .also("eventFrom", Obj::Time(5, 0))
+                    .also("eventTo", Obj::Time(4, 0)),
+            ],
+            page_fault(0, PageFault::WrongObject("eventTo")),
+        ),
+        (
             "a records count of zero".into(),
             vec![first().with("records", Obj::Unsigned(0))],
             page_fault(0, PageFault::NoRecords),
@@ -292,7 +312,8 @@ fn each_envelope_rule_refuses_its_failing_input() {
         "digest",
         "source",
         "format",
-        "receivedAt",
+        "receivedFrom",
+        "receivedTo",
         "first",
         "records",
     ] {
@@ -337,10 +358,12 @@ fn an_object_of_the_wrong_kind_is_refused_for_each_predicate() {
         wrong("format", Obj::Iri(format!("{VOCAB}format:binary"))),
         wrong("format", Obj::Iri(format!("{VOCAB}log"))),
         wrong("format", Obj::Typed("log".into(), STRING.into())),
-        wrong("receivedAt", Obj::Time(-1, 0)),
-        wrong("receivedAt", Obj::Time(10, 1)),
-        wrong("receivedAt", Obj::Time(10, 1_500_000)),
-        wrong("receivedAt", Obj::Unsigned(10)),
+        wrong("receivedFrom", Obj::Time(-1, 0)),
+        wrong("receivedFrom", Obj::Time(10, 1)),
+        wrong("receivedFrom", Obj::Time(10, 1_500_000)),
+        wrong("receivedFrom", Obj::Unsigned(10)),
+        wrong("receivedTo", Obj::Time(9, 0)),
+        wrong("receivedTo", Obj::Unsigned(10)),
         wrong("first", Obj::Integer(0)),
         wrong("first", Obj::Octets(vec![0])),
         wrong("records", Obj::Integer(2)),
