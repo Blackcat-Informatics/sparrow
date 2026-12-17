@@ -7,10 +7,7 @@
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        mpsc::{SendError, Sender},
-    },
+    sync::{Arc, Mutex, mpsc::Sender},
     time::{Duration, Instant},
 };
 
@@ -18,7 +15,7 @@ use super::{
     AppendReceipt, Clock, StoreConfig,
     catalog::Catalog,
     queue::{Control, Queue, Request, Wake},
-    seal::{Gate, Seal, finish},
+    seal::{finish, finish_panicked},
     stats::{RollCause, SharedStats},
     syncer::SyncCommand,
     tail::{self, Tail, TailFlush},
@@ -30,6 +27,18 @@ use crate::{
         SegmentWriter, layout::RECEIVED_AT_MS_MAX,
     },
 };
+
+/// The close of a segment panicked.
+#[derive(Debug)]
+struct ClosePanicked;
+
+impl std::fmt::Display for ClosePanicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the segment's close panicked")
+    }
+}
+
+impl std::error::Error for ClosePanicked {}
 
 /// Creates the file of a segment. Production passes [`SegmentWriter::create`]; a
 /// test passes a function over a failing sink.
@@ -86,11 +95,7 @@ pub(super) struct Wiring {
     pub(super) queue: Arc<Queue>,
     pub(super) sync: Sender<SyncCommand>,
     pub(super) stats: Arc<SharedStats>,
-    /// The rolled segments the seal thread closes, in roll order.
-    pub(super) seals: Sender<Seal>,
-    /// The count of rolled segments awaiting their seal.
-    pub(super) gate: Arc<Gate>,
-    /// The closed segments, recorded by the seal thread as each one closes.
+    /// The closed segments, recorded by the writer thread as each one closes.
     pub(super) catalog: Arc<Mutex<Catalog>>,
     /// The subscribers that follow the appended flushes.
     pub(super) tail: Arc<Tail>,
@@ -108,9 +113,7 @@ pub(super) struct Core {
     queue: Arc<Queue>,
     sync: Sender<SyncCommand>,
     stats: Arc<SharedStats>,
-    seals: Sender<Seal>,
-    gate: Arc<Gate>,
-    /// The closed segments, recorded by the seal thread as each one closes.
+    /// The closed segments, recorded by the writer thread as each one closes.
     catalog: Arc<Mutex<Catalog>>,
     tail: Arc<Tail>,
     /// The highest sequence allocated, including one whose create failed, or
@@ -132,8 +135,6 @@ impl Core {
             queue,
             sync,
             stats,
-            seals,
-            gate,
             catalog,
             tail,
         } = wiring;
@@ -147,8 +148,6 @@ impl Core {
             queue,
             sync,
             stats,
-            seals,
-            gate,
             catalog,
             tail,
             highest: highest.map(SegmentSequence::get),
@@ -213,11 +212,6 @@ impl Core {
         if !wake.requests.is_empty() {
             self.flush(wake.requests, now);
         }
-        // A test's tick also waits for the segments this wake rolled to be sealed.
-        #[cfg(test)]
-        if !ticks.is_empty() {
-            self.gate.idle();
-        }
         #[cfg(test)]
         for reply in ticks {
             // The test may have stopped waiting.
@@ -257,30 +251,56 @@ impl Core {
         }
     }
 
-    /// Hand a rolled segment to the seal thread, so this thread does not wait for its
-    /// fsync. This thread waits here only while [`super::seal::MAX_PENDING_SEALS`]
-    /// segments await their seal.
+    /// Close a rolled segment on this thread. The thread waits for the segment's
+    /// fsync, which the roll time counts: a writer is closed on the thread that built
+    /// it.
     fn hand_off(&mut self, writer: SegmentWriter, cause: RollCause) {
-        let began = Instant::now();
-        self.gate.admit();
-        let waited = began.elapsed();
-        self.stats.update(|stats| stats.seal_wait += waited);
-        if let Err(SendError(Seal { writer, cause })) = self.seals.send(Seal { writer, cause }) {
-            // The seal thread has ended, so the segment is closed here instead: it is
-            // not left open, and its outcome is counted the same way.
-            self.gate.settle();
-            tracing::error!(
-                "the seal thread has ended; the rolled segment is closed on the writer thread"
-            );
-            drop(self.close_now(writer, Some(cause)));
-        }
+        drop(self.close_now(writer, Some(cause)));
     }
 
-    /// Close `writer` on this thread and count what its close report says.
+    /// Close `writer` on this thread and count what its close report says. A panic
+    /// in the close is caught and counted as a failed sync of every record the segment
+    /// wrote, so the thread goes on to the next segment.
     fn close_now(&self, writer: SegmentWriter, cause: Option<RollCause>) -> CloseResult {
         let began = Instant::now();
-        let result = writer.close();
-        finish(result, cause, began.elapsed(), &self.stats, &self.catalog)
+        let sequence = writer.sequence();
+        let written = writer.records();
+        let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish(
+                writer.close(),
+                cause,
+                began.elapsed(),
+                &self.stats,
+                &self.catalog,
+            )
+        }));
+        closed.unwrap_or_else(|panic| {
+            finish_panicked(
+                sequence,
+                written,
+                cause,
+                began.elapsed(),
+                &self.stats,
+                panic.as_ref(),
+            );
+            Err(Box::new(SegmentCloseFailure {
+                error: SegmentError::Unreadable {
+                    source: Arc::new(ClosePanicked),
+                },
+                written: SegmentClosed {
+                    sequence,
+                    records: written,
+                    pages: 0,
+                    bytes: 0,
+                    least_received_ms: None,
+                    greatest_received_ms: None,
+                },
+                covered: crate::segment::SegmentPosition {
+                    bytes: 0,
+                    records: 0,
+                },
+            }))
+        })
     }
 
     /// Append one flush and answer its requests.

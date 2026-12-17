@@ -25,7 +25,6 @@ use super::{
     catalog::Catalog,
     flush::{Core, Create, Wiring},
     queue::{Queue, Request},
-    seal::{self, Gate},
     stats::SharedStats,
     syncer::SyncCommand,
 };
@@ -452,7 +451,7 @@ fn a_failed_write_fails_its_requests_and_the_next_request_uses_a_new_segment() {
     let next = fixture.append(&["delta"]).expect("appended");
     assert!(seq(&next) > seq(&first));
     let dir = fixture.dir.path().to_path_buf();
-    // The failed segment closes on the seal thread; shutdown waits for that close
+    // The failed segment closes on the writer thread; shutdown waits for that close
     // before it returns the counters.
     let stats = fixture
         .store
@@ -511,18 +510,10 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     let catalog = Arc::new(Mutex::new(
         Catalog::load(dir.path(), &[]).expect("an empty catalogue loads"),
     ));
-    let (seals, sealed) = mpsc::channel();
-    let gate = Arc::new(Gate::default());
-    let sealer = {
-        let (stats, gate, catalog) = (Arc::clone(&stats), Arc::clone(&gate), Arc::clone(&catalog));
-        thread::spawn(move || seal::run(sealed, stats, gate, catalog))
-    };
     let wiring = Wiring {
         queue,
         sync,
         stats: Arc::clone(&stats),
-        seals,
-        gate,
         catalog: Arc::clone(&catalog),
         tail: Arc::new(super::tail::Tail::default()),
     };
@@ -551,9 +542,7 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     assert!(seq(&second) > seq(&first));
     assert_eq!(stored(dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(dir.path(), seq(&second)), ["c"]);
-    // Dropping the core ends the seal channel, so the seal thread finishes the roll.
     drop(core);
-    sealer.join().expect("the seal thread ends");
     let counted = stats.snapshot();
     assert_eq!(counted.failed_syncs, 1);
     assert_eq!(counted.unknown_durability_records, 2);
@@ -574,7 +563,7 @@ fn a_failed_write_and_a_failed_closing_sync_count_the_records_past_the_last_sync
 
     let error = fixture.append(&["f"]).expect_err("the write fails");
     assert_eq!(error.code, "STORAGE_PRESSURE");
-    // The failed segment is closed on the seal thread; shutdown waits for that close
+    // The failed segment is closed on the writer thread; shutdown waits for that close
     // before it returns the counters.
     let shutdown = fixture.store.shutdown().expect("the store shuts down");
     let stats = shutdown.stats;
@@ -1113,11 +1102,11 @@ fn a_clock_past_the_receipt_time_limit_refuses_a_request_with_no_record() {
     assert!(matches!(shutdown.closed, Ok(None)));
 }
 
-/// INVARIANT: a rolled segment whose fsync is held open does not stop intake: the
-/// next segment takes appends, and the roll is not counted as sealed until its own
-/// fsync completes.
+/// INVARIANT: the writer thread closes a rolled segment itself, so a roll is
+/// acknowledged before its fsync, the next append waits for the fsync, and the roll is
+/// counted once the fsync completes.
 #[test]
-fn appends_continue_while_a_rolled_segments_fsync_is_held_open() {
+fn a_rolled_segments_fsync_runs_on_the_writer_thread_after_the_roll_is_acknowledged() {
     let fixture = Fixture::new(StoreConfig {
         segment_records: 2,
         ..config()
@@ -1141,17 +1130,29 @@ fn appends_continue_while_a_rolled_segments_fsync_is_held_open() {
     let second = fixture.append(&["b"]).expect("the roll is acknowledged");
     assert_eq!(seq(&second), seq(&first));
     wait_held.recv().expect("the roll's fsync is held");
-    let third = fixture
-        .append(&["c"])
-        .expect("appended while the fsync is held");
-    assert!(seq(&third) > seq(&second));
     assert_eq!(
         fixture.store.stats().rolls.records,
         0,
-        "a roll whose fsync is pending is not counted as sealed"
+        "a roll whose fsync is pending is not counted"
     );
+    let appender = fixture.store.appender();
+    let queue = Arc::clone(&appender.queue);
+    let third = thread::scope(|scope| {
+        let next = scope.spawn(move || appender.append(request(&["c"])));
+        wait_for("the next request to queue behind the fsync", || {
+            queue.queued() == 1
+        });
+        assert_eq!(
+            fixture.store.stats().requests,
+            2,
+            "the writer takes no request"
+        );
+        release.send(()).expect("the fsync resumes");
+        next.join().expect("the append thread ends")
+    })
+    .expect("appended once the fsync completed");
+    assert!(seq(&third) > seq(&second));
 
-    release.send(()).expect("the fsync resumes");
     let shutdown = fixture.store.shutdown().expect("the store shuts down");
     assert_eq!(shutdown.stats.rolls.records, 1);
     assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
@@ -1191,12 +1192,11 @@ fn a_failed_deferred_fsync_is_counted_and_the_next_segment_takes_the_appends() {
     assert_eq!(stored(fixture.dir.path(), seq(&third)), ["c"]);
 }
 
-/// INVARIANT: a close that panics on the seal thread does not stop the seal thread.
-/// The panicking segment is counted as a failed sync with all its records of unknown
-/// durability, and the segments after it are still sealed, so a later roll does not
-/// wait for a seal that can never finish.
+/// INVARIANT: a close that panics does not stop the writer thread. The panicking
+/// segment is counted as a failed sync with all its records of unknown durability, and
+/// the segments after it are still closed.
 #[test]
-fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_seal() {
+fn a_close_that_panics_is_counted_and_later_segments_still_close() {
     let fixture = Fixture::new(StoreConfig {
         segment_records: 2,
         ..config()
@@ -1225,69 +1225,6 @@ fn a_close_that_panics_on_the_seal_thread_is_counted_and_later_segments_still_se
     assert_eq!(stored(fixture.dir.path(), seq(&first)), ["a", "b"]);
     assert_eq!(stored(fixture.dir.path(), seq(&second)), ["c", "d"]);
 }
-/// INVARIANT: with `MAX_PENDING_SEALS` rolled segments awaiting their seal, the writer
-/// thread waits before it hands over another. Intake behind it waits, and once a seal
-/// completes the writer resumes and every record is stored in its segment.
-#[test]
-fn the_writer_waits_at_the_pending_seal_bound_and_resumes_with_every_record() {
-    let fixture = Fixture::new(StoreConfig {
-        segment_records: 2,
-        ..config()
-    });
-    let appender = fixture.store.appender();
-    let queue = Arc::clone(&appender.queue);
-    fixture.append(&["a"]).expect("appended");
-    let (held, wait_held) = mpsc::channel();
-    let (release, gate) = mpsc::channel::<()>();
-    fixture.plan.faults(0).on_sync_all.set(move || {
-        held.send(()).expect("the test waits for the seal");
-        gate.recv().expect("the test releases the seal");
-    });
-
-    // Seal 1 of segment 0 blocks; segment 1 rolls behind it, filling the bound.
-    let second = fixture
-        .append(&["b"])
-        .expect("the first roll is acknowledged");
-    wait_held.recv().expect("the first seal is held");
-    fixture
-        .append(&["c", "d"])
-        .expect("the second segment rolls");
-    // Segment 2 rolls a third time: its roll waits at the bound, after its answer.
-    fixture.append(&["e"]).expect("appended");
-    let third_roll = fixture
-        .append(&["f"])
-        .expect("the third roll is acknowledged");
-
-    // The writer is at the bound and takes no further request.
-    let blocked = thread::scope(|scope| {
-        let next = {
-            let appender = appender.clone();
-            scope.spawn(move || appender.append(request(&["g"])))
-        };
-        wait_for("the next request to queue", || queue.queued() == 1);
-        assert_eq!(
-            fixture.store.stats().requests,
-            5,
-            "no request past the bound is taken"
-        );
-        release.send(()).expect("the seal resumes");
-        next.join().expect("the append thread ends")
-    });
-    let fourth = blocked.expect("the request behind the bound is appended after the seal");
-    assert!(seq(&fourth) > seq(&third_roll));
-
-    let shutdown = fixture.store.shutdown().expect("the store shuts down");
-    assert_eq!(shutdown.stats.rolls.records, 3);
-    assert_eq!(shutdown.stats.requests, 6);
-    assert!(
-        shutdown.stats.seal_wait > Duration::ZERO,
-        "the writer's wait at the bound is counted"
-    );
-    assert_eq!(stored(fixture.dir.path(), seq(&second)), ["a", "b"]);
-    assert_eq!(stored(fixture.dir.path(), seq(&third_roll)), ["e", "f"]);
-    assert_eq!(stored(fixture.dir.path(), seq(&fourth)), ["g"]);
-}
-
 /// The bounds for retention tests: a segment closes after one record, and a closed
 /// segment is expired one minute after its receipt time.
 fn retention_config() -> StoreConfig {
@@ -1305,11 +1242,11 @@ fn file_len(dir: &Path, sequence: SegmentSequence) -> u64 {
         .len()
 }
 
-/// Wait until the catalogue holds `bytes` of closed segments. The seal thread records a
+/// Wait until the catalogue holds `bytes` of closed segments. The writer thread records a
 /// close after the writer has handed the segment over, so a test reads the catalogue
 /// only once it has that segment's entry.
 fn wait_for_catalog(store: &SegmentStore, bytes: u64) {
-    wait_for("the seal thread to record its close", || {
+    wait_for("the writer thread to record its close", || {
         store.catalog_bytes() == bytes
     });
 }

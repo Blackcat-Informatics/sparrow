@@ -149,7 +149,8 @@ fn fail_sync(shared: &Shared, source: io::Error) -> SegmentError {
 /// pages, with an envelope per page, ending in a commit. The format is in
 /// `docs/segment-format.md`.
 ///
-/// The writer is [`Send`] and has one owner. A write error fails it: the file is
+/// A writer is built and used on one thread: its encoder cannot move between threads.
+/// It has one owner. A write error fails it: the file is
 /// cut back to the last complete flush and every later call returns the first
 /// failure.
 #[derive(Debug)]
@@ -167,7 +168,6 @@ pub struct SegmentWriter {
 
 const _: () = {
     const fn is_send<T: Send>() {}
-    is_send::<SegmentWriter>();
     is_send::<SegmentSyncHandle>();
 };
 
