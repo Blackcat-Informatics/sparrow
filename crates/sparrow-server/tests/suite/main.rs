@@ -5,4 +5,3 @@
 //! and fixtures once for all of its integration tests; each former test file is one module.
 
 mod journal_forward;
-mod rpc;

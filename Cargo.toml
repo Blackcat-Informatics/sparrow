@@ -56,3 +56,6 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+[profile.release.package.sparrow-rpc-tests]
+codegen-units = 256
