@@ -271,7 +271,7 @@ impl Session {
                 Duration::from_secs(archive.check_secs),
                 Duration::from_secs(archive.stall_warn_secs),
                 Duration::from_secs(archive.io_timeout_secs),
-                archive_status,
+                archive_status.clone(),
             );
             match worker {
                 Ok(worker) => self.workers.archive = Some(worker),
@@ -292,6 +292,7 @@ impl Session {
                 archive.dir.clone(),
                 store_id,
                 Duration::from_secs(archive.check_secs),
+                archive_status.clone(),
             );
             match worker {
                 Ok(worker) => self.workers.segment_archive = Some(worker),

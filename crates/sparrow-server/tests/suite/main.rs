@@ -7,4 +7,5 @@
 mod daemon;
 mod journal_forward;
 mod rpc;
+mod segment_archive_status;
 mod spool_adoption;
