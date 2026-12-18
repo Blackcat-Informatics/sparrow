@@ -5762,6 +5762,10 @@ record. The fragment keeps the event time and span context of its first accepted
 byte across later writes, a context change, flushing and queue backpressure.
 A full queue returns `WouldBlock` before taking more input.
 Flush the writer to finish a partial line and check the outcome.
+`Console::result_writer(ConsoleStream::Stdout)` and the stderr equivalent
+forward bytes through the same ordered local queue but capture nothing. A
+producer writes its program output, such as results that may hold private text,
+through a result writer so that no record of it reaches the store.
 A synchronous writer flush encountering an active checked fence returns
 `WouldBlock`. Concurrent asynchronous flushes await their turn.
 For pipes, `Console::tee` awaits capacity while reading. `tee_child` drains
