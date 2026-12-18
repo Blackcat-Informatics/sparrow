@@ -7,3 +7,4 @@
 /.cargo/config.toml
 /.config/wt.toml
 /config/development.toml
+__pycache__/
