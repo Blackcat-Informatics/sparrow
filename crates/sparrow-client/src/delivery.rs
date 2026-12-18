@@ -48,6 +48,9 @@ pub struct DeliveryConfig {
     pub retry_interval: Duration,
     /// Longest delay between attempts of the same pending batch, at least `retry_interval`.
     pub retry_max_interval: Duration,
+    /// Most adoption drains the start path runs at once. Each drain opens its own connection to
+    /// the daemon. Validated to 1..=16; default [`DEFAULT_MAX_CONCURRENT_ADOPTIONS`].
+    pub max_concurrent_adoptions: usize,
     /// Directory that keeps every batch set aside, with the reason and count, as one file per
     /// batch. Created on first use. The worker never deletes a file here; only a successful
     /// [`crate::replay_quarantine`] removes one. Its size is bounded only by the disk. Default: `sparrow-client/quarantine` under
@@ -59,6 +62,9 @@ pub struct DeliveryConfig {
     /// always carries [`MIN_INTERVAL`]; only the test-timing constructor lowers it.
     interval_floor: Duration,
 }
+
+/// Default bound on adoption drains the start path runs at once.
+pub(crate) const DEFAULT_MAX_CONCURRENT_ADOPTIONS: usize = 4;
 
 /// Floor for the batching and retry intervals: no client loop or timer fires more often than
 /// once a second, matching the server's refusal of a buffered flush interval below 1000 ms.
@@ -116,6 +122,7 @@ impl DeliveryConfig {
             rpc_timeout: Duration::from_secs(5),
             retry_interval: Duration::from_secs(1),
             retry_max_interval: Duration::from_secs(30),
+            max_concurrent_adoptions: DEFAULT_MAX_CONCURRENT_ADOPTIONS,
             quarantine_dir: crate::quarantine::default_dir(),
             interval_floor: MIN_INTERVAL,
         }
@@ -212,6 +219,10 @@ impl DeliveryConfig {
             (
                 (MAX_EVENT_BYTES + 8192..=MAX_EVENT_BATCH_BYTES).contains(&self.batch_bytes),
                 "batch_bytes must be 72 KiB..1 MiB",
+            ),
+            (
+                (1..=16).contains(&self.max_concurrent_adoptions),
+                "max_concurrent_adoptions must be 1..16",
             ),
             (
                 !self.rpc_timeout.is_zero() && self.rpc_timeout <= upper,
