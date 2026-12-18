@@ -80,10 +80,12 @@ make census-cross   # report policy findings against the pinned PurRDF source
 make build-runtime  # release build of the server and client binaries
 ```
 
-`make check` is the whole gate. It checks formatting, runs release-profile
-Clippy over every target and each shipped crate with warnings denied, runs
-the release test suite, and runs the census self-tests and pinned cross-workspace
-check. `make all` runs the same gate. Release builds of RocksDB are slow the
+`make check` is the whole gate. It runs the checks that need no build first: the
+census self-tests and pinned cross-workspace check, formatting, and the deploy
+shell and Python tests. A failure there stops the gate before any build is
+admitted. The gate then checks the build with release-profile Clippy over every
+target and each shipped crate with warnings denied, and runs the release test
+suite. `make all` runs the same gate. Release builds of RocksDB are slow the
 first time. Later runs reuse the target directory.
 
 The gate builds and tests the release profile because the release profile is
