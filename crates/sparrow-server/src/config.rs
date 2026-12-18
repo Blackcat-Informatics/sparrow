@@ -706,7 +706,14 @@ impl ServerConfig {
         };
         if let Some(dir) = &self.segment_store_path {
             create_segment_dir(dir)?;
-            store.open_segment_store(dir)?;
+            store.open_segment_store(
+                dir,
+                sparrow_core::StoreConfig {
+                    byte_budget: self.disk_budget - self.maintenance_reserve,
+                    min_free: self.min_free_bytes,
+                    ..sparrow_core::StoreConfig::default()
+                },
+            )?;
             store.set_segment_retention_floor(self.segment_retention_floor_ms);
         }
         // The daemon's group may traverse to the socket it binds here (mode 0660); it can

@@ -2133,18 +2133,19 @@ impl Store {
     /// # Errors
     /// Fails when a segment store is already open and when the directory cannot be opened
     /// as a segment store.
-    pub fn open_segment_store(&mut self, dir: &std::path::Path) -> Result<(), Error> {
+    pub fn open_segment_store(
+        &mut self,
+        dir: &std::path::Path,
+        config: crate::segment::StoreConfig,
+    ) -> Result<(), Error> {
         if self.segments.is_some() {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
                 "a segment store is already open on this instance",
             ));
         }
-        let store = crate::segment::SegmentStore::open(
-            dir,
-            crate::segment::StoreConfig::default(),
-            Arc::new(crate::segment::SystemClock),
-        )?;
+        let store =
+            crate::segment::SegmentStore::open(dir, config, Arc::new(crate::segment::SystemClock))?;
         let role = self
             .role
             .map_or("unspecified", instance_role::InstanceRole::as_str);

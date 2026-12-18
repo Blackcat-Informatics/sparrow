@@ -107,6 +107,12 @@ pub struct StoreConfig {
     /// How long a closed segment is kept after its greatest receipt time, once it is
     /// archived and unpinned. Retention deletes it whole after that.
     pub retention: Duration,
+    /// The most bytes the closed and open segments may hold together, header included. A
+    /// flush that would pass it is refused as retryable pressure until retention returns bytes.
+    pub byte_budget: u64,
+    /// Free space the filesystem holding the store keeps. A flush is refused while free space
+    /// is below it.
+    pub min_free: u64,
 }
 
 impl Default for StoreConfig {
@@ -122,6 +128,8 @@ impl Default for StoreConfig {
             flush_records: 64 << 10,
             flush_bytes: 16 << 20,
             retention: Duration::from_secs(30 * 24 * 60 * 60),
+            byte_budget: u64::MAX,
+            min_free: 0,
         }
     }
 }
@@ -139,6 +147,7 @@ impl StoreConfig {
             ("flush_records", self.flush_records == 0),
             ("flush_bytes", self.flush_bytes == 0),
             ("retention", self.retention.is_zero()),
+            ("byte_budget", self.byte_budget == 0),
         ];
         match positive.into_iter().find(|(_, zero)| *zero) {
             Some((name, _)) => Err(Error::new(
