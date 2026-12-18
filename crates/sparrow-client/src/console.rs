@@ -399,8 +399,10 @@ fn adopt_orphans(config: &crate::DeliveryConfig) {
     }
 }
 
-/// The `<spool>.<pid>` directories beside `spool` whose process id no longer exists. The current
-/// process's own directory is never an orphan.
+/// The `<spool>.<pid>` directories beside `spool` that no live process holds. The owner of a spool
+/// holds its `LOCK` for as long as it runs, and the kernel releases that lock when the owner exits,
+/// so the lock, not the process id in the name, decides. A reused process id therefore cannot keep
+/// an orphan, and a live owner whose id is reused cannot lose its spool.
 fn orphan_spools(spool: &std::path::Path) -> Vec<std::path::PathBuf> {
     let (Some(parent), Some(base)) = (spool.parent(), spool.file_name()) else {
         return Vec::new();
@@ -413,35 +415,66 @@ fn orphan_spools(spool: &std::path::Path) -> Vec<std::path::PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let pid = name
-                .strip_prefix(base.as_str())?
+            name.strip_prefix(base.as_str())?
                 .strip_prefix('.')?
                 .parse::<u32>()
                 .ok()?;
-            // A reused process id reads as alive, which keeps the spool: the safe direction.
-            let alive =
-                pid == std::process::id() || std::path::Path::new(&format!("/proc/{pid}")).exists();
-            (!alive).then(|| entry.path())
+            let path = entry.path();
+            is_unheld(&path).then_some(path)
         })
         .collect()
 }
 
-async fn adopt_one(endpoint: crate::Endpoint, dir: std::path::PathBuf) {
+/// Whether no process holds `dir`'s spool lock. A directory without a `LOCK` file is not a spool.
+fn is_unheld(dir: &std::path::Path) -> bool {
+    let Ok(lock) = std::fs::File::open(dir.join("LOCK")) else {
+        return false;
+    };
+    // The probe's lock is released when `lock` drops, before drain_spool takes it again.
+    lock.try_lock().is_ok()
+}
+
+/// The outcome of [`adopt_spool`] when the drain itself succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpoolAdoption {
+    /// Every required sequence is durable and nothing was dropped or quarantined, so the directory
+    /// was removed.
+    Removed,
+    /// The watermark does not confirm the whole spool, so the directory stays.
+    Kept(Box<crate::DeliveryWatermark>),
+}
+
+/// Deliver the spool at `dir` to `endpoint` and remove it once its watermark confirms every
+/// required sequence. A spool with a dropped or quarantined record is kept. The drain holds the
+/// spool's lock, so a concurrent adoption fails rather than delivering the same records twice.
+///
+/// # Errors
+/// The spool cannot be opened or drained, or its directory cannot be removed after confirmation.
+pub async fn adopt_spool(
+    endpoint: crate::Endpoint,
+    dir: impl Into<std::path::PathBuf>,
+) -> Result<SpoolAdoption, crate::FlushError> {
     const ADOPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-    match Delivery::drain_spool(endpoint, dir.clone(), ADOPTION_TIMEOUT).await {
-        Ok(watermark)
-            if watermark.durable_sequence >= watermark.required_sequence
-                && watermark.dropped_before_fence == 0
-                && watermark.quarantined_before_fence == 0 =>
-        {
-            if let Err(cause) = std::fs::remove_dir_all(&dir) {
-                eprintln!(
-                    "sparrow-client: delivered spool {} kept: removing it failed ({cause})",
-                    dir.display()
-                );
-            }
-        }
-        Ok(watermark) => eprintln!(
+    let dir = dir.into();
+    let watermark = Delivery::drain_spool(endpoint, dir.clone(), ADOPTION_TIMEOUT).await?;
+    if watermark.durable_sequence >= watermark.required_sequence
+        && watermark.dropped_before_fence == 0
+        && watermark.quarantined_before_fence == 0
+    {
+        std::fs::remove_dir_all(&dir).map_err(|cause| {
+            crate::FlushError::Delivery(std::sync::Arc::new(crate::Error::from(cause)))
+        })?;
+        Ok(SpoolAdoption::Removed)
+    } else {
+        Ok(SpoolAdoption::Kept(Box::new(watermark)))
+    }
+}
+
+/// Adopt one orphan in the background and name on stderr what it leaves behind.
+async fn adopt_one(endpoint: crate::Endpoint, dir: std::path::PathBuf) {
+    match adopt_spool(endpoint, dir.clone()).await {
+        Ok(SpoolAdoption::Removed) => {}
+        Ok(SpoolAdoption::Kept(watermark)) => eprintln!(
             "sparrow-client: spool {} kept: durable sequence {} of {} required, dropped {}, quarantined {}",
             dir.display(),
             watermark.durable_sequence,
@@ -479,17 +512,31 @@ fn own_spool(mut config: crate::DeliveryConfig) -> Option<crate::DeliveryConfig>
 mod adoption_tests {
     use super::*;
 
+    fn spool_with_lock(path: &std::path::Path, held: bool) -> Option<std::fs::File> {
+        std::fs::create_dir(path).unwrap();
+        let lock = std::fs::File::create(path.join("LOCK")).unwrap();
+        held.then(|| {
+            lock.lock().unwrap();
+            lock
+        })
+    }
+
     #[test]
-    fn only_exited_process_spools_are_orphans() {
+    fn only_unheld_spools_beside_the_base_are_orphans() {
         let dir = tempfile::tempdir().unwrap();
-        let spool = dir.path().join("spool");
-        let dead = dir.path().join(format!("spool.{}", 4_000_000_u32));
-        let live = dir.path().join(format!("spool.{}", std::process::id()));
-        let other = dir.path().join("spool-other.4000000");
-        for path in [&spool, &dead, &live, &other] {
-            std::fs::create_dir(path).unwrap();
-        }
-        assert_eq!(orphan_spools(&spool), vec![dead]);
+        let base = dir.path().join("spool");
+        std::fs::create_dir(&base).unwrap();
+        let _live_held = spool_with_lock(&dir.path().join("spool.4000001"), true);
+        let _orphan = spool_with_lock(&dir.path().join("spool.4000002"), false);
+        // A spool whose id a live unrelated process now carries is an orphan: only the lock counts.
+        let _reused = spool_with_lock(&dir.path().join("spool.1"), false);
+        let _unrelated = spool_with_lock(&dir.path().join("spool-other.4000003"), false);
+        let mut found = orphan_spools(&base);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![dir.path().join("spool.1"), dir.path().join("spool.4000002")]
+        );
     }
 
     #[tokio::test]

@@ -109,6 +109,7 @@ mod quarantine;
 mod replay;
 mod spool;
 pub use console::{Console, ConsoleInitError, ConsoleStats, ConsoleStream, ConsoleWriter};
+pub use console::{SpoolAdoption, adopt_spool};
 pub use delivery::{
     Admission, Delivery, DeliveryConfig, DeliveryStats, DeliveryWatermark, DropReason, Emitted,
     FlushError, ProducerState, Refusal, SendError, SpoolReceipt,
