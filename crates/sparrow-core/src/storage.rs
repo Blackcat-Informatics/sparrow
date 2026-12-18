@@ -2145,6 +2145,10 @@ impl Store {
             crate::segment::StoreConfig::default(),
             Arc::new(crate::segment::SystemClock),
         )?;
+        let role = self
+            .role
+            .map_or("unspecified", instance_role::InstanceRole::as_str);
+        store.adopt_identity(&self.id, role)?;
         self.segments = Some(Arc::new(store));
         Ok(())
     }

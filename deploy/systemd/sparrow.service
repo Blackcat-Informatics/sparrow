@@ -36,10 +36,9 @@ Group=sparrow
 SyslogIdentifier=sparrowd
 ExecStart=/usr/local/libexec/sparrow/sparrowd --config /etc/sparrow/server.toml
 WorkingDirectory=/var/lib/sparrow/store
-# The CHAP secret is root's (/etc/sparrow/tcp.secret, mode 0600) and reaches the daemon only as a
-# credential: /run/credentials/sparrow.service/tcp.secret, mode 0400, owned by sparrow, which is
-# what rpc_tcp_secret_file names. The daemon refuses a secret with any group or other bit.
-LoadCredential=tcp.secret:/etc/sparrow/tcp.secret
+# This unit loads no credential: the TCP listener is off in the shipped configuration, and the daemon
+# reads no secret then. A host that enables the listener adds LoadCredential= in a drop-in
+# (deploy/README.md, "TCP listener"). The daemon refuses a secret with any group or other bit.
 # Store files stay owner-only. The two group-reachable names (the store directory and the socket)
 # are set explicitly by the daemon, so this umask cannot defeat them.
 UMask=0077

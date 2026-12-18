@@ -12,6 +12,7 @@
 mod catalog;
 mod directory;
 mod flush;
+mod identity;
 mod neighbors;
 mod queue;
 mod seal;
@@ -345,6 +346,22 @@ impl fmt::Debug for SegmentStore {
 }
 
 impl SegmentStore {
+    /// Adopt the database store's identity and role for this directory: written once when
+    /// the directory has none, accepted when it names the same store and role.
+    ///
+    /// # Errors
+    /// `STORE_MISMATCH` when the directory belongs to another store or role; `STORAGE_FAILURE`
+    /// when the identity file cannot be read or written.
+    pub fn adopt_identity(&self, store_id: &str, role: &str) -> Result<(), Error> {
+        identity::adopt(
+            &self.dir,
+            &identity::Identity {
+                store_id: store_id.to_owned(),
+                role: role.to_owned(),
+            },
+        )
+    }
+
     /// Open the store in `dir`.
     ///
     /// The directory must exist and hold only segment files `<sequence>.gts`, the lock

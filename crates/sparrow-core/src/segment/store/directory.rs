@@ -21,6 +21,12 @@ const LOCK_NAME: &str = "lock";
 pub(super) const STATE_NAME: &str = "state";
 /// The name of the temporary file a state save writes before the rename.
 pub(super) const STATE_TEMP: &str = "state.tmp";
+
+/// The file that names the database store and its role the directory belongs to.
+pub(super) const IDENTITY_NAME: &str = "identity";
+
+/// The temporary name the identity file is written under before its rename.
+pub(super) const IDENTITY_TEMP: &str = "identity.tmp";
 /// The digits of a segment file name.
 const SEQUENCE_DIGITS: usize = 20;
 /// The extension of a segment file name.
@@ -81,9 +87,15 @@ pub(super) fn segment_sequences(dir: &Path) -> Result<Vec<SegmentSequence>, Erro
 /// Whether `name` is one of the store's own files that carry no segment: the lock
 /// and the state files.
 fn is_store_file(name: &OsStr) -> bool {
-    [LOCK_NAME, STATE_NAME, STATE_TEMP]
-        .into_iter()
-        .any(|known| name == known)
+    [
+        LOCK_NAME,
+        STATE_NAME,
+        STATE_TEMP,
+        IDENTITY_NAME,
+        IDENTITY_TEMP,
+    ]
+    .into_iter()
+    .any(|known| name == known)
 }
 
 /// Create the lock file if it is missing and take an exclusive lock on it.

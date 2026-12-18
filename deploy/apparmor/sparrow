@@ -78,4 +78,8 @@ profile sparrow flags=(attach_disconnected) {
   network inet dgram,
   network inet6 dgram,
   capability net_bind_service,
+
+  # Host-local rules: the archive directory, written by deploy/install.sh --archive. A missing
+  # file is not an error.
+  #include if exists <local/sparrow>
 }
