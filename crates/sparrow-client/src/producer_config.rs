@@ -61,6 +61,7 @@ struct FileConfig {
     quarantine_dir: Option<PathBuf>,
     max_queued_events: Option<usize>,
     max_queued_bytes: Option<usize>,
+    max_concurrent_adoptions: Option<usize>,
     batch_events: Option<usize>,
     batch_bytes: Option<usize>,
     flush_interval_ms: Option<u64>,
@@ -245,6 +246,9 @@ impl FileConfig {
         }
         config.max_queued_events = file.max_queued_events.unwrap_or(config.max_queued_events);
         config.max_queued_bytes = file.max_queued_bytes.unwrap_or(config.max_queued_bytes);
+        config.max_concurrent_adoptions = file
+            .max_concurrent_adoptions
+            .unwrap_or(config.max_concurrent_adoptions);
         config.batch_events = file.batch_events.unwrap_or(config.batch_events);
         config.batch_bytes = file.batch_bytes.unwrap_or(config.batch_bytes);
         if let Some(ms) = file.flush_interval_ms {

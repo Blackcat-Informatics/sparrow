@@ -7,12 +7,16 @@
 use super::daemon::{Daemon, start_daemon};
 use sparrow_client::{
     Delivery, DeliveryConfig, Endpoint, ProducerEvent, ProducerState, SpoolAdoption, SpoolConfig,
-    adopt_spool,
+    adopt_orphaned_spools, adopt_spool,
 };
 use sparrow_server::sparrow_capnp as wire;
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -151,4 +155,73 @@ async fn producer_keeps_running_when_its_daemon_disappears() {
         .close_local(Duration::from_secs(5))
         .await
         .expect("close the spool");
+}
+
+/// Forward every connection on `listen` to `target`, and return the most connections open at once.
+async fn counting_proxy(listen: PathBuf, target: PathBuf) -> Arc<AtomicUsize> {
+    let listener = tokio::net::UnixListener::bind(&listen).expect("bind the counting proxy");
+    let peak = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
+    let top = peak.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (target, top, open) = (target.clone(), top.clone(), open.clone());
+            tokio::spawn(async move {
+                let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                top.fetch_max(now, Ordering::SeqCst);
+                if let Ok(mut upstream) = tokio::net::UnixStream::connect(&target).await {
+                    tokio::io::copy_bidirectional(&mut client, &mut upstream)
+                        .await
+                        .ok();
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    peak
+}
+
+/// Adopting many orphans through the public entry point never holds more daemon connections open
+/// than the default bound of four. Each drain opens one connection, which the proxy counts.
+#[tokio::test]
+async fn adoption_never_holds_more_daemon_connections_than_its_bound() {
+    const ORPHANS: u32 = 12;
+    const BOUND: usize = 4;
+    let rig = Rig::new().await;
+    let base = rig.dir.path().join("spool");
+    rig.daemon.pause();
+    for index in 0..ORPHANS {
+        let orphan = rig.dir.path().join(format!("spool.{}", 4_000_200 + index));
+        let delivery = Delivery::start_async(DeliveryConfig::lossless(
+            Endpoint::Unix(rig.socket.clone()),
+            "adoption.bound",
+            SpoolConfig::new(orphan),
+        ))
+        .await
+        .expect("start the producer");
+        delivery.ready().await.expect("recover the spool");
+        delivery
+            .send_with_token(event(&format!("bound-{index}")), &index.to_le_bytes())
+            .await
+            .expect("spool the event");
+        delivery
+            .close_local(Duration::from_secs(5))
+            .await
+            .expect("close the spool");
+    }
+    rig.daemon.resume();
+    let proxy = rig.dir.path().join("proxy.sock");
+    let peak = counting_proxy(proxy.clone(), rig.socket.clone()).await;
+    let outcomes = adopt_orphaned_spools(Endpoint::Unix(proxy), base).await;
+    assert_eq!(outcomes.len(), ORPHANS as usize, "one outcome per orphan");
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, Ok(SpoolAdoption::Removed))),
+        "every orphan is confirmed and removed"
+    );
+    assert!(
+        peak.load(Ordering::SeqCst) <= BOUND,
+        "the daemon never holds more connections open than the bound"
+    );
 }

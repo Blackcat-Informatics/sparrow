@@ -436,15 +436,16 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
         return;
     }
     let endpoint = config.endpoint.clone();
+    let limit = config.max_concurrent_adoptions;
     tokio::spawn(async move {
-        for (dir, outcome) in adopt_dirs(endpoint, dirs).await {
+        for (dir, outcome) in adopt_dirs(endpoint, dirs, limit).await {
             report_adoption(&dir, outcome);
         }
     });
 }
 
 /// Drain every orphaned `<spool>.<pid>` beside `spool` to `endpoint`, with at most
-/// [`MAX_CONCURRENT_ADOPTIONS`] drains in flight, and return one outcome per orphan in the order
+/// [`DEFAULT_MAX_CONCURRENT_ADOPTIONS`] drains in flight, and return one outcome per orphan in the order
 /// the directories were found. A spool is removed only when its watermark confirms every required
 /// sequence; any other outcome keeps the directory, and the caller decides what to report.
 ///
@@ -454,15 +455,21 @@ pub async fn adopt_orphaned_spools(
     endpoint: crate::Endpoint,
     spool: impl Into<std::path::PathBuf>,
 ) -> Vec<(std::path::PathBuf, Result<SpoolAdoption, crate::FlushError>)> {
-    adopt_dirs(endpoint, orphan_spools(&spool.into())).await
+    adopt_dirs(
+        endpoint,
+        orphan_spools(&spool.into()),
+        crate::delivery::DEFAULT_MAX_CONCURRENT_ADOPTIONS,
+    )
+    .await
 }
 
 /// Drain `dirs` through the bounded runner and return each directory with its outcome.
 async fn adopt_dirs(
     endpoint: crate::Endpoint,
     dirs: Vec<std::path::PathBuf>,
+    limit: usize,
 ) -> Vec<(std::path::PathBuf, Result<SpoolAdoption, crate::FlushError>)> {
-    run_bounded(dirs, MAX_CONCURRENT_ADOPTIONS, move |dir| {
+    run_bounded(dirs, limit, move |dir| {
         let endpoint = endpoint.clone();
         async move {
             let outcome = adopt_spool(endpoint, dir.clone()).await;
@@ -471,10 +478,6 @@ async fn adopt_dirs(
     })
     .await
 }
-
-/// The most adoption drains one process runs at once. Each drain opens its own connection to the
-/// ingest socket, so an unbounded start with many orphans would open that many connections.
-const MAX_CONCURRENT_ADOPTIONS: usize = 4;
 
 /// Run `work` on each item with at most `limit` in flight, and return each result in input order.
 /// A permit is taken before each item starts, so the number running never exceeds `limit`.
@@ -672,7 +675,7 @@ mod adoption_tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let finished = Arc::new(AtomicUsize::new(0));
         let (flight, top, done) = (in_flight.clone(), peak.clone(), finished.clone());
-        run_bounded((0..40_u32).collect(), MAX_CONCURRENT_ADOPTIONS, move |_| {
+        run_bounded((0..40_u32).collect(), 4, move |_| {
             let (flight, top, done) = (flight.clone(), top.clone(), done.clone());
             async move {
                 let now = flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -689,7 +692,7 @@ mod adoption_tests {
             "every orphan is drained"
         );
         assert!(
-            peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_ADOPTIONS,
+            peak.load(Ordering::SeqCst) <= 4,
             "no more drains run at once than the bound"
         );
     }

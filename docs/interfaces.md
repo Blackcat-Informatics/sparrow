@@ -5353,7 +5353,9 @@ that ordinal for SDK callers. `secret_file` selects authenticated TCP
 and uses the same private-file rules as the CLI. Other optional keys are
 `quarantine_dir`, `max_queued_events`, `max_queued_bytes`, `batch_events`,
 `batch_bytes`, `flush_interval_ms`, `rpc_timeout_ms`, `retry_interval_ms`,
-and `retry_max_interval_ms`. All bounds and defaults come from `DeliveryConfig`.
+`retry_max_interval_ms`, and `max_concurrent_adoptions`. All bounds and defaults come
+from `DeliveryConfig`. `max_concurrent_adoptions` (default 4, 1 to 16) caps the orphaned
+spool drains that the start path runs at once.
 
 ### Startup destination discovery
 
