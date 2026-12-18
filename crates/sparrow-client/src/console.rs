@@ -393,10 +393,46 @@ fn adopt_orphans(config: &crate::DeliveryConfig) {
     let Some(spool) = spool_dir(config) else {
         return;
     };
-    for dir in orphan_spools(&spool) {
-        let endpoint = config.endpoint.clone();
-        tokio::spawn(adopt_one(endpoint, dir));
+    let dirs = orphan_spools(&spool);
+    if dirs.is_empty() {
+        return;
     }
+    let endpoint = config.endpoint.clone();
+    tokio::spawn(run_bounded(dirs, MAX_CONCURRENT_ADOPTIONS, move |dir| {
+        adopt_one(endpoint.clone(), dir)
+    }));
+}
+
+/// The most adoption drains one process runs at once. Each drain opens its own connection to the
+/// ingest socket, so an unbounded start with many orphans would open that many connections.
+const MAX_CONCURRENT_ADOPTIONS: usize = 4;
+
+/// Run `work` on each item with at most `limit` in flight. Returns once every item has finished.
+/// A permit is taken before each item starts, so the number running never exceeds `limit`.
+async fn run_bounded<T, F, Fut>(items: Vec<T>, limit: usize, work: F)
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+    for item in items {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the adoption semaphore is never closed");
+        let work = work.clone();
+        tokio::spawn(async move {
+            work(item).await;
+            drop(permit);
+        });
+    }
+    // Holding every permit means every spawned item has released its own.
+    let _all = slots
+        .acquire_many(u32::try_from(limit).unwrap_or(u32::MAX))
+        .await
+        .expect("the adoption semaphore is never closed");
 }
 
 /// The `<spool>.<pid>` directories beside `spool` that no live process holds. The owner of a spool
@@ -536,6 +572,36 @@ mod adoption_tests {
         assert_eq!(
             found,
             vec![dir.path().join("spool.1"), dir.path().join("spool.4000002")]
+        );
+    }
+
+    #[tokio::test]
+    async fn adoption_never_runs_more_drains_than_its_bound() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (flight, top, done) = (in_flight.clone(), peak.clone(), finished.clone());
+        run_bounded((0..40_u32).collect(), MAX_CONCURRENT_ADOPTIONS, move |_| {
+            let (flight, top, done) = (flight.clone(), top.clone(), done.clone());
+            async move {
+                let now = flight.fetch_add(1, Ordering::SeqCst) + 1;
+                top.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                flight.fetch_sub(1, Ordering::SeqCst);
+                done.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            40,
+            "every orphan is drained"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_ADOPTIONS,
+            "no more drains run at once than the bound"
         );
     }
 
