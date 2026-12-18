@@ -5710,6 +5710,16 @@ Sparrow. Standalone operation opens stdout and stderr for display and starts one
 thread. All socket, spool and retry activity belongs to a configured delivery handle.
 The application owns its subscriber and selects its filters.
 
+Discovery runs once per process. With no `client.toml` and no `SPARROW_CLIENT_CONFIG`,
+it returns `None` while the default ingest socket is absent. A process that receives
+`None` runs without delivery for its whole life, including after the daemon creates the
+socket. Its owner restarts it once the socket exists.
+
+A spooled source whose spool another live process holds takes over a free
+`<spool>.<pid>` left by an exited process. It creates its own `<spool>.<pid>` only when
+none is free, so these directories are bounded by concurrent starts. A spool taken over
+resumes its records and sequence.
+
 ```rust
 use sparrow_client::{Console, sparrow_eprintln};
 let console = Console::install_auto("build.worker").await?;
