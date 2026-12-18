@@ -16,7 +16,12 @@ export STAGE_CARGO_TMPDIR := $(shell realpath -m "$${STAGE_CARGO_TMPDIR:-/bt}")
 # lock. `check` is the full gate (hook-check first, so a checkout without the
 # hook cannot pass silently); it must pass on a change's head before merge.
 precommit: tools-check fmt-check lint
-check: cheap-checks check-compile test
+# Each stage runs as its own make invocation under tools/gate-stage.sh, which prints one
+# `gate-stage:` line with its UTC start and end, wall seconds and exit status. Stages run in order.
+check:
+	@tools/gate-stage.sh cheap-checks $(MAKE) --no-print-directory cheap-checks
+	@tools/gate-stage.sh check-compile $(MAKE) --no-print-directory check-compile
+	@tools/gate-stage.sh test $(MAKE) --no-print-directory test
 # Stages that need no build run first, so a failure in them is reported before any build is admitted.
 cheap-checks: census-check fmt-check deploy-test
 check-compile: hook-check tools-check lint check-shipped
