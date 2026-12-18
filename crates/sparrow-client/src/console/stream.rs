@@ -35,6 +35,21 @@ impl Console {
             console: self.clone(),
             stream,
             fragment: Fragment::default(),
+            capture: true,
+        }
+    }
+
+    /// A writer that forwards a program's results to `stream` and captures nothing: its bytes
+    /// are never records, even when a delivery is configured. Use it for output the program
+    /// prints as its product, such as a document or a catalogue; operating events and
+    /// diagnostics go through [`Self::writer`] or the tracing layer.
+    #[must_use]
+    pub fn result_writer(&self, stream: ConsoleStream) -> ConsoleWriter {
+        ConsoleWriter {
+            console: self.clone(),
+            stream,
+            fragment: Fragment::default(),
+            capture: false,
         }
     }
 
@@ -98,6 +113,7 @@ pub struct ConsoleWriter {
     console: Console,
     stream: ConsoleStream,
     fragment: Fragment,
+    capture: bool,
 }
 
 impl Write for ConsoleWriter {
@@ -106,6 +122,10 @@ impl Write for ConsoleWriter {
             return Ok(0);
         }
         let slot = self.console.tx.try_reserve().map_err(reservation_error)?;
+        if !self.capture {
+            slot.send(Command::Raw(self.stream, input.to_vec()));
+            return Ok(input.len());
+        }
         self.fragment.observe_start(&self.console, self.stream);
         Ok(self
             .fragment

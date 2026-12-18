@@ -170,3 +170,36 @@ async fn cancelled_completed_flush_preserves_error_for_waiting_caller() {
     assert_eq!(next.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(console.flush().await.unwrap().write_errors, 1);
 }
+
+/// A results writer forwards a program's product to its stream and captures no record, while
+/// the captured writer records its own output. Both share a configured delivery, so the admitted
+/// count is the capture count.
+#[tokio::test]
+async fn result_writer_forwards_output_without_capturing_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdout = dir.path().join("stdout");
+    let delivery = crate::Delivery::start_async(crate::DeliveryConfig::lossy_spooled(
+        crate::Endpoint::Unix(dir.path().join("absent.sock")),
+        "result.test",
+        crate::SpoolConfig::new(dir.path().join("spool")),
+    ))
+    .await
+    .unwrap();
+    let console = Console::with_writers(
+        Some(delivery.clone()),
+        File::create(&stdout).unwrap(),
+        File::create(dir.path().join("stderr")).unwrap(),
+        false,
+    )
+    .unwrap();
+    let mut results = console.result_writer(ConsoleStream::Stdout);
+    results.write_all(b"catalogue line\n").unwrap();
+    futures::executor::block_on(async { results.flush().unwrap() });
+    assert_eq!(delivery.stats().unwrap().admitted_events, 0);
+    let mut captured = console.writer(ConsoleStream::Stdout);
+    captured.write_all(b"event line\n").unwrap();
+    futures::executor::block_on(async { captured.flush().unwrap() });
+    console.flush().await.unwrap();
+    assert_eq!(read(stdout).unwrap(), b"catalogue line\nevent line\n");
+    assert_eq!(delivery.stats().unwrap().admitted_events, 1);
+}
