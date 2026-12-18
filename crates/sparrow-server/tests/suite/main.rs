@@ -4,5 +4,7 @@
 //! The single integration-test target of `sparrow-rpc-tests`. One target links the daemon
 //! and fixtures once for all of its integration tests; each former test file is one module.
 
+mod daemon;
 mod journal_forward;
 mod rpc;
+mod spool_adoption;

@@ -15,12 +15,14 @@ umask 022
 
 if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
     cat <<'USAGE'
-Usage: deploy/install.sh [--rev REV] [--no-enable] [--archive DIR]
+Usage: deploy/install.sh [--rev REV] [--no-enable] [--archive DIR] --producer-account NAME|none
 
 Install units, the AppArmor profile, configuration templates, helpers and the image pair for REV
 (default: the newest in ./bin). --no-enable leaves unit enablement as it is. --archive DIR names the
 archive directory: it is written into a new configuration, and the unit drop-in and the AppArmor
 local rules grant it. The archive directory must be absolute and inside the mounted share.
+--producer-account NAME gives that account read and write access to the ingest socket (the consoles it
+runs deliver through it); `none` grants no account access.
 Set SPARROW_DESTDIR=DIR to stage the files under DIR without touching the host.
 USAGE
     exit 0
@@ -36,12 +38,13 @@ fi
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
-REV='' ENABLE=1 ARCHIVE=''
+REV='' ENABLE=1 ARCHIVE='' PRODUCER=''
 while (($#)); do
     case $1 in
         --rev) REV=${2:?--rev needs a revision}; shift 2 ;;
         --no-enable) ENABLE=0; shift ;;
         --archive) ARCHIVE=${2:?--archive needs a directory}; shift 2 ;;
+        --producer-account) PRODUCER=${2:?--producer-account needs an account name or none}; shift 2 ;;
         *) die "unknown argument $1 (see --help)" ;;
     esac
 done
@@ -53,6 +56,16 @@ fi
 # refusal leaves the host as it was. A substitution is captured before use, because a die inside
 # <(...) or inside a command's arguments would end only a subshell.
 problems=()
+if [[ -z $PRODUCER ]]; then
+    die "--producer-account is required: name the account whose consoles deliver through the ingest socket, or pass none"
+fi
+if [[ $PRODUCER != none ]]; then
+    [[ $PRODUCER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+        problems+=("--producer-account $PRODUCER is not a valid account name")
+    if [[ -z $DEST ]] && ! getent passwd -- "$PRODUCER" >/dev/null; then
+        problems+=("--producer-account $PRODUCER is not an account on this host")
+    fi
+fi
 if [[ -n $ARCHIVE ]]; then
     [[ $ARCHIVE == /* && $ARCHIVE != *..* && $ARCHIVE != */ && ${#ARCHIVE} -le 2048 ]] ||
         problems+=("--archive $ARCHIVE must be an absolute path without '..' or a trailing slash")
@@ -185,6 +198,23 @@ if put "$DEPLOY_DIR/config/tmpfiles-sparrow.conf" /etc/tmpfiles.d/sparrow.conf 0
 host systemd-tmpfiles --create sparrow.conf
 # Copy-on-write off for the store (lib.sh, switch_off_copy_on_write).
 switch_off_copy_on_write /var/lib/sparrow/store
+
+# 2b. The ingest socket directory. The shipped entry is the template; for an account it also grants the
+# account read and write access through default ACLs, so every socket the daemon binds carries the entry.
+# A default mask rw- keeps the daemon's exact-mode checks true: its chmod to 0660 sets the mask.
+ingest_entry=$(mktemp)
+cp -- "$DEPLOY_DIR/packaging/tmpfiles/sparrow-ingest.conf" "$ingest_entry"
+if [[ $PRODUCER != none ]]; then
+    printf 'A /run/sparrow-ingest - - - - u:%s:r-x,d:u::rw-,d:u:%s:rw-,d:g::rw-,d:m::rw-,d:o::---\n' \
+        "$PRODUCER" "$PRODUCER" >>"$ingest_entry"
+fi
+if put "$ingest_entry" /etc/tmpfiles.d/sparrow-ingest.conf 0644; then :; fi
+rm -f -- "$ingest_entry"
+host systemd-tmpfiles --create sparrow-ingest.conf
+if [[ -z $DEST && $PRODUCER != none ]]; then
+    getfacl -p /run/sparrow-ingest 2>/dev/null | grep -qxF "default:user:$PRODUCER:rw-" ||
+        die "the ingest socket directory lacks the default ACL for $PRODUCER after systemd-tmpfiles; check /etc/tmpfiles.d/sparrow-ingest.conf"
+fi
 
 # 3. /etc/sparrow: configuration templates, watch definitions, and the secret's location.
 if [[ -n $DEST ]]; then

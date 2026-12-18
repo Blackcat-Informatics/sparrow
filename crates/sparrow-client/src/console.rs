@@ -104,17 +104,17 @@ pub struct Console {
 impl Console {
     /// Install local tracing and attach delivery when [`crate::DeliveryConfig::discover`]
     /// selects a destination. Use [`Self::delivery`] for local spool or remote barriers.
+    ///
+    /// Logging is never a hard dependency: a spool held by another process is replaced by this
+    /// process's own spool, and any other delivery start failure leaves the console local-only
+    /// with one warning on stderr. Only a malformed configuration fails installation.
     pub async fn install_auto(source: impl Into<String>) -> Result<Self, ConsoleInitError> {
         let delivery = match crate::DeliveryConfig::discover(source)
             .await
             .map_err(ConsoleInitError::Configuration)?
         {
             None => None,
-            Some(config) => Some(
-                Delivery::start_async(config)
-                    .await
-                    .map_err(ConsoleInitError::Delivery)?,
-            ),
+            Some(config) => start_or_local(config).await,
         };
         Self::install(delivery).map_err(ConsoleInitError::Console)
     }
@@ -355,5 +355,197 @@ fn run(
                 first_error.get_or_insert(error);
             }
         }
+    }
+}
+
+/// Start delivery for one process. A source whose spool another process holds gets this
+/// process's own spool, named by its process id, so no record is lost. Any other start failure
+/// returns `None` after one warning, and the process runs local-only.
+async fn start_or_local(config: crate::DeliveryConfig) -> Option<Delivery> {
+    adopt_orphans(&config);
+    let cause = match Delivery::start_async(config.clone()).await {
+        Ok(delivery) => return Some(delivery),
+        Err(cause) => cause,
+    };
+    if let crate::Error::Io(io) = &cause
+        && io.kind() == io::ErrorKind::WouldBlock
+        && let Some(own) = own_spool(config)
+    {
+        match Delivery::start_async(own).await {
+            Ok(delivery) => return Some(delivery),
+            Err(retry) => {
+                eprintln!(
+                    "sparrow-client: delivery disabled for this process ({retry}); events stay local"
+                );
+                return None;
+            }
+        }
+    }
+    eprintln!("sparrow-client: delivery disabled for this process ({cause}); events stay local");
+    None
+}
+
+/// Deliver the spools that exited processes left beside `config`'s spool: `<spool>.<pid>` for a
+/// process id that no longer exists. Each runs in the background, so no process waits on another's
+/// backlog. A spool is removed only when its watermark shows every required sequence durable with
+/// nothing dropped or quarantined; any other outcome keeps it and names it on stderr.
+fn adopt_orphans(config: &crate::DeliveryConfig) {
+    let Some(spool) = spool_dir(config) else {
+        return;
+    };
+    for dir in orphan_spools(&spool) {
+        let endpoint = config.endpoint.clone();
+        tokio::spawn(adopt_one(endpoint, dir));
+    }
+}
+
+/// The `<spool>.<pid>` directories beside `spool` that no live process holds. The owner of a spool
+/// holds its `LOCK` for as long as it runs, and the kernel releases that lock when the owner exits,
+/// so the lock, not the process id in the name, decides. A reused process id therefore cannot keep
+/// an orphan, and a live owner whose id is reused cannot lose its spool.
+fn orphan_spools(spool: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let (Some(parent), Some(base)) = (spool.parent(), spool.file_name()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let base = base.to_string_lossy().into_owned();
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_prefix(base.as_str())?
+                .strip_prefix('.')?
+                .parse::<u32>()
+                .ok()?;
+            let path = entry.path();
+            is_unheld(&path).then_some(path)
+        })
+        .collect()
+}
+
+/// Whether no process holds `dir`'s spool lock. A directory without a `LOCK` file is not a spool.
+fn is_unheld(dir: &std::path::Path) -> bool {
+    let Ok(lock) = std::fs::File::open(dir.join("LOCK")) else {
+        return false;
+    };
+    // The probe's lock is released when `lock` drops, before drain_spool takes it again.
+    lock.try_lock().is_ok()
+}
+
+/// The outcome of [`adopt_spool`] when the drain itself succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpoolAdoption {
+    /// Every required sequence is durable and nothing was dropped or quarantined, so the directory
+    /// was removed.
+    Removed,
+    /// The watermark does not confirm the whole spool, so the directory stays.
+    Kept(Box<crate::DeliveryWatermark>),
+}
+
+/// Deliver the spool at `dir` to `endpoint` and remove it once its watermark confirms every
+/// required sequence. A spool with a dropped or quarantined record is kept. The drain holds the
+/// spool's lock, so a concurrent adoption fails rather than delivering the same records twice.
+///
+/// # Errors
+/// The spool cannot be opened or drained, or its directory cannot be removed after confirmation.
+pub async fn adopt_spool(
+    endpoint: crate::Endpoint,
+    dir: impl Into<std::path::PathBuf>,
+) -> Result<SpoolAdoption, crate::FlushError> {
+    const ADOPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    let dir = dir.into();
+    let watermark = Delivery::drain_spool(endpoint, dir.clone(), ADOPTION_TIMEOUT).await?;
+    if watermark.durable_sequence >= watermark.required_sequence
+        && watermark.dropped_before_fence == 0
+        && watermark.quarantined_before_fence == 0
+    {
+        std::fs::remove_dir_all(&dir).map_err(|cause| {
+            crate::FlushError::Delivery(std::sync::Arc::new(crate::Error::from(cause)))
+        })?;
+        Ok(SpoolAdoption::Removed)
+    } else {
+        Ok(SpoolAdoption::Kept(Box::new(watermark)))
+    }
+}
+
+/// Adopt one orphan in the background and name on stderr what it leaves behind.
+async fn adopt_one(endpoint: crate::Endpoint, dir: std::path::PathBuf) {
+    match adopt_spool(endpoint, dir.clone()).await {
+        Ok(SpoolAdoption::Removed) => {}
+        Ok(SpoolAdoption::Kept(watermark)) => eprintln!(
+            "sparrow-client: spool {} kept: durable sequence {} of {} required, dropped {}, quarantined {}",
+            dir.display(),
+            watermark.durable_sequence,
+            watermark.required_sequence,
+            watermark.dropped_before_fence,
+            watermark.quarantined_before_fence,
+        ),
+        Err(cause) => eprintln!("sparrow-client: spool {} kept: {cause}", dir.display()),
+    }
+}
+
+/// The spool directory of a mode that has one.
+fn spool_dir(config: &crate::DeliveryConfig) -> Option<std::path::PathBuf> {
+    match &config.mode {
+        crate::DeliveryMode::LosslessConfirmed(spool)
+        | crate::DeliveryMode::LossySpooled(spool) => Some(spool.dir.clone()),
+        crate::DeliveryMode::LossyAspirational | crate::DeliveryMode::LossyMemory => None,
+    }
+}
+
+/// The configuration with its spool renamed for this process, or `None` for a mode without a spool.
+fn own_spool(mut config: crate::DeliveryConfig) -> Option<crate::DeliveryConfig> {
+    let spool = match &mut config.mode {
+        crate::DeliveryMode::LosslessConfirmed(spool)
+        | crate::DeliveryMode::LossySpooled(spool) => spool,
+        crate::DeliveryMode::LossyAspirational | crate::DeliveryMode::LossyMemory => return None,
+    };
+    let mut name = spool.dir.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}", std::process::id()));
+    spool.dir.set_file_name(name);
+    Some(config)
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    fn spool_with_lock(path: &std::path::Path, held: bool) -> Option<std::fs::File> {
+        std::fs::create_dir(path).unwrap();
+        let lock = std::fs::File::create(path.join("LOCK")).unwrap();
+        held.then(|| {
+            lock.lock().unwrap();
+            lock
+        })
+    }
+
+    #[test]
+    fn only_unheld_spools_beside_the_base_are_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("spool");
+        std::fs::create_dir(&base).unwrap();
+        let _live_held = spool_with_lock(&dir.path().join("spool.4000001"), true);
+        let _orphan = spool_with_lock(&dir.path().join("spool.4000002"), false);
+        // A spool whose id a live unrelated process now carries is an orphan: only the lock counts.
+        let _reused = spool_with_lock(&dir.path().join("spool.1"), false);
+        let _unrelated = spool_with_lock(&dir.path().join("spool-other.4000003"), false);
+        let mut found = orphan_spools(&base);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![dir.path().join("spool.1"), dir.path().join("spool.4000002")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_daemon_keeps_an_orphan_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir.path().join("spool.4000000");
+        std::fs::create_dir(&orphan).unwrap();
+        let endpoint = crate::Endpoint::Unix(dir.path().join("absent.sock"));
+        adopt_one(endpoint, orphan.clone()).await;
+        assert!(orphan.is_dir(), "a spool that was not confirmed must stay");
     }
 }
