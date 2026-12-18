@@ -6,5 +6,4 @@
 
 mod daemon;
 mod journal_forward;
-mod rpc;
 mod spool_adoption;
