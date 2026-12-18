@@ -8,6 +8,7 @@
 //! on `PATH`. The fake prints fixture entries after the `--after-cursor` it is given, so the
 //! cursor semantics are exercised exactly as `journalctl` applies them.
 
+use super::daemon::{DEADLINE, Daemon, start_daemon};
 use std::{
     os::unix::fs::PermissionsExt,
     os::unix::process::CommandExt,
@@ -20,7 +21,6 @@ use std::{
 const ENTRIES: u64 = 40;
 /// The first run stops printing after this entry and blocks, so the kill lands mid-stream.
 const FIRST_RUN_LAST: u64 = 20;
-const DEADLINE: Duration = Duration::from_secs(60);
 /// More than the forwarder's cursor interval, so a cursor write that would happen is made.
 const CURSOR_SETTLE: Duration = Duration::from_millis(2_500);
 
@@ -71,55 +71,6 @@ if [ -n "$after" ]; then
 fi
 exec tail -f --pid=$PPID /dev/null
 "#;
-
-/// A `sparrowd-rpc-fixture` daemon for the test store, killed on drop.
-struct Daemon(Child);
-
-impl Daemon {
-    /// Freeze the daemon: connections stay open but no request is answered.
-    fn pause(&self) {
-        signal_daemon(&self.0, rustix::process::Signal::STOP);
-    }
-
-    fn resume(&self) {
-        signal_daemon(&self.0, rustix::process::Signal::CONT);
-    }
-}
-
-fn signal_daemon(daemon: &Child, signal: rustix::process::Signal) {
-    let pid = rustix::process::Pid::from_child(daemon);
-    rustix::process::kill_process(pid, signal).expect("signal the isolated daemon");
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn start_daemon(config: &Path, socket: &Path) -> Daemon {
-    sparrow_test_support::ensure_archive_destination(config);
-    let mut daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
-            .arg("--config")
-            .arg(config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start the isolated daemon"),
-    );
-    let deadline = Instant::now() + DEADLINE;
-    while tokio::net::UnixStream::connect(socket).await.is_err() {
-        assert!(
-            daemon.0.try_wait().expect("poll daemon").is_none(),
-            "daemon exited before readiness"
-        );
-        assert!(Instant::now() < deadline, "daemon startup timed out");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    daemon
-}
 
 /// One CLI query against the test daemon's Unix socket, as JSON.
 fn cli(socket: &Path, args: &[&str]) -> purrdf_lex::json::Value {
