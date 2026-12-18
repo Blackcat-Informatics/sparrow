@@ -7,7 +7,7 @@
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc::Sender},
+    sync::{Arc, Mutex, PoisonError, mpsc::Sender},
     time::{Duration, Instant},
 };
 
@@ -21,7 +21,7 @@ use super::{
     tail::{self, Tail, TailFlush},
 };
 use crate::{
-    Error,
+    Error, SpaceFloor,
     segment::{
         Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
         SegmentWriter, layout::RECEIVED_AT_MS_MAX,
@@ -120,6 +120,10 @@ pub(super) struct Core {
     /// found in the directory.
     highest: Option<u64>,
     open: Option<Open>,
+    /// The most bytes the closed and open segments may hold together.
+    byte_budget: u64,
+    /// Free space the store's filesystem keeps, checked before each flush.
+    floor: SpaceFloor,
 }
 
 impl Core {
@@ -138,6 +142,7 @@ impl Core {
             catalog,
             tail,
         } = wiring;
+        let floor = SpaceFloor::new(&dir, config.min_free);
         Self {
             dir,
             segment_records: config.segment_records,
@@ -152,6 +157,8 @@ impl Core {
             tail,
             highest: highest.map(SegmentSequence::get),
             open: None,
+            byte_budget: config.byte_budget,
+            floor,
         }
     }
 
@@ -339,7 +346,10 @@ impl Core {
             }
             return;
         }
-        let outcome = self.place(&requests, now);
+        let incoming = requests.iter().map(|request| request.bytes).sum();
+        let outcome = self
+            .admit(incoming)
+            .and_then(|()| self.place(&requests, now));
         let appended = outcome.is_ok();
         match outcome {
             Ok(placed) => {
@@ -365,6 +375,32 @@ impl Core {
         if appended {
             self.roll_if_full();
         }
+    }
+
+    /// Refuse a flush while free space is under the floor, or when the closed and open
+    /// segments with `incoming` more bytes would pass the byte budget. Both refusals are
+    /// retryable pressure, as the database route's are; a refused flush writes nothing.
+    fn admit(&self, incoming: usize) -> Result<(), Error> {
+        self.floor.check()?;
+        let closed = self
+            .catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes();
+        let open = self.open.as_ref().map_or(0, |open| open.writer.bytes());
+        let held = closed.saturating_add(open);
+        let incoming = u64::try_from(incoming).unwrap_or(u64::MAX);
+        if held.saturating_add(incoming) > self.byte_budget {
+            return Err(Error::new(
+                "STORAGE_PRESSURE",
+                format!(
+                    "the segment store holds {held} bytes and this flush adds {incoming}, past \
+                     its budget of {}; retention returns bytes once an archived segment expires",
+                    self.byte_budget
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Hand the appended flush to the subscribers. Records are copied only while

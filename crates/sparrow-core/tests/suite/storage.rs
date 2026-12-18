@@ -11934,7 +11934,14 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
         purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
     );
     if let Some(path) = std::env::var_os("SPARROW_TEST_IMPORT_CRASH_STORE") {
+        // Each completed step prints a phase line, so a parent that times out names the step
+        // the child last reached.
+        let phase = |name: &str| {
+            writeln!(std::io::stdout(), "SPARROW_PHASE {name}").unwrap();
+            std::io::stdout().flush().unwrap();
+        };
         let store = Store::open(std::path::PathBuf::from(path), config()).unwrap();
+        phase("store-open");
         let journal = store
             .import_begin(
                 "crash-copy",
@@ -11945,9 +11952,11 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
                 0,
             )
             .unwrap();
+        phase("import-begin");
         store
             .import_append(&journal.id, 0, &input[..IMPORT_CHUNK_BYTES], 0)
             .unwrap();
+        phase("import-append");
         writeln!(std::io::stdout(), "SPARROW_IMPORT_READY").unwrap();
         std::io::stdout().flush().unwrap();
         loop {
@@ -11968,15 +11977,26 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
         .unwrap();
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
+    let last_phase = std::sync::Arc::new(std::sync::Mutex::new(String::from("none")));
+    let reader_phase = std::sync::Arc::clone(&last_phase);
     let reader = std::thread::spawn(move || {
-        let ready = std::io::BufReader::new(stdout)
+        let mut ready = false;
+        for line in std::io::BufReader::new(stdout)
             .lines()
-            .take(8)
-            .any(|line| line.is_ok_and(|line| line == "SPARROW_IMPORT_READY"));
+            .map_while(Result::ok)
+        {
+            if let Some(name) = line.strip_prefix("SPARROW_PHASE ") {
+                name.clone_into(&mut reader_phase.lock().unwrap());
+            } else if line == "SPARROW_IMPORT_READY" {
+                ready = true;
+                break;
+            }
+        }
         let _ = sender.send(ready);
     });
     // Wait on the child itself, not a timer: the reader sends as soon as the ready
-    // line arrives, or false when the child's stdout closes because it died.
+    // line arrives, or false when the child's stdout closes because it died. The deadline
+    // detects a child that makes no progress at all; the panic names the last phase reached.
     let ready = sparrow_test_support::deadline::try_run_within(
         "streaming_journal_recovers_after_owned_writer_sigkill",
         "the child writer to print SPARROW_IMPORT_READY after Store::open, import_begin and import_append",
@@ -11986,7 +12006,8 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
     .unwrap_or_else(|hang| {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("{hang}");
+        let phase = last_phase.lock().unwrap().clone();
+        panic!("{hang}; the child's last completed phase was `{phase}`");
     });
     // Always terminate/reap only this owned test child, including readiness
     // failure, before assertions. No store destructor runs in the killed writer.
@@ -28036,7 +28057,9 @@ fn any_instance_opens_a_segment_store_once_and_appends_new_acceptances() {
         let dir = tempfile::tempdir().unwrap();
         let segments = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), with(role)).unwrap();
-        store.open_segment_store(segments.path()).unwrap();
+        store
+            .open_segment_store(segments.path(), Default::default())
+            .unwrap();
         let artifact = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
         assert!(artifact.segment_receipt.is_some(), "{role:?}");
     }
@@ -28044,8 +28067,12 @@ fn any_instance_opens_a_segment_store_once_and_appends_new_acceptances() {
     let dir = tempfile::tempdir().unwrap();
     let segments = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path(), with(Some(InstanceRole::Production))).unwrap();
-    store.open_segment_store(segments.path()).unwrap();
-    let twice = store.open_segment_store(segments.path()).unwrap_err();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
+    let twice = store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap_err();
     assert_eq!(twice.code, "INVALID_ARGUMENT", "{twice}");
 
     let first = store.ingest("r1", "source", "log", b"a\nb\n", 1).unwrap();
@@ -28106,7 +28133,9 @@ fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
     drop(store);
 
     let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     let replay = store.import_publish(&earlier, 1).unwrap();
     assert_eq!(
         replay.id, published.id,
@@ -28140,7 +28169,9 @@ fn a_scratch_acceptance_is_appended_and_read_back_by_receipt_time() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     let accepted = store.ingest("s-1", "source", "log", b"a\nb\n", 1).unwrap();
     let receipt = accepted
         .segment_receipt
@@ -28180,7 +28211,9 @@ fn a_scratch_acceptance_leaves_no_database_row_and_a_production_one_does() {
     let dir = tempfile::tempdir().unwrap();
     let segments = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     let accepted = store
         .ingest("loc-1", "source", "log", b"a\nb\n", 1)
         .unwrap();
@@ -28191,7 +28224,9 @@ fn a_scratch_acceptance_leaves_no_database_row_and_a_production_one_does() {
     drop(store);
 
     let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     assert_eq!(store.artifact(&accepted.id).unwrap_err().code, "NOT_FOUND");
     let sequence = location.sequence.expect("a sequence");
     assert_eq!(store.segment_records(sequence, 0, 2).unwrap().len(), 2);
@@ -28217,7 +28252,9 @@ fn a_scratch_segment_reads_back_by_ordinal_range() {
     let dir = tempfile::tempdir().unwrap();
     let segments = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path(), with(Some(InstanceRole::Scratch))).unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     let first = store
         .ingest("range-1", "source", "log", b"alpha\nbeta\n", 1)
         .unwrap();
@@ -28267,7 +28304,9 @@ fn many_small_providers_are_stored_without_a_database_write_or_a_sync_each() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     let snapshot = || {
         let mut files: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -28334,7 +28373,9 @@ fn a_tail_batch_through_the_segment_route_advances_its_checkpoint_once() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     store.watch_registry_replace(None, b"registered").unwrap();
     let declaration = TailStart {
         request_id: "segment-tail-start".into(),
@@ -28391,7 +28432,9 @@ fn a_scratch_segment_stores_the_source_time_each_record_arrives_with() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     store
         .define_time_profile("timed", "/t", TimeRepresentation::UnixMillis)
         .unwrap();
@@ -28446,7 +28489,9 @@ fn a_segment_event_window_selects_by_the_captured_source_time() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     store
         .define_time_profile("timed", "/t", TimeRepresentation::UnixMillis)
         .unwrap();
@@ -28535,7 +28580,9 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     let scope = |limit: usize, from: u64, before: u64| QueryScope {
         selection: QuerySelection::Live,
         source: None,
@@ -28780,7 +28827,9 @@ fn a_caller_identifier_reaches_its_attempts_through_exact_field_lookup() {
         },
     )
     .unwrap();
-    store.open_segment_store(segments.path()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
     store
         .ingest(
             "brainstem-1",

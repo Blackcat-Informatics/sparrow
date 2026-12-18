@@ -12,6 +12,7 @@
 mod catalog;
 mod directory;
 mod flush;
+mod identity;
 mod neighbors;
 mod queue;
 mod seal;
@@ -106,6 +107,12 @@ pub struct StoreConfig {
     /// How long a closed segment is kept after its greatest receipt time, once it is
     /// archived and unpinned. Retention deletes it whole after that.
     pub retention: Duration,
+    /// The most bytes the closed and open segments may hold together, header included. A
+    /// flush that would pass it is refused as retryable pressure until retention returns bytes.
+    pub byte_budget: u64,
+    /// Free space the filesystem holding the store keeps. A flush is refused while free space
+    /// is below it.
+    pub min_free: u64,
 }
 
 impl Default for StoreConfig {
@@ -121,6 +128,8 @@ impl Default for StoreConfig {
             flush_records: 64 << 10,
             flush_bytes: 16 << 20,
             retention: Duration::from_secs(30 * 24 * 60 * 60),
+            byte_budget: u64::MAX,
+            min_free: 0,
         }
     }
 }
@@ -138,6 +147,7 @@ impl StoreConfig {
             ("flush_records", self.flush_records == 0),
             ("flush_bytes", self.flush_bytes == 0),
             ("retention", self.retention.is_zero()),
+            ("byte_budget", self.byte_budget == 0),
         ];
         match positive.into_iter().find(|(_, zero)| *zero) {
             Some((name, _)) => Err(Error::new(
@@ -345,6 +355,22 @@ impl fmt::Debug for SegmentStore {
 }
 
 impl SegmentStore {
+    /// Adopt the database store's identity and role for this directory: written once when
+    /// the directory has none, accepted when it names the same store and role.
+    ///
+    /// # Errors
+    /// `STORE_MISMATCH` when the directory belongs to another store or role; `STORAGE_FAILURE`
+    /// when the identity file cannot be read or written.
+    pub fn adopt_identity(&self, store_id: &str, role: &str) -> Result<(), Error> {
+        identity::adopt(
+            &self.dir,
+            &identity::Identity {
+                store_id: store_id.to_owned(),
+                role: role.to_owned(),
+            },
+        )
+    }
+
     /// Open the store in `dir`.
     ///
     /// The directory must exist and hold only segment files `<sequence>.gts`, the lock

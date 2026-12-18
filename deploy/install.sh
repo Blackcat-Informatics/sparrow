@@ -15,10 +15,12 @@ umask 022
 
 if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
     cat <<'USAGE'
-Usage: deploy/install.sh [--rev REV] [--no-enable]
+Usage: deploy/install.sh [--rev REV] [--no-enable] [--archive DIR]
 
 Install units, the AppArmor profile, configuration templates, helpers and the image pair for REV
-(default: the newest in ./bin). --no-enable leaves unit enablement as it is.
+(default: the newest in ./bin). --no-enable leaves unit enablement as it is. --archive DIR names the
+archive directory: it is written into a new configuration, and the unit drop-in and the AppArmor
+local rules grant it. The archive directory must be absolute and inside the mounted share.
 Set SPARROW_DESTDIR=DIR to stage the files under DIR without touching the host.
 USAGE
     exit 0
@@ -34,11 +36,12 @@ fi
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
-REV='' ENABLE=1
+REV='' ENABLE=1 ARCHIVE=''
 while (($#)); do
     case $1 in
         --rev) REV=${2:?--rev needs a revision}; shift 2 ;;
         --no-enable) ENABLE=0; shift ;;
+        --archive) ARCHIVE=${2:?--archive needs a directory}; shift 2 ;;
         *) die "unknown argument $1 (see --help)" ;;
     esac
 done
@@ -50,6 +53,14 @@ fi
 # refusal leaves the host as it was. A substitution is captured before use, because a die inside
 # <(...) or inside a command's arguments would end only a subshell.
 problems=()
+if [[ -n $ARCHIVE ]]; then
+    [[ $ARCHIVE == /* && $ARCHIVE != *..* && $ARCHIVE != */ && ${#ARCHIVE} -le 2048 ]] ||
+        problems+=("--archive $ARCHIVE must be an absolute path without '..' or a trailing slash")
+    if [[ -z $DEST && -f /etc/sparrow/server.toml ]] &&
+        ! grep -qxF -- "dir = \"$ARCHIVE\"" /etc/sparrow/server.toml; then
+        problems+=("/etc/sparrow/server.toml does not name [archive] dir = \"$ARCHIVE\"; edit it or pass its directory")
+    fi
+fi
 if [[ -n ${SPARROW_LAYOUT_EXPECT:-} && -z $DEST ]]; then
     die "SPARROW_LAYOUT_EXPECT names a test instance's layout and needs SPARROW_DESTDIR; it never applies to a host install"
 fi
@@ -181,7 +192,13 @@ if [[ -n $DEST ]]; then
 else
     install -d -m 0750 -o root -g sparrow -- /etc/sparrow /etc/sparrow/watches
 fi
-template "$DEPLOY_DIR/config/server.toml.example" /etc/sparrow/server.toml
+server_template=$DEPLOY_DIR/config/server.toml.example
+if [[ -n $ARCHIVE ]]; then
+    server_template=$(mktemp)
+    sed "s|^dir = \"/mnt/archive/sparrow-archive\"\$|dir = \"$ARCHIVE\"|" "$DEPLOY_DIR/config/server.toml.example" >"$server_template"
+fi
+template "$server_template" /etc/sparrow/server.toml
+[[ $server_template == "$DEPLOY_DIR"/* ]] || rm -f -- "$server_template"
 template "$DEPLOY_DIR/config/ship.toml.example" /etc/sparrow/ship.toml
 if grep -q '^rpc_tcp_address' "$DEST/etc/sparrow/server.toml" && [[ ! -f $secret ]]; then
     note "MISSING $secret: the public listener needs it (README.md, step 4); the unit will not start without it"
@@ -191,8 +208,28 @@ fi
 for unit in "$DEPLOY_DIR"/systemd/*.service "$DEPLOY_DIR"/systemd/*.timer; do
     if put "$unit" "/etc/systemd/system/${unit##*/}" 0644; then UNITS_CHANGED=1; fi
 done
+# The host's archive directory: a unit drop-in that mounts it writable and waits for its mount.
+if [[ -n $ARCHIVE ]]; then
+    dropin=$(mktemp)
+    printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=-%s\n' "$ARCHIVE" "$ARCHIVE" >"$dropin"
+    if put "$dropin" /etc/systemd/system/sparrow.service.d/archive.conf 0644; then UNITS_CHANGED=1; fi
+    rm -f -- "$dropin"
+fi
 
-# 5. The AppArmor profile, in enforce mode, loaded now and at boot by apparmor.service.
+# 5. The AppArmor profile, in enforce mode, loaded now and at boot by apparmor.service. Its host-local
+# include carries the archive directory and each of its parents for a stat; it is written only with --archive.
+if [[ -n $ARCHIVE ]]; then
+    rules=$(mktemp)
+    prefix=''
+    IFS=/ read -ra parts <<<"${ARCHIVE#/}"
+    for part in "${parts[@]}"; do
+        prefix+="/$part"
+        [[ $prefix == "$ARCHIVE" ]] || printf '  %s/ r,\n' "$prefix" >>"$rules"
+    done
+    printf '  %s/ rw,\n  %s/** rwk,\n' "$ARCHIVE" "$ARCHIVE" >>"$rules"
+    if put "$rules" /etc/apparmor.d/local/sparrow 0644; then PROFILE_CHANGED=1; fi
+    rm -f -- "$rules"
+fi
 if put "$DEPLOY_DIR/apparmor/sparrow" /etc/apparmor.d/sparrow 0644; then PROFILE_CHANGED=1; fi
 if [[ -z $DEST ]] && ! grep -qx 'sparrow (enforce)' /sys/kernel/security/apparmor/profiles; then
     PROFILE_CHANGED=1

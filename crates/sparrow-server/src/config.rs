@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use sparrow_core::{Config, Store};
 use std::{
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -318,6 +318,27 @@ fn default_flush_interval() -> u32 {
 }
 
 /// Room for RocksDB flushes and compaction after other writers fill the disk.
+/// Create the segment store's directory with owner-only access when it does not exist yet. Its
+/// parent must already exist, which the database start guarantees for `data_dir`. An existing
+/// directory is accepted; an existing non-directory or a failed creation is refused.
+///
+/// # Errors
+///
+/// Returns `STORAGE_FAILURE` naming the path and the I/O cause when the directory cannot be created.
+fn create_segment_dir(dir: &Path) -> Result<(), sparrow_core::Error> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(error) => Err(sparrow_core::Error::new(
+            "STORAGE_FAILURE",
+            format!(
+                "could not create the segment store directory {}: {error}",
+                dir.display()
+            ),
+        )),
+    }
+}
+
 fn default_min_free() -> u64 {
     4 * 1024 * 1024 * 1024
 }
@@ -684,7 +705,15 @@ impl ServerConfig {
             None => Store::open(&self.data_dir, config)?,
         };
         if let Some(dir) = &self.segment_store_path {
-            store.open_segment_store(dir)?;
+            create_segment_dir(dir)?;
+            store.open_segment_store(
+                dir,
+                sparrow_core::StoreConfig {
+                    byte_budget: self.disk_budget - self.maintenance_reserve,
+                    min_free: self.min_free_bytes,
+                    ..sparrow_core::StoreConfig::default()
+                },
+            )?;
             store.set_segment_retention_floor(self.segment_retention_floor_ms);
         }
         // The daemon's group may traverse to the socket it binds here (mode 0660); it can
@@ -774,7 +803,7 @@ impl ConsumeWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::ServerConfig;
+    use super::{ServerConfig, create_segment_dir};
 
     /// INVARIANT: public TCP never starts without its CHAP secret, a secret is never
     /// configured without TCP, and an over-permissive secret file refuses startup.
@@ -997,6 +1026,21 @@ mod tests {
             assert_eq!(accepted.segment_receipt.is_some(), with_segments);
             assert_eq!(accepted.record_ids.len(), if with_segments { 0 } else { 2 });
         }
+    }
+
+    #[test]
+    fn a_missing_segment_directory_is_created_owner_only_and_a_file_in_its_place_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let segments = dir.path().join("segments");
+        create_segment_dir(&segments).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&segments).unwrap().permissions(),
+        ) & 0o777;
+        assert_eq!(mode, 0o700);
+        create_segment_dir(&segments).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(create_segment_dir(&file).is_err());
     }
 
     #[test]

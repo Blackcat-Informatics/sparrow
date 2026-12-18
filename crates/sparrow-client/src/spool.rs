@@ -428,9 +428,26 @@ impl Log {
     /// the checkpoint has confirmed. A failure in the scan or its checks changes nothing on
     /// disk. Once they pass, an incomplete final append is cut back to its last whole frame.
     pub(crate) fn finish_open(&mut self) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         self.recover()?;
         self.checkpoint(&self.head)?;
-        self.cleanup()
+        self.cleanup()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        tracing::info!(
+            dir = %self.config.dir.display(),
+            duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            replayed_events = self.stats.spooled_sequence.saturating_sub(self.head.confirmed),
+            oldest_unconfirmed_age_ms = self
+                .stats
+                .oldest_spooled_at_ms
+                .map(|at| now_ms.saturating_sub(at)),
+            "producer spool recovery finished"
+        );
+        Ok(())
     }
 
     fn acquire(config: &SpoolConfig, producer: Option<(&str, [u8; 16])>) -> Result<Self, Error> {
@@ -572,6 +589,12 @@ impl Log {
             .segments_total
             .store(segments, Ordering::Relaxed);
         self.progress.bytes_total.store(bytes, Ordering::Relaxed);
+        tracing::info!(
+            dir = %self.config.dir.display(),
+            segments,
+            bytes,
+            "producer spool recovery started"
+        );
         let mut scanned = 0_u64;
         for (&index, size) in &mut self.sizes {
             if index < self.head.cursor.segment {

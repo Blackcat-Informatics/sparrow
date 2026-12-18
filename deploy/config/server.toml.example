@@ -11,8 +11,8 @@ data_dir = "/var/lib/sparrow/store"
 
 # The public Cap'n Proto listener admits the producer operations in docs/interfaces.md
 # under "Producer contract". Reads and administration require CHAP with this secret.
-rpc_tcp_address = "0.0.0.0:518"
-rpc_tcp_secret_file = "/run/credentials/sparrow.service/tcp.secret"
+# rpc_tcp_address = "0.0.0.0:518"
+# rpc_tcp_secret_file = "/run/credentials/sparrow.service/tcp.secret"
 
 # Optional group-accessible Unix socket for producers. Enable both path and group together.
 # Use the numeric ID of the sparrow-ingest group on this host. See docs/deployment.md for
@@ -41,8 +41,9 @@ text_lexicon_dir = "/usr/local/share/sparrow/lexicons-REV/artifacts"
 # roots with `sparrow /var/lib/sparrow/store/rpc.sock watch put ...` (deploy/config/watch.toml.example).
 
 # Required: the daemon refuses to start without an archive destination, because evidence is
-# deleted only after a verified archive copy exists. Set dir to a directory inside the mounted
-# network share, and grant it in a unit drop-in (ReadWritePaths=-DIR) and the AppArmor profile
-# (docs/deployment.md, "Archive and backups"). See docs/archive-format.md, "Archive status".
+# deleted only after a verified archive copy exists. deploy/install.sh --archive DIR writes this
+# dir into the configuration when it creates the file, and writes the unit drop-in and the
+# AppArmor local rules for DIR. Set DIR to a directory inside the mounted network share.
+# See docs/deployment.md, "Archive and backups", and docs/archive-format.md, "Archive status".
 [archive]
 dir = "/mnt/archive/sparrow-archive"

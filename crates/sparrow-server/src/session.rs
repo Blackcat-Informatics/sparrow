@@ -254,7 +254,16 @@ impl Session {
                 wake,
             )
         });
-        if let Some((archive, filesystem)) = config.archive.as_ref().zip(process.archive.as_ref()) {
+        // A segment store takes all intake, and intake writes no database row, so the database has no
+        // evidence to archive. Its archive worker then stays off: the segment archive below is the only
+        // writer under the archive root, so the two never race for its identity file.
+        let database_evidence = self.store.segment_store().is_none();
+        if let Some((archive, filesystem)) = config
+            .archive
+            .as_ref()
+            .zip(process.archive.as_ref())
+            .filter(|_| database_evidence)
+        {
             let worker = archive::Worker::start(
                 filesystem,
                 self.store.clone(),

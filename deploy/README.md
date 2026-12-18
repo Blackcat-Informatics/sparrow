@@ -134,12 +134,15 @@ btrfs device), filling them fills the store's device
 
 ## Secrets
 
-- The CHAP secret for the public listener is `/etc/sparrow/tcp.secret`, root
-  0600, 32 random bytes. systemd hands it to the daemon as the credential
-  `/run/credentials/sparrow.service/tcp.secret` (mode 0400, owned by `sparrow`),
-  which `rpc_tcp_secret_file` names. The daemon refuses a secret file with any
-  group or other permission bit, so it cannot be shared through a group or an
-  ACL.
+- The shipped unit loads no credential, and the shipped configuration has no TCP
+  listener. To enable the public listener on a host, put the CHAP secret at
+  `/etc/sparrow/tcp.secret` (root, 0600, 32 random bytes), add a unit drop-in
+  `/etc/systemd/system/sparrow.service.d/tcp.conf` with
+  `LoadCredential=tcp.secret:/etc/sparrow/tcp.secret`, and uncomment
+  `rpc_tcp_address` and `rpc_tcp_secret_file` in `/etc/sparrow/server.toml`. systemd
+  then hands the daemon the credential `/run/credentials/sparrow.service/tcp.secret`
+  (mode 0400, owned by `sparrow`). The daemon refuses a secret file with any group or
+  other permission bit, so it cannot be shared through a group or an ACL.
 - Every remote agent host keeps its own private copy, mode 0600, passed with
   `sparrow --secret-file PATH tcp://ADDRESS:518 COMMAND`. The administrator's copy is
   `~/.config/sparrow/tcp.secret`.
@@ -243,8 +246,13 @@ uses it from there.
 ### 3. Install
 
 ```bash
-sudo deploy/install.sh
+sudo deploy/install.sh --archive /mnt/archive/sparrow-archive
 ```
+
+`--archive DIR` names the archive directory: it is written into a new
+`/etc/sparrow/server.toml`, and the install grants it through a unit drop-in and
+the AppArmor local include `/etc/apparmor.d/local/sparrow`. It must be an absolute
+path inside the mounted share. An existing configuration must already name it.
 
 It creates the `sparrow` and `sparrow-ship` users and the `sparrow` group,
 lays out `/var/lib/sparrow` with its modes and ACLs, creates `/etc/sparrow` and
@@ -267,14 +275,15 @@ lists what had changed.
 
 ### 4. Configure
 
-Generate the CHAP secret, once per host:
+Generate the CHAP secret, once per host, when the TCP listener is enabled:
 
 ```bash
 sudo sh -c 'umask 077; head -c 32 /dev/urandom > /etc/sparrow/tcp.secret'
 sudo stat -c '%U %a' /etc/sparrow/tcp.secret
 ```
 
-Expect `root 600`. Then edit `/etc/sparrow/server.toml`: replace `REV` in
+Skip this step while the TCP listener is off, which is the shipped configuration.
+When it is on, expect `root 600`. Then edit `/etc/sparrow/server.toml`: replace `REV` in
 `text_lexicon_dir` with the installed bundle's suffix (`ls
 /usr/local/share/sparrow`), and review the budgets. The server file refuses the removed
 `backup_root` and `backup_keep` keys; Sparrow takes no online backup.

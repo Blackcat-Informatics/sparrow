@@ -1298,6 +1298,84 @@ fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
     assert_eq!(fixture.store.catalog_bytes(), file_len(dir, newer));
 }
 
+/// INVARIANT: a segment directory keeps the store identity and role it was first given. The
+/// same identity is accepted again; another store or role is refused with `STORE_MISMATCH`
+/// and the file is left as it was.
+#[test]
+fn a_segment_directory_keeps_the_identity_it_was_first_given() {
+    let fixture = Fixture::new(config());
+    let dir = fixture.dir.path();
+    fixture
+        .store
+        .adopt_identity("store:first", "production")
+        .expect("the first identity is written");
+    assert!(entries(dir).iter().any(|name| name == "identity"));
+    fixture
+        .store
+        .adopt_identity("store:first", "production")
+        .expect("the same identity is accepted");
+    let other = fixture
+        .store
+        .adopt_identity("store:other", "production")
+        .expect_err("another store is refused");
+    assert_eq!(other.code, "STORE_MISMATCH");
+    let role = fixture
+        .store
+        .adopt_identity("store:first", "scratch")
+        .expect_err("another role is refused");
+    assert_eq!(role.code, "STORE_MISMATCH");
+    assert_eq!(
+        fs::read_to_string(dir.join("identity")).expect("the identity file"),
+        "store store:first\nrole production\n"
+    );
+}
+
+/// INVARIANT: a flush that would take the closed and open segments past the byte budget is
+/// refused as retryable pressure and writes nothing; reads still answer; and once retention
+/// returns an archived segment's bytes, the same flush is accepted.
+#[test]
+fn a_flush_past_the_byte_budget_is_refused_as_pressure_until_retention_returns_bytes() {
+    let fixture = Fixture::new(StoreConfig {
+        byte_budget: 100_000,
+        ..retention_config()
+    });
+    let dir = fixture.dir.path();
+    let older = seq(&fixture.append_incompressible(60_000));
+    let older_bytes = file_len(dir, older);
+    let newer = seq(&fixture.append(&["b"]).expect("appended"));
+    wait_for_catalog(&fixture.store, older_bytes + file_len(dir, newer));
+    let entries_before = entries(dir);
+
+    let refused = fixture
+        .store
+        .appender()
+        .append(incompressible(60_000))
+        .expect_err("a flush past the budget is refused");
+    assert_eq!(refused.code, "STORAGE_PRESSURE");
+    assert_eq!(
+        entries(dir),
+        entries_before,
+        "a refused flush writes nothing"
+    );
+    assert_eq!(fixture.stored(older).len(), 1, "reads still answer");
+
+    let copy = ArchiveCopy {
+        bytes: older_bytes,
+        digest: "sha256-test".to_owned(),
+    };
+    fixture
+        .store
+        .record_archive_copy(older, copy)
+        .expect("marked");
+    fixture.clock.set(T0 + 60_000);
+    assert_eq!(fixture.store.retain().expect("retains"), vec![older]);
+    fixture
+        .store
+        .appender()
+        .append(incompressible(60_000))
+        .expect("accepted once retention has returned the bytes");
+}
+
 /// INVARIANT: retention keeps a closed segment that is pinned, unarchived, archived at
 /// another length or not yet expired, and a pin of a sequence with no closed segment
 /// is refused.
