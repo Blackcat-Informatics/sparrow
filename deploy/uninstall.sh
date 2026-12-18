@@ -120,6 +120,8 @@ remove /etc/apparmor.d/sparrow
 
 # 3. The tmpfiles entry, which would re-own /var/lib/sparrow to sparrow at the next boot.
 remove /etc/tmpfiles.d/sparrow.conf
+# The ingest socket directory's entry, which would recreate the producer grant at the next boot.
+remove /etc/tmpfiles.d/sparrow-ingest.conf
 
 # 4. The CLI link, which would shadow the account's own CLI on PATH. The images it names stay.
 # A staged install writes the link relative to the prefix (lib.sh, select_current).
