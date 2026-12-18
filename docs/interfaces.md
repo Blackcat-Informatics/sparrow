@@ -5720,6 +5720,12 @@ A spooled source whose spool another live process holds takes over a free
 none is free, so these directories are bounded by concurrent starts. A spool taken over
 resumes its records and sequence.
 
+`sparrow_client::adopt_orphaned_spools(endpoint, spool)` drains every orphaned `<spool>.<pid>`
+beside a spool root for an application that builds its own subscriber. It returns one outcome per
+orphan, in discovery order, and runs at most four drains at once. A spool is removed only when its
+watermark confirms every required sequence; any other outcome keeps the directory. `install_auto`
+drains through the same function.
+
 ```rust
 use sparrow_client::{Console, sparrow_eprintln};
 let console = Console::install_auto("build.worker").await?;
