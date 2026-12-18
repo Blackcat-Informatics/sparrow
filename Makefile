@@ -16,8 +16,10 @@ export STAGE_CARGO_TMPDIR := $(shell realpath -m "$${STAGE_CARGO_TMPDIR:-/bt}")
 # lock. `check` is the full gate (hook-check first, so a checkout without the
 # hook cannot pass silently); it must pass on a change's head before merge.
 precommit: tools-check fmt-check lint
-check: census-check check-compile test
-check-compile: hook-check tools-check fmt-check lint check-shipped
+check: cheap-checks check-compile test
+# Stages that need no build run first, so a failure in them is reported before any build is admitted.
+cheap-checks: census-check fmt-check deploy-test
+check-compile: hook-check tools-check lint check-shipped
 
 hook-check:
 	@cmd="$$(git config --local --get hook.sparrow-verify.command)"; \
@@ -54,6 +56,11 @@ lint:
 
 test:
 	cargo test --locked --release --workspace
+
+# Shell and Python tests of the deploy scripts. Each runs in staging mode or without host state.
+deploy-test:
+	@for t in deploy/tests/*.sh; do bash "$$t" || { echo "error: $$t failed"; exit 1; }; done
+	@for t in deploy/tests/*.py; do python3 -I "$$t" || { echo "error: $$t failed"; exit 1; }; done
 
 # The workspace gates unify features, so sparrow-core's test-support feature is on in them and
 # hides warnings a shipped build hits. Check each shipped crate on its own, one cargo invocation
