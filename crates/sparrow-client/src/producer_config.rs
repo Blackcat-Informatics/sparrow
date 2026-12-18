@@ -406,4 +406,44 @@ quarantine_dir = "quarantine"
             "{error}"
         );
     }
+
+    /// A `client.toml` names its delivery mode as a TOML string. Each documented value
+    /// selects its mode, an omitted mode is lossless, and an unknown value is refused.
+    #[tokio::test]
+    async fn each_documented_mode_string_selects_its_delivery_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |text: &str| {
+            let path = dir.path().join("client.toml");
+            std::fs::write(&path, text).unwrap();
+            async move { DeliveryConfig::from_file(path).await }
+        };
+        let with =
+            |mode: &str| format!("mode = \"{mode}\"\nsource = \"app\"\nspool_dir = \"spool\"\n");
+
+        let memory = load(&with("memory")).await.unwrap();
+        assert!(matches!(
+            memory.mode,
+            crate::DeliveryMode::LossyAspirational
+        ));
+        let lossy = load(&with("lossy")).await.unwrap();
+        assert!(matches!(lossy.mode, crate::DeliveryMode::LossyMemory));
+        let spooled = load(&with("lossy_spooled")).await.unwrap();
+        assert!(matches!(spooled.mode, crate::DeliveryMode::LossySpooled(_)));
+        let lossless = load(&with("lossless")).await.unwrap();
+        assert!(matches!(
+            lossless.mode,
+            crate::DeliveryMode::LosslessConfirmed(_)
+        ));
+        let omitted = load("source = \"app\"\nspool_dir = \"spool\"\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            omitted.mode,
+            crate::DeliveryMode::LosslessConfirmed(_)
+        ));
+        assert!(
+            load(&with("bogus")).await.is_err(),
+            "an unknown mode is refused"
+        );
+    }
 }

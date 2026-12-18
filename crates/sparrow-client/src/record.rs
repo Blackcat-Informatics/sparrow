@@ -416,9 +416,23 @@ impl<'de> de::Deserializer<'de> for &'de Value {
         visitor.visit_newtype_struct(self)
     }
 
+    /// A text value names a unit variant, as a TOML string does for a unit enum such as a
+    /// delivery mode. Any other value keeps its own shape and fails the enum visitor there.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, RecordError> {
+        match self {
+            Value::Text(text) => visitor.visit_enum(text.as_str().into_deserializer()),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-        unit unit_struct seq tuple tuple_struct map struct enum identifier ignored_any
+        unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
     }
 }
 
