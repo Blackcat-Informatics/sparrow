@@ -2237,7 +2237,11 @@ it cannot hold an unbounded native snapshot through repeated calls.
 Each mutation receipt states `buffered` or `durable`, its operation/request ID,
 and the IDs it published. A durable receipt means the operation's dependencies
 have crossed the durable storage boundary. A buffered receipt permits loss on a
-crash before that boundary. Retry receipts are retained for a bounded advertised
+crash before that boundary.
+
+Ingest acceptance defaults to `Buffered`. `Client::events` and `Client::ingest` request a buffered receipt: the server has taken the complete append, and a crash may lose it. A caller that needs a durable receipt requests one explicitly with `events_with_durability` or `ingest_with_durability` (`Durability::Durable`). The producer delivery path, the manifest ingest in parts and the spool request `Durable`; the spool deletes its local copy only after a certified durable receipt. On the wire, `Ingest.durability` and the `eventsIngest` argument default to `buffered`.
+
+Retry receipts are retained for a bounded advertised
 window, at least 24 hours by default; external clients must not infer exactly-once
 delivery beyond that window. Import journals/checkpoints retain their source
 generation identity for as long as recovery can still require it.
