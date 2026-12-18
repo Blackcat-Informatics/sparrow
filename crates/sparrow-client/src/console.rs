@@ -104,17 +104,17 @@ pub struct Console {
 impl Console {
     /// Install local tracing and attach delivery when [`crate::DeliveryConfig::discover`]
     /// selects a destination. Use [`Self::delivery`] for local spool or remote barriers.
+    ///
+    /// Logging is never a hard dependency: a spool held by another process is replaced by this
+    /// process's own spool, and any other delivery start failure leaves the console local-only
+    /// with one warning on stderr. Only a malformed configuration fails installation.
     pub async fn install_auto(source: impl Into<String>) -> Result<Self, ConsoleInitError> {
         let delivery = match crate::DeliveryConfig::discover(source)
             .await
             .map_err(ConsoleInitError::Configuration)?
         {
             None => None,
-            Some(config) => Some(
-                Delivery::start_async(config)
-                    .await
-                    .map_err(ConsoleInitError::Delivery)?,
-            ),
+            Some(config) => start_or_local(config).await,
         };
         Self::install(delivery).map_err(ConsoleInitError::Console)
     }
@@ -356,4 +356,43 @@ fn run(
             }
         }
     }
+}
+
+/// Start delivery for one process. A source whose spool another process holds gets this
+/// process's own spool, named by its process id, so no record is lost. Any other start failure
+/// returns `None` after one warning, and the process runs local-only.
+async fn start_or_local(config: crate::DeliveryConfig) -> Option<Delivery> {
+    let cause = match Delivery::start_async(config.clone()).await {
+        Ok(delivery) => return Some(delivery),
+        Err(cause) => cause,
+    };
+    if let crate::Error::Io(io) = &cause
+        && io.kind() == io::ErrorKind::WouldBlock
+        && let Some(own) = own_spool(config)
+    {
+        match Delivery::start_async(own).await {
+            Ok(delivery) => return Some(delivery),
+            Err(retry) => {
+                eprintln!(
+                    "sparrow-client: delivery disabled for this process ({retry}); events stay local"
+                );
+                return None;
+            }
+        }
+    }
+    eprintln!("sparrow-client: delivery disabled for this process ({cause}); events stay local");
+    None
+}
+
+/// The configuration with its spool renamed for this process, or `None` for a mode without a spool.
+fn own_spool(mut config: crate::DeliveryConfig) -> Option<crate::DeliveryConfig> {
+    let spool = match &mut config.mode {
+        crate::DeliveryMode::LosslessConfirmed(spool)
+        | crate::DeliveryMode::LossySpooled(spool) => spool,
+        crate::DeliveryMode::LossyAspirational | crate::DeliveryMode::LossyMemory => return None,
+    };
+    let mut name = spool.dir.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}", std::process::id()));
+    spool.dir.set_file_name(name);
+    Some(config)
 }
