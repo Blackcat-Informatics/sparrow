@@ -5388,8 +5388,9 @@ Explicit console and typed delivery constructors bypass discovery.
 Use `DeliveryConfig::configured(endpoint, source)` for Unix or TCP, or
 `DeliveryConfig::lossless(endpoint, source, SpoolConfig::new(directory))` to
 select the spool directory. The default lives under
-`$XDG_STATE_HOME/sparrow-client/spool/<source-digest>`, with
-`$HOME/.local/state` as the default state directory. Concurrent processes
+`$XDG_STATE_HOME/sparrow-client/spool/<source-digest>`. The state directory is
+`$XDG_STATE_HOME` when absolute, else `$HOME/.local/state` when `HOME` is absolute,
+else the first absolute entry of `STATE_DIRECTORY`. Concurrent processes
 sharing a source require separate spool directories. Each directory holds
 an exclusive lock and binds one persistent producer instance to its source.
 

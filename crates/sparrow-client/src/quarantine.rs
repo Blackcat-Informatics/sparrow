@@ -25,9 +25,9 @@ pub(crate) fn default_dir() -> PathBuf {
     state_directory().map_or_else(PathBuf::new, |dir| dir.join("quarantine"))
 }
 
-/// The SDK state root: the absolute XDG state directory, else the first absolute entry of
-/// systemd's `STATE_DIRECTORY` (set for a unit that declares a state directory and has no
-/// home), else `$HOME/.local/state`.
+/// The SDK state root: the absolute XDG state directory, else `$HOME/.local/state` for an
+/// absolute `HOME`, else the first absolute entry of systemd's `STATE_DIRECTORY` (set for a
+/// unit that declares a state directory and has no home).
 pub(crate) fn state_directory() -> Option<PathBuf> {
     state_directory_from(|name| std::env::var_os(name))
 }
@@ -38,6 +38,12 @@ fn state_directory_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
+            var("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/state"))
+        })
+        .or_else(|| {
             var("STATE_DIRECTORY").and_then(|value| {
                 value
                     .to_string_lossy()
@@ -45,12 +51,6 @@ fn state_directory_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
                     .map(PathBuf::from)
                     .find(|path| path.is_absolute())
             })
-        })
-        .or_else(|| {
-            var("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/state"))
         })
         .map(|state| state.join("sparrow-client"))
 }
@@ -74,16 +74,21 @@ mod state_directory_tests {
         move |name| map.get(name).cloned()
     }
 
-    /// INVARIANT: the state root is the absolute XDG state directory, else the first absolute
-    /// entry of `STATE_DIRECTORY` (a service with no home gets this from systemd), else
-    /// `$HOME/.local/state`. Relative entries and unusable variables never yield a root, so
-    /// discovery refuses the default instead of spooling somewhere unplanned.
+    /// INVARIANT: the state root is the absolute XDG state directory, else `$HOME/.local/state`
+    /// for an absolute `HOME`, else the first absolute entry of `STATE_DIRECTORY` (a service
+    /// with no home gets this from systemd). A spool under an existing home stays where it was.
+    /// Relative entries and unusable variables never yield a root, so discovery refuses the
+    /// default instead of spooling somewhere unplanned.
     #[test]
-    fn the_state_root_follows_xdg_then_the_unit_directory_then_home() {
-        let cases: [Case; 5] = [
+    fn the_state_root_follows_xdg_then_home_then_the_unit_directory() {
+        let cases: [Case; 6] = [
             (
                 &[("STATE_DIRECTORY", "/var/lib/svc")],
                 Some("/var/lib/svc/sparrow-client"),
+            ),
+            (
+                &[("HOME", "/home/user"), ("STATE_DIRECTORY", "/var/lib/svc")],
+                Some("/home/user/.local/state/sparrow-client"),
             ),
             (
                 &[("STATE_DIRECTORY", "relative/svc"), ("HOME", "/home/user")],
