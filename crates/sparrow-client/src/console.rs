@@ -436,24 +436,57 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
         return;
     }
     let endpoint = config.endpoint.clone();
-    tokio::spawn(run_bounded(dirs, MAX_CONCURRENT_ADOPTIONS, move |dir| {
-        adopt_one(endpoint.clone(), dir)
-    }));
+    tokio::spawn(async move {
+        for (dir, outcome) in adopt_dirs(endpoint, dirs).await {
+            report_adoption(&dir, outcome);
+        }
+    });
+}
+
+/// Drain every orphaned `<spool>.<pid>` beside `spool` to `endpoint`, with at most
+/// [`MAX_CONCURRENT_ADOPTIONS`] drains in flight, and return one outcome per orphan in the order
+/// the directories were found. A spool is removed only when its watermark confirms every required
+/// sequence; any other outcome keeps the directory, and the caller decides what to report.
+///
+/// # Errors
+/// Each outcome carries its own drain's error. A failure in one drain does not stop the others.
+pub async fn adopt_orphaned_spools(
+    endpoint: crate::Endpoint,
+    spool: impl Into<std::path::PathBuf>,
+) -> Vec<(std::path::PathBuf, Result<SpoolAdoption, crate::FlushError>)> {
+    adopt_dirs(endpoint, orphan_spools(&spool.into())).await
+}
+
+/// Drain `dirs` through the bounded runner and return each directory with its outcome.
+async fn adopt_dirs(
+    endpoint: crate::Endpoint,
+    dirs: Vec<std::path::PathBuf>,
+) -> Vec<(std::path::PathBuf, Result<SpoolAdoption, crate::FlushError>)> {
+    run_bounded(dirs, MAX_CONCURRENT_ADOPTIONS, move |dir| {
+        let endpoint = endpoint.clone();
+        async move {
+            let outcome = adopt_spool(endpoint, dir.clone()).await;
+            (dir, outcome)
+        }
+    })
+    .await
 }
 
 /// The most adoption drains one process runs at once. Each drain opens its own connection to the
 /// ingest socket, so an unbounded start with many orphans would open that many connections.
 const MAX_CONCURRENT_ADOPTIONS: usize = 4;
 
-/// Run `work` on each item with at most `limit` in flight. Returns once every item has finished.
+/// Run `work` on each item with at most `limit` in flight, and return each result in input order.
 /// A permit is taken before each item starts, so the number running never exceeds `limit`.
-async fn run_bounded<T, F, Fut>(items: Vec<T>, limit: usize, work: F)
+async fn run_bounded<T, R, F, Fut>(items: Vec<T>, limit: usize, work: F) -> Vec<R>
 where
     T: Send + 'static,
+    R: Send + 'static,
     F: Fn(T) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future<Output = R> + Send + 'static,
 {
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+    let mut handles = Vec::with_capacity(items.len());
     for item in items {
         let permit = slots
             .clone()
@@ -461,16 +494,21 @@ where
             .await
             .expect("the adoption semaphore is never closed");
         let work = work.clone();
-        tokio::spawn(async move {
-            work(item).await;
+        handles.push(tokio::spawn(async move {
+            let result = work(item).await;
             drop(permit);
-        });
+            result
+        }));
     }
-    // Holding every permit means every spawned item has released its own.
-    let _all = slots
-        .acquire_many(u32::try_from(limit).unwrap_or(u32::MAX))
-        .await
-        .expect("the adoption semaphore is never closed");
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(
+            handle
+                .await
+                .unwrap_or_else(|cause| std::panic::resume_unwind(cause.into_panic())),
+        );
+    }
+    results
 }
 
 /// The `<spool>.<pid>` directories beside `spool` that no live process holds. The owner of a spool
@@ -544,9 +582,9 @@ pub async fn adopt_spool(
     }
 }
 
-/// Adopt one orphan in the background and name on stderr what it leaves behind.
-async fn adopt_one(endpoint: crate::Endpoint, dir: std::path::PathBuf) {
-    match adopt_spool(endpoint, dir.clone()).await {
+/// Name on stderr what an adoption left behind. A removed spool is silent.
+fn report_adoption(dir: &std::path::Path, outcome: Result<SpoolAdoption, crate::FlushError>) {
+    match outcome {
         Ok(SpoolAdoption::Removed) => {}
         Ok(SpoolAdoption::Kept(watermark)) => eprintln!(
             "sparrow-client: spool {} kept: durable sequence {} of {} required, dropped {}, quarantined {}",
@@ -688,9 +726,14 @@ mod adoption_tests {
     async fn an_unreachable_daemon_keeps_an_orphan_spool() {
         let dir = tempfile::tempdir().unwrap();
         let orphan = dir.path().join("spool.4000000");
-        std::fs::create_dir(&orphan).unwrap();
+        let _unheld = spool_with_lock(&orphan, false);
         let endpoint = crate::Endpoint::Unix(dir.path().join("absent.sock"));
-        adopt_one(endpoint, orphan.clone()).await;
+        let outcomes = adopt_orphaned_spools(endpoint, dir.path().join("spool")).await;
+        assert_eq!(outcomes.len(), 1, "one outcome per orphan");
+        assert!(
+            !matches!(outcomes[0].1, Ok(SpoolAdoption::Removed)),
+            "a spool that was not confirmed must not be reported removed"
+        );
         assert!(orphan.is_dir(), "a spool that was not confirmed must stay");
     }
 }
