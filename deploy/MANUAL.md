@@ -35,8 +35,6 @@ Expect `inactive` (or `failed`).
 | `User=sparrow`, `Group=sparrow`, supplementary groups | `setpriv --reuid=sparrow --regid=sparrow --init-groups` |
 | `AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same bounding set | `--inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service --bounding-set=-all,+net_bind_service` |
 | `UMask=0077` | `umask 0077` in the wrapping shell |
-| `Nice=-20`, best-effort IO priority 0 | `nice -n -20 ionice -c 2 -n 0` |
-| `OOMScoreAdjust=-900` | `choom -n -900 --` |
 | `AppArmorProfile=sparrow` | `aa-exec -p sparrow --` (the profile must be loaded) |
 | `LoadCredential=tcp.secret:/etc/sparrow/tcp.secret` | A private copy under `/run/sparrow-manual`, which the profile admits |
 | `WorkingDirectory=/var/lib/sparrow/store` | `cd /var/lib/sparrow/store` |
@@ -97,8 +95,8 @@ sudo systemctl start sparrow.service
 
   ```bash
   sudo systemd-run --unit=sparrow-manual --uid=sparrow --gid=sparrow \
-      -p AppArmorProfile=sparrow -p UMask=0077 -p KillSignal=SIGINT -p Nice=-20 \
-      -p OOMScoreAdjust=-900 -p AmbientCapabilities=CAP_NET_BIND_SERVICE \
+      -p AppArmorProfile=sparrow -p UMask=0077 -p KillSignal=SIGINT \
+      -p AmbientCapabilities=CAP_NET_BIND_SERVICE \
       -p CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
       -p WorkingDirectory=/var/lib/sparrow/store --wait --pty \
       /usr/local/libexec/sparrow/sparrowd --config /run/sparrow-manual/server.toml

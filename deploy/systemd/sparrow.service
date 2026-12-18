@@ -76,13 +76,8 @@ LimitNOFILE=65536
 # Six threads in normal running; tokio's blocking pool may grow to 512 threads under load.
 TasksMax=1024
 
-# Priority: first on the host, not real time. The highest nice and best-effort IO priority, and
-# the OOM killer's last choice short of never.
-Nice=-20
-IOSchedulingClass=best-effort
-IOSchedulingPriority=0
-OOMScoreAdjust=-900
-ManagedOOMPreference=avoid
+# No scheduling or OOM priority is set: the unit keeps the host's defaults. The store yields disk
+# to the host's other services through IOWeight above, and its memory limits bound it.
 RestrictRealtime=yes
 
 # The AppArmor profile sparrow (deploy/apparmor/sparrow, installed as /etc/apparmor.d/sparrow)
