@@ -4,6 +4,7 @@
 //! A spool that an exited producer left is delivered to the daemon and removed only after the
 //! daemon confirms every record. A producer whose daemon disappears keeps running.
 
+use super::daemon::{Daemon, start_daemon};
 use sparrow_client::{
     Delivery, DeliveryConfig, Endpoint, ProducerEvent, ProducerState, SpoolAdoption, SpoolConfig,
     adopt_spool,
@@ -11,65 +12,11 @@ use sparrow_client::{
 use sparrow_server::sparrow_capnp as wire;
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
-const DEADLINE: Duration = Duration::from_secs(60);
 const EVENTS: usize = 3;
-
-/// A `sparrowd-rpc-fixture` daemon, killed on drop.
-struct Daemon(Child);
-
-impl Daemon {
-    /// Freeze the daemon: connections stay open and no request is answered.
-    fn pause(&self) {
-        signal(&self.0, rustix::process::Signal::STOP);
-    }
-
-    fn resume(&self) {
-        signal(&self.0, rustix::process::Signal::CONT);
-    }
-
-    fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn signal(daemon: &Child, signal: rustix::process::Signal) {
-    let pid = rustix::process::Pid::from_child(daemon);
-    rustix::process::kill_process(pid, signal).expect("signal the isolated daemon");
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-async fn start_daemon(config: &Path, socket: &Path) -> Daemon {
-    sparrow_test_support::ensure_archive_destination(config);
-    let mut daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
-            .arg("--config")
-            .arg(config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start the isolated daemon"),
-    );
-    let deadline = Instant::now() + DEADLINE;
-    while tokio::net::UnixStream::connect(socket).await.is_err() {
-        assert!(
-            daemon.0.try_wait().expect("poll daemon").is_none(),
-            "daemon exited before readiness"
-        );
-        assert!(Instant::now() < deadline, "daemon startup timed out");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    daemon
-}
 
 /// The number of records the daemon holds for `source`.
 fn records(socket: &Path, source: &str) -> usize {
