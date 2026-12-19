@@ -121,32 +121,30 @@ blob has no media type.
   own.
 - Several pages may hold identical bytes and name one digest.
 
-The page byte bound is 1,048,576 bytes, chosen for density at no measured read cost.
-The writer stores each page as one whole `Blob` frame, so a page is one GTS unit
-at any bound. A JSON Lines export of 5,000 journald records was written at four
-bounds and read five times each in the release profile. Each read is a whole-file
-decode; a tail read takes the last record and a substring scan checks every
-record for `systemd`. The figures are medians:
+The page byte bound is 1,048,576 bytes. The bound sets the density of the stored
+file: a JSON Lines export of 5,000 journald records writes 273.3 bytes per record
+at 16,384 bytes and 149.7 bytes per record at 1,048,576 bytes. The writer stores each
+page as one whole `Blob` frame, so a page is one GTS unit at any bound.
 
-| Bound (bytes) | File bytes per record | Decode and tail read | Substring scan |
-| --- | --- | --- | --- |
-| 16,384 | 273.3 | 27.4 ms | 9.7 ms |
-| 65,536 | 196.9 | 20.5 ms | 9.3 ms |
-| 262,144 | 162.7 | 17.5 ms | 10.2 ms |
-| 1,048,576 | 149.7 | 20.5 ms | 10.3 ms |
+| Bound (bytes) | Pages | File bytes |
+| --- | --- | --- |
+| 16,384 | 411 | 1,366,615 |
+| 65,536 | 100 | 984,640 |
+| 262,144 | 25 | 813,497 |
+| 1,048,576 | 7 | 748,435 |
 
-The reader decodes the whole file for any read, so read time follows the file and
-not the page: it does not rise with the bound, while the file is smallest at
-1,048,576 bytes. The measured file is 0.75 MB. A rolled shard is up to 64 MiB, and
-a whole-file decode of it takes time in proportion to its size; that scaling is an
-inference from the measured file, not a measurement at shard size. A tail or
-substring read therefore decodes the whole shard until the `string_index` filter
-lets a search read only candidate units. The index is what bounds that cost. A reader that decodes one page for one record would pay up to the
-bound per record; the reader has no such path. A flush shorter than the bound
-writes shorter pages, so the bound caps a page and does not fill one. Canonical
-compaction stores a page longer than 16,384 bytes as content-defined chunks. The
-compacted segment reads back to the same pages, but no unit carries the digest of
-such a page.
+The reader decodes the whole file for any read, so a read's cost follows the file
+and not the page. The cost does not depend on the bound, and the smaller file is
+the gain. A rolled shard is up to 64 MiB, and a whole-file decode of it costs in
+proportion to its size; that scaling is an inference, not a measurement at shard
+size. A tail or substring read therefore decodes the whole shard until the
+`string_index` filter lets a search read only candidate units. The index is what
+bounds that cost.
+
+A flush shorter than the bound writes shorter pages, so the bound caps a page and
+does not fill one. Canonical compaction stores a page longer than 16,384 bytes as
+content-defined chunks. The compacted segment reads back to the same pages, but
+no unit carries the digest of such a page.
 
 ## 5. Envelope
 

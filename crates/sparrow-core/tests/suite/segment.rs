@@ -1242,7 +1242,7 @@ fn a_late_record_in_a_later_flush_keeps_its_own_page_and_ranges() {
 /// pages hold, and a row group is one `Quads` frame.
 #[test]
 fn pages_are_written_as_frames_with_no_rdf_statement_per_record() {
-    // Each line is padded to 300 bytes, so the 5,000 lines exceed one page's bound.
+    // Each line is 296 bytes, so the 5,000 lines exceed one page's bound.
     let lines: Vec<Vec<u8>> = (0..5_000_u32)
         .map(|n| format!("line {n:0>290}\n").into_bytes())
         .collect();
