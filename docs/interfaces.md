@@ -5710,6 +5710,7 @@ Use `Console::start(None)` for explicitly local output or
 `Console::start(Some(delivery.clone()))` to send the same structured observations to
 Sparrow. Standalone operation opens stdout and stderr for display and starts one output
 thread. All socket, spool and retry activity belongs to a configured delivery handle.
+`install_auto` writes one stderr line naming the ingest socket when none exists at start. Discovery runs once, so that process stays local-only for its whole life; a producer started before its daemon delivers only after it is started again.
 The application owns its subscriber and selects its filters.
 
 Discovery runs once per process. With no `client.toml` and no `SPARROW_CLIENT_CONFIG`,
