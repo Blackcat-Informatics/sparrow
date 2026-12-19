@@ -80,9 +80,9 @@ and over the kept images in `./bin`.
 
 The system unit's store has copy-on-write off. `install.sh`
 sets the btrfs no-copy-on-write attribute on `/var/lib/sparrow/store` while it is empty, so every file
-created in it inherits it. `restart.sh` rewrites stores that still contain
-copy-on-write files and keeps the original beside them as `store.cow-STAMP`.
-Remove that copy once the converted store has been checked. The store gives up
+created in it inherits it. Restart refuses a store in the old layout, one that lacks the attribute or
+holds files with copy-on-write. It does not convert the store
+([RECOVERY.md](RECOVERY.md#store-in-the-old-layout)). The store gives up
 btrfs checksums and compression; its own digests and compression cover both.
 
 A user-unit store keeps copy-on-write, and the user-unit switch does not require
@@ -92,19 +92,6 @@ no difference in bytes on disk, and no consistent difference in write time: on
 time was 127 s with copy-on-write and between 188 s and 454 s without. The switch
 records the attribute at start, and a store that keeps copy-on-write is copied byte
 by byte for `--keep-copy`.
-
-Conversion requires GNU `mv` with `--exchange` and `--no-copy` first in
-`PATH`. Restart checks for an interrupted conversion, available space, and
-the required `mv` options before stopping the unit. For a running unit that
-needs conversion, restart uses `rsync` to stage a sibling on Btrfs before the
-drain, then updates changed and added files and removes stale paths using the
-closed store. Restart checks the source and sibling identities before the drain
-and again before exchange. The converter rechecks prerequisites and open files
-after the stop. Byte comparison still reads every regular file. The converter exchanges
-the verified copy into the canonical path before retaining the original.
-Use `deploy/copy-on-write.sh convert` to convert an already closed store.
-The user-unit switch never calls it.
-[Interrupted conversion](RECOVERY.md#interrupted-copy-on-write-conversion)
 
 | Path | Owner, mode | Contents |
 | --- | --- | --- |
