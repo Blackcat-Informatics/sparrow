@@ -1036,3 +1036,45 @@ fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads
         0
     );
 }
+
+/// Figures for the shard writer at two page bounds, from a journald export. Run with
+/// `SPARROW_FIGURES_INPUT=<JSON Lines file> cargo test -p sparrow-core --lib
+/// shard_figures_at_two_page_bounds -- --ignored --nocapture`. The test prints the
+/// bytes each bound writes per record and asserts nothing about the format.
+#[test]
+#[ignore = "measurement: set SPARROW_FIGURES_INPUT to a JSON Lines file"]
+fn shard_figures_at_two_page_bounds() {
+    let path = std::env::var("SPARROW_FIGURES_INPUT").expect("SPARROW_FIGURES_INPUT names a file");
+    let input = std::fs::read(&path).expect("the input file");
+    let lines: Vec<&[u8]> = input
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    let source = SegmentSource::new("unit").expect("a valid source");
+    let mut bytes = Vec::new();
+    let mut ends = Vec::new();
+    for line in &lines {
+        bytes.extend_from_slice(line);
+        bytes.push(b'\n');
+        ends.push(bytes.len());
+    }
+    for bound in [16_384_usize, 1_048_576] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).expect("a writer");
+        writer.set_page_bytes_max(bound);
+        writer
+            .append(&[SegmentBatch::new(&source, Format::Log, 0, &bytes, &ends)])
+            .expect("the append");
+        writer
+            .close()
+            .unwrap_or_else(|_| panic!("the close at bound {bound}"));
+        let written = file_bytes(dir.path()).len();
+        let records = lines.len();
+        println!(
+            "page_bound={bound} records={records} input_bytes={} file_bytes={written} file_per_record={:.1} input_per_record={:.1}",
+            input.len(),
+            written as f64 / records as f64,
+            input.len() as f64 / records as f64,
+        );
+    }
+}
