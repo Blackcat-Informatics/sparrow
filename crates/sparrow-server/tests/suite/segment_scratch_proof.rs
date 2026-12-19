@@ -6,8 +6,9 @@
 //! passes through the archive worker's pass into a stand-in archive directory.
 //!
 //! Ignored: a run on scratch paths, not a suite gate. Run with
-//! `SPARROW_PROOF_ROOT=<empty directory on a mount other than the root filesystem>` and
-//! `SPARROW_PROOF_INPUT=<JSON Lines file>`. It asserts outcomes only; it measures no time.
+//! `SPARROW_PROOF_ROOT=<empty directory>`, `SPARROW_PROOF_INPUT=<JSON Lines file>` and
+//! `SPARROW_PROOF_ARCHIVE=<archive directory on a mounted network share>`. The archive
+//! directory must pass the archive's mount check. It asserts outcomes only; it measures no time.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -32,7 +33,7 @@ const BATCH_LINES: usize = 128;
 const LITERAL: &str = "systemd";
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "scratch proof run: set SPARROW_PROOF_ROOT and SPARROW_PROOF_INPUT"]
+#[ignore = "scratch proof run: set SPARROW_PROOF_ROOT, SPARROW_PROOF_INPUT and SPARROW_PROOF_ARCHIVE"]
 async fn the_segment_route_accepts_searches_and_archives_one_scratch_export() {
     tokio::task::LocalSet::new()
         .run_until(async {
