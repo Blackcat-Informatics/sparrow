@@ -19,9 +19,8 @@ immutable local and remote files. Use the following order.
    on the complete active prefix, scanning unindexed pages.
 3. Probe the GTS `string_index` for byte literals. Below three bytes scan.
    Use the upstream scheme for trigrams and its longer windows. A negative
-   excludes a unit only with verified coverage, applicable authenticated
-   prefix and retained evidence bound to this immutable object. A signature
-   alone is insufficient. Missing, damaged or stale filters require a scan.
+   excludes a unit when the unit's filter is present and whole. Missing,
+   damaged or stale filters require a scan.
 4. Batch nearby reads. Decompress possible matches and verify literal bytes
    within each individual record. Never match across records or in framing.
    Evaluate time, severity and decoded JSON predicates on the selected records.
