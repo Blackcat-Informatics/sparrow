@@ -47,7 +47,7 @@ fi
 require_settled
 data=$(config_value data_dir)
 data=$(realpath -e -- "$data") || die "configured store directory does not exist"
-conversion=$(check_store_conversion "$data") || exit 1
+require_store_layout "$data"
 # The checks run on the kept images before anything is installed, so a refusal changes nothing.
 verify_image "$daemon" 'usage: sparrowd --config'
 verify_image "$cli" 'usage: sparrow'
@@ -59,18 +59,13 @@ if [[ $MODE != rollback ]]; then
 fi
 
 store=''
-staged=''
 if unit_active; then
     # A unit that has just started (by systemd, say) may not answer yet.
     wait_ready
     store=$(status_json | status_field store_id)
     [[ $(readlink -- "$LIBEXEC/sparrowd") != "${daemon##*/}" ]] || note "already on ${daemon##*/}; restarting it"
-    if [[ $conversion == convert ]]; then
-        staged=$(precopy_store_no_cow "$data") || exit 1
-    fi
 fi
 drain_stop
-convert_store_no_cow "$data" "$staged"
 select_current "$daemon" "$cli"
 note "starting $SPARROW_UNIT on ${daemon##*/}"
 "${SYSTEMCTL[@]}" start "$SPARROW_UNIT"

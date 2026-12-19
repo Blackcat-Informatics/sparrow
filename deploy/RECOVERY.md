@@ -270,21 +270,14 @@ Quiesce new import starts while draining, or restart the current image with
 new starts are quiesced or the lower limit is active. Omit
 `max_import_journals` from the config before starting the older image.
 
-## Interrupted copy-on-write conversion
+## Store in the old layout
 
-An atomic exchange keeps the canonical store directory present throughout
-conversion. Before the exchange, the canonical directory holds the original
-and its `.no-cow.partial` sibling holds the candidate. Restart can create
-this sibling while the daemon is still running. After the exchange,
-the canonical directory holds the verified conversion and the sibling holds
-the original until it moves to `.cow-STAMP`.
+Restart refuses a store whose directory lacks the no-copy-on-write attribute, or that holds a file
+with copy-on-write. It stops before the daemon is stopped and changes nothing. Restart does not
+convert a store, and no script in this repository converts one.
 
-If `.no-cow.partial` remains, preserve both directories. Use the conversion
-diagnostic and inspect the files' copy-on-write attributes to identify the
-original. If the canonical directory holds the verified conversion, keep
-the original at an unused retention path. If the canonical directory still
-holds the original, set the candidate aside. Restart refuses to proceed
-while the partial path remains.
+Do not set the attribute or rewrite files in the store by hand while the daemon runs. A store in
+the old layout is changed only under an authorized window, by its owner.
 
 ## Watch root missing, replaced or unreadable
 
