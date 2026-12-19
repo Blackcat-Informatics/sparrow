@@ -17,16 +17,6 @@ use sparrow_server::{archive::ArchiveStatus, connect, segment_archive, sparrow_c
 
 use super::daemon::start_daemon;
 
-/// The result of a successful RPC, or the daemon's failure as a panic.
-fn rpc_ok<'a, T: capnp::traits::Owned + 'static>(
-    result: wire::result::Reader<'a, T>,
-) -> T::Reader<'a> {
-    match result.which().unwrap() {
-        wire::result::Ok(value) => value.unwrap(),
-        wire::result::Error(error) => panic!("RPC failure: {:?}", error.unwrap().get_message()),
-    }
-}
-
 /// Lines per ingest request, the batch size the segment route is measured with.
 const BATCH_LINES: usize = 128;
 /// The literal the search asks for; the expected count is computed from the input, not read back.
@@ -77,7 +67,12 @@ async fn the_segment_route_accepts_searches_and_archives_one_scratch_export() {
                 input.set_format(wire::Format::Log);
                 input.set_bytes(&bytes);
                 let response = request.send().promise.await.expect("the ingest reaches the daemon");
-                rpc_ok(response.get().unwrap().get_result().unwrap());
+                match response.get().unwrap().get_result().unwrap().which().unwrap() {
+                    wire::result::Ok(_) => {}
+                    wire::result::Error(error) => {
+                        panic!("RPC failure: {:?}", error.unwrap().get_message())
+                    }
+                }
             }
             let mut request = client.records_search_request();
             let mut query = request.get().init_query();
@@ -89,7 +84,12 @@ async fn the_segment_route_accepts_searches_and_archives_one_scratch_export() {
             scope.set_limit(1000);
             scope.init_received_before().set_unix_millis(u64::MAX);
             let answer = request.send().promise.await.expect("the search reaches the daemon");
-            let results = rpc_ok(answer.get().unwrap().get_result().unwrap());
+            let results = match answer.get().unwrap().get_result().unwrap().which().unwrap() {
+                wire::result::Ok(value) => value.unwrap(),
+                wire::result::Error(error) => {
+                    panic!("RPC failure: {:?}", error.unwrap().get_message())
+                }
+            };
             assert_eq!(
                 results.get_rows().unwrap().len() as usize,
                 expected,
