@@ -92,7 +92,10 @@ fn now_ms() -> Option<u64> {
 /// One pass: refuse on an unmounted directory, otherwise archive into the store's directory
 /// and report every outcome that is not a plain copy. Each outcome is published to `status`,
 /// so `status` reports the worker's phase, and the last failure until a pass succeeds.
-fn pass(store: &SegmentStore, dir: &Path, store_id: &str, status: &ArchiveStatus) {
+/// The loop's archive pass, exposed so a proof run calls the same function the worker calls
+/// each cycle: refuse on an unmounted directory, otherwise archive into `dir/segments/<store_id>`
+/// and publish every outcome that is not a plain copy to `status`.
+pub fn pass(store: &SegmentStore, dir: &Path, store_id: &str, status: &ArchiveStatus) {
     if let Err(cause) = archive::check_mount(dir) {
         tracing::warn!(%cause, "segment archive refused, the archive is not mounted");
         status.pass_failed(UNMOUNTED, "", &cause.to_string(), now_ms());
