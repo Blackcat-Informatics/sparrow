@@ -121,6 +121,13 @@ blob has no media type.
   own.
 - Several pages may hold identical bytes and name one digest.
 
+The page byte bound is 16,384 bytes. It is part of the stored format, so a different
+bound is a format change and is agreed before it is made. The bound is set for read
+cost: a read of one record decompresses its whole page, so a larger page costs more
+per read. On a journald export of 5,000 records the segment file is 273.3 bytes per
+record at 16,384 bytes and 149.7 bytes per record at 1,048,576 bytes. The read cost of
+a 1 MiB page is not measured from a written segment.
+
 ## 5. Envelope
 
 Each page has one subject, `urn:sparrow:page:<sequence>:<page>`, with the sequence
