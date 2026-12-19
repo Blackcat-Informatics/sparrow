@@ -11,7 +11,9 @@ The [plan](../PLAN.md) defines release acceptance. The shard release collects
 disposable server logs. It provides best-effort delivery comparable to ordinary
 log files. Keep independent copies of irreplaceable data. Arbitrary file
 storage, per-record semantic projections, pins and public graph queries fall
-outside this design.
+outside this design. So do signing, redaction, multi-host journal collection,
+transport encryption and producer authentication: the release collects one host's
+logs on one host.
 
 ```text
 SDK, syslog, journals, text and JSONL
@@ -39,10 +41,10 @@ available and mark the receipt fallback otherwise. A late event can widen a
 shard's event range without changing its retention age.
 
 Use one bounded queue and one appender. The SDK, the journal forwarders and
-the syslog listeners send batches. Text and JSONL files enter through tail
-watches, which track file identity, rotation and offsets at the file and send
-complete records directly. Journal cursors belong to the forwarder. The daemon
-never takes ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
+the syslog listeners send batches. The shipper reads text and JSONL files, tracks
+their identity, rotation and offsets, and sends complete records through the
+intake socket. Journal cursors belong to the forwarder. The daemon watches no
+directory and never takes ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
 Give subscribers bounded independent queues. Slow queries, disconnected tails
 and archive I/O must stay outside the writer's critical section.
 
@@ -68,8 +70,9 @@ comparison like for like.
 A page holds complete records of one provider, host and format, bounded at
 1,048,576 bytes. An admitted record larger than the bound occupies a page alone.
 The writer stores a page as one whole GTS blob, so a page is one unit at any
-bound. The [page format](segment-format.md#4-page) states the rule and the read
-figures that set the bound.
+bound. The cost of this bound in a GTS pack is unmeasured.
+The [page format](segment-format.md#4-page) states the rule and the byte figures
+that set the bound.
 
 Measured cost, zstd level 3 with each page compressed alone, frozen corpus:
 0.1753 of input at 16,384-byte pages and 0.1316 at 65,536-byte pages, against
