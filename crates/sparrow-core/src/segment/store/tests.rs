@@ -2414,3 +2414,116 @@ fn a_scan_whose_later_segment_is_retired_mid_read_completes() {
     assert!(visited.iter().any(|bytes| bytes == b"c\n"));
     store.shutdown().expect("the store shuts down");
 }
+
+/// INVARIANT: a reader that is blocked inside its visitor, while intake seals segments, does not
+/// hold back intake: the appends return while the scan waits, and the scan still completes over
+/// the segments it listed.
+#[test]
+fn a_blocked_reader_does_not_hold_back_intake_across_seals() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    seq(&store.appender().append(request(&["a"])).expect("appended"));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let shared = &store;
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut visited = Vec::new();
+            let result = shared.scan(|record| {
+                if visited.is_empty() {
+                    entered_tx.send(()).expect("the test is listening");
+                    release_rx.recv().expect("the test releases the reader");
+                }
+                visited.push(record.bytes.clone());
+                std::ops::ControlFlow::Continue(())
+            });
+            (result, visited)
+        });
+        entered_rx.recv().expect("the reader is inside its visitor");
+        // Two appends seal the segments the reader listed, and a third is written beyond them.
+        seq(&store
+            .appender()
+            .append(request(&["b"]))
+            .expect("appended while blocked"));
+        seq(&store
+            .appender()
+            .append(request(&["c"]))
+            .expect("appended while blocked"));
+        release_tx.send(()).expect("the reader is waiting");
+        let (result, visited) = reader.join().expect("the reader finishes");
+        assert!(result.is_ok(), "the blocked reader failed: {result:?}");
+        assert_eq!(visited.first().map(Vec::as_slice), Some(&b"a\n"[..]));
+    });
+    store.shutdown().expect("the store shuts down");
+}
+
+/// INVARIANT: a reader that stops its scan early, by returning a break from its visitor, is not
+/// given any further record, and the scan returns without an error.
+#[test]
+fn a_reader_that_breaks_gets_no_further_records() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    for line in ["a", "b", "c"] {
+        seq(&store.appender().append(request(&[line])).expect("appended"));
+    }
+
+    let before = open_handles_under(dir.path());
+    let mut visited = Vec::new();
+    let result = store.scan(|record| {
+        visited.push(record.bytes.clone());
+        std::ops::ControlFlow::Break(())
+    });
+    assert!(result.is_ok(), "a stopped scan failed: {result:?}");
+    assert_eq!(visited, [b"a\n".to_vec()]);
+    // A stopped scan leaves no segment file open.
+    assert_eq!(
+        open_handles_under(dir.path()),
+        before,
+        "a stopped scan kept a segment open"
+    );
+    store.shutdown().expect("the store shuts down");
+}
+
+/// The open file descriptors of this process that name a path under `dir`.
+fn open_handles_under(dir: &Path) -> usize {
+    let dir = dir.canonicalize().expect("the directory exists");
+    std::fs::read_dir("/proc/self/fd")
+        .expect("the descriptor table")
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_link(entry.path()).is_ok_and(|target| target.starts_with(&dir))
+        })
+        .count()
+}
+
+/// INVARIANT: a scan visits only the records that were held when it began. A record appended
+/// while the scan runs is not visited, so the result of one scan is a fixed set.
+#[test]
+fn a_scan_does_not_visit_records_appended_while_it_runs() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    for line in ["a", "b"] {
+        seq(&store.appender().append(request(&[line])).expect("appended"));
+    }
+
+    let mut visited = Vec::new();
+    let mut appended = false;
+    let result = store.scan(|record| {
+        visited.push(record.bytes.clone());
+        if !appended {
+            seq(&store
+                .appender()
+                .append(request(&["c"]))
+                .expect("appended while scanning"));
+            appended = true;
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    assert!(result.is_ok(), "the scan failed: {result:?}");
+    assert_eq!(visited, [b"a\n".to_vec(), b"b\n".to_vec()]);
+    store.shutdown().expect("the store shuts down");
+}

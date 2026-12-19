@@ -730,21 +730,38 @@ impl SegmentStore {
         Ok(found)
     }
 
-    /// Read every segment file whole through the segment reader and visit its complete
-    /// pages in segment order.
+    /// Visit the complete pages of every segment the directory held when the scan began, in
+    /// segment order. Each segment is read only up to the length it had at that moment, so a
+    /// record that intake appends later is not visited, and a segment retention deletes after
+    /// the listing is skipped.
     fn scan_pages(
         &self,
         from: Option<SegmentSequence>,
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
+        let mut snapshot = Vec::new();
         for sequence in directory::segment_sequences(&self.dir)? {
             if from.is_some_and(|from| sequence < from) {
                 continue;
             }
             let path = self.dir.join(sequence.file_name());
-            let bytes = match std::fs::read(&path) {
+            match std::fs::metadata(&path) {
+                Ok(meta) => snapshot.push((sequence, meta.len())),
+                // Retention deleted the segment after the listing.
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::new(
+                        "STORAGE_FAILURE",
+                        format!("could not stat segment {sequence}: {source}"),
+                    ));
+                }
+            }
+        }
+        for (sequence, length) in snapshot {
+            let path = self.dir.join(sequence.file_name());
+            let bytes = match read_prefix(&path, length) {
                 Ok(bytes) => bytes,
-                // Retention deleted the segment after the listing. A scan started a moment
+                // Retention deleted the segment after the snapshot. A scan started a moment
                 // later would not list it, so the scan skips it like any retired segment.
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(source) => {
@@ -884,4 +901,14 @@ fn spawn<T: Send + 'static>(
                 format!("could not start the {name} thread: {error}"),
             )
         })
+}
+
+/// The first `length` bytes of the file at `path`, or fewer when it is shorter now.
+fn read_prefix(path: &Path, length: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(length)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
