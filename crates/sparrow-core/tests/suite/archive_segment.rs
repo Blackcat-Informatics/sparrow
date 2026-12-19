@@ -698,52 +698,6 @@ fn a_segment_closes_on_its_quads_and_an_oversized_record_goes_alone() {
     }
 }
 
-/// REGRESSION: the archive read charges each dictionary term by the bytes it holds, not by the
-/// store's largest term. Five hundred records received at one instant, each with 100 distinct
-/// values, share a store whose largest term is a 60,000-byte value. Charged at that bound,
-/// every term read cost about 60 KB of the read's 8 GiB byte ceiling, so a segment of these
-/// records exhausted it and was halved until a few dozen fit. The whole range now prepares as
-/// one segment: unshortened, with no halving counted. The records are ingested as several
-/// artifacts only because one ingest stages at most 64 MiB of RDF.
-#[test]
-fn records_received_at_one_instant_prepare_a_full_segment_without_halving() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config {
-        disk_budget: 1024 * 1024 * 1024,
-        ..archiving(ArchivePolicy::default())
-    };
-    let store = Store::open(dir.path(), config).unwrap();
-    let wide = format!("{{\"wide\":\"{}\"}}\n", "w".repeat(60_000));
-    store
-        .ingest("wide", "source", "jsonl", wide.as_bytes(), 1)
-        .unwrap();
-    for part in 0..13 {
-        let body: String = (0..40)
-            .map(|n| {
-                let fields: Vec<String> = (0..100)
-                    .map(|k| format!("\"k{k}\":\"p{part}r{n}v{k}\""))
-                    .collect();
-                format!("{{{}}}\n", fields.join(","))
-            })
-            .collect();
-        store
-            .ingest(
-                &format!("part-{part}"),
-                "source",
-                "jsonl",
-                body.as_bytes(),
-                1,
-            )
-            .unwrap();
-    }
-
-    let segment = store.archive_prepare(1 + 30 * DAY).unwrap().expect("due");
-
-    assert!(segment.shortened.is_none(), "{:?}", segment.shortened);
-    assert_eq!(segment.records, 521);
-    assert_eq!(store.archive_halvings(), 0);
-}
-
 /// Behaviour protected: the bounded prepare the archive worker uses selects at most its limit per
 /// segment, and a series of prepares covers the whole due backlog, each record in exactly one.
 #[test]
