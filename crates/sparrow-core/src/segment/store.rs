@@ -742,12 +742,18 @@ impl SegmentStore {
                 continue;
             }
             let path = self.dir.join(sequence.file_name());
-            let bytes = std::fs::read(&path).map_err(|source| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    format!("could not read segment {sequence}: {source}"),
-                )
-            })?;
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                // Retention deleted the segment after the listing. A scan started a moment
+                // later would not list it, so the scan skips it like any retired segment.
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(Error::new(
+                        "STORAGE_FAILURE",
+                        format!("could not read segment {sequence}: {source}"),
+                    ));
+                }
+            };
             let read = crate::segment::read(&bytes, sequence).map_err(|error| {
                 Error::new(
                     "STORAGE_FAILURE",
