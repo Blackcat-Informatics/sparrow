@@ -8,6 +8,9 @@
 
 socket_path = "/var/lib/sparrow/store/rpc.sock"
 data_dir = "/var/lib/sparrow/store"
+# Intake appends to the segment store here instead of the database. It lies inside data_dir,
+# which the unit and the AppArmor profile grant; deploy/install.sh refuses any other path.
+segment_store_path = "/var/lib/sparrow/store/segments"
 
 # The public Cap'n Proto listener admits the producer operations in docs/interfaces.md
 # under "Producer contract". Reads and administration require CHAP with this secret.

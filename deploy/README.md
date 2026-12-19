@@ -51,7 +51,8 @@ and over the kept images in `./bin`.
 
 - `sparrow.service` is a system unit running as the `sparrow` user and group.
 - The store location is `/var/lib/sparrow`: the store is `/var/lib/sparrow/store` and its
-  socket `/var/lib/sparrow/store/rpc.sock`.
+  socket `/var/lib/sparrow/store/rpc.sock`. The segment store is `/var/lib/sparrow/store/segments`,
+  inside the store directory that the unit and the AppArmor profile grant.
 - Sparrow is not real time. It runs ahead of ordinary work on the host: nice -20,
   best-effort IO priority 0, OOM score adjustment -900, real-time scheduling
   refused.
@@ -120,6 +121,7 @@ The user-unit switch never calls it.
 | `/etc/sparrow/tcp.secret` | root, 0600 | The CHAP secret (see [Secrets](#secrets)). |
 | `/var/lib/sparrow` | root:sparrow, 0750 | The service's tree. |
 | `/var/lib/sparrow/store` | sparrow, 0710, no copy-on-write (`C`) | The store and `rpc.sock` (0660). |
+| `/var/lib/sparrow/store/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
 | `/var/lib/sparrow/intake/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
 | `/var/lib/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
 | `/var/lib/sparrow/ship` | sparrow-ship:sparrow, 2700 | The shipper's queue, staging, ledgers and lock. |
@@ -166,6 +168,8 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
   store. The unit's `UMask=0077` keeps every store file owner-only. There is no
   ACL on the store: the daemon's own `chmod` would reset the ACL mask and cancel
   it.
+- The segment store `/var/lib/sparrow/store/segments` is the daemon's alone: it creates the
+  directory 0700 inside the store. Reads of its records go through the socket.
 - Membership of `sparrow` is full local administration of Sparrow: the Unix
   socket admits every operation. The shipper's user `sparrow-ship` and the administrator
   (`config/sysusers-sparrow.conf`) are the members, for the CLI and administration. Do not add a
@@ -285,7 +289,10 @@ sudo stat -c '%U %a' /etc/sparrow/tcp.secret
 Skip this step while the TCP listener is off, which is the shipped configuration.
 When it is on, expect `root 600`. Then edit `/etc/sparrow/server.toml`: replace `REV` in
 `text_lexicon_dir` with the installed bundle's suffix (`ls
-/usr/local/share/sparrow`), and review the budgets. The server file refuses the removed
+/usr/local/share/sparrow`), and review the budgets. A configuration that `install.sh` created
+sets `segment_store_path = "/var/lib/sparrow/store/segments"`, so intake takes the segment route. Add that
+line to a configuration that predates it; `install.sh` names the missing key, and refuses any
+other `segment_store_path`, because the unit and profile grant no directory outside the store. The server file refuses the removed
 `backup_root` and `backup_keep` keys; Sparrow takes no online backup.
 
 ### 5. Intake roots, watches and shipper sources

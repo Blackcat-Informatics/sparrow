@@ -123,9 +123,11 @@ Leave the key out of a configuration for a store that has no role row.
 
 `segment_store_path` (a directory, optional) names the segment store that a
 daemon of any role appends its intake to instead of the database: the SDK, the journal
-forwarders, the syslog listeners and the tail watches. The directory must exist and
-holds its segment files beside the store's `lock` and `state` files. Without the key the
-daemon takes intake through the database.
+forwarders, the syslog listeners and the tail watches. The daemon creates the directory
+(mode 0700) when it is absent; it holds the segment files beside the store's `lock` and `state`
+files. Without the key the daemon takes intake through the database. The system unit's layout
+is `/var/lib/sparrow/store/segments`: the configuration template sets it, and it lies inside the store directory that the unit's `ReadWritePaths` and the
+AppArmor profile grant.
 `segment_retention_floor_ms` (an integer in Unix milliseconds, default 0, read only with
 `segment_store_path`) is the receipt time before which segment records were retired to the
 archive. A search that starts before it reports the interval before the floor as an
