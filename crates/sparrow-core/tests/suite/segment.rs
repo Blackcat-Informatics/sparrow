@@ -244,7 +244,8 @@ fn every_record_reads_back_exactly_and_ranges_name_the_records() {
 fn a_page_states_the_receipt_and_event_extrema_of_its_own_records() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
-    let (small, long, tail) = (vec![b'a'; 8_000], vec![b'b'; 20_000], vec![b'c'; 100]);
+    // `long` is over the page bound, so it stands alone between its neighbours.
+    let (small, long, tail) = (vec![b'a'; 8_000], vec![b'b'; 1_048_577], vec![b'c'; 100]);
     let other = SegmentSource::new("other").unwrap();
     let batches = [
         Owned::new("host", Format::Opaque, 300, &[&small]),
@@ -374,14 +375,14 @@ fn bad_event_times_are_refused_before_any_write() {
     assert_eq!(read.pages[0].source_time_ns(1), Some(LAST_NS));
 }
 
-/// A page holds at most 16,384 bytes and 16,384 records; a longer record is a page
-/// of its own.
+/// A page holds at most 1,048,576 bytes and 16,384 records; a longer record is a
+/// page of its own.
 #[test]
 fn pages_hold_at_most_the_byte_and_record_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
     let line = [vec![b'k'; 399], vec![b'\n']].concat();
-    let lines: Vec<&[u8]> = (0..100).map(|_| line.as_slice()).collect();
+    let lines: Vec<&[u8]> = (0..3_000).map(|_| line.as_slice()).collect();
     let flush = vec![
         Owned::new("bytes", Format::Log, 1, &lines),
         Owned::new("count", Format::Opaque, 1, &vec![&b""[..]; 20_000]),
@@ -393,14 +394,21 @@ fn pages_hold_at_most_the_byte_and_record_bounds() {
     assert_ranges(&found_records(&read), &flush, &ranges);
     for page in &read.pages {
         assert!(
-            page.bytes().len() <= 16_384,
-            "a page is at most 16,384 bytes"
+            page.bytes().len() <= 1_048_576,
+            "a page is at most 1,048,576 bytes"
         );
         assert!(
             page.record_count() <= 16_384,
             "a page is at most 16,384 records"
         );
     }
+    let byte_pages: Vec<_> = read
+        .pages
+        .iter()
+        .filter(|page| page.source.as_str() == "bytes")
+        .map(|page| page.record_count())
+        .collect();
+    assert_eq!(byte_pages, [2_621, 379]);
     let count_pages: Vec<_> = read
         .pages
         .iter()
@@ -1111,8 +1119,8 @@ fn write_flushes(flushes: &[&[Owned]]) -> (Vec<u8>, Vec<Vec<Range<Ordinal>>>) {
 fn a_record_over_the_page_bound_is_a_page_alone_and_reads_back_exactly() {
     let (before, over, exact, after) = (
         vec![b'b'; 100],
-        vec![b'o'; 16_385],
-        vec![b'e'; 16_384],
+        vec![b'o'; 1_048_577],
+        vec![b'e'; 1_048_576],
         vec![b'a'; 100],
     );
     let flush = [
@@ -1137,9 +1145,9 @@ fn a_record_over_the_page_bound_is_a_page_alone_and_reads_back_exactly() {
         shapes,
         [
             ("big".to_owned(), 1, 100),
-            ("big".to_owned(), 1, 16_385),
+            ("big".to_owned(), 1, 1_048_577),
             ("big".to_owned(), 1, 100),
-            ("exact".to_owned(), 1, 16_384),
+            ("exact".to_owned(), 1, 1_048_576),
             ("exact".to_owned(), 1, 100),
         ],
         "a record that fills or passes the bound leaves no room for another"
@@ -1234,8 +1242,9 @@ fn a_late_record_in_a_later_flush_keeps_its_own_page_and_ranges() {
 /// pages hold, and a row group is one `Quads` frame.
 #[test]
 fn pages_are_written_as_frames_with_no_rdf_statement_per_record() {
+    // Each line is 296 bytes, so the 5,000 lines exceed one page's bound.
     let lines: Vec<Vec<u8>> = (0..5_000_u32)
-        .map(|n| format!("line {n}\n").into_bytes())
+        .map(|n| format!("line {n:0>290}\n").into_bytes())
         .collect();
     let slices: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
     let few = [Owned::new("rows", Format::Log, 1, &slices[..10])];

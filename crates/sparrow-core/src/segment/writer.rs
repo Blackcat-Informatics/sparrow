@@ -23,7 +23,7 @@ use purrdf::{
 use super::{
     envelope::{Predicate, encode_lengths, encode_source_times, format_iri, page_subject},
     error::{CutBack, SegmentError, SyncReport},
-    layout::{self, GROUP_PAGES_MAX, Layout, PagePlan, line_framed},
+    layout::{self, GROUP_PAGES_MAX, Layout, PAGE_BYTES_MAX, PagePlan, line_framed},
     sink::{Backing, FlushBuffer, Shared, Syncer},
     types::{Ordinal, SegmentBatch, SegmentPosition, SegmentSequence},
 };
@@ -172,6 +172,8 @@ pub struct SegmentWriter {
     scratch: Vec<u8>,
     /// The most pages in a row group; a test lowers or raises it.
     group_pages_max: usize,
+    /// The most bytes a page holds: the stored format's bound, unless a test measures another.
+    page_bytes_max: usize,
 }
 
 const _: () = {
@@ -250,6 +252,7 @@ impl SegmentWriter {
             greatest_received_ms: None,
             scratch: Vec::new(),
             group_pages_max: GROUP_PAGES_MAX,
+            page_bytes_max: PAGE_BYTES_MAX,
         })
     }
 
@@ -257,6 +260,14 @@ impl SegmentWriter {
     #[cfg(test)]
     pub(super) fn set_group_pages_max(&mut self, pages: usize) {
         self.group_pages_max = pages;
+    }
+
+    /// Set the page byte bound, to measure pages of another size. The stored format
+    /// bounds a page at `PAGE_BYTES_MAX`; a page written at another bound is not the
+    /// format's page.
+    #[cfg(test)]
+    pub(super) fn set_page_bytes_max(&mut self, bytes: usize) {
+        self.page_bytes_max = bytes;
     }
 
     /// The sequence of the segment.
@@ -310,7 +321,7 @@ impl SegmentWriter {
             return Err(failure);
         }
         let written = self.shared.with(|state| state.written);
-        let layout = layout::plan(flush, self.pages, written.records, layout::PAGE_BYTES_MAX)?;
+        let layout = layout::plan(flush, self.pages, written.records, self.page_bytes_max)?;
         if layout.pages.is_empty() {
             return Ok(layout.ranges);
         }
