@@ -7,5 +7,6 @@
 mod daemon;
 mod journal_forward;
 mod segment_archive_status;
+mod segment_ingest_refusals;
 mod segment_scratch_proof;
 mod spool_adoption;
