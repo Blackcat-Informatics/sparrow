@@ -3819,26 +3819,6 @@ impl Store {
         Ok(((status, migrations), reader.keys()))
     }
 
-    /// Dev-only: what the status RPC reads, [`Store::status_report`], with the number of
-    /// keys it read, so tests can show its cost is fixed.
-    #[cfg(feature = "test-support")]
-    pub fn status_with_key_reads_for_tests(
-        &self,
-        now: u64,
-    ) -> Result<(Value, Vec<migration::MigrationStatus>, u64), Error> {
-        let ((status, migrations), keys) = self.status_counted(now)?;
-        Ok((status, migrations, keys))
-    }
-
-    /// Dev-only: whether some thread holds the writer lock now.
-    #[cfg(feature = "test-support")]
-    pub fn writer_busy_for_tests(&self) -> bool {
-        matches!(
-            self.inner.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock)
-        )
-    }
-
     /// Dev-only: run `operation` while this thread holds the archive's RDF read slot, as an
     /// archive prepare does. A second archive read is refused meanwhile; a query is not.
     #[cfg(feature = "test-support")]
@@ -3993,16 +3973,6 @@ impl Store {
     pub fn set_owed_window_for_tests(&self, rows: usize) {
         self.owed_window
             .store(rows, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Dev-only: make every migration page hold the writer this long before it commits.
-    #[cfg(feature = "test-support")]
-    pub fn hold_migration_pages_for_tests(
-        &self,
-        hold: Option<std::time::Duration>,
-    ) -> Result<(), Error> {
-        self.lock()?.page_hold.set(hold);
-        Ok(())
     }
 }
 

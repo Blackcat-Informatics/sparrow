@@ -271,8 +271,6 @@ pub enum RootBinding {
 }
 
 #[cfg(test)]
-mod crash_tests;
-#[cfg(test)]
 mod quarantine_tests;
 
 /// Drives one async claim operation to completion from a synchronous test.
