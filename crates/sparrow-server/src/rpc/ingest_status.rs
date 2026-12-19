@@ -5,7 +5,10 @@
 
 use super::{stored_format, wire};
 
-fn counts(mut out: wire::ingest_index_counts::Builder<'_>, value: sparrow_core::IngestIndexCounts) {
+fn counts(
+    mut out: wire::ingest_index_counts::Builder<'_>,
+    value: &sparrow_core::IngestIndexCounts,
+) {
     out.set_complete(value.complete);
     out.set_failed(value.failed);
     out.set_incomplete(value.incomplete);
@@ -110,8 +113,8 @@ pub(super) fn encode(
         out.reborrow().init_total_records().set_known(count);
     }
     out.set_inspected_records(value.inspected_records);
-    counts(out.reborrow().init_json(), value.json);
-    counts(out.reborrow().init_rdf(), value.rdf);
-    counts(out.init_text(), value.text);
+    counts(out.reborrow().init_json(), &value.json);
+    counts(out.reborrow().init_rdf(), &value.rdf);
+    counts(out.init_text(), &value.text);
     Ok(())
 }

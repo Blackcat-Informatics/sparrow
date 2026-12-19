@@ -62,7 +62,7 @@ macro_rules! classify {
                     mut results: sparrow::$read_results,
                 ) -> capnp::Result<()> {
                     if let Err(error) = self.rpc.require_admission() {
-                        failure(results.get().init_result(), error);
+                        failure(results.get().init_result(), &error);
                         return Ok(());
                     }
                     <crate::Rpc as sparrow::Server>::$read(self.rpc.clone(), params, results).await
@@ -75,7 +75,7 @@ macro_rules! classify {
                     mut results: sparrow::$write_results,
                 ) -> capnp::Result<()> {
                     if let Err(error) = self.require_writable().and_then(|()| self.rpc.require_admission()) {
-                        failure(results.get().init_result(), error);
+                        failure(results.get().init_result(), &error);
                         return Ok(());
                     }
                     <crate::Rpc as sparrow::Server>::$write(self.rpc.clone(), params, results).await
@@ -98,7 +98,7 @@ macro_rules! classify {
                 mut results: sparrow::BackupResults,
             ) -> capnp::Result<()> {
                 if let Err(error) = self.require_writable() {
-                    failure(results.get().init_result(), error);
+                    failure(results.get().init_result(), &error);
                     return Ok(());
                 }
                 <crate::Rpc as sparrow::Server>::backup(self.rpc.clone(), params, results).await

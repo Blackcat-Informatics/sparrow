@@ -125,7 +125,7 @@ impl Builder {
         })
     }
 
-    pub(super) fn push(&mut self, row: Value, order: Option<(u64, String)>) -> Result<(), Error> {
+    pub(super) fn push(&mut self, row: &Value, order: Option<(u64, String)>) -> Result<(), Error> {
         self.checkpoint()?;
         if self.order.is_some() != order.is_some() {
             return Err(Error::new(
@@ -146,7 +146,7 @@ impl Builder {
             }
             self.sort_bytes += bytes;
         }
-        let encoded = json::write_compact(&row);
+        let encoded = json::write_compact(row);
         if encoded.len() > super::record_read::ROW_BYTES
             || self
                 .written
@@ -161,7 +161,7 @@ impl Builder {
             ));
         }
         if let Some(groups) = &mut self.groups {
-            let artifact = read_field::<String>(&row, "artifact_id")?;
+            let artifact = read_field::<String>(row, "artifact_id")?;
             *groups.entry(artifact).or_default() += 1;
             // Conservative bound before constructing the metadata object.
             if groups.len().saturating_mul(256) > catalog_lease::CAPTURE_BYTES / 2 {
@@ -427,14 +427,10 @@ mod tests {
             order: None,
             sort_bytes: 0,
         };
-        builder
-            .push(
-                purrdf_lex::json::Object::new()
-                    .with("row", "original")
-                    .into(),
-                None,
-            )
-            .unwrap();
+        let row: Value = purrdf_lex::json::Object::new()
+            .with("row", "original")
+            .into();
+        builder.push(&row, None).unwrap();
         let rows = builder.finish().unwrap().rows;
         let allocated = counter.load(Ordering::Relaxed);
         assert!(allocated > 0 && allocated < DISK_BYTES);

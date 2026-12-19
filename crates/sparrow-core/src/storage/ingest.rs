@@ -294,7 +294,7 @@ impl<'a> RecordBatch<'a> {
             expires_at,
             byte_start: start,
             byte_end: end,
-            projection_id: projection_id.clone(),
+            projection_id,
             event_time,
             rdf_projection_id,
             diagnostics,

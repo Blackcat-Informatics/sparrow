@@ -37,7 +37,7 @@ fn limits() -> Limits {
         .with(Resource::MatchSlots, 65_536)
 }
 
-fn native_error(error: xpath::Error) -> Error {
+fn native_error(error: &xpath::Error) -> Error {
     Error::new(
         if error.is_operational() {
             "RESOURCE_LIMIT"
@@ -91,7 +91,7 @@ impl LogTimeCapture {
             .lock()
             .map_err(|_| Error::new("STORAGE_FAILURE", "native log pattern cache poisoned"))?
             .compiled_shared(Profile::Xpath31, &pattern, &self.flags, limits())
-            .map_err(native_error)?;
+            .map_err(|error| native_error(&error))?;
         if self.group as usize > program.capture_count() {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
@@ -124,7 +124,10 @@ impl LogTimeCapture {
                 error
             }
         })?;
-        let Some(captures) = program.find(text, limits()).map_err(native_error)? else {
+        let Some(captures) = program
+            .find(text, limits())
+            .map_err(|error| native_error(&error))?
+        else {
             return Ok(EventTime::unknown("log_no_match", Some(profile)));
         };
         if captures.get(0) != Some(0..bytes.len()) {

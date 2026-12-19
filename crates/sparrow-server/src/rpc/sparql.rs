@@ -150,7 +150,7 @@ pub(super) async fn query(
     let input = match request(rpc, input) {
         Ok(input) => input,
         Err(error) => {
-            failure(out, error);
+            failure(out, &error);
             return Ok(());
         }
     };
@@ -174,10 +174,10 @@ pub(super) async fn query(
                 })
                 .await;
             match reply {
-                Err(error) => failure(out, error),
+                Err(error) => failure(out, &error),
                 Ok(mut reply) => match explanation_page(out.reborrow().init_ok(), &reply.page) {
                     Ok(()) => reply.delivered = true,
-                    Err(error) => failure(out, error),
+                    Err(error) => failure(out, &error),
                 },
             }
         }
@@ -190,10 +190,10 @@ pub(super) fn deliver(
     reply: Result<QueryReply<sparrow_core::SparqlPageBody>, Error>,
 ) {
     match reply {
-        Err(error) => failure(out, error),
+        Err(error) => failure(out, &error),
         Ok(mut reply) => match page(out.reborrow().init_ok(), &reply.page) {
             Ok(()) => reply.delivered = true,
-            Err(error) => failure(out, error),
+            Err(error) => failure(out, &error),
         },
     }
 }
@@ -711,7 +711,7 @@ pub(super) fn explanation_page(
             data.reborrow().init_aggregates(0);
             let mut items = data.init_items(page.body.items().count() as u32);
             for (index, item) in page.body.items().enumerate() {
-                explanation_item(items.reborrow().get(index as u32), item)?;
+                explanation_item(items.reborrow().get(index as u32), &item)?;
             }
         }
     }
@@ -720,7 +720,7 @@ pub(super) fn explanation_page(
 
 fn explanation_item(
     mut out: wire::native_explanation_item::Builder<'_>,
-    item: sparrow_core::SparqlExplanationItem<'_>,
+    item: &sparrow_core::SparqlExplanationItem<'_>,
 ) -> Result<(), Error> {
     use sparrow_core::SparqlExplanationItem as I;
     use wire::{optional_limit::Builder as Limit, optional_text::Builder as Text};

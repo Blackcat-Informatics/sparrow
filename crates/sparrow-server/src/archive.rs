@@ -620,7 +620,6 @@ pub fn check_mount(dir: &Path) -> Result<(), String> {
         let stat =
             rustix::fs::statfs(path).map_err(|errno| format!("{}: {errno}", path.display()))?;
         // The kernel's word is signed on some targets; the magic numbers are 32-bit patterns.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let f_type = u64::from(stat.f_type as u32);
         Ok(Placement { device, f_type })
     };
@@ -639,7 +638,6 @@ fn require_mounted(flight: &Flight, dir: &Path) -> Result<(), ArchiveError> {
         let stat = rustix::fs::statfs(path)
             .map_err(|errno| io_at("read filesystem type", path)(errno.into()))?;
         // The kernel's word is signed on some targets; the magic numbers are 32-bit patterns.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let f_type = u64::from(stat.f_type as u32);
         Ok::<_, ArchiveError>(Placement { device, f_type })
     };

@@ -208,7 +208,7 @@ impl Store {
                 }
                 let scope_admission = view
                     .budget
-                    .reserve_owned((crate::QUERY_SCOPE_WORKSPACE_BYTES as u64).saturating_add(if read.text_relations.is_some() { 16384 } else { 0 }), &view._scope)?;
+                    .reserve_owned((crate::QUERY_SCOPE_WORKSPACE_BYTES as u64).saturating_add(if read.text_relations.is_some() { 16384 } else { 0 }), &view.scope)?;
                 let scope = view
                     .scope_receipt
                     .as_ref()

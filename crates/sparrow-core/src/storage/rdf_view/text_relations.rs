@@ -192,7 +192,7 @@ impl StoredRdfView<'_> {
         drop(facts);
         drop(encoded);
         if length > 0 {
-            Arc::get_mut(&mut self._scope)
+            Arc::get_mut(&mut self.scope)
                 .expect("text membership precedes native owned-query admission")
                 .grow(512)?;
         }

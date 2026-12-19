@@ -151,7 +151,7 @@ impl StoredRdfView<'_> {
                     .fail(Error::new("STORAGE_FAILURE", "RDF graph owner missing"))
             })?;
         if !self.owners.contains(&ordinal(owner)) {
-            Arc::get_mut(&mut self._scope)
+            Arc::get_mut(&mut self.scope)
                 .expect("scope capture precedes owned query admission")
                 .grow(512)?;
             self.owners.insert(ordinal(owner));
@@ -203,7 +203,10 @@ impl StoredRdfView<'_> {
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent input the caller already has"
+    )]
     fn include_artifact(
         &mut self,
         writer: &crate::storage::Writer,
@@ -447,7 +450,7 @@ impl Store {
             view.fallback = None;
         }
         if text {
-            Arc::get_mut(&mut view._scope)
+            Arc::get_mut(&mut view.scope)
                 .expect("text setup precedes native owned-query admission")
                 .grow(4096)?;
             view.text_scope = Some(super::text_relations::TextScope::new(
@@ -459,7 +462,7 @@ impl Store {
         }
         // Shared catalog admission charges every decoded entry at 64x encoded
         // bytes. Keep this whole capture allowance live until temporary maps drop.
-        let _catalog = view.budget.reserve(SCAN_BYTES as u64)?;
+        let catalog = view.budget.reserve(SCAN_BYTES as u64)?;
         let mut remaining = SCAN_BYTES;
         let pin_maximum = writer
             .config
@@ -509,7 +512,7 @@ impl Store {
                 )
                 .map_err(|error| budget.fail(error))?;
         }
-        Arc::get_mut(&mut view._scope)
+        Arc::get_mut(&mut view.scope)
             .expect("scope capture precedes owned query admission")
             .grow(crate::QUERY_SCOPE_WORKSPACE_BYTES as u64)?;
         view.scope_receipt = Some(
@@ -622,7 +625,7 @@ impl Store {
         coverage.catalog_entries = scanned;
         drop(matched_artifacts);
         drop(protected);
-        drop(_catalog);
+        drop(catalog);
         drop(writer);
         purrdf::dataset_view::checkpointed_drain(&view, |view| operation(view, &coverage))
             .map_err(|failure| failure.error)

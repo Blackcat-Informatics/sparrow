@@ -316,7 +316,7 @@ impl Store {
                             ));
                         }
                         let summary = PinSummary::of(&pin);
-                        if !active_names.insert(pin.name.clone()) {
+                        if !active_names.insert(pin.name) {
                             return Err(Error::new(
                                 "STORAGE_FAILURE",
                                 "multiple active pin IDs share one name",

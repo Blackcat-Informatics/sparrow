@@ -734,7 +734,7 @@ impl Detector {
         // The status failure is memory only and is set every pass; the durable attempt record
         // and the log line are written once per change of the text, so a permanent failure
         // does not rewrite the journal on every pass.
-        self.fail_claim(id, format!("claim {id}: {error}"));
+        self.fail_claim(id, &format!("claim {id}: {error}"));
         if self.held_move_failures.get(id) == Some(&text) {
             return Ok(());
         }
@@ -745,7 +745,7 @@ impl Detector {
         if let Some(record) = store.consumption_attempt_pending(id, &text, now).err() {
             self.fail_claim(
                 id,
-                format!("claim {id}: {error}; attempt not recorded: {record}"),
+                &format!("claim {id}: {error}; attempt not recorded: {record}"),
             );
         }
         self.held_move_failures.insert(id.to_owned(), text);
@@ -801,7 +801,7 @@ impl Detector {
     }
 
     /// Record the failure of `claim`'s recovery. A failure that names no claim stays beside it.
-    fn fail_claim(&mut self, claim: &str, text: String) {
+    fn fail_claim(&mut self, claim: &str, text: &str) {
         self.claim_failure = Some(ClaimFailure {
             claim: claim.to_owned(),
             text: text.chars().take(FAILURE_CHARS).collect(),
@@ -1625,11 +1625,11 @@ async fn admit_handoff(
     detector
         .owner
         .root_binding(&detector.config.root)
-        .map_err(|error| AdminFailure::Refused(watch_admin::failure("CONFLICT", error)))?;
+        .map_err(|error| AdminFailure::Refused(watch_admin::failure("CONFLICT", &error)))?;
     detector
         .owner
         .claim()
-        .map_err(|error| AdminFailure::Refused(watch_admin::failure("UNSUPPORTED", error)))?
+        .map_err(|error| AdminFailure::Refused(watch_admin::failure("UNSUPPORTED", &error)))?
         .handoff(
             intent,
             &detector.config.source,
@@ -1640,9 +1640,9 @@ async fn admit_handoff(
         .map_err(|error| match error {
             Error::Storage(error) => AdminFailure::Refused(error),
             Error::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                AdminFailure::Refused(watch_admin::failure("NOT_FOUND", error))
+                AdminFailure::Refused(watch_admin::failure("NOT_FOUND", &error))
             }
-            error => AdminFailure::Refused(watch_admin::failure("CONFLICT", error)),
+            error => AdminFailure::Refused(watch_admin::failure("CONFLICT", &error)),
         })
 }
 
@@ -1665,7 +1665,7 @@ fn retire_claim(
     let retired = detector
         .owner
         .claim()
-        .map_err(|error| AdminFailure::Refused(watch_admin::failure("UNSUPPORTED", error)))?
+        .map_err(|error| AdminFailure::Refused(watch_admin::failure("UNSUPPORTED", &error)))?
         .retire(
             &retirement.claim,
             &retirement.caller,
@@ -1677,7 +1677,7 @@ fn retire_claim(
             Error::State(message) => {
                 AdminFailure::Refused(watch_admin::failure("CONFLICT", message))
             }
-            error => AdminFailure::Refused(watch_admin::failure("STORAGE_FAILURE", error)),
+            error => AdminFailure::Refused(watch_admin::failure("STORAGE_FAILURE", &error)),
         })?;
     // Clear the watch failure only when it is this claim's recovery refusal; a failure from
     // another claim or from discovery stays until its own cause resolves.
@@ -1725,7 +1725,7 @@ fn admit_tail_finish(
     detector
         .owner
         .root_binding(&detector.config.root)
-        .map_err(|error| AdminFailure::Refused(watch_admin::failure("CONFLICT", error)))?;
+        .map_err(|error| AdminFailure::Refused(watch_admin::failure("CONFLICT", &error)))?;
     let Owner::Tail(owner) = &mut detector.owner else {
         return Err(AdminFailure::Refused(watch_admin::failure(
             "UNSUPPORTED",
@@ -1734,7 +1734,7 @@ fn admit_tail_finish(
     };
     owner.finish(intent).map_err(|error| match error {
         Error::Storage(error) => AdminFailure::Refused(error),
-        error => AdminFailure::Refused(watch_admin::failure("CONFLICT", error)),
+        error => AdminFailure::Refused(watch_admin::failure("CONFLICT", &error)),
     })
 }
 
@@ -1765,13 +1765,13 @@ fn administrate(
     store: &Store,
     catalog: &mut Catalog,
     detectors: &mut Vec<Detector>,
-    action: Action,
+    action: &Action,
     pending: &[sparrow_core::ConsumptionJournal],
     binding: RootBinding,
     outputs: &crate::config::OutputPaths,
 ) -> Result<ManagedWatch, AdminFailure> {
     let (mut next, watch, duplicate) = catalog
-        .prepare(&action, crate::now().map_err(AdminFailure::Refused)?)
+        .prepare(action, crate::now().map_err(AdminFailure::Refused)?)
         .map_err(AdminFailure::Refused)?;
     if duplicate {
         return Ok(watch);
@@ -1784,7 +1784,7 @@ fn administrate(
         .collect::<Vec<_>>();
     ConsumeWatch::validate(&definitions)
         .and_then(|()| outputs.refuse_overlap(&definitions))
-        .map_err(|error| AdminFailure::Refused(watch_admin::failure("INVALID_ARGUMENT", error)))?;
+        .map_err(|error| AdminFailure::Refused(watch_admin::failure("INVALID_ARGUMENT", &error)))?;
     let old = detectors
         .iter()
         .find(|detector| detector.config.id == watch.definition.id);
@@ -1821,7 +1821,7 @@ fn administrate(
                 Detector::open(store.clone(), watch.clone(), binding).map_err(|error| {
                     AdminFailure::Refused(watch_admin::failure(
                         "INVALID_ARGUMENT",
-                        format!("watch root admission refused: {error}"),
+                        &format!("watch root admission refused: {error}"),
                     ))
                 })?,
             );
@@ -1833,7 +1833,7 @@ fn administrate(
     // authority.
     next.persist(store).map_err(|error| match error {
         Error::Storage(error) => AdminFailure::Refused(error),
-        error => AdminFailure::Refused(watch_admin::failure("STORAGE_FAILURE", error)),
+        error => AdminFailure::Refused(watch_admin::failure("STORAGE_FAILURE", &error)),
     })?;
     *catalog = next;
     if let Some(detector) = prepared {
@@ -2131,7 +2131,10 @@ impl PassState {
 }
 
 /// One pass of the worker. A returned error belongs to no one claim or watch.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the worker pass takes each owned dependency explicitly"
+)]
 async fn pass(
     store: &Store,
     roster: &mut Roster,
@@ -2216,7 +2219,7 @@ async fn pass(
                     (Some(intake), Action::Put { definition, .. }) => intake
                         .rebind(definition)
                         .map_err(|error| {
-                            AdminFailure::Refused(watch_admin::failure("INVALID_ARGUMENT", error))
+                            AdminFailure::Refused(watch_admin::failure("INVALID_ARGUMENT", &error))
                         })
                         .and_then(|configured| {
                             catalog
@@ -2236,7 +2239,7 @@ async fn pass(
                         store,
                         catalog,
                         &mut roster.detectors,
-                        action,
+                        &action,
                         &pending,
                         PrivateIntake::binding(control.private.as_ref()),
                         &control.outputs,
@@ -2618,7 +2621,7 @@ async fn pass(
                 format!("{}: {error}", attempt.progress.summary())
             };
             // Name the claim, so an operator can act on it (retire-claim takes its ID).
-            detector.fail_claim(&id, format!("claim {id}: {text}"));
+            detector.fail_claim(&id, &format!("claim {id}: {text}"));
             eprintln!("sparrowd: watch={watch} claim={id} pending: {text}");
             // The claim's durable history answers `watch claims` after any restart.
             if let Some(record) = store
@@ -2630,7 +2633,7 @@ async fn pass(
                 );
                 detector.fail_claim(
                     &id,
-                    format!("claim {id}: {text}; attempt not recorded: {record}"),
+                    &format!("claim {id}: {text}; attempt not recorded: {record}"),
                 );
             }
             let floor =
@@ -2770,7 +2773,7 @@ async fn quarantine_claim(
         }
         Err(error) => {
             let text = refusal.failure(&error.to_string());
-            detector.fail_claim(id, format!("claim {id}: {text}"));
+            detector.fail_claim(id, &format!("claim {id}: {text}"));
             if detector.held_move_failures.get(id) != Some(&text) {
                 eprintln!(
                     "sparrowd: watch={} claim={id} pending: {text}",

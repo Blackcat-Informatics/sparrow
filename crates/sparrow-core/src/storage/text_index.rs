@@ -158,7 +158,7 @@ pub(super) struct RankedPostings {
 pub(super) fn rank_postings(
     snapshot: &rocksdb::Snapshot<'_>,
     terms: &[String],
-    statistics: CorpusStatistics,
+    statistics: &CorpusStatistics,
     document_length: impl Fn(&str) -> Option<u64>,
     scan_budget: usize,
     workspace: &WorkspaceCapability,
@@ -561,7 +561,7 @@ impl Store {
                 }
                 limited = true;
                 if continuable {
-                    walk_resume = last_visited.clone();
+                    walk_resume = last_visited;
                 }
                 break;
             }
@@ -627,10 +627,9 @@ impl Store {
                     } else {
                         None
                     };
-                    stage.push(
-                        record_fields::matched_record_row(&record, fields, event_clock)?.into(),
-                        order,
-                    )?;
+                    let row: purrdf::geo::JsonValue =
+                        record_fields::matched_record_row(&record, fields, event_clock)?.into();
+                    stage.push(&row, order)?;
                     continue;
                 }
                 if event_clock || chronological.len() < row_limit {
@@ -800,7 +799,7 @@ impl Store {
         } = rank_postings(
             &snapshot,
             &terms,
-            CorpusStatistics {
+            &CorpusStatistics {
                 documents: documents.len() as u64,
                 tokens: total,
             },
@@ -880,7 +879,7 @@ impl Store {
             .with("evidence_limited", evidence_limited)
             .into();
             if let Some(stage) = stage.as_deref_mut() {
-                stage.push(row, None)?;
+                stage.push(&row, None)?;
                 continue;
             }
             response_bytes += json::write_compact(&row).len();
@@ -986,7 +985,7 @@ mod snapshot_tests {
         let captured = rank_postings(
             &snapshot,
             &terms,
-            CorpusStatistics {
+            &CorpusStatistics {
                 documents: 2,
                 tokens: 4,
             },
@@ -1034,7 +1033,7 @@ mod snapshot_tests {
         let replacement = rank_postings(
             &current,
             &terms,
-            CorpusStatistics {
+            &CorpusStatistics {
                 documents: 1,
                 tokens: 3,
             },
@@ -1070,7 +1069,7 @@ mod snapshot_tests {
                 rank_postings(
                     &db.snapshot(),
                     &terms,
-                    CorpusStatistics {
+                    &CorpusStatistics {
                         documents: 1,
                         tokens: 1
                     },
@@ -1091,7 +1090,7 @@ mod snapshot_tests {
             rank_postings(
                 &db.snapshot(),
                 &terms,
-                CorpusStatistics {
+                &CorpusStatistics {
                     documents: 1,
                     tokens: 1
                 },
@@ -1115,7 +1114,7 @@ mod snapshot_tests {
         let failure = rank_postings(
             &db.snapshot(),
             &terms,
-            CorpusStatistics {
+            &CorpusStatistics {
                 documents: 2,
                 tokens: 2,
             },
@@ -1150,7 +1149,7 @@ mod snapshot_tests {
             rank_postings(
                 &db.snapshot(),
                 &terms,
-                CorpusStatistics {
+                &CorpusStatistics {
                     documents: 0,
                     tokens: 0
                 },

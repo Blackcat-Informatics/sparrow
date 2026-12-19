@@ -70,7 +70,8 @@ impl Spill {
                 self.path.display()
             )));
         };
-        fs::create_dir_all(dir).map_err(|error| self.error("create the spill directory", error))?;
+        fs::create_dir_all(dir)
+            .map_err(|error| self.error("create the spill directory", &error))?;
         let source_len = u32::try_from(source.len()).map_err(|_| {
             io::Error::other(format!(
                 "syslog spill {}: source name of {} bytes does not fit a record",
@@ -88,15 +89,15 @@ impl Spill {
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|error| self.error("open", error))?;
+            .map_err(|error| self.error("open", &error))?;
         let before = file
             .metadata()
-            .map_err(|error| self.error("stat", error))?
+            .map_err(|error| self.error("stat", &error))?
             .len();
         let written = file.write_all(&record).and_then(|()| file.sync_all());
         if let Err(error) = written {
             return Err(match file.set_len(before) {
-                Ok(()) => self.error("write and sync", error),
+                Ok(()) => self.error("write and sync", &error),
                 Err(cut) => io::Error::other(format!(
                     "syslog spill {}: write and sync: {error}; cutting the partial record back failed too: {cut}",
                     self.path.display()
@@ -106,7 +107,7 @@ impl Spill {
         if created {
             fs::File::open(dir)
                 .and_then(|directory| directory.sync_all())
-                .map_err(|error| self.error("sync the spill directory", error))?;
+                .map_err(|error| self.error("sync the spill directory", &error))?;
         }
         Ok(())
     }
@@ -120,7 +121,7 @@ impl Spill {
         match fs::remove_file(self.partial_path()) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(self.error("remove the scratch file", error)),
+            Err(error) => return Err(self.error("remove the scratch file", &error)),
         }
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -130,7 +131,7 @@ impl Spill {
                     torn_bytes: 0,
                 });
             }
-            Err(error) => return Err(self.error("read", error)),
+            Err(error) => return Err(self.error("read", &error)),
         };
         let mut frames = Vec::new();
         let mut rest = bytes.as_slice();
@@ -157,7 +158,7 @@ impl Spill {
             return self.remove();
         }
         let partial = self.partial_path();
-        let mut file = fs::File::create(&partial).map_err(|error| self.error("create", error))?;
+        let mut file = fs::File::create(&partial).map_err(|error| self.error("create", &error))?;
         for frame in frames {
             let source_len = u32::try_from(frame.source.len()).map_err(|_| {
                 io::Error::other(format!(
@@ -170,10 +171,12 @@ impl Spill {
                 .and_then(|()| file.write_all(frame.source.as_bytes()))
                 .and_then(|()| file.write_all(&(frame.bytes.len() as u64).to_le_bytes()))
                 .and_then(|()| file.write_all(&frame.bytes))
-                .map_err(|error| self.error("write", error))?;
+                .map_err(|error| self.error("write", &error))?;
         }
-        file.sync_all().map_err(|error| self.error("sync", error))?;
-        fs::rename(&partial, &self.path).map_err(|error| self.error("rename into place", error))?;
+        file.sync_all()
+            .map_err(|error| self.error("sync", &error))?;
+        fs::rename(&partial, &self.path)
+            .map_err(|error| self.error("rename into place", &error))?;
         self.sync_dir()
     }
 
@@ -182,7 +185,7 @@ impl Spill {
         match fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(self.error("remove", error)),
+            Err(error) => return Err(self.error("remove", &error)),
         }
         self.sync_dir()
     }
@@ -233,10 +236,10 @@ impl Spill {
         };
         fs::File::open(dir)
             .and_then(|directory| directory.sync_all())
-            .map_err(|error| self.error("sync the spill directory", error))
+            .map_err(|error| self.error("sync the spill directory", &error))
     }
 
-    fn error(&self, action: &str, error: io::Error) -> io::Error {
+    fn error(&self, action: &str, error: &io::Error) -> io::Error {
         io::Error::new(
             error.kind(),
             format!("syslog spill {}: {action}: {error}", self.path.display()),

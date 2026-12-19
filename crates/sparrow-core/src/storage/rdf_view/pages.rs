@@ -196,7 +196,7 @@ pub fn sparql_term_wire_bytes(value: &TermValue) -> Result<usize, Error> {
     term_wire_bytes(TermInput::Value(value))
 }
 
-fn item_wire_bytes(item: SparqlItem<'_>, variable_bytes: usize) -> Result<usize, Error> {
+fn item_wire_bytes(item: &SparqlItem<'_>, variable_bytes: usize) -> Result<usize, Error> {
     let mut bytes = 512usize;
     match item {
         SparqlItem::Solution(row) => {
@@ -217,9 +217,9 @@ fn item_wire_bytes(item: SparqlItem<'_>, variable_bytes: usize) -> Result<usize,
         }
         SparqlItem::Boolean(_) => {}
         SparqlItem::Graph { dataset, terms, .. } => {
-            for id in terms.into_iter().flatten() {
+            for id in terms.iter().flatten() {
                 bytes = bytes
-                    .checked_add(term_wire_bytes(TermInput::Indexed(dataset, id))?)
+                    .checked_add(term_wire_bytes(TermInput::Indexed(dataset, *id))?)
                     .ok_or_else(|| Error::new("RESOURCE_LIMIT", "SPARQL item capacity overflow"))?;
             }
             // Native extended N-Quads is embedded in the JSON result envelope:
@@ -405,7 +405,7 @@ impl Store {
                     count,
                     read.scope.limit,
                     metadata,
-                    items(&run).map(|item| item_wire_bytes(item, variables)),
+                    items(&run).map(|item| item_wire_bytes(&item, variables)),
                 )?;
                 Ok(NativePageBody::new(run, count, staged))
             },
@@ -602,7 +602,8 @@ impl Store {
                     count,
                     read.scope.limit,
                     metadata,
-                    super::explanation::items(explanation).map(super::explanation::item_bytes),
+                    super::explanation::items(explanation)
+                        .map(|item| super::explanation::item_bytes(&item)),
                 )?;
                 Ok(NativePageBody::new(run, count, staged))
             },

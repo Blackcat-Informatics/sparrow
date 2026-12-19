@@ -496,7 +496,7 @@ impl<'a> RdfWrite<'a> {
     /// Count and build the `RESOURCE_LIMIT` for a staging that anticipated `bytes`.
     fn refuse(&self, limit: &'static str, bytes: usize, message: &str) -> Error {
         if let Some(ledger) = self.refusals {
-            ledger.record(StagingRefusal {
+            ledger.record(&StagingRefusal {
                 limit,
                 source: self.source.clone(),
                 graph: self.graph.clone(),

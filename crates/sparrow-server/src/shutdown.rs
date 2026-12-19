@@ -98,7 +98,7 @@ pub(super) async fn finish(
             Err(error) => errors.push(format!("reporting unverified occurrences: {error}")),
         }
     }
-    finish_result(end, errors, refused)
+    finish_result(end, &errors, refused)
 }
 
 /// Remove only the process's endpoint names at its terminal exit.
@@ -118,7 +118,7 @@ pub(super) fn cleanup(
     if let Err(error) = initial {
         errors.insert(0, error.to_string());
     }
-    finish_result((), errors, refused)
+    finish_result((), &errors, refused)
 }
 
 fn remove_names(endpoints: &[&LocalEndpoint], errors: &mut Vec<String>) {
@@ -129,7 +129,7 @@ fn remove_names(endpoints: &[&LocalEndpoint], errors: &mut Vec<String>) {
 
 fn finish_result<T>(
     value: T,
-    errors: Vec<String>,
+    errors: &[String],
     refused: bool,
 ) -> Result<T, Box<dyn std::error::Error>> {
     if errors.is_empty() {

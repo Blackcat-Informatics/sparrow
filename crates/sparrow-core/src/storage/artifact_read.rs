@@ -812,7 +812,10 @@ impl ArtifactCapture {
 
     /// Fold one admitted native catalog entry without retaining its decoded body.
     /// `receipt` is the index time it was reached through, which must agree.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent input the caller already has"
+    )]
     fn push(
         &mut self,
         writer: &Writer,
@@ -1409,7 +1412,10 @@ impl Writer {
 
     /// Fold one record of a listed artifact. `listed` records come from the artifact's own
     /// manifest and must name it; a receipt index row of another artifact is skipped.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent input the caller already has"
+    )]
     fn fold_index_record(
         &self,
         row: &mut Partial,

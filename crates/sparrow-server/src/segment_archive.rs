@@ -96,7 +96,7 @@ fn now_ms() -> Option<u64> {
 pub fn pass(store: &SegmentStore, dir: &Path, store_id: &str, status: &ArchiveStatus) {
     if let Err(cause) = archive::check_mount(dir) {
         tracing::warn!(%cause, "segment archive refused, the archive is not mounted");
-        status.pass_failed(UNMOUNTED, "", &cause.to_string(), now_ms());
+        status.pass_failed(UNMOUNTED, "", &cause, now_ms());
         return;
     }
     let root = dir.join("segments").join(store_id);
