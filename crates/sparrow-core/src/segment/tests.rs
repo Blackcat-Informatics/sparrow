@@ -1037,13 +1037,18 @@ fn a_cut_between_the_quads_frames_of_one_row_group_recovers_to_a_file_that_reads
     );
 }
 
-/// Figures for the shard writer at two page bounds, from a journald export. Run with
-/// `SPARROW_FIGURES_INPUT=<JSON Lines file> cargo test -p sparrow-core --lib
-/// shard_figures_at_two_page_bounds -- --ignored --nocapture`. The test prints the
-/// bytes each bound writes per record and asserts nothing about the format.
+/// Figures for the page bound over one JSON Lines export, at four bounds: the file
+/// bytes written and the median of five timed reads. A tail read is a whole-file
+/// decode that takes the last record, since the reader has no tail seek; a substring
+/// scan checks every decoded record for `systemd`. Run with
+/// `SPARROW_FIGURES_INPUT=<JSON Lines file> cargo test --release -p sparrow-core --lib
+/// page_bound_figures -- --ignored --nocapture`. The test asserts nothing about the
+/// format.
 #[test]
 #[ignore = "measurement: set SPARROW_FIGURES_INPUT to a JSON Lines file"]
-fn shard_figures_at_two_page_bounds() {
+fn page_bound_figures() {
+    use std::time::Instant;
+
     let path = std::env::var("SPARROW_FIGURES_INPUT").expect("SPARROW_FIGURES_INPUT names a file");
     let input = std::fs::read(&path).expect("the input file");
     let lines: Vec<&[u8]> = input
@@ -1058,7 +1063,11 @@ fn shard_figures_at_two_page_bounds() {
         bytes.push(b'\n');
         ends.push(bytes.len());
     }
-    for bound in [16_384_usize, 1_048_576] {
+    let median = |mut values: Vec<u128>| {
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    for bound in [16_384_usize, 65_536, 262_144, 1_048_576] {
         let dir = tempfile::tempdir().expect("a directory");
         let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).expect("a writer");
         writer.set_page_bytes_max(bound);
@@ -1068,13 +1077,37 @@ fn shard_figures_at_two_page_bounds() {
         writer
             .close()
             .unwrap_or_else(|_| panic!("the close at bound {bound}"));
-        let written = file_bytes(dir.path()).len();
-        let records = lines.len();
+        let file = file_bytes(dir.path());
+        let mut decode_us = Vec::new();
+        let mut scan_us = Vec::new();
+        let mut last_len = 0;
+        let mut hits = 0;
+        for _ in 0..5 {
+            let started = Instant::now();
+            let decoded = read(&file, SEQUENCE).expect("the file reads");
+            let last = decoded
+                .pages
+                .iter()
+                .flat_map(|page| page.records())
+                .last()
+                .map_or(0, <[u8]>::len);
+            decode_us.push(started.elapsed().as_micros());
+            last_len = last;
+            let started = Instant::now();
+            hits = decoded
+                .pages
+                .iter()
+                .flat_map(|page| page.records())
+                .filter(|record| record.windows(7).any(|window| window == b"systemd"))
+                .count();
+            scan_us.push(started.elapsed().as_micros());
+        }
         println!(
-            "page_bound={bound} records={records} input_bytes={} file_bytes={written} file_per_record={:.1} input_per_record={:.1}",
-            input.len(),
-            written as f64 / records as f64,
-            input.len() as f64 / records as f64,
+            "read page_bound={bound} records={} hits={hits} last_record_bytes={last_len} decode_us={} scan_us={} file_bytes={}",
+            lines.len(),
+            median(decode_us),
+            median(scan_us),
+            file.len(),
         );
     }
 }

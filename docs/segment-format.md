@@ -117,16 +117,36 @@ blob has no media type.
   each batch's records contiguous and in input order. A record's page is therefore
   not determined by the order of the batches in the flush.
 - A page holds at least one record, at most 16,384 records and at most the page
-  byte bound, 16,384 bytes. One record longer than the bound is a page of its
+  byte bound, 1,048,576 bytes. One record longer than the bound is a page of its
   own.
 - Several pages may hold identical bytes and name one digest.
 
-The page byte bound is 16,384 bytes. It is part of the stored format, so a different
-bound is a format change and is agreed before it is made. The bound is set for read
-cost: a read of one record decompresses its whole page, so a larger page costs more
-per read. On a journald export of 5,000 records the segment file is 273.3 bytes per
-record at 16,384 bytes and 149.7 bytes per record at 1,048,576 bytes. The read cost of
-a 1 MiB page is not measured from a written segment.
+The page byte bound is 1,048,576 bytes, chosen for density at no measured read cost.
+The writer stores each page as one whole `Blob` frame, so a page is one GTS unit
+at any bound. A JSON Lines export of 5,000 journald records was written at four
+bounds and read five times each in the release profile. Each read is a whole-file
+decode; a tail read takes the last record and a substring scan checks every
+record for `systemd`. The figures are medians:
+
+| Bound (bytes) | File bytes per record | Decode and tail read | Substring scan |
+| --- | --- | --- | --- |
+| 16,384 | 273.3 | 27.4 ms | 9.7 ms |
+| 65,536 | 196.9 | 20.5 ms | 9.3 ms |
+| 262,144 | 162.7 | 17.5 ms | 10.2 ms |
+| 1,048,576 | 149.7 | 20.5 ms | 10.3 ms |
+
+The reader decodes the whole file for any read, so read time follows the file and
+not the page: it does not rise with the bound, while the file is smallest at
+1,048,576 bytes. The measured file is 0.75 MB. A rolled shard is up to 64 MiB, and
+a whole-file decode of it takes time in proportion to its size; that scaling is an
+inference from the measured file, not a measurement at shard size. A tail or
+substring read therefore decodes the whole shard until the `string_index` filter
+lets a search read only candidate units. The index is what bounds that cost. A reader that decodes one page for one record would pay up to the
+bound per record; the reader has no such path. A flush shorter than the bound
+writes shorter pages, so the bound caps a page and does not fill one. Canonical
+compaction stores a page longer than 16,384 bytes as content-defined chunks. The
+compacted segment reads back to the same pages, but no unit carries the digest of
+such a page.
 
 ## 5. Envelope
 
@@ -309,6 +329,10 @@ failed is included.
 - A receipt time per record: a record has the receipt range of its page. Host,
   severity and trace identifier are read from record bytes.
 - The byte extent of each page in the file.
+- A substring filter per page. The shard target places a GTS `string_index` frame
+  over each clear page, as stated under [Shard pages](#shard-pages). The pinned
+  PurRDF writer has no operation that writes one, so the writer adds none and a
+  substring search decodes and scans every page.
 
 A fact that belongs to a page and not to a record needs a new predicate and joins
 the page key.
@@ -319,6 +343,8 @@ the page key.
 - A file written before the `sourceTimes` predicate reads under the current reader with
   every source time absent. A reader built before the predicate refuses a file that has
   the row, by the rule of section 14.
+- The reader does not check the page byte bound, so a file written at an earlier
+  bound reads under the current reader.
 - Migration: none. Scratch segments are disposable and are not migrated.
 - Rollback: remove the `segment` module. No stored data depends on it. The
   `format` module stays as the home of the label set.
