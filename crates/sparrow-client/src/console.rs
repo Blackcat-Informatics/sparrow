@@ -113,7 +113,10 @@ impl Console {
             .await
             .map_err(ConsoleInitError::Configuration)?
         {
-            None => None,
+            None => {
+                eprintln!("{}", absent_socket_notice());
+                None
+            }
             Some(config) => start_or_local(config).await,
         };
         Self::install(delivery).map_err(ConsoleInitError::Console)
@@ -363,6 +366,16 @@ fn run(
 /// by concurrent starts rather than by starts over time. Only when none is free does it create its
 /// own spool, named by its process id, so no record is lost. Any other start failure returns
 /// `None` after one warning, and the process runs local-only.
+/// The one stderr line `install_auto` writes when no ingest socket exists at start. Discovery
+/// runs once, so the process stays local-only for its whole life and a producer started before
+/// its daemon must be started again to deliver.
+fn absent_socket_notice() -> String {
+    format!(
+        "sparrow-client: no ingest socket at {}; events stay local for this process; start the producer after the daemon to deliver",
+        crate::producer_config::LOCAL_INGEST_SOCKET
+    )
+}
+
 async fn start_or_local(config: crate::DeliveryConfig) -> Option<Delivery> {
     let cause = match Delivery::start_async(config.clone()).await {
         Ok(delivery) => {

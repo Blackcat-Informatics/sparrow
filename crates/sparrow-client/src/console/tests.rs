@@ -203,3 +203,15 @@ async fn result_writer_forwards_output_without_capturing_records() {
     assert_eq!(read(stdout).unwrap(), b"catalogue line\nevent line\n");
     assert_eq!(delivery.stats().unwrap().admitted_events, 1);
 }
+
+/// Protects the named failure a producer gets when its ingest socket is absent at start: the
+/// notice names the socket and states that events stay local for the process.
+#[test]
+fn absent_socket_notice_names_the_socket_and_the_local_consequence() {
+    let notice = super::absent_socket_notice();
+    assert!(
+        notice.contains(crate::producer_config::LOCAL_INGEST_SOCKET),
+        "{notice}"
+    );
+    assert!(notice.contains("events stay local"), "{notice}");
+}
