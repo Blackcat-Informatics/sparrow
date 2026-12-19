@@ -104,6 +104,9 @@ try:
         else:
             example = tomllib.loads((examples / (name + ".example")).read_text())
         expected = {key: example[key] for key in keys}
+        # The unit and the profile grant the store directory, so only the example's segment store.
+        if name == "server.toml" and "segment_store_path" in config and "segment_store_path" in example:
+            expected["segment_store_path"] = example["segment_store_path"]
         if name == "ship.toml" and "socket" in config:
             expected["socket"] = server["socket_path"]
         for key, value in expected.items():
@@ -189,7 +192,7 @@ template() {
     note "created $2 from ${source#"$REPO_DIR"/}; edit it before the first start"
 }
 
-# 1. The sparrow user and group, and the operator's membership.
+# 1. The sparrow user and group, and the group's members.
 if put "$DEPLOY_DIR/config/sysusers-sparrow.conf" /etc/sysusers.d/sparrow.conf 0644; then :; fi
 host systemd-sysusers sparrow.conf
 
@@ -203,7 +206,7 @@ switch_off_copy_on_write /var/lib/sparrow/store
 # account read and write access through default ACLs, so every socket the daemon binds carries the entry.
 # A default mask rw- keeps the daemon's exact-mode checks true: its chmod to 0660 sets the mask.
 ingest_entry=$(mktemp)
-cp -- "$DEPLOY_DIR/packaging/tmpfiles/sparrow-ingest.conf" "$ingest_entry"
+cp -- "$REPO_DIR/packaging/tmpfiles/sparrow-ingest.conf" "$ingest_entry"
 if [[ $PRODUCER != none ]]; then
     printf 'A /run/sparrow-ingest - - - - u:%s:r-x,d:u::rw-,d:u:%s:rw-,d:g::rw-,d:m::rw-,d:o::---\n' \
         "$PRODUCER" "$PRODUCER" >>"$ingest_entry"
@@ -212,7 +215,7 @@ if put "$ingest_entry" /etc/tmpfiles.d/sparrow-ingest.conf 0644; then :; fi
 rm -f -- "$ingest_entry"
 host systemd-tmpfiles --create sparrow-ingest.conf
 if [[ -z $DEST && $PRODUCER != none ]]; then
-    getfacl -p /run/sparrow-ingest 2>/dev/null | grep -qxF "default:user:$PRODUCER:rw-" ||
+    grep -qxF "default:user:$PRODUCER:rw-" <<<"$(getfacl -p /run/sparrow-ingest 2>/dev/null)" ||
         die "the ingest socket directory lacks the default ACL for $PRODUCER after systemd-tmpfiles; check /etc/tmpfiles.d/sparrow-ingest.conf"
 fi
 
@@ -230,6 +233,9 @@ fi
 template "$server_template" /etc/sparrow/server.toml
 [[ $server_template == "$DEPLOY_DIR"/* ]] || rm -f -- "$server_template"
 template "$DEPLOY_DIR/config/ship.toml.example" /etc/sparrow/ship.toml
+if ! grep -q '^segment_store_path' "$DEST/etc/sparrow/server.toml"; then
+    note "/etc/sparrow/server.toml sets no segment_store_path, so intake goes to the database; add segment_store_path = \"/var/lib/sparrow/store/segments\" to take intake on the segment route"
+fi
 if grep -q '^rpc_tcp_address' "$DEST/etc/sparrow/server.toml" && [[ ! -f $secret ]]; then
     note "MISSING $secret: the public listener needs it (README.md, step 4); the unit will not start without it"
 fi
@@ -301,7 +307,7 @@ for bundle in "${bundles[@]}"; do
     CHANGED+=("$PREFIX/share/sparrow/${bundle##*/}")
 done
 
-# 9. These documents, for the operator of a host without the repository.
+# 9. These documents, for a host without the repository.
 for document in "$DEPLOY_DIR"/*.md; do
     if put "$document" "$PREFIX/share/doc/sparrow/deploy/${document#"$DEPLOY_DIR"/}" 0644; then :; fi
 done
