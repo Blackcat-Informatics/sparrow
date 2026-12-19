@@ -150,7 +150,7 @@ impl TracingLayer {
             .id)
     }
 
-    fn lifecycle<S>(&self, id: &Id, kind: EventKind, follows: Option<&Id>, ctx: Context<'_, S>)
+    fn lifecycle<S>(&self, id: &Id, kind: EventKind, follows: Option<&Id>, ctx: &Context<'_, S>)
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
@@ -162,7 +162,7 @@ impl TracingLayer {
             return;
         }
         let result = ctx.span(id).ok_or(()).and_then(|span| {
-            self.observation(span.metadata(), kind, Vec::new(), Some(id), follows, &ctx)
+            self.observation(span.metadata(), kind, Vec::new(), Some(id), follows, ctx)
         });
         self.emit(result);
     }
@@ -237,7 +237,7 @@ where
         });
         drop(extensions);
         drop(span);
-        self.lifecycle(id, EventKind::SpanNew, None, ctx);
+        self.lifecycle(id, EventKind::SpanNew, None, &ctx);
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
@@ -306,13 +306,13 @@ where
         self.emit(result);
     }
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
-        self.lifecycle(id, EventKind::SpanEnter, None, ctx);
+        self.lifecycle(id, EventKind::SpanEnter, None, &ctx);
     }
     fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
-        self.lifecycle(id, EventKind::SpanExit, None, ctx);
+        self.lifecycle(id, EventKind::SpanExit, None, &ctx);
     }
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-        self.lifecycle(&id, EventKind::SpanClose, None, ctx.clone());
+        self.lifecycle(&id, EventKind::SpanClose, None, &ctx);
         if let Some(span) = ctx.span(&id) {
             let mut extensions = span.extensions_mut();
             if extensions
@@ -324,7 +324,7 @@ where
         }
     }
     fn on_follows_from(&self, id: &Id, follows: &Id, ctx: Context<'_, S>) {
-        self.lifecycle(id, EventKind::SpanFollowsFrom, Some(follows), ctx);
+        self.lifecycle(id, EventKind::SpanFollowsFrom, Some(follows), &ctx);
     }
     fn on_id_change(&self, old: &Id, new: &Id, ctx: Context<'_, S>) {
         // A remapping subscriber needs an explicit wire identity law; refuse

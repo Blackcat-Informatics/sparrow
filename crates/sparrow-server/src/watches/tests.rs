@@ -469,7 +469,7 @@ fn retiring_a_claim_clears_only_the_failure_that_claim_caused() {
     };
 
     // A failure another claim's recovery set survives retiring this claim.
-    detectors[0].fail_claim(&cause, format!("claim {cause}: missing"));
+    detectors[0].fail_claim(&cause, &format!("claim {cause}: missing"));
     retire(&mut detectors, &other);
     assert_eq!(
         detectors[0].status_failure().as_deref(),
@@ -526,7 +526,7 @@ fn a_claim_that_succeeds_leaves_another_claims_failure_in_place() {
     .unwrap();
     detector.fail_claim(
         "import:aa",
-        "claim import:aa: unpublished claimed source is missing".into(),
+        "claim import:aa: unpublished claimed source is missing",
     );
 
     detector.clear_failure_of("import:bb");
@@ -550,7 +550,7 @@ fn a_claim_that_succeeds_leaves_another_claims_failure_in_place() {
     // failure and counts the completion; a failure naming no claim clears on any success, so it
     // does not stay stale for ever once the watch works again.
     detector.failure = None;
-    detector.fail_claim("import:aa", "claim import:aa: missing".into());
+    detector.fail_claim("import:aa", "claim import:aa: missing");
     detector.record_claim_success("import:bb");
     assert_eq!(
         detector.status_failure().as_deref(),
@@ -602,7 +602,7 @@ fn a_claim_failure_survives_a_claimless_failure_and_another_claims_success() {
         crate::consumption::RootBinding::Stored,
     )
     .unwrap();
-    detector.fail_claim("import:aa", "claim import:aa: source is missing".into());
+    detector.fail_claim("import:aa", "claim import:aa: source is missing");
     detector.failure = Some("reservation refused".into());
     assert_eq!(
         detector.status_failure().as_deref(),

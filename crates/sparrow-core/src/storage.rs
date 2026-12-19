@@ -3105,7 +3105,7 @@ impl Store {
                                 .with("value", fact.clone()),
                         );
                         if let Some(stage) = stage.as_deref_mut() {
-                            stage.push(row, None)?;
+                            stage.push(&row, None)?;
                             matched_values += 1;
                             continue;
                         }
@@ -3151,7 +3151,7 @@ impl Store {
                     })
             {
                 if let Some(stage) = stage.as_deref_mut() {
-                    stage.push(row, None)?;
+                    stage.push(&row, None)?;
                 } else {
                     rows.push(row);
                 }

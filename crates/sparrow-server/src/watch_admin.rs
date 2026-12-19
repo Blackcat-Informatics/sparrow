@@ -117,7 +117,10 @@ pub(crate) fn channel() -> (WatchController, mpsc::Receiver<Command>) {
     (WatchController(sender), receiver)
 }
 
-pub(crate) fn failure(code: &'static str, message: impl ToString) -> sparrow_core::Error {
+pub(crate) fn failure<M: ToString + ?Sized>(
+    code: &'static str,
+    message: &M,
+) -> sparrow_core::Error {
     sparrow_core::Error::new(code, message.to_string())
 }
 
@@ -165,9 +168,9 @@ pub fn decode_definition(
             publish_hold: value.get_publish_hold(),
         })
     };
-    let definition = decode().map_err(|error| failure("INVALID_ARGUMENT", error))?;
+    let definition = decode().map_err(|error| failure("INVALID_ARGUMENT", &error))?;
     ConsumeWatch::validate_fields(std::slice::from_ref(&definition))
-        .map_err(|error| failure("INVALID_ARGUMENT", error))?;
+        .map_err(|error| failure("INVALID_ARGUMENT", &error))?;
     Ok(definition)
 }
 
@@ -321,7 +324,7 @@ impl Action {
             } => {
                 purrdf_hash::frame::frame_le(&mut framed, b"watch-put/1");
                 let body = toml::to_string(definition)
-                    .map_err(|error| failure("INVALID_ARGUMENT", error))?;
+                    .map_err(|error| failure("INVALID_ARGUMENT", &error))?;
                 purrdf_hash::frame::frame_le(&mut framed, body.as_bytes());
                 (request_id, expected)
             }
@@ -355,11 +358,11 @@ impl Catalog {
         let store_id = store.store_id()?;
         let state = if let Some(raw) = &raw {
             let text =
-                std::str::from_utf8(raw).map_err(|error| failure("STORAGE_FAILURE", error))?;
+                std::str::from_utf8(raw).map_err(|error| failure("STORAGE_FAILURE", &error))?;
             let state: State = toml::from_str(text).map_err(|error| {
                 failure(
                     "STORAGE_FAILURE",
-                    format!("invalid durable watch catalog: {error}"),
+                    &format!("invalid durable watch catalog: {error}"),
                 )
             })?;
             if state.version != 1
@@ -376,7 +379,7 @@ impl Catalog {
             let mut receipts = std::collections::BTreeSet::new();
             for receipt in &state.receipts {
                 ConsumeWatch::validate_fields(std::slice::from_ref(&receipt.watch.definition))
-                    .map_err(|error| failure("STORAGE_FAILURE", error))?;
+                    .map_err(|error| failure("STORAGE_FAILURE", &error))?;
                 if receipt.request_id.is_empty()
                     || receipt.request_id.len() > 128
                     || !receipts.insert(&receipt.request_id)
@@ -476,7 +479,7 @@ impl Catalog {
         match self.configured.get(private) {
             Some(other) if held && other != configured => Err(failure(
                 "INVALID_ARGUMENT",
-                Error::PrivateRootShared {
+                &Error::PrivateRootShared {
                     private: private.to_owned(),
                     first: other.clone(),
                     second: configured.to_owned(),
@@ -523,7 +526,7 @@ impl Catalog {
             }
         }
         let next = toml::to_string(&state)
-            .map_err(|error| failure("STORAGE_FAILURE", error))?
+            .map_err(|error| failure("STORAGE_FAILURE", &error))?
             .into_bytes();
         store.watch_registry_replace(self.raw.as_deref(), &next)?;
         self.raw = Some(next);

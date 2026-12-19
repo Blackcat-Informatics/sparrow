@@ -133,7 +133,7 @@ impl SegmentStore {
         let mut earlier = self.walk(
             &read,
             sequences[..at].iter().rev().copied(),
-            Walk {
+            &Walk {
                 anchor,
                 side: Side::Earlier,
                 wanted: before,
@@ -144,7 +144,7 @@ impl SegmentStore {
         let later = self.walk(
             &read,
             sequences[at + 1..].iter().copied(),
-            Walk {
+            &Walk {
                 anchor,
                 side: Side::Later,
                 wanted: after,
@@ -171,7 +171,7 @@ impl SegmentStore {
         &self,
         own: &SegmentRead<'_>,
         order: impl Iterator<Item = SegmentSequence>,
-        walk: Walk<'_>,
+        walk: &Walk<'_>,
     ) -> Result<NeighborSide, Error> {
         let mut records = Vec::new();
         let mut segments_read = 0_u64;

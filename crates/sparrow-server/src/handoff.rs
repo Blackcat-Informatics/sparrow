@@ -57,7 +57,7 @@ pub(crate) fn result(
             );
             receipt.set_durability(wire::Durability::Durable);
         }
-        Err(error) => crate::rpc::failure(out, error),
+        Err(error) => crate::rpc::failure(out, &error),
     }
     Ok(())
 }

@@ -126,7 +126,7 @@ impl PropertyFunction for Relation<'_, '_> {
                 workspace: workspace.clone(),
                 generation: self.generation.clone(),
                 terms: None,
-                _analysis: None,
+                analysis: None,
                 ranked: None,
                 next_rank: 0,
                 reader: None,
@@ -155,7 +155,7 @@ struct Cursor<'view, 'db> {
     workspace: WorkspaceCapability,
     generation: Arc<str>,
     terms: Option<Vec<String>>,
-    _analysis: Option<WorkspaceAllocation>,
+    analysis: Option<WorkspaceAllocation>,
     ranked: Option<RankedPostings>,
     next_rank: usize,
     reader: Option<PostingReader<'view, 'db>>,
@@ -194,12 +194,12 @@ fn needle<'a>(
 fn work(
     view: &StoredRdfView<'_>,
     context: Option<&NativeFnContext<'_>>,
-    step: PostingWork,
+    step: &PostingWork,
 ) -> Result<(), RankFailure> {
     match step {
         PostingWork::Probe { bytes } => view
             .budget
-            .request(bytes, true)
+            .request(*bytes, true)
             .map_err(|_| RankFailure::Native(EvalError::WorkspaceStopped))?,
         PostingWork::Score => {
             if view.budget.checkpoint().0.is_some() {
@@ -221,7 +221,7 @@ impl Cursor<'_, '_> {
         if self.terms.is_some() {
             return Ok(());
         }
-        work(self.view, context, PostingWork::Score)?;
+        work(self.view, context, &PostingWork::Score)?;
         let input = needle(&self.bindings, &self.workspace)?;
         if let Some(context) = context {
             context
@@ -235,7 +235,7 @@ impl Cursor<'_, '_> {
             .checked_mul(8192)
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or(EvalError::WorkspaceBoundOverflow)?;
-        self._analysis = Some(self.workspace.charge(bytes)?);
+        self.analysis = Some(self.workspace.charge(bytes)?);
         let text = self.view.text_scope.as_ref().expect("captured text corpus");
         let mut terms = text.analyzer.terms(input).map_err(EvalError::from)?;
         terms.sort_unstable();
@@ -248,7 +248,7 @@ impl Cursor<'_, '_> {
             )
             .into());
         }
-        work(self.view, context, PostingWork::Score)?;
+        work(self.view, context, &PostingWork::Score)?;
         self.terms = Some(terms);
         Ok(())
     }
@@ -282,14 +282,14 @@ impl Cursor<'_, '_> {
             self.ranked = Some(text_index::rank_postings(
                 &view.snapshot,
                 self.terms.as_ref().expect("analyzed query"),
-                CorpusStatistics {
+                &CorpusStatistics {
                     documents: text.documents.len() as u64,
                     tokens: text.tokens,
                 },
                 |id| text.documents.get(id).map(|document| document.length),
                 text.scan_budget,
                 &self.workspace,
-                |step| work(view, context, step),
+                |step| work(view, context, &step),
             )?);
         }
         let ranked = self.ranked.as_ref().expect("ranked postings initialized");
@@ -375,7 +375,7 @@ impl Cursor<'_, '_> {
         context: Option<&NativeFnContext<'_>>,
     ) -> Result<Option<AdmittedPfRow>, RankFailure> {
         loop {
-            work(self.view, context, PostingWork::Score)?;
+            work(self.view, context, &PostingWork::Score)?;
             if let Some(posting) = self.posting.as_ref() {
                 let spans = posting.value["spans"]
                     .as_array()
@@ -409,7 +409,7 @@ impl Cursor<'_, '_> {
                     |id| text.documents.contains_key(id),
                     text.scan_budget,
                     &mut self.visits,
-                    |step| work(view, context, step),
+                    |step| work(view, context, &step),
                     |id, frequency| Ok((workspace.authored_text(id)?, frequency)),
                 )?;
             let Some((id, frequency)) = next else {
@@ -420,7 +420,7 @@ impl Cursor<'_, '_> {
             let key = text_index::term_key("evidence", &terms[self.ordinal], id.as_str());
             let EncodedGuard {
                 bytes,
-                _reservation,
+                _reservation: reservation,
             } = view
                 .text_catalog(key.as_bytes())
                 .map_err(|_| RankFailure::Native(EvalError::WorkspaceStopped))?;
@@ -440,7 +440,7 @@ impl Cursor<'_, '_> {
                 id,
                 value,
                 next: 0,
-                _admission: _reservation,
+                _admission: reservation,
             });
         }
     }
@@ -454,7 +454,7 @@ impl Cursor<'_, '_> {
         }
         self.prepare(context)?;
         loop {
-            work(self.view, context, PostingWork::Score)?;
+            work(self.view, context, &PostingWork::Score)?;
             let row = match self.kind {
                 Kind::Ranked => self.ranked_row(context)?,
                 Kind::Spans => self.spans_row(context)?,

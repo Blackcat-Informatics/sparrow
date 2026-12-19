@@ -202,12 +202,12 @@ impl Rpc {
         let input = match sparrow_client::EventBatch::decode(batch) {
             Ok(input) => input,
             Err(error) => {
-                failure(out, invalid(error));
+                failure(out, &invalid(error));
                 return Ok(());
             }
         };
         if let Err(error) = self.source_bindings.admit(&input.source, self.producer) {
-            failure(out, error);
+            failure(out, &error);
             return Ok(());
         }
         // Batch validation bounds normalization by MAX_EVENT_BATCH_EVENTS and
@@ -215,7 +215,7 @@ impl Rpc {
         let bytes = match input.source_bytes().map_err(invalid) {
             Ok(bytes) => bytes,
             Err(error) => {
-                failure(out, error);
+                failure(out, &error);
                 return Ok(());
             }
         };
@@ -256,7 +256,7 @@ impl Rpc {
                     .store_id()
                     .map_err(|error| capnp::Error::failed(error.to_string()))?,
             )?,
-            Err(error) => failure(out, error),
+            Err(error) => failure(out, &error),
         }
         Ok(())
     }
@@ -484,7 +484,7 @@ impl Rpc {
         let request = match sparrow_client::CompletedHandoff::decode(value) {
             Ok(request) => request,
             Err(error) => {
-                failure(out, invalid(error));
+                failure(out, &invalid(error));
                 return Ok(());
             }
         };
@@ -515,7 +515,7 @@ impl Rpc {
         let request = match sparrow_client::TailFinishIntent::decode(value) {
             Ok(request) => request,
             Err(error) => {
-                failure(out, invalid(error));
+                failure(out, &invalid(error));
                 return Ok(());
             }
         };
@@ -538,7 +538,7 @@ impl Rpc {
             Ok(generation) => {
                 crate::tail_wire::generation(out.init_ok(), &generation, &request.store_id)?
             }
-            Err(error) => failure(out, error),
+            Err(error) => failure(out, &error),
         }
         Ok(())
     }
@@ -694,7 +694,7 @@ impl Rpc {
         + 'static,
     ) -> Result<QueryReply<B>, Error> {
         self.read_work(move |store, now, cancellation| {
-            let page = operation(store.clone(), now, cancellation.clone())?;
+            let page = operation(store.clone(), now, cancellation)?;
             Ok(QueryReply::new(page, store, cursor.as_deref()))
         })
         .await
@@ -1152,7 +1152,7 @@ pub(crate) fn optional_kind(
 
 pub(crate) fn failure<T: capnp::traits::Owned + 'static>(
     output: wire::result::Builder<'_, T>,
-    error: Error,
+    error: &Error,
 ) {
     let mut out = output.init_error();
     out.set_code(error.code);
@@ -1526,7 +1526,7 @@ fn event_time(
 
 fn pin(
     mut out: wire::pin::Builder<'_>,
-    value: Pin,
+    value: &Pin,
     store: &str,
     request_id: &str,
 ) -> capnp::Result<()> {
@@ -2073,7 +2073,7 @@ fn watch_mutation_result(
             receipt.set_durability(wire::Durability::Durable);
             crate::watch_admin::encode_info(receipt.init_watch(), store, &watch, &retired)?;
         }
-        Err(error) => failure(out, error),
+        Err(error) => failure(out, &error),
     }
     Ok(())
 }
@@ -2084,7 +2084,7 @@ impl wire::sparrow::Server for Rpc {
         _: wire::sparrow::AuthChallengeParams,
         mut results: wire::sparrow::AuthChallengeResults,
     ) -> capnp::Result<()> {
-        failure(results.get().init_result(), chap_unsupported());
+        failure(results.get().init_result(), &chap_unsupported());
         Ok(())
     }
 
@@ -2093,7 +2093,7 @@ impl wire::sparrow::Server for Rpc {
         _: wire::sparrow::AuthenticateParams,
         mut results: wire::sparrow::AuthenticateResults,
     ) -> capnp::Result<()> {
-        failure(results.get().init_result(), chap_unsupported());
+        failure(results.get().init_result(), &chap_unsupported());
         Ok(())
     }
 
@@ -2165,7 +2165,7 @@ impl wire::sparrow::Server for Rpc {
         let retired = match self.store.consumption_retired() {
             Ok(retired) => retired,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -2196,7 +2196,7 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         failure(
             results.get().init_result(),
-            Error::new(
+            &Error::new(
                 "UNSUPPORTED",
                 "the online store backup was removed; Sparrow backs up nothing except the archive age-out to GTS files",
             ),
@@ -2242,7 +2242,7 @@ impl wire::sparrow::Server for Rpc {
             let watch = selector.get_watch()?.to_str()?;
             let path = selector.get_relative_path()?;
             if let Err(error) = sparrow_core::validate_consumption_path(watch, path) {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
             Some((watch.to_owned(), path.to_vec()))
@@ -2275,7 +2275,7 @@ impl wire::sparrow::Server for Rpc {
                 }
                 crate::watch_admin::encode_claims(out, store, (as_of, since, until), &claims);
             }
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2316,7 +2316,7 @@ impl wire::sparrow::Server for Rpc {
                 results.get().init_result().init_ok(),
                 &retired,
             ),
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2332,14 +2332,14 @@ impl wire::sparrow::Server for Rpc {
         if request_id.is_empty() || request_id.len() > 128 {
             failure(
                 results.get().init_result(),
-                invalid("watch request identity requires 1..128 bytes"),
+                &invalid("watch request identity requires 1..128 bytes"),
             );
             return Ok(());
         }
         let definition = match crate::watch_admin::decode_definition(request.get_definition()?) {
             Ok(definition) => definition,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -2368,7 +2368,7 @@ impl wire::sparrow::Server for Rpc {
         if request_id.is_empty() || request_id.len() > 128 || id.is_empty() || id.len() > 128 {
             failure(
                 results.get().init_result(),
-                invalid("watch and request identities require 1..128 bytes"),
+                &invalid("watch and request identities require 1..128 bytes"),
             );
             return Ok(());
         }
@@ -2409,7 +2409,7 @@ impl wire::sparrow::Server for Rpc {
         if store.len() > 128 {
             failure(
                 results.get().init_result(),
-                invalid("sealed store id exceeds its limit"),
+                &invalid("sealed store id exceeds its limit"),
             );
             return Ok(());
         }
@@ -2433,14 +2433,14 @@ impl wire::sparrow::Server for Rpc {
         if request.len() > 128 || source.len() > 512 || payload.len() != 71 {
             failure(
                 results.get().init_result(),
-                invalid("import labels or digest exceed admitted bounds"),
+                &invalid("import labels or digest exceed admitted bounds"),
             );
             return Ok(());
         }
         let request = request.to_owned();
         let source = source.to_owned();
         if let Err(error) = self.source_bindings.admit(&source, self.producer) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         let payload = payload.to_owned();
@@ -2506,7 +2506,7 @@ impl wire::sparrow::Server for Rpc {
                     "sparrowd: rpc import_begin source={source} total_ms={} ok=false",
                     total.as_millis()
                 );
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
             }
         }
         Ok(())
@@ -2522,14 +2522,14 @@ impl wire::sparrow::Server for Rpc {
         if bytes.len() > sparrow_core::IMPORT_CHUNK_BYTES {
             failure(
                 results.get().init_result(),
-                invalid("import chunk exceeds 64 KiB"),
+                &invalid("import chunk exceeds 64 KiB"),
             );
             return Ok(());
         }
         let id = match self.import_reference(input.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
@@ -2542,7 +2542,7 @@ impl wire::sparrow::Server for Rpc {
             Ok((value, store)) => {
                 import_progress(results.get().init_result().init_ok(), value, &store)?
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -2554,13 +2554,13 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let query = params.get()?.get_query()?;
         if let Err(error) = self.check_store(query.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         if query.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "retention metrics require the current discovered schema",
                 ),
@@ -2578,7 +2578,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(value) => {
                 let mut out = results.get().init_result().init_ok();
                 out.set_store_id(&value.store_id);
@@ -2653,7 +2653,7 @@ impl wire::sparrow::Server for Rpc {
         let (selector, limits) = match input() {
             Ok(input) => input,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -2662,7 +2662,7 @@ impl wire::sparrow::Server for Rpc {
             .await
         {
             Ok(status) => ingest_status::encode(results.get().init_result().init_ok(), status)?,
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2705,7 +2705,7 @@ impl wire::sparrow::Server for Rpc {
         let (store_id, payload_id, cursor, page_size) = match input() {
             Ok(input) => input,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -2714,7 +2714,7 @@ impl wire::sparrow::Server for Rpc {
         if self.store.segment_store().is_some() {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "payload lookup does not cover records admitted to the segment store; it has no payload index there",
                 ),
@@ -2748,7 +2748,7 @@ impl wire::sparrow::Server for Rpc {
                     None => out.init_next().set_absent(()),
                 }
             }
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2776,19 +2776,19 @@ impl wire::sparrow::Server for Rpc {
         let (store_id, sequence, first, end) = match input() {
             Ok(input) => input,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
         if let Err(error) = self.check_store(&store_id) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         let sequence = sparrow_core::SegmentSequence::new(sequence);
         let current = match self.store.store_id() {
             Ok(id) => id,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -2807,7 +2807,7 @@ impl wire::sparrow::Server for Rpc {
                     record.set_bytes(bytes);
                 }
             }
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2848,7 +2848,7 @@ impl wire::sparrow::Server for Rpc {
                 out.set_store_id(&store_id);
                 out.set_follow(follow);
             }
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2883,7 +2883,7 @@ impl wire::sparrow::Server for Rpc {
         let request_id = match input() {
             Ok(request_id) => request_id,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -2916,12 +2916,12 @@ impl wire::sparrow::Server for Rpc {
                         // transport fault.
                         failure(
                             results.get().init_result(),
-                            Error::new("STORAGE_FAILURE", error.to_string()),
+                            &Error::new("STORAGE_FAILURE", error.to_string()),
                         );
                     }
                 }
             }
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -2934,7 +2934,7 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.import_reference(params.get()?.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
@@ -2942,7 +2942,7 @@ impl wire::sparrow::Server for Rpc {
             Ok((value, store)) => {
                 import_progress(results.get().init_result().init_ok(), value, &store)?
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -2955,7 +2955,7 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.import_reference(params.get()?.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
@@ -2963,7 +2963,7 @@ impl wire::sparrow::Server for Rpc {
             Ok((value, store)) => {
                 import_progress(results.get().init_result().init_ok(), value, &store)?
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -2976,7 +2976,7 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.import_reference(params.get()?.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
@@ -2987,7 +2987,7 @@ impl wire::sparrow::Server for Rpc {
             Ok((value, store)) => {
                 import_progress(results.get().init_result().init_ok(), value, &store)?
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3001,7 +3001,7 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.import_reference(input.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
@@ -3013,7 +3013,7 @@ impl wire::sparrow::Server for Rpc {
             Ok((value, store)) => {
                 import_preparation(results.get().init_result().init_ok(), value, &store);
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3026,13 +3026,13 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.import_reference(params.get()?.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
         match self.import_work(id, |admitted| admitted.publish()).await {
             Ok((value, store)) => artifact(results.get().init_result().init_ok(), value, &store)?,
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3045,7 +3045,7 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.import_reference(params.get()?.get_import()?) {
             Ok(id) => id,
             Err(e) => {
-                failure(results.get().init_result(), e);
+                failure(results.get().init_result(), &e);
                 return Ok(());
             }
         };
@@ -3058,7 +3058,7 @@ impl wire::sparrow::Server for Rpc {
                 out.set_store_id(store);
                 out.set_id(id);
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3082,7 +3082,7 @@ impl wire::sparrow::Server for Rpc {
             Err(error) => Err(error),
         };
         match result {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(value) => {
                 let mut out = results.get().init_result().init_ok();
                 out.set_store_id(field::<String>(&value, "store_id")?);
@@ -3145,7 +3145,7 @@ impl wire::sparrow::Server for Rpc {
                 }
             };
             match answer {
-                Err(error) => failure(results.get().init_result(), error),
+                Err(error) => failure(results.get().init_result(), &error),
                 Ok((context, now)) => {
                     let store_id = self
                         .store
@@ -3186,7 +3186,7 @@ impl wire::sparrow::Server for Rpc {
             (Err(error), _) | (_, Err(error)) => Err(error),
         };
         match found {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(value) => {
                 let mut out = results.get().init_result().init_ok();
                 out.set_ordering(wire::ContextOrder::ReceivedAtRecordId);
@@ -3242,7 +3242,7 @@ impl wire::sparrow::Server for Rpc {
         if source.len() > 512 {
             failure(
                 results.get().init_result(),
-                invalid("diagnostic source exceeds 512 bytes"),
+                &invalid("diagnostic source exceeds 512 bytes"),
             );
             return Ok(());
         }
@@ -3260,7 +3260,7 @@ impl wire::sparrow::Server for Rpc {
             Ok((profile, store)) => {
                 crate::diagnostics::profile(results.get().init_result().init_ok(), &profile, &store)
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3274,7 +3274,7 @@ impl wire::sparrow::Server for Rpc {
         if source.len() > 512 {
             failure(
                 results.get().init_result(),
-                invalid("diagnostic source exceeds 512 bytes"),
+                &invalid("diagnostic source exceeds 512 bytes"),
             );
             return Ok(());
         }
@@ -3289,7 +3289,7 @@ impl wire::sparrow::Server for Rpc {
                 &store,
             ),
             Ok((None, _)) => results.get().init_result().init_ok().set_absent(()),
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3303,7 +3303,7 @@ impl wire::sparrow::Server for Rpc {
         if input.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "source time definition requires the current schema",
                 ),
@@ -3313,7 +3313,7 @@ impl wire::sparrow::Server for Rpc {
         if input.get_source()?.len() > 512 || input.get_path()?.len() > 4096 {
             failure(
                 results.get().init_result(),
-                invalid("source time labels exceed their byte admission"),
+                &invalid("source time labels exceed their byte admission"),
             );
             return Ok(());
         }
@@ -3326,14 +3326,14 @@ impl wire::sparrow::Server for Rpc {
                 if !path.is_empty() {
                     failure(
                         results.get().init_result(),
-                        invalid("log time extraction cannot also name a JSON path"),
+                        &invalid("log time extraction cannot also name a JSON path"),
                     );
                     return Ok(());
                 }
                 match crate::time_wire::capture(value?) {
                     Ok(value) => Some(value),
                     Err(error) => {
-                        failure(results.get().init_result(), invalid(error));
+                        failure(results.get().init_result(), &invalid(error));
                         return Ok(());
                     }
                 }
@@ -3353,7 +3353,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok((profile, store)) => {
                 source_time_profile(results.get().init_result().init_ok(), &profile, &store)
             }
@@ -3369,7 +3369,7 @@ impl wire::sparrow::Server for Rpc {
         if input.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "source time lookup requires the current schema",
                 ),
@@ -3379,7 +3379,7 @@ impl wire::sparrow::Server for Rpc {
         if input.get_source()?.len() > 512 {
             failure(
                 results.get().init_result(),
-                invalid("source time label exceeds its byte admission"),
+                &invalid("source time label exceeds its byte admission"),
             );
             return Ok(());
         }
@@ -3388,7 +3388,7 @@ impl wire::sparrow::Server for Rpc {
             .lookup(move |store, _| Ok((store.time_profile(&source)?, store.store_id()?)))
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok((Some(profile), store)) => source_time_profile(
                 results.get().init_result().init_ok().init_value(),
                 &profile,
@@ -3410,7 +3410,7 @@ impl wire::sparrow::Server for Rpc {
         if fields.len() as usize > sparrow_core::RECORD_QUERY_FIELDS_MAX {
             failure(
                 results.get().init_result(),
-                Error::input_bound("at most 32 field constraints"),
+                &Error::input_bound("at most 32 field constraints"),
             );
             return Ok(());
         }
@@ -3467,7 +3467,7 @@ impl wire::sparrow::Server for Rpc {
                 }
             };
             match answer {
-                Err(error) => failure(results.get().init_result(), error),
+                Err(error) => failure(results.get().init_result(), &error),
                 Ok((scope, found, now)) => crate::segment_records::records_results(
                     results.get().init_result().init_ok(),
                     &self
@@ -3505,7 +3505,7 @@ impl wire::sparrow::Server for Rpc {
             )
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(mut reply) => {
                 let value = reply
                     .page
@@ -3529,7 +3529,7 @@ impl wire::sparrow::Server for Rpc {
         if input.get_text()?.len() > sparrow_core::RECORD_QUERY_TEXT_BYTES {
             failure(
                 results.get().init_result(),
-                Error::input_bound("text query exceeds 64 KiB"),
+                &Error::input_bound("text query exceeds 64 KiB"),
             );
             return Ok(());
         }
@@ -3556,7 +3556,7 @@ impl wire::sparrow::Server for Rpc {
             )
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(mut reply) => {
                 let value = reply
                     .page
@@ -3587,7 +3587,7 @@ impl wire::sparrow::Server for Rpc {
             .await;
         self.pause.read_finished(paused, &discovered);
         match discovered {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok((value, durability, deadline)) => {
                 let mut out = results.get().init_result().init_ok();
                 out.set_sealed_event_deadline_ms(deadline);
@@ -3630,7 +3630,7 @@ impl wire::sparrow::Server for Rpc {
             Err(error) => {
                 failure(
                     results.get().init_result(),
-                    Error::new("STORAGE_FAILURE", error.to_string()),
+                    &Error::new("STORAGE_FAILURE", error.to_string()),
                 );
                 return Ok(());
             }
@@ -3650,7 +3650,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
             Ok((
                 value,
                 durability,
@@ -3852,7 +3852,7 @@ impl wire::sparrow::Server for Rpc {
             failure(
                 results.get().init_result(),
                 // No retry shortens the request: not retryable (#227).
-                Error::new(
+                &Error::new(
                     "INVALID_ARGUMENT",
                     "inline ingestion carries at most 16 MiB; stage a larger artifact through importBegin",
                 ),
@@ -3861,7 +3861,7 @@ impl wire::sparrow::Server for Rpc {
         }
         let source = request.get_source()?.to_str()?;
         if let Err(error) = self.source_bindings.admit(source, self.producer) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         let bytes = bytes.to_vec();
@@ -3892,7 +3892,7 @@ impl wire::sparrow::Server for Rpc {
                     .store_id()
                     .map_err(|e| capnp::Error::failed(e.to_string()))?,
             )?,
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3914,7 +3914,7 @@ impl wire::sparrow::Server for Rpc {
             .await
         {
             Ok(value) => durability_watermark(results.get().init_result().init_ok(), value)?,
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -3942,7 +3942,7 @@ impl wire::sparrow::Server for Rpc {
                     .store_id()
                     .map_err(|e| capnp::Error::failed(e.to_string()))?,
             )?,
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -3970,7 +3970,7 @@ impl wire::sparrow::Server for Rpc {
                     .store_id()
                     .map_err(|e| capnp::Error::failed(e.to_string()))?,
             )?,
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -4004,7 +4004,7 @@ impl wire::sparrow::Server for Rpc {
                 );
                 out.set_data(&value);
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -4022,7 +4022,7 @@ impl wire::sparrow::Server for Rpc {
         if targets.len() as usize > self.max_pin_members {
             failure(
                 results.get().init_result(),
-                Error::input_bound(format!(
+                &Error::input_bound(format!(
                     "pin input exceeds the configured max_pin_members of {}",
                     self.max_pin_members
                 )),
@@ -4046,14 +4046,14 @@ impl wire::sparrow::Server for Rpc {
         match result {
             Ok(value) => pin(
                 results.get().init_result().init_ok(),
-                value,
+                &value,
                 &self
                     .store
                     .store_id()
                     .map_err(|e| capnp::Error::failed(e.to_string()))?,
                 &request_id,
             )?,
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -4065,13 +4065,13 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let input = params.get()?.get_query()?;
         if let Err(error) = self.check_store(input.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         if input.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "artifact listing requires the current discovered schema",
                 ),
@@ -4084,7 +4084,7 @@ impl wire::sparrow::Server for Rpc {
             {
                 failure(
                     results.get().init_result(),
-                    invalid("artifact selector or cursor exceeds its admission bound"),
+                    &invalid("artifact selector or cursor exceeds its admission bound"),
                 );
                 return Ok(());
             }
@@ -4102,7 +4102,7 @@ impl wire::sparrow::Server for Rpc {
         let selected = match scope(input.get_scope()?, &self)? {
             Ok(selection) => selection,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -4114,7 +4114,7 @@ impl wire::sparrow::Server for Rpc {
         {
             failure(
                 results.get().init_result(),
-                invalid(
+                &invalid(
                     "artifact scope uses membership and filters; source, receipt interval and limits belong to the outer artifact query",
                 ),
             );
@@ -4140,7 +4140,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(mut reply) => {
                 artifacts_page(results.get().init_result().init_ok(), &reply.page)?;
                 reply.delivered = true;
@@ -4158,7 +4158,7 @@ impl wire::sparrow::Server for Rpc {
         let id = match self.tail_reference(query) {
             Ok(id) => id,
             Err(error) => {
-                failure(results.get().init_result(), error);
+                failure(results.get().init_result(), &error);
                 return Ok(());
             }
         };
@@ -4166,7 +4166,7 @@ impl wire::sparrow::Server for Rpc {
             .lookup(move |store, _| store.tail_generation(&id))
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(generation) => crate::tail_wire::generation(
                 results.get().init_result().init_ok(),
                 &generation,
@@ -4186,13 +4186,13 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let query = params.get()?.get_query()?;
         if let Err(error) = self.check_store(query.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         if query.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "syslog listener reads require the current discovered schema",
                 ),
@@ -4204,7 +4204,7 @@ impl wire::sparrow::Server for Rpc {
         if source.is_empty() || source.len() > 512 || id.is_empty() || id.len() > 128 {
             failure(
                 results.get().init_result(),
-                invalid(
+                &invalid(
                     "syslog listener requires source 1..512 bytes and listener ID 1..128 bytes",
                 ),
             );
@@ -4215,7 +4215,7 @@ impl wire::sparrow::Server for Rpc {
         match self.syslog.snapshot() {
             Err(error) => failure(
                 results.get().init_result(),
-                Error::new("STORAGE_FAILURE", error.to_string()),
+                &Error::new("STORAGE_FAILURE", error.to_string()),
             ),
             Ok(listeners) => match listeners.into_iter().find(|listener| {
                 listener.definition.source == source && listener.definition.id == id
@@ -4223,7 +4223,7 @@ impl wire::sparrow::Server for Rpc {
                 Some(listener) => listener.encode(results.get().init_result().init_ok()),
                 None => failure(
                     results.get().init_result(),
-                    Error::new(
+                    &Error::new(
                         "NOT_FOUND",
                         "syslog listener is not currently configured under that exact source",
                     ),
@@ -4240,13 +4240,13 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let input = params.get()?.get_query()?;
         if let Err(error) = self.check_store(input.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         if input.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "source listing requires the current discovered schema",
                 ),
@@ -4259,7 +4259,7 @@ impl wire::sparrow::Server for Rpc {
             {
                 failure(
                     results.get().init_result(),
-                    invalid("source selector or cursor exceeds its admission bound"),
+                    &invalid("source selector or cursor exceeds its admission bound"),
                 );
                 return Ok(());
             }
@@ -4285,7 +4285,7 @@ impl wire::sparrow::Server for Rpc {
             Err(error) => {
                 failure(
                     results.get().init_result(),
-                    Error::new("STORAGE_FAILURE", error.to_string()),
+                    &Error::new("STORAGE_FAILURE", error.to_string()),
                 );
                 return Ok(());
             }
@@ -4295,7 +4295,7 @@ impl wire::sparrow::Server for Rpc {
             Err(error) => {
                 failure(
                     results.get().init_result(),
-                    Error::new("STORAGE_FAILURE", error.to_string()),
+                    &Error::new("STORAGE_FAILURE", error.to_string()),
                 );
                 return Ok(());
             }
@@ -4312,7 +4312,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(mut reply) => {
                 sources_page(results.get().init_result().init_ok(), &reply.page)?;
                 reply.delivered = true;
@@ -4328,7 +4328,7 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let input = params.get()?.get_query()?;
         if let Err(error) = self.check_store(input.get_store_id()?.to_str()?) {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
         let selector = match input.get_selector()?.which()? {
@@ -4338,7 +4338,7 @@ impl wire::sparrow::Server for Rpc {
                 if text.len() > 128 {
                     failure(
                         results.get().init_result(),
-                        invalid("pin selector exceeds 128 bytes"),
+                        &invalid("pin selector exceeds 128 bytes"),
                     );
                     return Ok(());
                 }
@@ -4355,7 +4355,7 @@ impl wire::sparrow::Server for Rpc {
                 if text.len() > 160 {
                     failure(
                         results.get().init_result(),
-                        invalid("pin cursor exceeds 160 bytes"),
+                        &invalid("pin cursor exceeds 160 bytes"),
                     );
                     return Ok(());
                 }
@@ -4374,7 +4374,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(mut reply) => {
                 pins_page(results.get().init_result().init_ok(), &reply.page)?;
                 reply.delivered = true;
@@ -4412,14 +4412,14 @@ impl wire::sparrow::Server for Rpc {
         match result {
             Ok(value) => pin(
                 results.get().init_result().init_ok(),
-                value,
+                &value,
                 &self
                     .store
                     .store_id()
                     .map_err(|e| capnp::Error::failed(e.to_string()))?,
                 &request_id,
             )?,
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -4458,7 +4458,7 @@ impl wire::sparrow::Server for Rpc {
                         .map_err(|e| capnp::Error::failed(e.to_string()))?,
                 );
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -4472,14 +4472,14 @@ impl wire::sparrow::Server for Rpc {
         if query.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new("UNSUPPORTED", "result release requires the current schema"),
+                &Error::new("UNSUPPORTED", "result release requires the current schema"),
             );
             return Ok(());
         }
         if query.get_store_id()?.len() > 128 || query.get_snapshot_id()?.len() > 128 {
             failure(
                 results.get().init_result(),
-                invalid("result release identity exceeds admission"),
+                &invalid("result release identity exceeds admission"),
             );
             return Ok(());
         }
@@ -4496,7 +4496,7 @@ impl wire::sparrow::Server for Rpc {
                 out.set_snapshot_id(&snapshot_id);
                 out.set_released(released);
             }
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
         }
         Ok(())
     }
@@ -4510,7 +4510,7 @@ impl wire::sparrow::Server for Rpc {
         if query.get_schema_version() != sparrow_client::SCHEMA_VERSION {
             failure(
                 results.get().init_result(),
-                Error::new(
+                &Error::new(
                     "UNSUPPORTED",
                     "result continuation requires the current schema",
                 ),
@@ -4520,7 +4520,7 @@ impl wire::sparrow::Server for Rpc {
         if query.get_cursor()?.len() > 160 || query.get_store_id()?.len() > 128 {
             failure(
                 results.get().init_result(),
-                invalid("result cursor/store identity exceeds admission"),
+                &invalid("result cursor/store identity exceeds admission"),
             );
             return Ok(());
         }
@@ -4540,7 +4540,7 @@ impl wire::sparrow::Server for Rpc {
             })
             .await
         {
-            Err(error) => failure(results.get().init_result(), error),
+            Err(error) => failure(results.get().init_result(), &error),
             Ok(Next::Artifacts(mut reply)) => {
                 artifacts_page(
                     results.get().init_result().init_ok().init_artifacts(),
@@ -4592,12 +4592,12 @@ impl wire::sparrow::Server for Rpc {
                     sparrow_core::ResultPage::Pins(page) => pins_page(out.init_pins(), &page)?,
                     sparrow_core::ResultPage::Sparql(page) => {
                         if let Err(error) = sparql::page(out.init_sparql(), &page) {
-                            failure(results.get().init_result(), error);
+                            failure(results.get().init_result(), &error);
                         }
                     }
                     sparrow_core::ResultPage::SparqlExplanation(page) => {
                         if let Err(error) = sparql::explanation_page(out.init_sparql(), &page) {
-                            failure(results.get().init_result(), error);
+                            failure(results.get().init_result(), &error);
                         }
                     }
                 }
@@ -4681,7 +4681,7 @@ impl wire::sparrow::Server for Rpc {
                 keys_page(results.get().init_result().init_ok(), &reply.page, &value)?;
                 reply.delivered = true;
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -4733,7 +4733,7 @@ impl wire::sparrow::Server for Rpc {
                 values_page(results.get().init_result().init_ok(), &reply.page, &value)?;
                 reply.delivered = true;
             }
-            Err(e) => failure(results.get().init_result(), e),
+            Err(e) => failure(results.get().init_result(), &e),
         }
         Ok(())
     }
@@ -5203,7 +5203,7 @@ mod tests {
         let mut message = capnp::message::Builder::new_default();
         failure(
             message.init_root::<wire::result::Builder<wire::artifact::Owned>>(),
-            error,
+            &error,
         );
         let reply = message
             .get_root_as_reader::<wire::result::Reader<wire::artifact::Owned>>()
@@ -5282,7 +5282,7 @@ mod tests {
         let mut message = capnp::message::Builder::new_default();
         failure(
             message.init_root::<wire::result::Builder<wire::artifact::Owned>>(),
-            error,
+            &error,
         );
         let reply = message
             .get_root_as_reader::<wire::result::Reader<wire::artifact::Owned>>()

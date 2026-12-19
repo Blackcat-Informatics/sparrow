@@ -650,12 +650,12 @@ impl Pass<'_> {
     /// state and the budget frontier that interrupted it, if any.
     fn requests(
         &mut self,
-        after: Option<Vec<u8>>,
+        after: Option<&[u8]>,
     ) -> Result<(RequestScan, Option<ExpiryFrontier>), Error> {
         let writer = self.writer;
         let prefix = b"request:".as_slice();
-        let mut last = after.clone();
-        let from = after.as_deref().unwrap_or(prefix);
+        let mut last = after.map(<[u8]>::to_vec);
+        let from = after.unwrap_or(prefix);
         for entry in writer
             .db
             .iterator(IteratorMode::From(from, Direction::Forward))
@@ -664,7 +664,7 @@ impl Pass<'_> {
             if !key.starts_with(prefix) {
                 break;
             }
-            if after.as_deref() == Some(&*key) {
+            if after == Some(&*key) {
                 continue;
             }
             if self.report.visited == self.limits.scan_budget {
@@ -789,7 +789,7 @@ impl Writer {
                 RequestScan::Walking(after) => Some(after.clone()),
             };
             if let Some(after) = scan {
-                let (state, stopped) = pass.requests(after)?;
+                let (state, stopped) = pass.requests(after.as_deref())?;
                 local.requests = state;
                 frontier = stopped.or(frontier);
             }

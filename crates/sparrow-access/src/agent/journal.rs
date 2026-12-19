@@ -30,7 +30,7 @@ pub(super) async fn import(
     }
     let discovery = client.discovery();
     let limits = stage_limits(discovery)?;
-    let mut staged = tokio::task::spawn_blocking(move || stage(&path, limits))
+    let mut staged = tokio::task::spawn_blocking(move || stage(&path, &limits))
         .await
         .map_err(|error| Error::Io(io::Error::other(error)))??;
     diagnostic::Input {
@@ -81,7 +81,7 @@ fn stage_limits(discovery: &sparrow_client::Discovery) -> Result<Limits> {
     })
 }
 
-fn stage(path: &Path, limits: Limits) -> Result<File> {
+fn stage(path: &Path, limits: &Limits) -> Result<File> {
     let input = open_completed_file(path)?;
     let identity = CompletedFileIdentity::capture(&input.metadata().map_err(Error::Io)?);
     let mut reader = BufReader::new(&input);

@@ -130,7 +130,7 @@ pub struct StoredRdfView<'a> {
     /// The receipt-time fallback facts this view derives for record graphs that lack them.
     fallback: Option<FallbackPending>,
     budget: Arc<Budget>,
-    _scope: Arc<Reservation>,
+    scope: Arc<Reservation>,
     terms: u64,
     max_encoded: u64,
     scope_receipt: Option<super::Value>,
@@ -168,7 +168,7 @@ struct FallbackPending {
     /// Derived fallback facts of selected record graphs that lack them, each in its
     /// record's metadata graph.
     quads: Vec<QuadIds<GlobalTermId>>,
-    _reservation: Option<Reservation>,
+    reservation: Option<Reservation>,
 }
 
 /// Owned native term carrier whose strings live through this admitted guard.
@@ -299,7 +299,7 @@ impl<'a> StoredRdfView<'a> {
             owned_graphs: std::sync::OnceLock::new(),
             fallback: None,
             budget,
-            _scope: scope,
+            scope,
             terms: 0,
             max_encoded: 0,
             scope_receipt: None,
@@ -390,7 +390,7 @@ impl<'a> StoredRdfView<'a> {
             next,
             terms: Vec::new(),
             quads: Vec::new(),
-            _reservation: None,
+            reservation: None,
         });
         Ok(())
     }
@@ -442,9 +442,9 @@ impl<'a> StoredRdfView<'a> {
                     Error::new("STORAGE_FAILURE", "event fallback state lost"),
                 )
             })?;
-            match &mut pending._reservation {
+            match &mut pending.reservation {
                 Some(reservation) => reservation.grow(64)?,
-                None => pending._reservation = Some(self.budget.reserve(64)?),
+                None => pending.reservation = Some(self.budget.reserve(64)?),
             }
             pending.quads.push(QuadIds {
                 s: subject,
@@ -479,9 +479,9 @@ impl<'a> StoredRdfView<'a> {
         let pending = self.fallback.as_mut().ok_or_else(|| {
             budget.fail(Error::new("STORAGE_FAILURE", "event fallback state lost"))
         })?;
-        match &mut pending._reservation {
+        match &mut pending.reservation {
             Some(reservation) => reservation.grow(charge)?,
-            None => pending._reservation = Some(budget.reserve(charge)?),
+            None => pending.reservation = Some(budget.reserve(charge)?),
         }
         pending.terms.push((bytes, term));
         global(pending.next + pending.terms.len() as u64 - 1).map_err(|e| budget.fail(e))
@@ -1194,7 +1194,7 @@ impl DatasetView for StoredRdfView<'_> {
         &self,
         bytes: u64,
     ) -> Option<Result<OwnedWorkspaceReservation<ReadError>, ReadError>> {
-        Some(self.budget.reserve_owned(bytes, &self._scope))
+        Some(self.budget.reserve_owned(bytes, &self.scope))
     }
     fn max_owned_term_bytes(&self) -> Option<u64> {
         Some(self.max_encoded.saturating_mul(256).saturating_add(4096))
@@ -1423,7 +1423,10 @@ impl Store {
     /// a record found expired there that the first pass did not name fails the capture with
     /// the retryable `RESOURCE_LIMIT`, with nothing read.
     /// `allowance` raises the read ceilings by a cost per stored row found in the scope.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent input the caller already has"
+    )]
     pub(super) fn with_rdf_scope_ids<T>(
         &self,
         slot: ReadSlot,
@@ -1528,7 +1531,7 @@ impl Store {
         };
         drop(writer);
         let mut scope_bytes = 4096 + (ids.len() + artifacts.len()) as u64 * 2048;
-        Arc::get_mut(&mut view._scope)
+        Arc::get_mut(&mut view.scope)
             .expect("scope capture precedes owned query admission")
             .resize(scope_bytes)?;
         let mut records = Vec::with_capacity(ids.len());
@@ -1557,7 +1560,7 @@ impl Store {
                 )));
             }
             drop(bytes);
-            Arc::get_mut(&mut view._scope)
+            Arc::get_mut(&mut view.scope)
                 .expect("scope capture precedes owned query admission")
                 .resize(scope_bytes)?;
             if record.expires_at <= now {

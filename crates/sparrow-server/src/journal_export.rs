@@ -389,7 +389,7 @@ pub fn map_entry(entry: &JournalEntry, source: &str) -> Result<Mapping, MapError
         cursor,
     };
     let message = message.unwrap_or(FieldValue::Text(String::new()));
-    parts.build(message, message_bytes, others)
+    parts.build(&message, message_bytes, &others)
 }
 
 /// Fields shared by every candidate event built from one entry.
@@ -435,11 +435,11 @@ impl Parts<'_> {
     /// prefix that fits, then keep the other fields that still fit.
     fn build(
         &self,
-        message: FieldValue,
+        message: &FieldValue,
         message_bytes: &[u8],
-        others: Vec<EventField>,
+        others: &[EventField],
     ) -> Result<Mapping, MapError> {
-        let (kept, over) = split_count(&others, MAX_EVENT_FIELDS - 5);
+        let (kept, over) = split_count(others, MAX_EVENT_FIELDS - 5);
         let whole = self.event(message.clone(), &[], kept);
         if whole.admission_bytes().is_ok() {
             return Ok(Mapping::Event(Box::new(Forwarded {
@@ -464,20 +464,20 @@ impl Parts<'_> {
                 value: FieldValue::Text(digest),
             },
         ];
-        let cut = self.longest_fitting_prefix(&message, message_bytes, &extra)?;
-        let (kept, more) = split_count(&others, MAX_EVENT_FIELDS - 5 - extra.len());
+        let cut = self.longest_fitting_prefix(message, message_bytes, &extra)?;
+        let (kept, more) = split_count(others, MAX_EVENT_FIELDS - 5 - extra.len());
         let mut kept_fields: Vec<EventField> = Vec::new();
         let mut omitted = over + more;
         for field in kept {
             kept_fields.push(field.clone());
-            let candidate = self.event(cut_value(&message, cut), &extra, &kept_fields);
+            let candidate = self.event(cut_value(message, cut), &extra, &kept_fields);
             if candidate.admission_bytes().is_err() {
                 kept_fields.pop();
                 omitted += 1;
             }
         }
         Ok(Mapping::Event(Box::new(Forwarded {
-            event: self.event(cut_value(&message, cut), &extra, &kept_fields),
+            event: self.event(cut_value(message, cut), &extra, &kept_fields),
             truncated: true,
             omitted_fields: omitted,
         })))

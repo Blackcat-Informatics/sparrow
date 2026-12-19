@@ -389,7 +389,7 @@ impl Reader<'_> {
     async fn enqueue(&mut self, size: usize) -> io::Result<()> {
         let read_at = match (self.clock)() {
             Ok(read_at) => read_at.max(self.last),
-            Err(error) => return self.lose_in_hand(size, error),
+            Err(error) => return self.lose_in_hand(size, &error),
         };
         self.last = read_at;
         let cost = size + ENTRY_OVERHEAD;
@@ -400,10 +400,10 @@ impl Reader<'_> {
                 Ok(permit) => permit,
                 // The wait ends with the error: the datagram in hand is lost and counted, and
                 // the wait gauge stops (a tick, the budget closing).
-                Err(error) => return self.lose_in_hand(size, error),
+                Err(error) => return self.lose_in_hand(size, &error),
             },
             Err(error @ TryAcquireError::Closed) => {
-                return self.lose_in_hand(size, io::Error::other(error));
+                return self.lose_in_hand(size, &io::Error::other(error));
             }
         };
         self.metrics.enqueued(cost)?;
@@ -420,8 +420,8 @@ impl Reader<'_> {
     /// The reader fails with a datagram it has taken off the socket and not queued: count it
     /// lost, end any wait it was in so the wait gauge stops growing, and return the error naming
     /// the loss.
-    fn lose_in_hand(&self, size: usize, error: io::Error) -> io::Result<()> {
-        self.metrics.lose_unqueued(size, &error)?;
+    fn lose_in_hand(&self, size: usize, error: &io::Error) -> io::Result<()> {
+        self.metrics.lose_unqueued(size, error)?;
         Err(io::Error::new(
             error.kind(),
             format!("{error}; the datagram just read ({size} byte(s)) was counted lost"),

@@ -34,7 +34,7 @@ pub(super) struct StagingLedger {
 }
 
 impl StagingLedger {
-    pub(super) fn record(&self, refusal: StagingRefusal) {
+    pub(super) fn record(&self, refusal: &StagingRefusal) {
         let total = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.0 = state.0.saturating_add(1);
@@ -42,7 +42,7 @@ impl StagingLedger {
             state.0
         };
         if let Some(observer) = self.observer.get() {
-            observer(&refusal, total);
+            observer(refusal, total);
         }
     }
 

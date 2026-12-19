@@ -295,12 +295,8 @@ pub struct ConsumeWatch {
     /// would, and publishes in order when the hold clears. It is an operator's deliberate pause
     /// (and the rollback rehearsal's way to keep a claim in flight), never a way to refuse input.
     /// Omitted from the stored form when false, so an unheld catalog is what older builds read.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publish_hold: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 fn default_quiet() -> u32 {

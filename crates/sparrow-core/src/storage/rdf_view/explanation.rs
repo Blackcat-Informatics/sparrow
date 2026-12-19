@@ -86,7 +86,7 @@ pub(super) fn metadata_bytes(value: &QueryExplanation) -> Result<usize, Error> {
     Ok(bytes)
 }
 
-pub(super) fn item_bytes(value: SparqlExplanationItem<'_>) -> Result<usize, Error> {
+pub(super) fn item_bytes(value: &SparqlExplanationItem<'_>) -> Result<usize, Error> {
     let bytes = match value {
         SparqlExplanationItem::Node(node) => 4096usize
             .saturating_add(node.label.len().saturating_mul(6))

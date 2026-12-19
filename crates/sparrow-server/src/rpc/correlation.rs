@@ -43,7 +43,7 @@ pub(super) async fn query(
     let (scope, selector, relation, source, governors) = match decode() {
         Ok(value) => value,
         Err(error) => {
-            failure(results.get().init_result(), error);
+            failure(results.get().init_result(), &error);
             return Ok(());
         }
     };

@@ -422,7 +422,9 @@ impl Forwarder<'_> {
             skipped = counters.skipped_own,
             truncated = counters.truncated,
             omitted = counters.omitted_fields,
-            held = held.clone().map_or_else(|| "null".to_owned(), json_string),
+            held = held
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_string),
         );
         match held {
             Some(message) => Err(ForwardError::Held(message)),
@@ -455,7 +457,7 @@ fn write_cursor(path: &Path, token: &[u8]) -> Result<(), ForwardError> {
 }
 
 /// A JSON string literal for the characters a stats line can carry.
-fn json_string(text: String) -> String {
+fn json_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for character in text.chars() {

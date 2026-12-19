@@ -80,7 +80,7 @@ macro_rules! decide {
                     _: sparrow::$refuse_params,
                     mut results: sparrow::$refuse_results,
                 ) -> capnp::Result<()> {
-                    failure(results.get().init_result(), self.policy.refusal());
+                    failure(results.get().init_result(), &self.policy.refusal());
                     Ok(())
                 }
             )*
@@ -93,7 +93,7 @@ macro_rules! decide {
                 let out = results.get().init_result();
                 match self.policy.challenge(&self.gate) {
                     Ok(nonce) => out.init_ok().set_nonce(&nonce),
-                    Err(error) => failure(out, error),
+                    Err(error) => failure(out, &error),
                 }
                 Ok(())
             }
@@ -106,7 +106,7 @@ macro_rules! decide {
                 let out = results.get().init_result();
                 match self.policy.session(&self.gate, params.get()?.get_response()?) {
                     Ok(session) => out.init_ok().set_session(session.into_client()),
-                    Err(error) => failure(out, error),
+                    Err(error) => failure(out, &error),
                 }
                 Ok(())
             }
