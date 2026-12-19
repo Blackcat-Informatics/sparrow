@@ -415,6 +415,14 @@ async fn forwarder_killed_mid_stream_resumes_without_loss_or_duplicates() {
 
     let mut first = run_forwarder(rig.dir.path(), Some(FIRST_RUN_LAST));
     rig.wait_for_entries(FIRST_RUN_LAST).await;
+    // The daemon stores a batch before the spool's checkpoint confirms it, and a kill in
+    // between replays the batch. The cursor file follows the confirmed token, which is
+    // published only after that checkpoint, so the kill lands after the confirmation.
+    let confirmed = cursor(FIRST_RUN_LAST);
+    wait_until(
+        || rig.cursor_file() == confirmed,
+        "the cursor file names the last entry of the first run",
+    );
     kill_group(&mut first);
 
     let mut second = run_forwarder(rig.dir.path(), None);
