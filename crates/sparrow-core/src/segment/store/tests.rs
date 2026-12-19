@@ -2380,3 +2380,37 @@ fn a_neighbors_walk_does_not_wait_on_the_catalogue_lock() {
         );
     });
 }
+
+/// INVARIANT: a scan that is running when retention deletes a segment it has not read yet
+/// completes over the segments still held, as a resume into a deleted segment does, and never
+/// fails the reader because a file it listed is gone.
+#[test]
+fn a_scan_whose_later_segment_is_retired_mid_read_completes() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store =
+        SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0)).expect("opens");
+    let first = seq(&store.appender().append(request(&["a"])).expect("appended"));
+    let second = seq(&store.appender().append(request(&["b"])).expect("appended"));
+    let _third = seq(&store.appender().append(request(&["c"])).expect("appended"));
+    assert_ne!(first, second);
+
+    let mut visited = Vec::new();
+    let mut retired = false;
+    let result = store.scan(|record| {
+        visited.push(record.bytes.clone());
+        if !retired {
+            // Retention deletes the second segment after the scan listed the directory and
+            // before it reads that file.
+            fs::remove_file(dir.path().join(second.file_name())).expect("the segment is retired");
+            retired = true;
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    assert!(
+        result.is_ok(),
+        "a retired segment failed the scan: {result:?}"
+    );
+    assert_eq!(visited.first().map(Vec::as_slice), Some(&b"a\n"[..]));
+    assert!(visited.iter().any(|bytes| bytes == b"c\n"));
+    store.shutdown().expect("the store shuts down");
+}
