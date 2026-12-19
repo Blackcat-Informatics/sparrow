@@ -11,7 +11,9 @@ The [plan](../PLAN.md) defines release acceptance. The shard release collects
 disposable server logs. It provides best-effort delivery comparable to ordinary
 log files. Keep independent copies of irreplaceable data. Arbitrary file
 storage, per-record semantic projections, pins and public graph queries fall
-outside this design.
+outside this design. So do signing, redaction, multi-host journal collection,
+transport encryption and producer authentication: the release collects one host's
+logs on one host.
 
 ```text
 SDK, syslog, journals, text and JSONL
@@ -39,10 +41,10 @@ available and mark the receipt fallback otherwise. A late event can widen a
 shard's event range without changing its retention age.
 
 Use one bounded queue and one appender. The SDK, the journal forwarders and
-the syslog listeners send batches. Text and JSONL files enter through tail
-watches, which track file identity, rotation and offsets at the file and send
-complete records directly. Journal cursors belong to the forwarder. The daemon
-never takes ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
+the syslog listeners send batches. The shipper reads text and JSONL files, tracks
+their identity, rotation and offsets, and sends complete records through the
+intake socket. Journal cursors belong to the forwarder. The daemon watches no
+directory and never takes ownership of a producer file. Use [buffered acknowledgements](interfaces.md#log-interface).
 Give subscribers bounded independent queues. Slow queries, disconnected tails
 and archive I/O must stay outside the writer's critical section.
 
@@ -67,6 +69,7 @@ comparison like for like.
 
 A page holds complete records of one provider, host and format, bounded at
 16,384 bytes. An admitted record larger than the bound occupies a page alone.
+The cost of this bound in a GTS pack is unmeasured.
 The bound is fixed by the canonical form: PurRDF stores a longer blob as
 content-defined chunks, and a range read by the digest of the whole blob then
 finds no unit. The [page format](segment-format.md#shard-pages) states the rule.
