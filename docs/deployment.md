@@ -545,8 +545,13 @@ format and one finishing rule:
 
 Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
 `max_chunk_lines`, each ending on a record boundary; a partial last line of a followed file waits
-for its newline, and a finished file's unterminated last record ships with it. Document formats
-(`json` and the others) ship whole once the file is finished. The shipper keeps one checkpoint per file in `state_dir`: the
+for its newline, and a finished file's unterminated last record ships with it. A pass ships each
+due file up to the size it had when the pass listed it: it reads a line-format file one
+`max_chunk_bytes` window at a time, so its memory stays bounded by one window, and no record is cut
+where a window ends. Document formats (`json` and the others) ship whole once the file is
+finished: the file streams from its first byte through the daemon's resumable import, so a
+document's size does not set the shipper's memory. A document that grows after it was shipped is
+shipped again whole as a new document, since its tail alone is not one. The shipper keeps one checkpoint per file in `state_dir`: the
 file's device, inode and the first byte the intake has not accepted. The checkpoint moves past a
 chunk only after the intake accepts it, so a refused chunk is offered again on the next pass under
 the same request identity. A file replaced under the same name is a new file and is read from its
