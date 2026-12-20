@@ -1668,8 +1668,11 @@ mod tests {
             ),
             (1, 0, 0)
         );
-        let refusal = store.artifact(&artifact.id).unwrap_err();
-        assert!(refusal.is_retryable() && refusal.message.contains(cause));
+        // A read certifies nothing, so it is served while the latch stands, with the fence.
+        assert_eq!(
+            store.artifact(&artifact.id).unwrap().buffered,
+            artifact.buffered
+        );
         worker.shutdown().await.unwrap();
     }
 
@@ -2006,7 +2009,7 @@ mod tests {
         let data = dir.join("store");
         let path = sparrow_test_support::write_server_config(dir, &data, &data.join("rpc.sock"));
         let config = sparrow_server::ServerConfig::read(&path).unwrap();
-        let store = open_retiring_with(&config, options).unwrap();
+        let store = open_retiring_with(&config, options.clone()).unwrap();
         let now = sparrow_server::now().unwrap();
         let input = (0..300).map(|i| format!("line {i}\n")).collect::<String>();
         store
@@ -2018,7 +2021,7 @@ mod tests {
         sparrow_test_support::pending_source_summary_migration(&db).unwrap();
         sparrow_test_support::stale_source_context_cache(&db).unwrap();
         drop(db);
-        open_retiring(&config).unwrap()
+        open_retiring_with(&config, options).unwrap()
     }
 
     /// INVARIANT: a store opened with the owner index, the source summary migration and a
