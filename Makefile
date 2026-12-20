@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 .DEFAULT_GOAL := check
-.PHONY: all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper
+.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper
 
 all: check
 
@@ -61,6 +61,20 @@ lint:
 
 test:
 	cargo test --locked --release --workspace
+
+# Tests excluded from make check for their run time. Each runs by its exact name, once per
+# change to its behaviour; make test-long runs them all.
+test-long:
+	@set -e; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::rdf_record_view_charges_a_large_raw_record_row_by_its_measured_length; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::split_raw_document_reads_back_exactly_and_both_expires_and_evicts; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::oversized_documents_keep_bytes_with_declared_projection_limits_or_nonapplicability; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::source_time_registry_has_an_exact_admission_ceiling; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::event_batch_from_a_source_past_the_mapping_ceiling_is_taken_and_counted; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact large_json_disk_pages_share_tcp_unix_cli_mcp_and_typed_limits; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact over_bound_non_line_consume_file_is_taken_as_opaque_parts; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_reoffers_a_reclaimed_part_and_preserves_its_certified_prefix
 
 # Shell and Python tests of the deploy scripts. Each runs in staging mode or without host state.
 deploy-test:

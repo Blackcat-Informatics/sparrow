@@ -49,9 +49,13 @@ allocation by reference to this document.
 ## 1. Status
 
 The stored format is fixed. A daemon of any role configured with `segment_store_path` takes
-its inline intake through this store alone, with no database row read or written and no
-writer lock, and its `sequenceRead` method reads from it; a daemon without the key takes
+its inline intake through this store alone: every record is appended here and none is written
+to the database. Its `sequenceRead` method reads from this store. A daemon without the key takes
 intake through the database. A retried request is appended again.
+
+The database holds control state only, never records: source time profiles, which intake reads
+to assign each record's source time, and tail checkpoints. Intake reads a source's profile from a
+database snapshot and takes no writer lock for it. Tail checkpoints are described below.
 
 Tail origins are the one exception to the no-database-write rule. The tail checkpoint is one
 shared database row that the tail reader and the replay check read, and the file forwarders
