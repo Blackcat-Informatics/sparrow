@@ -38,6 +38,10 @@ pub struct Source {
     /// File names never read.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Delete each finished file once the intake has acknowledged every byte of it. The source
+    /// must not be `daily`, whose newest file is still appended to.
+    #[serde(default)]
+    pub delete_acknowledged: bool,
 }
 
 /// The shipper's configuration.
@@ -110,6 +114,12 @@ impl Config {
                 return Err(Error::Config(format!(
                     "source {}: a daily source is followed by offset, so its format {} must be a line format",
                     source.name, source.format
+                )));
+            }
+            if source.delete_acknowledged && source.rule == Rule::Daily {
+                return Err(Error::Config(format!(
+                    "source {}: delete_acknowledged needs a finished-file rule, not daily",
+                    source.name
                 )));
             }
             if self.sources[..index]

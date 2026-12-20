@@ -30,6 +30,8 @@ pub struct Pass {
     pub truncations: u64,
     /// Windows that held no complete record and were sent as one oversize piece.
     pub oversize_pieces: u64,
+    /// Finished files deleted because the intake acknowledged every byte of them.
+    pub files_deleted: u64,
 }
 
 /// Formats whose records are lines. Any other format is a document and ships whole, once its
@@ -66,6 +68,9 @@ pub fn run_pass(
                 continue;
             }
             ship_file(config, source, intake, checkpoints, &path, &meta, &mut pass)?;
+            if source.delete_acknowledged {
+                reap(source, &path, checkpoints, &mut pass)?;
+            }
         }
     }
     Ok(pass)
@@ -186,6 +191,42 @@ fn ship_file(
             }
         }
     }
+    Ok(())
+}
+
+/// Delete `path` when the intake has acknowledged every byte of it: its checkpoint names this
+/// file identity and its offset equals the file's size now. A file that has grown since its
+/// chunks were read keeps its unacknowledged bytes, and the next pass ships them.
+///
+/// A file with no checkpoint is deleted only when it is empty, since then nothing is unshipped.
+fn reap(
+    source: &Source,
+    path: &Path,
+    checkpoints: &mut Checkpoints,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    };
+    let name = file_name(path);
+    let acknowledged = match checkpoints.cursor(&source.name, &name) {
+        Some(cursor) if cursor.dev == meta.dev() && cursor.ino == meta.ino() => cursor.offset,
+        Some(_) => return Ok(()),
+        None => 0,
+    };
+    if acknowledged != meta.len() {
+        return Ok(());
+    }
+    fs::remove_file(path).map_err(io_error)?;
+    checkpoints.remove(&source.name, &name);
+    checkpoints.save()?;
+    pass.files_deleted += 1;
     Ok(())
 }
 
@@ -349,6 +390,37 @@ mod tests {
 
     /// INVARIANT: a settled file is read whole only after it has been quiet for its settle
     /// time, and its unterminated last record is shipped with it.
+    /// INVARIANT: a spool file is deleted only after the intake has acknowledged its last byte;
+    /// a refused last chunk keeps the file, and the next accepted pass deletes it.
+    #[test]
+    fn a_spool_file_is_deleted_only_once_the_intake_acknowledged_its_last_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("spool");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("unit-spool-1.jsonl");
+        std::fs::write(&file, b"{\"a\":1}\n{\"b\":2}\n").unwrap();
+        let config = Config::parse(&format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+             [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
+             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
+        ))
+        .unwrap();
+        let intake = Recorder::default();
+        *intake.refuse.borrow_mut() = Some(":0-16".into());
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let refused = pass(&config, &intake, &mut checkpoints, 100);
+        assert_eq!(
+            refused.chunks_refused, 1,
+            "the only chunk, bytes 0 to 16, is refused"
+        );
+        assert!(file.exists(), "no byte was acknowledged, so the file stays");
+        *intake.refuse.borrow_mut() = None;
+        let done = pass(&config, &intake, &mut checkpoints, 101);
+        assert_eq!(done.files_deleted, 1);
+        assert!(!file.exists());
+    }
+
     #[test]
     fn a_settled_document_waits_for_quiet_then_ships_whole() {
         let dir = tempfile::tempdir().unwrap();

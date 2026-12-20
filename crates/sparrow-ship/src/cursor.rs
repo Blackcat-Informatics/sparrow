@@ -72,6 +72,13 @@ impl Checkpoints {
             .insert(file.to_owned(), cursor);
     }
 
+    /// Forget the checkpoint of `file` in `source`. Not persisted until [`Checkpoints::save`].
+    pub fn remove(&mut self, source: &str, file: &str) {
+        if let Some(files) = self.sources.get_mut(source) {
+            files.remove(file);
+        }
+    }
+
     /// Persist every checkpoint, replacing the file atomically.
     ///
     /// # Errors
