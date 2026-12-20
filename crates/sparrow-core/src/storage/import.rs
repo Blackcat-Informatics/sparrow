@@ -57,20 +57,17 @@ pub(super) struct ImportLedger {
     row_budget: std::sync::atomic::AtomicU64,
 }
 
-impl Default for ImportLedger {
-    fn default() -> Self {
+impl ImportLedger {
+    /// The ledger of a store whose admission is sized from `share`.
+    pub(super) fn new(share: RetirementShare) -> Self {
         Self {
-            bound: std::sync::atomic::AtomicU64::new(MAX_IMPORT_BYTES),
+            bound: std::sync::atomic::AtomicU64::new(admitted_chunks(share) as u64 * CHUNK as u64),
             refusals: std::sync::atomic::AtomicU64::new(0),
             raw_split: std::sync::atomic::AtomicU64::new(RAW_RECORD_BYTES),
-            row_budget: std::sync::atomic::AtomicU64::new(retire_row_budget(
-                RetirementShare::DEFAULT,
-            ) as u64),
+            row_budget: std::sync::atomic::AtomicU64::new(retire_row_budget(share) as u64),
         }
     }
-}
 
-impl ImportLedger {
     pub(super) fn bound(&self) -> u64 {
         self.bound.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -86,21 +83,9 @@ impl ImportLedger {
     }
 
     #[cfg(feature = "test-support")]
-    fn set_bound(&self, bound: u64) {
-        self.bound
-            .store(bound, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "test-support")]
     fn set_raw_split(&self, bytes: u64) {
         self.raw_split
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "test-support")]
-    fn set_row_budget(&self, budget: u64) {
-        self.row_budget
-            .store(budget, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(super) fn refusals(&self) -> u64 {
@@ -537,7 +522,7 @@ impl Writer {
 
     /// Largest declared input: `MAX_IMPORT_BYTES` under production retirement limits.
     fn import_bytes_bound(&self) -> u64 {
-        admitted_chunks(self.retirement.get()) as u64 * CHUNK as u64
+        admitted_chunks(self.retirement) as u64 * CHUNK as u64
     }
 
     /// Refuse a declaration above the import bound, permanently. This is the one place
@@ -562,7 +547,7 @@ impl Writer {
     /// Refuse an artifact whose catalog row one retirement pass could not read. The
     /// declared-size bound covers documents; this covers many-record artifacts.
     pub(super) fn require_retirable(&self, chunks: usize, records: usize) -> Result<(), Error> {
-        let share = self.retirement.get();
+        let share = self.retirement;
         if super::manifest_retire::envelope_charge(chunks, records, share.limits.max_payload_refs)
             > share.envelope_budget()
         {
@@ -714,40 +699,6 @@ impl Store {
         // The ledger is what the layout enforces and what the store advertises.
         self.lock()?.import_ledger.set_raw_split(bytes);
         Ok(())
-    }
-
-    /// Size this open store's import bound and pin budget from scaled retirement
-    /// `limits` and record row reserve, so a test can reach the budgets without
-    /// multi-GiB inputs. Expiry and eviction must then run with the same limits.
-    /// This entry point is absent unless the dev-only test-support feature is selected.
-    #[cfg(feature = "test-support")]
-    pub fn scale_retirement_for_tests(
-        &self,
-        limits: super::eviction::EvictionLimits,
-        record_reserve: usize,
-    ) -> Result<super::eviction::RetirementBounds, Error> {
-        limits.validate()?;
-        if record_reserve >= limits.max_catalog_bytes {
-            return Err(Error::new(
-                "INVALID_ARGUMENT",
-                "record row reserve must leave part of the evidence budget",
-            ));
-        }
-        let writer = self.lock()?;
-        let share = RetirementShare {
-            limits,
-            record_reserve,
-        };
-        writer.retirement.set(share);
-        writer.import_ledger.set_bound(writer.import_bytes_bound());
-        writer
-            .import_ledger
-            .set_row_budget(retire_row_budget(share) as u64);
-        Ok(super::eviction::RetirementBounds {
-            import_bytes: writer.import_bytes_bound(),
-            pins: share.max_pins(),
-            pinned_members: share.max_pinned_members(),
-        })
     }
 
     /// Recover a receipt or start or resume staging with its initiating intake.

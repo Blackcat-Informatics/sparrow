@@ -8,6 +8,7 @@ use sparrow_core::{Config, Store};
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(crate) const MAX_CONSUME_ROOTS: usize = 8;
@@ -591,8 +592,16 @@ impl ServerConfig {
     /// is capped at `min_free_bytes`; the replay never is, because a replay that finds no room
     /// fails the open. Below the floor the daemon waits to open; between it and
     /// `min_free_bytes` the daemon opens and the floor pauses writes, so reads are served and
-    /// reclaim can run.
+    /// reclaim can run. The floor measures free space with the operating system.
     pub fn open_floor(&self) -> std::io::Result<sparrow_core::SpaceFloor> {
+        self.open_floor_with_free_space(Arc::new(sparrow_core::Statvfs))
+    }
+
+    /// [`Self::open_floor`] with the floor's free space measured by `free_space`.
+    pub fn open_floor_with_free_space(
+        &self,
+        free_space: Arc<dyn sparrow_core::FreeSpace>,
+    ) -> std::io::Result<sparrow_core::SpaceFloor> {
         let named = |step: &str, error: std::io::Error| {
             std::io::Error::new(
                 error.kind(),
@@ -620,11 +629,12 @@ impl ServerConfig {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(named("list the directory", error)),
         };
-        Ok(sparrow_core::SpaceFloor::new(
+        Ok(sparrow_core::SpaceFloor::with_source(
             &self.data_dir,
             self.maintenance_reserve
                 .min(self.min_free_bytes)
                 .saturating_add(replay),
+            free_space,
         ))
     }
 
@@ -667,7 +677,16 @@ impl ServerConfig {
 
     /// Open the one storage owner with native analyzer artifacts and private permissions.
     pub fn open_store(&self) -> Result<Store, Box<dyn std::error::Error>> {
-        self.open_database(None)
+        self.open_store_with(sparrow_core::OpenOptions::default())
+    }
+
+    /// Open the one storage owner with the construction choices in `options`. The daemon
+    /// opens with the default options.
+    pub fn open_store_with(
+        &self,
+        options: sparrow_core::OpenOptions,
+    ) -> Result<Store, Box<dyn std::error::Error>> {
+        self.open_database(None, options)
             .map_err(|error| error as Box<dyn std::error::Error>)
     }
 
@@ -676,12 +695,13 @@ impl ServerConfig {
         &self,
         expected_id: &str,
     ) -> Result<Store, Box<dyn std::error::Error + Send + Sync>> {
-        self.open_database(Some(expected_id))
+        self.open_database(Some(expected_id), sparrow_core::OpenOptions::default())
     }
 
     fn open_database(
         &self,
         expected_id: Option<&str>,
+        options: sparrow_core::OpenOptions,
     ) -> Result<Store, Box<dyn std::error::Error + Send + Sync>> {
         let config = Config {
             buffered_flush_interval_ms: self.buffered_flush_interval_ms,
@@ -697,8 +717,8 @@ impl ServerConfig {
             instance_role: self.instance_role,
         };
         let mut store = match expected_id {
-            Some(id) => Store::reopen(&self.data_dir, config, id)?,
-            None => Store::open(&self.data_dir, config)?,
+            Some(id) => Store::reopen_with(&self.data_dir, config, id, options)?,
+            None => Store::open_with(&self.data_dir, config, options)?,
         };
         if let Some(dir) = &self.segment_store_path {
             create_segment_dir(dir)?;
@@ -857,10 +877,10 @@ mod tests {
             .unwrap()
             .set_len(64 << 20)
             .unwrap();
-        let floor = config.open_floor().unwrap();
-        floor.set_free_for_tests(Some(3 << 20));
+        let free = sparrow_test_support::free_space::ScriptedFree::new(3 << 20);
+        let floor = config.open_floor_with_free_space(free.clone()).unwrap();
         assert!(floor.shortfall().unwrap().is_some());
-        floor.set_free_for_tests(Some(5 << 20));
+        free.set(5 << 20);
         assert!(floor.shortfall().unwrap().is_none());
     }
 

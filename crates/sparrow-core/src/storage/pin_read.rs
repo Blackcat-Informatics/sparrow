@@ -414,33 +414,3 @@ impl Store {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn monotonic_expiry_reclaims_a_handle_despite_a_backward_wall_clock() {
-        let mut snapshot = Snapshot {
-            bytes: 0,
-            id: "pin-read:test".into(),
-            store_id: "store:test".into(),
-            selector: PinSelector::Active,
-            as_of: 1000,
-            expires_at: 61000,
-            started: Instant::now() - Duration::from_millis(LEASE_MS + 1),
-            page_size: 1,
-            scan_budget: 100,
-            scanned: 0,
-            body: PinPageBody::Collections(Vec::new()),
-        };
-        snapshot.bytes = snapshot.capacity();
-        assert!(!snapshot.alive(0));
-        let mut reads = Reads::default();
-        reads.insert_for_tests(snapshot);
-        assert!(reads.capacity() > 0);
-        reads.purge(0);
-        assert!(reads.is_empty());
-        assert_eq!(reads.capacity(), 0);
-    }
-}

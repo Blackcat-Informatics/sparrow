@@ -363,10 +363,6 @@ impl Writer {
         let Some((batch, complete)) = staged else {
             return Ok(true);
         };
-        #[cfg(feature = "test-support")]
-        if let Some(hold) = self.page_hold.get() {
-            std::thread::sleep(hold);
-        }
         self.commit(batch)?;
         Ok(complete)
     }

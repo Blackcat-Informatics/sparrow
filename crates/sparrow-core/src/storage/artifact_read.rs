@@ -481,7 +481,7 @@ impl Store {
             match source_summary::Completion::owed(
                 &reader,
                 &progress,
-                (self.owed_window(), Box::new(keep)),
+                (OWED_WINDOW, Box::new(keep)),
                 &mut |entries| worker.entry(entries, |read| base.overtaken(&live, read)),
             )? {
                 source_summary::Pass::Complete => return Ok(Owed::default()),
@@ -500,15 +500,6 @@ impl Store {
             bytes,
             through,
         })
-    }
-
-    /// Owed index rows one listing window holds.
-    fn owed_window(&self) -> usize {
-        #[cfg(feature = "test-support")]
-        if let rows @ 1.. = self.owed_window.load(std::sync::atomic::Ordering::SeqCst) {
-            return rows;
-        }
-        OWED_WINDOW
     }
 
     /// Read the next live page when `cursor` continues past its handle's rows.
@@ -698,10 +689,6 @@ impl Store {
         // The build is retired only once its page exists, so a failed or cancelled call
         // leaves the finished window for the next call on the same cursor.
         let page = self.artifact_pending_page(pending, owed, now, cancellation)?;
-        #[cfg(feature = "test-support")]
-        if self.artifact_builds()?.take_delivery_failure_for_tests() {
-            return Err(Error::new("CANCELLED", "test: the page was not delivered"));
-        }
         self.artifact_builds()?.remove(id);
         Ok(page)
     }

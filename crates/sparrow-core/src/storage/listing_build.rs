@@ -65,10 +65,6 @@ enum State<T> {
     Done(Result<T, Error>),
 }
 
-/// Dev-only: hold a build's thread once it has read this many entries.
-#[cfg(feature = "test-support")]
-pub(super) type Hold = (u64, Arc<dyn Fn() + Send + Sync>);
-
 struct Shared<T> {
     state: Mutex<State<T>>,
     ready: Condvar,
@@ -81,8 +77,6 @@ struct Shared<T> {
     cancellation: QueryCancellation,
     /// When a call last waited on the build: its lease runs from then.
     polled: Mutex<Instant>,
-    #[cfg(feature = "test-support")]
-    hold: Option<Hold>,
 }
 
 impl<T> Shared<T> {
@@ -120,16 +114,7 @@ impl<T> Worker<T> {
         entries: u64,
         overtaken: impl FnOnce(u64) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
-        #[cfg(feature = "test-support")]
-        let read = self.shared.read.fetch_add(1, Ordering::Relaxed) + 1;
-        #[cfg(not(feature = "test-support"))]
         self.shared.read.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "test-support")]
-        if let Some((at, hold)) = &self.shared.hold
-            && read == *at
-        {
-            hold();
-        }
         let before = self.work.get();
         let work = before.saturating_add(entries);
         self.work.set(work);
@@ -267,17 +252,7 @@ impl Drop for Running {
 pub(super) struct Builds<C, T> {
     builds: BTreeMap<String, Build<C, T>>,
     threads: Arc<Threads>,
-    started: u64,
     wait: Duration,
-    #[cfg(feature = "test-support")]
-    hold: Option<Hold>,
-    #[cfg(feature = "test-support")]
-    fail_delivery: bool,
-    #[cfg(feature = "test-support")]
-    poll_started: Option<Box<dyn FnOnce() + Send>>,
-    /// Dev-only: entries every finished build read, re-bases included.
-    #[cfg(feature = "test-support")]
-    entries: Arc<AtomicU64>,
 }
 
 impl<C, T> Default for Builds<C, T> {
@@ -285,16 +260,7 @@ impl<C, T> Default for Builds<C, T> {
         Self {
             builds: BTreeMap::new(),
             threads: Arc::default(),
-            started: 0,
             wait: BUILD_WAIT,
-            #[cfg(feature = "test-support")]
-            hold: None,
-            #[cfg(feature = "test-support")]
-            fail_delivery: false,
-            #[cfg(feature = "test-support")]
-            poll_started: None,
-            #[cfg(feature = "test-support")]
-            entries: Arc::default(),
         }
     }
 }
@@ -345,8 +311,6 @@ impl<C, T: Send + 'static> Builds<C, T> {
             total: AtomicU64::new(0),
             cancellation: QueryCancellation::default(),
             polled: Mutex::new(Instant::now()),
-            #[cfg(feature = "test-support")]
-            hold: self.hold.clone(),
         });
         let worker = Worker {
             shared: Arc::clone(&shared),
@@ -354,8 +318,6 @@ impl<C, T: Send + 'static> Builds<C, T> {
         };
         *lock(&self.threads.running) += 1;
         let running = Running(Arc::clone(&self.threads));
-        #[cfg(feature = "test-support")]
-        let entries = Arc::clone(&self.entries);
         std::thread::Builder::new()
             .name("sparrow-listing-build".into())
             .spawn(move || {
@@ -370,8 +332,6 @@ impl<C, T: Send + 'static> Builds<C, T> {
                                 "listing build failed: its thread panicked",
                             ))
                         });
-                #[cfg(feature = "test-support")]
-                entries.fetch_add(worker.shared.read.load(Ordering::Relaxed), Ordering::SeqCst);
                 *lock(&worker.shared.state) = State::Done(result);
                 worker.shared.ready.notify_all();
             })
@@ -381,7 +341,6 @@ impl<C, T: Send + 'static> Builds<C, T> {
                     format!("listing build thread refused: {error}"),
                 )
             })?;
-        self.started += 1;
         self.builds.insert(
             id.clone(),
             Build {
@@ -406,10 +365,6 @@ impl<C, T: Send + 'static> Builds<C, T> {
             .checked_add(LEASE_MS)
             .ok_or_else(|| Error::new("INVALID_ARGUMENT", "listing build deadline overflow"))?;
         *lock(&build.shared.polled) = Instant::now();
-        #[cfg(feature = "test-support")]
-        if let Some(started) = self.poll_started.take() {
-            started();
-        }
         Ok((&build.context, Waiter(Arc::clone(&build.shared))))
     }
 
@@ -439,54 +394,6 @@ impl<C, T: Send + 'static> Builds<C, T> {
     /// How long one call waits for its build.
     pub(super) fn wait(&self) -> Duration {
         self.wait
-    }
-
-    /// Dev-only: wait at most `wait` per call.
-    #[cfg(feature = "test-support")]
-    pub(super) fn set_wait_for_tests(&mut self, wait: Duration) {
-        self.wait = wait;
-    }
-
-    /// Dev-only: signal once a caller has entered a build poll.
-    #[cfg(feature = "test-support")]
-    pub(super) fn notify_poll_for_tests(&mut self, started: impl FnOnce() + Send + 'static) {
-        self.poll_started = Some(Box::new(started));
-    }
-
-    /// Dev-only: hold every later build's thread with `hold.1` once it has read `hold.0`
-    /// entries.
-    #[cfg(feature = "test-support")]
-    pub(super) fn hold_for_tests(&mut self, hold: Hold) {
-        self.hold = Some(hold);
-    }
-
-    /// Dev-only: make the next call that has a finished build fail after its page is built and
-    /// before the build is retired.
-    #[cfg(feature = "test-support")]
-    pub(super) fn fail_next_delivery_for_tests(&mut self) {
-        self.fail_delivery = true;
-    }
-
-    /// Dev-only: whether a delivery failure was requested; clears the request.
-    #[cfg(feature = "test-support")]
-    pub(super) fn take_delivery_failure_for_tests(&mut self) -> bool {
-        std::mem::take(&mut self.fail_delivery)
-    }
-
-    /// Entries every finished build has read, counting each re-base's passes.
-    #[cfg(feature = "test-support")]
-    pub(super) fn entries(&self) -> u64 {
-        self.entries.load(Ordering::SeqCst)
-    }
-
-    /// Registered builds, threads still running, and builds ever started.
-    #[cfg(feature = "test-support")]
-    pub(super) fn census(&self) -> (usize, usize, u64) {
-        (
-            self.builds.len(),
-            *lock(&self.threads.running),
-            self.started,
-        )
     }
 }
 

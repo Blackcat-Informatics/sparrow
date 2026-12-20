@@ -64,9 +64,8 @@ pub use storage::diagnostic::{
 pub use storage::durability::{
     DEFAULT_FLUSH_INTERVAL_MS, Durability, DurabilityStatus, DurabilityWatermark,
     MAX_BUFFERED_BYTES, MAX_BUFFERED_WRITES, MAX_FLUSH_INTERVAL_MS, MIN_FLUSH_INTERVAL_MS,
+    RocksWal, Wal, WalSync,
 };
-#[cfg(feature = "test-support")]
-pub use storage::eviction::RetirementBounds;
 pub use storage::eviction::{
     EvictionFrontier, EvictionLimits, EvictionReport, MAX_PINNED_MEMBERS, MAX_PINS,
 };
@@ -130,8 +129,8 @@ pub use storage::source_time::{
     EventPlacement, EventTime, EventTimeBasis, SourceTimeProfile, TimeRepresentation,
 };
 pub use storage::space::{
-    FLOOR_REFUSAL_PREFIX, FloorStatus, PAUSED_READ_STAGING_BYTES, RESERVE_REFUSAL_PREFIX,
-    ResumeSubscription, SpaceFloor,
+    FLOOR_REFUSAL_PREFIX, FloorStatus, FreeSpace, PAUSED_READ_STAGING_BYTES,
+    RESERVE_REFUSAL_PREFIX, ResumeSubscription, SpaceFloor, Statvfs,
 };
 #[cfg(feature = "test-support")]
 pub use storage::store_event_fallback_rdf_for_legacy_fixture;
@@ -152,14 +151,13 @@ pub use storage::tail_evidence::{
 pub use storage::tail_filter::{TailFilter, TailMatcher, TailSeverity};
 pub use storage::watch_registry::MAX_WATCH_REGISTRY_BYTES;
 pub use storage::{
-    Artifact, Config, Error, INLINE_ARTIFACT_BYTES, OpenPhase, Pin, QUERY_SCOPE_PROFILE,
-    QUERY_SCOPE_WORKSPACE_BYTES, RETENTION_MS, Record, RetentionWaker, StagingObserver,
-    StagingRefusal, Store, UnarchivedRetirement,
+    Artifact, Config, Error, INLINE_ARTIFACT_BYTES, OpenOptions, OpenPhase, Pin,
+    QUERY_SCOPE_PROFILE, QUERY_SCOPE_WORKSPACE_BYTES, RETENTION_MS, Record, RetentionWaker,
+    StagingObserver, StagingRefusal, Store, UnarchivedRetirement,
 };
 #[cfg(feature = "test-support")]
 pub use storage::{
-    OwnerSummaryAudit, SourceCountAudit, StoreCounterAudit, lower_owner_summary_for_legacy_fixture,
-    remove_payload_index_for_legacy_fixture, remove_source_summary_for_legacy_fixture,
-    remove_store_counters_for_legacy_fixture,
+    lower_owner_summary_for_legacy_fixture, remove_payload_index_for_legacy_fixture,
+    remove_source_summary_for_legacy_fixture, remove_store_counters_for_legacy_fixture,
 };
 pub use text::resolve_text_analyzer;

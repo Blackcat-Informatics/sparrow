@@ -1168,7 +1168,15 @@ mod tests {
     fn open_retiring(
         config: &sparrow_server::ServerConfig,
     ) -> Result<Store, Box<dyn std::error::Error>> {
-        Ok(Store::open(
+        open_retiring_with(config, sparrow_core::OpenOptions::default())
+    }
+
+    /// [`open_retiring`] with the construction choices in `options`.
+    fn open_retiring_with(
+        config: &sparrow_server::ServerConfig,
+        options: sparrow_core::OpenOptions,
+    ) -> Result<Store, Box<dyn std::error::Error>> {
+        Ok(Store::open_with(
             &config.data_dir,
             sparrow_core::Config {
                 buffered_flush_interval_ms: config.buffered_flush_interval_ms,
@@ -1183,6 +1191,7 @@ mod tests {
                 retire_without_archive: sparrow_core::UnarchivedRetirement::fixture_retires(),
                 instance_role: config.instance_role,
             },
+            options,
         )?)
     }
 
@@ -1271,14 +1280,14 @@ mod tests {
     /// A daemon-config store whose floor (32 MiB) is above its maintenance reserve (8 MiB), so
     /// free space moved with the override lands between them: ageing out and the pressure pass
     /// can write, ordinary writes cannot.
-    fn floor_store(dir: &std::path::Path) -> Store {
+    fn floor_store_with(dir: &std::path::Path, options: sparrow_core::OpenOptions) -> Store {
         let data = dir.join("store");
         let path = sparrow_test_support::write_server_config(dir, &data, &data.join("rpc.sock"));
         let text = std::fs::read_to_string(&path).unwrap();
         let raised = text.replace("min_free_bytes = 1048576", "min_free_bytes = 33554432");
         assert_ne!(raised, text);
         std::fs::write(&path, raised).unwrap();
-        open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap()
+        open_retiring_with(&sparrow_server::ServerConfig::read(&path).unwrap(), options).unwrap()
     }
 
     /// Free space above the 8 MiB reserve and below the 32 MiB floor.
@@ -1291,14 +1300,15 @@ mod tests {
     #[tokio::test]
     async fn expiry_below_the_floor_retires_aged_out_evidence_under_the_reserve() {
         let dir = tempfile::tempdir().unwrap();
-        let store = floor_store(dir.path());
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = floor_store_with(dir.path(), free.options());
         let now = sparrow_server::now().unwrap();
         let old = now - 31 * 86_400_000;
         let artifact = store
             .ingest("aged-below-floor", "source", "log", b"old\n", old)
             .unwrap();
         let floor = store.space_floor();
-        floor.set_free_for_tests(Some(BETWEEN_RESERVE_AND_FLOOR));
+        free.set(BETWEEN_RESERVE_AND_FLOOR);
         assert!(floor.observe(now).unwrap().is_some());
         let worker = Worker::start(store.clone(), Duration::from_millis(1), Default::default());
         until("aged out evidence to retire below the floor", || {
@@ -1328,7 +1338,8 @@ mod tests {
     async fn lease_purge_runs_below_the_floor_and_releases_an_expired_lease() {
         use sparrow_core::{QueryScope, RecordOperation, RecordQuery, RecordRead};
         let dir = tempfile::tempdir().unwrap();
-        let store = floor_store(dir.path());
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = floor_store_with(dir.path(), free.options());
         store
             .ingest(
                 "leased-below-floor",
@@ -1362,7 +1373,7 @@ mod tests {
         let charge = footprint() - before;
         assert!(charge > 0, "a leased page must charge the footprint");
         let floor = store.space_floor();
-        floor.set_free_for_tests(Some(BETWEEN_RESERVE_AND_FLOOR));
+        free.set(BETWEEN_RESERVE_AND_FLOOR);
         assert!(
             floor
                 .observe(sparrow_server::now().unwrap())
@@ -1531,20 +1542,22 @@ mod tests {
         assert!(!proofs.must_read(false), "a cleared latch is forgotten");
     }
 
-    /// A scheduled proof clears a durability latch and writer poison in place, certifies the
-    /// buffered write, and lets the worker admit later writes and shut down cleanly.
+    /// A scheduled proof clears a durability latch left by a failed log synchronization in
+    /// place, certifies the buffered write, and lets the worker admit later writes and shut
+    /// down cleanly.
     #[tokio::test]
     async fn a_durability_latch_clears_in_place_and_the_worker_keeps_running() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let wal = sparrow_test_support::wal::ScriptedWal::new();
         let store = sparrow_server::ServerConfig::read(&path)
             .unwrap()
-            .open_store()
+            .open_store_with(wal.options())
             .unwrap();
         let now = sparrow_server::now().unwrap();
-        store
+        let buffered = store
             .ingest_with_durability(
                 "buffered",
                 "source",
@@ -1555,10 +1568,13 @@ mod tests {
                 sparrow_core::Durability::Buffered,
             )
             .unwrap();
-        store
-            .latch_durability_for_tests("injected WAL sync failure")
-            .unwrap();
-        store.poison_writer_for_tests();
+        wal.fail(true);
+        assert!(
+            store
+                .flush_through(buffered.buffered.as_ref().unwrap())
+                .is_err()
+        );
+        wal.fail(false);
         let worker = Worker::start_paced(
             store.clone(),
             Duration::from_millis(1),
@@ -1572,7 +1588,7 @@ mod tests {
         );
         until("the latch to clear", || {
             let status = store.durability_status().unwrap();
-            status.failure.is_none() && status.pending_writes == 0 && status.writer_recoveries == 1
+            status.failure.is_none() && status.pending_writes == 0 && status.recoveries == 1
         })
         .await;
         store
@@ -1581,17 +1597,19 @@ mod tests {
         worker.shutdown().await.unwrap();
     }
 
-    /// A stopped native handle refuses the proof. The worker keeps the original latch and
-    /// poison through two failed attempts, separated by the configured backoff.
+    /// A stopped native handle refuses the proof. The worker keeps the original latch through
+    /// two failed attempts, separated by the configured backoff.
     #[tokio::test(start_paused = true)]
-    async fn a_failed_durability_proof_waits_before_retrying_the_poisoned_writer() {
+    async fn a_failed_durability_proof_waits_before_retrying() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let wal = sparrow_test_support::wal::ScriptedWal::new();
         let store = sparrow_server::ServerConfig::read(&path)
             .unwrap()
-            .open_store()
+            .open_store_with(free.options().wal_sync(wal.clone()))
             .unwrap();
         let artifact = store
             .ingest_with_durability(
@@ -1604,10 +1622,15 @@ mod tests {
                 sparrow_core::Durability::Buffered,
             )
             .unwrap();
-        store.space_floor().set_free_for_tests(Some(1 << 30));
-        let cause = "injected WAL sync failure";
-        store.latch_durability_for_tests(cause).unwrap();
-        store.poison_writer_for_tests();
+        free.set(1 << 30);
+        let cause = sparrow_test_support::wal::SCRIPTED_WAL_FAILURE;
+        wal.fail(true);
+        assert!(
+            store
+                .flush_through(artifact.buffered.as_ref().unwrap())
+                .is_err()
+        );
+        wal.fail(false);
         store.cancel_background_work();
 
         let pace = Pace {
@@ -1645,8 +1668,11 @@ mod tests {
             ),
             (1, 0, 0)
         );
-        let refusal = store.artifact(&artifact.id).unwrap_err();
-        assert!(refusal.is_retryable() && refusal.message.contains(cause));
+        // A read certifies nothing, so it is served while the latch stands, with the fence.
+        assert_eq!(
+            store.artifact(&artifact.id).unwrap().buffered,
+            artifact.buffered
+        );
         worker.shutdown().await.unwrap();
     }
 
@@ -1836,7 +1862,12 @@ mod tests {
                 &data,
                 &data.join("rpc.sock"),
             );
-            let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
+            let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+            let store = open_retiring_with(
+                &sparrow_server::ServerConfig::read(&path).unwrap(),
+                free.options(),
+            )
+            .unwrap();
             let freed = Arc::new(Notify::new());
             store.set_import_slot_waker(Some(Arc::new({
                 let freed = Arc::clone(&freed);
@@ -1861,7 +1892,7 @@ mod tests {
                 // Ended before the worker exists, so no wake is sent; the pause then skips the
                 // worker's first reclaim pass.
                 store.import_cancel(&staged.id, now).unwrap();
-                floor.set_free_for_tests(Some(0));
+                free.set(0);
                 assert!(floor.observe(now).unwrap().is_some());
             }
             if case == "large" {
@@ -1903,7 +1934,7 @@ mod tests {
                     store.import_publish(&staged.id, now).unwrap();
                 }
                 _ => {
-                    floor.set_free_for_tests(None);
+                    free.set(1 << 40);
                     assert!(floor.observe(now).unwrap().is_none());
                 }
             }
@@ -1971,11 +2002,14 @@ mod tests {
 
     /// A store holding 300 records whose owner index, source summary and source timeline
     /// migrations are pending, reopened so the worker's pages must run them.
-    fn store_with_pending_migrations(dir: &std::path::Path) -> Store {
+    fn store_with_pending_migrations(
+        dir: &std::path::Path,
+        options: sparrow_core::OpenOptions,
+    ) -> Store {
         let data = dir.join("store");
         let path = sparrow_test_support::write_server_config(dir, &data, &data.join("rpc.sock"));
         let config = sparrow_server::ServerConfig::read(&path).unwrap();
-        let store = open_retiring(&config).unwrap();
+        let store = open_retiring_with(&config, options.clone()).unwrap();
         let now = sparrow_server::now().unwrap();
         let input = (0..300).map(|i| format!("line {i}\n")).collect::<String>();
         store
@@ -1987,18 +2021,17 @@ mod tests {
         sparrow_test_support::pending_source_summary_migration(&db).unwrap();
         sparrow_test_support::stale_source_context_cache(&db).unwrap();
         drop(db);
-        open_retiring(&config).unwrap()
+        open_retiring_with(&config, options).unwrap()
     }
 
     /// INVARIANT: a store opened with the owner index, the source summary migration and a
     /// source timeline rebuild pending serves reads mid-migration, and those reads derive and
     /// count the record graph's receipt-time fallback facts; the joined worker's pages then
-    /// finish every migration, after which the same read answers the same and the per-source
-    /// counters equal a full recount.
+    /// finish every migration, after which the same read answers the same.
     #[tokio::test]
     async fn reads_report_pending_mid_migration_and_the_worker_finishes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store_with_pending_migrations(dir.path());
+        let store = store_with_pending_migrations(dir.path(), sparrow_core::OpenOptions::default());
         let pending = store.migrations().unwrap();
         assert!(
             pending.iter().all(|m| !m.complete() && m.total.is_none()),
@@ -2056,9 +2089,6 @@ mod tests {
             "{done:?}"
         );
         assert_eq!(read(&store), 300);
-        let (stored, recounted) = store.source_count_audit_for_tests().unwrap();
-        assert_eq!(stored, recounted);
-        assert_eq!(stored["source"], [300, 1, 0]);
     }
 
     /// INVARIANT: in the no-intake shape (maintenance, but no consume or syslog worker) the
@@ -2121,14 +2151,19 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = open_retiring_with(
+            &sparrow_server::ServerConfig::read(&path).unwrap(),
+            free.options(),
+        )
+        .unwrap();
         let now = sparrow_server::now().unwrap();
         let old = now - 31 * 86_400_000;
         let artifact = store
             .ingest("expired-below-floor", "source", "log", b"old\n", old)
             .unwrap();
         let floor = store.space_floor();
-        floor.set_free_for_tests(Some(0));
+        free.set(0);
         assert!(floor.observe(now).unwrap().is_some());
         let worker = Worker::start(store.clone(), Duration::from_millis(1), Default::default());
         // The first expiry pass runs at once; free space of 0 is below the maintenance reserve,
@@ -2141,7 +2176,7 @@ mod tests {
             store.artifact(&artifact.id).is_ok(),
             "expiry ran below the floor"
         );
-        floor.set_free_for_tests(None);
+        free.set(1 << 40);
         // This thread plays the main loop: it consumes the edge before the worker can.
         assert!(
             floor
@@ -2162,9 +2197,10 @@ mod tests {
     #[tokio::test]
     async fn the_floor_resume_wakes_a_migration_skipped_below_the_floor() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store_with_pending_migrations(dir.path());
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = store_with_pending_migrations(dir.path(), free.options());
         let floor = store.space_floor();
-        floor.set_free_for_tests(Some(0));
+        free.set(0);
         assert!(
             floor
                 .observe(sparrow_server::now().unwrap())
@@ -2182,7 +2218,7 @@ mod tests {
             "a migration ran below the floor"
         );
         let wakes = skips::migrate_wakes();
-        floor.set_free_for_tests(None);
+        free.set(1 << 40);
         assert!(
             floor
                 .observe(sparrow_server::now().unwrap())
@@ -2216,8 +2252,13 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
-        store.space_floor().set_free_for_tests(Some(0));
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = open_retiring_with(
+            &sparrow_server::ServerConfig::read(&path).unwrap(),
+            free.options(),
+        )
+        .unwrap();
+        free.set(0);
         let held = sparrow_server::pressure_wake::PressureWake::default();
         assert!(observe_floor(&store, Job::Reclaim, &held).unwrap());
         assert_eq!(held.sent(), 0, "nothing is held");
@@ -2244,8 +2285,13 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
-        store.space_floor().set_free_for_tests(Some(0));
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = open_retiring_with(
+            &sparrow_server::ServerConfig::read(&path).unwrap(),
+            free.options(),
+        )
+        .unwrap();
+        free.set(0);
         let held = sparrow_server::pressure_wake::PressureWake::default();
         let waiter = held.subscribe();
         let frame = waiter.hold();

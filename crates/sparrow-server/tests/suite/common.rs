@@ -3517,16 +3517,29 @@ pub(crate) fn set_limits(units: usize) -> sparrow_core::EvictionLimits {
     }
 }
 
+/// Store options whose retirement share is [`set_limits`] for `units` records.
+pub(crate) fn set_options(units: usize) -> sparrow_core::OpenOptions {
+    sparrow_core::OpenOptions::default()
+        .retirement(set_limits(units), 1024)
+        .unwrap()
+}
+
+/// A daemon whose import bound admits 20 one-chunk records.
 pub(crate) async fn set_harness(dir: &Path) -> SetHarness {
-    set_harness_with(dir, Default::default(), |config| {
-        let store = config.open_store().unwrap();
-        let bounds = store
-            .scale_retirement_for_tests(set_limits(20), 1024)
-            .unwrap();
-        assert_eq!(bounds.import_bytes, 20 * 65_536);
-        store
+    scaled_harness(dir, 20).await
+}
+
+/// A daemon whose import bound and retirement row budget admit `units` one-chunk records.
+async fn scaled_harness(dir: &Path, units: usize) -> SetHarness {
+    let harness = set_harness_with(dir, Default::default(), |config| {
+        config.open_store_with(set_options(units)).unwrap()
     })
-    .await
+    .await;
+    assert_eq!(
+        harness.client.discovery().max_import_bytes,
+        units as u64 * 65_536
+    );
+    harness
 }
 
 pub(crate) async fn set_harness_with(
@@ -3694,13 +3707,21 @@ impl SetHarness {
         sparrow_client::Client::connect(&self.socket).await.unwrap()
     }
 
-    /// Scale the import bound and the retirement row budget to `units` one-chunk records.
-    pub(crate) fn scale(&self, units: usize) {
-        let bounds = self
-            .store
-            .scale_retirement_for_tests(set_limits(units), 1024)
-            .unwrap();
-        assert_eq!(bounds.import_bytes, units as u64 * 65_536);
+    /// Restart the daemon on the same store with the import bound and the retirement row
+    /// budget scaled to `units` one-chunk records. Claims and staged drafts persist.
+    pub(crate) async fn restart_scaled(self, units: usize) -> SetHarness {
+        let dir = self.producer.parent().unwrap().to_path_buf();
+        let Self {
+            store,
+            client,
+            root,
+            _serving: serving,
+            ..
+        } = self;
+        drop((client, root, store));
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        scaled_harness(&dir, units).await
     }
 
     /// The claim's private source file, opened as the part upload reads it.

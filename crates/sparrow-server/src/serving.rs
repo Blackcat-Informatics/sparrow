@@ -318,6 +318,7 @@ mod tests {
         socket: std::path::PathBuf,
         rpc: Rpc,
         floor: sparrow_core::SpaceFloor,
+        free: Arc<sparrow_test_support::free_space::ScriptedFree>,
         store: sparrow_core::Store,
         stop: Option<oneshot::Sender<()>>,
         served: tokio::task::JoinHandle<Result<(), Box<dyn Error>>>,
@@ -330,9 +331,10 @@ mod tests {
         let data = dir.path().join("store");
         let socket = data.join("rpc.sock");
         let config = sparrow_test_support::write_server_config(dir.path(), &data, &socket);
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
         let store = crate::ServerConfig::read(&config)
             .unwrap()
-            .open_store()
+            .open_store_with(free.options())
             .unwrap();
         let connections = Ceiling::new("RPC connection ceiling", 8);
         let rpc = Rpc::new(store.clone(), Arc::new(Semaphore::new(8)), 100)
@@ -365,6 +367,7 @@ mod tests {
         });
         Fixture {
             floor: store.space_floor().clone(),
+            free,
             store,
             _dir: dir,
             socket,
@@ -378,12 +381,12 @@ mod tests {
     impl Fixture {
         /// Pause the floor the way a nearly full volume does, and let the daemon observe it.
         fn pause(&self) {
-            self.floor.set_free_for_tests(Some(0));
+            self.free.set(0);
             assert!(self.floor.observe(1_000).unwrap().is_some());
         }
 
         fn resume(&self) {
-            self.floor.set_free_for_tests(None);
+            self.free.set(1 << 40);
             assert!(self.floor.observe(2_000).unwrap().is_none());
         }
 
@@ -536,12 +539,12 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(fixture.lines.borrow().is_empty());
-            fixture.floor.set_free_for_tests(Some(0));
+            fixture.free.set(0);
             tokio::time::advance(SPACE_CHECK_INTERVAL).await;
             reached(&fixture, 1).await;
             assert!(fixture.lines.borrow()[0].contains("still accepting connections"));
             assert!(fixture.floor.paused());
-            fixture.floor.set_free_for_tests(None);
+            fixture.free.set(1 << 40);
             tokio::time::advance(SPACE_CHECK_INTERVAL).await;
             reached(&fixture, 2).await;
             assert!(fixture.lines.borrow()[1].contains("free space restored"));

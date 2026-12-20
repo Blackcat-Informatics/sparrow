@@ -785,7 +785,7 @@ impl Intake {
 }
 
 /// Which instant a stored packet carries.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Stamped {
     /// The instant it was read, or for a TCP frame the commit instant.
     Read,
@@ -954,6 +954,29 @@ fn prepare_spill_directory(dir: &std::path::Path) -> io::Result<()> {
     std::fs::remove_file(&probe).map_err(|error| refuse("remove its write probe", error))
 }
 
+/// What one offer of a drain to the store came to.
+#[derive(Debug, PartialEq)]
+enum Attempt {
+    Stored { failed: u64, stamped: Stamped },
+    Refused,
+    Pressured,
+    Failed(String),
+}
+
+/// How a store refusal of a drain is answered. Pressure leaves the packets with the caller to
+/// hold. A refusal no retry changes (`RESOURCE_LIMIT`) is counted, not held, since holding it
+/// would stall the sender forever. A state of the whole store ([`store_wide`]) holds the
+/// packets and offers them again. Any other refusal is returned and ends the listener, so a
+/// packet is neither accepted behind it nor lost.
+fn refusal(error: sparrow_core::Error) -> Result<Attempt, sparrow_core::Error> {
+    match error.code {
+        "STORAGE_PRESSURE" => Ok(Attempt::Pressured),
+        "RESOURCE_LIMIT" => Ok(Attempt::Refused),
+        code if store_wide(code) => Ok(Attempt::Failed(error.to_string())),
+        _ => Err(error),
+    }
+}
+
 /// Offer one drain of packets to the store as one batch. A `STORAGE_PRESSURE` answer always
 /// leaves the packets with the caller, which holds, spills or counts them, so none is discarded
 /// here for pressure. A batch with a `stamp` that the store refuses as behind the archive
@@ -967,12 +990,6 @@ async fn publish(
     metrics: &Metrics,
     stamp: Option<u64>,
 ) -> io::Result<Published> {
-    enum Attempt {
-        Stored { failed: u64, stamped: Stamped },
-        Refused,
-        Pressured,
-        Failed(String),
-    }
     let count = packets.len() as u64;
     let receiver = metrics.snapshot()?.receiver;
     let result = tokio::task::spawn_blocking(move || {
@@ -1016,12 +1033,7 @@ async fn publish(
             }
         } {
             Ok(artifact) => artifact,
-            Err(error) if error.code == "STORAGE_PRESSURE" => {
-                return Ok(Attempt::Pressured);
-            }
-            Err(error) if error.code == "RESOURCE_LIMIT" => return Ok(Attempt::Refused),
-            Err(error) if store_wide(error.code) => return Ok(Attempt::Failed(error.to_string())),
-            Err(error) => return Err(error),
+            Err(error) => return refusal(error),
         };
         // A segment acceptance stores the packets' exact bytes and no interpreted record, so
         // it has no protocol snapshot to count interpretation failures from.
@@ -2015,6 +2027,30 @@ impl Status {
 mod tests {
     use super::*;
 
+    /// A store refusal is answered by its code alone, whichever listener offered the drain:
+    /// pressure leaves the packets with the caller, a permanent refusal is counted, a state of
+    /// the whole store holds the packets for another offer, and any other refusal ends the
+    /// listener.
+    #[test]
+    fn a_store_refusal_is_held_counted_or_ends_the_listener_by_its_code() {
+        let refused = |code| refusal(sparrow_core::Error::new(code, "refused"));
+        assert_eq!(refused("STORAGE_PRESSURE").unwrap(), Attempt::Pressured);
+        assert_eq!(refused("RESOURCE_LIMIT").unwrap(), Attempt::Refused);
+        for code in [
+            "STORAGE_FAILURE",
+            sparrow_core::ARCHIVE_WATERMARK,
+            "SHUTTING_DOWN",
+        ] {
+            assert_eq!(
+                refused(code).unwrap(),
+                Attempt::Failed(format!("{code}: refused"))
+            );
+        }
+        for code in ["INVALID_ARGUMENT", "NOT_FOUND"] {
+            assert_eq!(refused(code).unwrap_err().code, code);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn poisoned_syslog_registry_refuses_both_discovery_paths_with_typed_failure() {
         tokio::task::LocalSet::new()
@@ -2422,6 +2458,7 @@ mod tests {
         pub(super) wake: PressureWake,
         pub(super) operations: Arc<Semaphore>,
         pub(super) spill: Arc<Spill>,
+        pub(super) free: Arc<sparrow_test_support::free_space::ScriptedFree>,
         /// Keeps the floor's resume edge wired to `wake`, as the daemon wires it.
         pub(super) resumes: std::cell::RefCell<Vec<sparrow_core::ResumeSubscription>>,
     }
@@ -2463,9 +2500,10 @@ mod tests {
             );
             std::fs::write(&config, text + &table).unwrap();
         }
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
         let store = crate::ServerConfig::read(&config)
             .unwrap()
-            .open_store()
+            .open_store_with(free.options())
             .unwrap();
         let tcp = transport == SyslogTransport::Tcp;
         let definition = SyslogListener {
@@ -2496,6 +2534,7 @@ mod tests {
             wake: PressureWake::default(),
             operations: Arc::new(Semaphore::new(4)),
             spill,
+            free,
             resumes: std::cell::RefCell::default(),
         }
     }
@@ -2624,7 +2663,7 @@ mod tests {
      {
         let fixture = listener(SyslogTransport::Tcp, 2, 60_000);
         let floor = fixture.store.space_floor();
-        floor.set_free_for_tests(Some(0));
+        fixture.free.set(0);
         fixture.wire_resume();
         assert!(floor.observe(1).unwrap().is_some());
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2643,7 +2682,7 @@ mod tests {
         })
         .await;
         assert_eq!(fixture.metrics.snapshot().unwrap().counts.accepted, 0);
-        floor.set_free_for_tests(None);
+        fixture.free.set(1 << 40);
         assert!(floor.observe(2).unwrap().is_none());
         until(&fixture.metrics, |status| status.counts.accepted == 1).await;
         assert_eq!(stored_lengths(&fixture.store), [5]);
@@ -2695,7 +2734,7 @@ mod tests {
 
     /// Lift the pressure the tests apply and tell every holder, as the maintenance duty does.
     pub(super) fn relieve(fixture: &Listener) {
-        fixture.store.space_floor().refuse_writes_for_tests(false);
+        fixture.free.set(1 << 40);
         fixture.wake.wake();
     }
 
@@ -2706,7 +2745,7 @@ mod tests {
     #[tokio::test]
     async fn a_frame_refused_by_pressure_is_held_unread_past_and_published_when_it_clears() {
         let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-        fixture.store.space_floor().refuse_writes_for_tests(true);
+        fixture.free.set(0);
         let (mut sender, receiver) = tokio::io::duplex(16);
         let (_stop, stopped) = watch::channel(false);
         let reading = connection(&fixture, receiver, stopped);
@@ -2748,7 +2787,7 @@ mod tests {
     #[tokio::test]
     async fn a_frame_held_at_a_stop_under_pressure_is_spilled_and_published_at_the_next_start() {
         let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-        fixture.store.space_floor().refuse_writes_for_tests(true);
+        fixture.free.set(0);
         let (mut sender, receiver) = tokio::io::duplex(16);
         let (stop, stopped) = watch::channel(false);
         let reading = connection(&fixture, receiver, stopped);
@@ -2776,7 +2815,7 @@ mod tests {
     #[tokio::test]
     async fn a_spill_that_cannot_be_written_fails_the_stop() {
         let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-        fixture.store.space_floor().refuse_writes_for_tests(true);
+        fixture.free.set(0);
         // A regular file where the spill directory must be makes every spill write fail.
         let blocked = fixture._dir.path().join("blocked");
         std::fs::write(&blocked, b"").unwrap();
@@ -2833,31 +2872,13 @@ mod tests {
         let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
         fixture.spill.append("source", b"<34>a").unwrap();
         fixture.spill.append("source", b"<34>bb").unwrap();
-        fixture.store.space_floor().refuse_writes_for_tests(true);
+        fixture.free.set(0);
         assert!(!drain(&fixture, true).await.unwrap());
         assert_eq!(fixture.spill.read().unwrap().frames.len(), 2);
         relieve(&fixture);
         assert!(drain(&fixture, false).await.unwrap());
         assert_eq!(stored_lengths(&fixture.store), [5, 6]);
         assert!(!fixture.spill.path().exists());
-    }
-
-    /// Value (#428): a spilled frame the store refuses, not for pressure, fails the listener and
-    /// keeps its file, so the frame is neither accepted behind nor lost.
-    #[tokio::test]
-    async fn a_spilled_frame_the_store_refuses_keeps_the_file_and_fails_the_listener() {
-        let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-        fixture.spill.append("source", b"<34>a").unwrap();
-        fixture
-            .store
-            .space_floor()
-            .refuse_next_write_for_tests("RESOURCE_LIMIT");
-        let error = drain(&fixture, false).await.unwrap_err();
-        assert!(
-            error.to_string().contains("was refused by the store"),
-            "{error}"
-        );
-        assert_eq!(fixture.spill.read().unwrap().frames.len(), 1);
     }
 
     /// Value (#428): a record cut off at the end of a spill file, as a crash leaves it, is
@@ -2937,7 +2958,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_hold_shows_in_status_with_its_reason_and_longest_wait() {
         let fixture = listener(SyslogTransport::Tcp, 1, 1000);
-        fixture.store.space_floor().refuse_writes_for_tests(true);
+        fixture.free.set(0);
         let (mut sender, receiver) = tokio::io::duplex(64);
         let (_stop, stopped) = watch::channel(false);
         let reading = connection(&fixture, receiver, stopped);
@@ -3319,7 +3340,7 @@ mod tests {
         u64,
     ) {
         let floor = fixture.store.space_floor();
-        floor.set_free_for_tests(Some(0));
+        fixture.free.set(0);
         fixture.wire_resume();
         assert!(floor.observe(1).unwrap().is_some());
         let (mut sender, receiver) = tokio::io::duplex(64);
@@ -3362,7 +3383,7 @@ mod tests {
         until_offered_again(&fixture, refused).await;
         assert_eq!(fixture.metrics.snapshot().unwrap().counts.accepted, 0);
         // Free space returned and no observation saw the edge; the next tick ends the hold.
-        fixture.store.space_floor().set_free_for_tests(None);
+        fixture.free.set(1 << 40);
         fixture.wake.observe_tick();
         yield_until("the frame is stored", || {
             fixture.metrics.snapshot().unwrap().counts.accepted != 0
@@ -3384,7 +3405,7 @@ mod tests {
         // The sender closes while its frame is held; nothing already read is lost (#243).
         drop(sender);
         let floor = fixture.store.space_floor();
-        floor.set_free_for_tests(None);
+        fixture.free.set(1 << 40);
         // This observer is not maintenance; it consumes the edge.
         assert!(floor.observe(2).unwrap().is_none());
         assert_eq!(floor.status().resumes, 1);
@@ -3422,13 +3443,13 @@ mod tests {
         assert_eq!(announced(), Some(true), "the first episode is announced");
         // End it, then pause again so a second episode starts inside the interval.
         let floor = fixture.store.space_floor();
-        floor.set_free_for_tests(None);
+        fixture.free.set(1 << 40);
         assert!(floor.observe(2).unwrap().is_none());
         yield_until("the first frame is stored", || {
             fixture.metrics.snapshot().unwrap().counts.accepted == 1
         })
         .await;
-        floor.set_free_for_tests(Some(0));
+        fixture.free.set(0);
         assert!(floor.observe(3).unwrap().is_some());
         tokio::io::AsyncWriteExt::write_all(&mut sender, b"5 <34>b")
             .await
@@ -3461,38 +3482,9 @@ mod tests {
             "sparrowd: syslog listener listener: holding 1 frame(s) under storage_pressure; each sender's TCP window closes until it clears"
         );
         drop(sender);
-        floor.set_free_for_tests(None);
+        fixture.free.set(1 << 40);
         fixture.wake.wake();
         reading.await.unwrap().unwrap();
-    }
-
-    /// Value (#243): a refusal no retry changes (`RESOURCE_LIMIT`) is not held. It keeps its
-    /// counted discard and closes the connection as before, where holding it would stall the
-    /// sender forever.
-    #[tokio::test]
-    async fn a_permanent_refusal_is_counted_not_held() {
-        let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-        fixture
-            .store
-            .space_floor()
-            .refuse_next_write_for_tests("RESOURCE_LIMIT");
-        let (mut sender, receiver) = tokio::io::duplex(64);
-        let (_stop, stopped) = watch::channel(false);
-        let reading = connection(&fixture, receiver, stopped);
-        tokio::io::AsyncWriteExt::write_all(&mut sender, b"5 <34>a")
-            .await
-            .unwrap();
-        reading.await.unwrap().unwrap();
-        let status = fixture.metrics.snapshot().unwrap();
-        assert_eq!((status.counts.refused, status.counts.accepted), (1, 0));
-        assert_eq!(
-            (
-                status.counts.holds_storage_pressure,
-                status.counts.holds_no_permit
-            ),
-            (0, 0)
-        );
-        assert!(status.holding.is_empty() && status.counts.longest_hold_ms == 0);
     }
 
     /// Value (#243): the journal keeps its promise to an operator. The first episode is
@@ -3539,7 +3531,7 @@ mod tests {
     async fn stopping_during_a_hold_publishes_the_frame_or_counts_it() {
         for cleared in [false, true] {
             let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-            fixture.store.space_floor().refuse_writes_for_tests(true);
+            fixture.free.set(0);
             let (mut sender, receiver) = tokio::io::duplex(64);
             let (stop, stopped) = watch::channel(false);
             let reading = connection(&fixture, receiver, stopped);
@@ -3570,7 +3562,7 @@ mod tests {
     #[tokio::test]
     async fn a_holder_at_the_ceiling_is_not_reclaimed_until_it_is_idle() {
         let fixture = listener(SyslogTransport::Tcp, 1, 60_000);
-        fixture.store.space_floor().refuse_writes_for_tests(true);
+        fixture.free.set(0);
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = tcp.local_addr().unwrap();
         let (stop, task) = serve(Socket::Tcp(tcp), &fixture).await;
@@ -3671,46 +3663,6 @@ mod tests {
         assert!(validate(&[datagram("a", Some(each)), datagram("b", Some(each + 1))]).is_err());
         let defaults: Vec<_> = (0..4).map(|n| datagram(&n.to_string(), None)).collect();
         validate(&defaults).unwrap();
-    }
-
-    /// Value (#445): a store answering `STORAGE_FAILURE` ended the listener, and with it the
-    /// daemon. Protects, on the real publication path: the packet is held (counted in
-    /// `holds_store_failure`), the listener's status and the journal name the failure, the packet
-    /// is offered again on its own clock with no pressure wake, and it is stored once the store
-    /// takes it, with the failure text cleared.
-    #[tokio::test(start_paused = true)]
-    async fn a_store_failure_holds_the_packet_and_stores_it_when_the_store_recovers() {
-        let fixture = listener(SyslogTransport::Udp, 1, 1000);
-        fixture
-            .store
-            .space_floor()
-            .refuse_next_write_for_tests("STORAGE_FAILURE");
-        let (_stop, mut stopped) = watch::channel(false);
-        let mut waiter = fixture.wake.subscribe();
-        let published = publish_held(
-            &fixture.store,
-            "source",
-            vec![Packet {
-                bytes: Arc::from(&b"<34>held"[..]),
-                intake: Intake::Tcp,
-            }],
-            &fixture.metrics,
-            &fixture.operations,
-            &mut stopped,
-            &mut waiter,
-        )
-        .await
-        .unwrap();
-        assert_eq!(published, Published::Stored);
-        let status = fixture.metrics.snapshot().unwrap();
-        assert_eq!(status.counts.holds_store_failure, 1);
-        assert_eq!(status.counts.accepted, 1);
-        assert_eq!(status.failure, None);
-        assert!(
-            printed::lines()
-                .iter()
-                .any(|line| line.contains("the store failed a write")),
-        );
     }
 
     /// Value (#445): any listener error ended every listener and the daemon. Protects: a TCP

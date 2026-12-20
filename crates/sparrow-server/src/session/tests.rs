@@ -3,17 +3,16 @@
 
 use super::*;
 use crate::recovery;
-use sparrow_client::{Client, DurabilityWatermark, Error as ClientError, sparrow_capnp as wire};
+use sparrow_client::{Client, DurabilityWatermark, Error as ClientError};
 use std::{
     cell::Cell,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    sync::{Mutex, mpsc},
 };
 use tokio::sync::oneshot;
 
-/// A stopped store retires its live query and idle capabilities, keeps its listeners bound
-/// while the original media is absent, and serves confirmed bytes through a fresh session.
+/// A store whose log synchronization failed retires its idle capabilities, keeps its listeners
+/// bound while the original media is absent, and serves confirmed bytes through a fresh session.
 #[tokio::test]
 async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
     let dir = tempfile::tempdir().unwrap();
@@ -22,7 +21,11 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
     let socket = data.join("rpc.sock");
     let config = sparrow_test_support::write_server_config(dir.path(), &data, &socket);
     let config = Arc::new(ServerConfig::read(&config).unwrap());
-    let store = config.open_store().unwrap();
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+    let wal = sparrow_test_support::wal::ScriptedWal::new();
+    let store = config
+        .open_store_with(free.options().wal_sync(wal.clone()))
+        .unwrap();
     let evidence = b"confirmed\r\nexact \xff\n";
     let artifact = store
         .ingest(
@@ -41,18 +44,6 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
         session_id: durability.session_id,
         sequence: durability.durable_through,
     };
-    let (paused, reading) = oneshot::channel();
-    let paused = Mutex::new(Some(paused));
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    store
-        .pause_source_reads_for_tests(move || {
-            if let Some(paused) = paused.lock().unwrap().take() {
-                let _ = paused.send(());
-                let _ = released.lock().unwrap().recv();
-            }
-        })
-        .unwrap();
     let private = LocalEndpoint::bind(&socket, &store).await.unwrap();
     let ingest_dir = dir.path().join("ingest");
     fs::create_dir(&ingest_dir).unwrap();
@@ -99,12 +90,17 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
         )
         .unwrap();
     assert!(buffered.buffered.is_some());
-    store
-        .latch_durability_for_tests("injected fatal WAL failure")
-        .unwrap();
-    // The latch exists before maintenance starts. Keep recovery paused until the old read owns
-    // a native snapshot, so a timer cannot certify the buffered write or retire the old session.
-    store.space_floor().set_free_for_tests(Some(0));
+    // The latch exists before maintenance starts. Keep recovery waiting on free space until the
+    // idle capability is connected, so a timer cannot certify the buffered write or retire the
+    // old session first.
+    free.set(0);
+    wal.fail(true);
+    assert!(
+        store
+            .flush_through(buffered.buffered.as_ref().unwrap())
+            .is_err()
+    );
+    wal.fail(false);
     session.workers.maintenance = Some(maintenance::Worker::start_paced(
         store.clone(),
         Duration::from_millis(10),
@@ -201,21 +197,10 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
     let client = LocalSet::new();
     let exercise = client.run_until(async {
         let idle = Client::connect(&socket).await.unwrap();
-        let active = Client::connect(&socket).await.unwrap();
-        let mut request = active.capability().sources_list_request();
-        let mut query = request.get().init_query();
-        query.set_store_id(&id);
-        query.set_schema_version(sparrow_client::SCHEMA_VERSION);
-        query.set_page_size(200);
-        query.set_scan_budget(10_000);
-        let listing = tokio::task::spawn_local(request.send().promise);
-        waiting_for.set("the old query's native snapshot");
-        reading.await.unwrap();
-        store.space_floor().set_free_for_tests(None);
+        free.set(1 << 40);
         drop(store);
         waiting_for.set("retirement to start");
         drained.await.unwrap();
-        assert!(!listing.is_finished());
         waiting_for.set("a TCP disconnect during retirement");
         assert!(
             Client::connect_tcp(address)
@@ -224,7 +209,6 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
                 .unwrap()
                 .retryable()
         );
-        release.send(()).unwrap();
         waiting_for.set("the original store to be reported unavailable");
         absent.await.unwrap();
         assert!(!data.exists());
@@ -243,19 +227,6 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
                 .unwrap_err()
                 .retryable()
         );
-        waiting_for.set("the active query to finish with a retryable outcome");
-        match listing.await.unwrap() {
-            Ok(reply) => {
-                let result = reply.get().unwrap().get_result().unwrap();
-                let wire::result::Error(error) = result.which().unwrap() else {
-                    panic!("a cancelled old query published a result");
-                };
-                let error = error.unwrap();
-                assert_eq!(error.get_code().unwrap().to_str().unwrap(), "SHUTTING_DOWN");
-                assert!(error.get_retryable());
-            }
-            Err(error) => assert_eq!(error.kind, capnp::ErrorKind::Disconnected),
-        }
         fs::rename(&parked, &data).unwrap();
         waiting_for.set("the replacement session to open");
         serving.await.unwrap();

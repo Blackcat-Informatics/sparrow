@@ -6,10 +6,6 @@
 use super::{Artifact, CATALOG_LIMITS, Catalog, Error, Writer, json};
 use std::ops::Range;
 
-/// The pre-change entry walk, kept for the oracle. Test support only.
-#[cfg(feature = "test-support")]
-mod reference;
-
 pub(super) const FORMAT: &[u8] = b"sparrow.store/42";
 pub(super) const WATCH_FORMAT: &[u8] = b"sparrow.store/43";
 pub(super) const PREFIX: &[u8] = b"artifact-retirement:";
