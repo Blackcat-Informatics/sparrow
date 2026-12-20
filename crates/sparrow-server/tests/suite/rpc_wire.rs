@@ -1898,6 +1898,42 @@ async fn public_tcp_requires_chap_for_reads_and_administration_but_not_ingestion
         .await;
 }
 
+/// INVARIANT: the public TCP listener and its CHAP secret are configured together, and the
+/// group ingest socket and its group likewise. A configuration with one half is refused when it
+/// is read, so a listener never opens without its credential and a socket never opens with an
+/// undefined group.
+#[test]
+fn public_tcp_and_ingest_socket_settings_are_refused_unless_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("store");
+    let config = write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+    let base = std::fs::read_to_string(&config).unwrap();
+    for (extra, expected) in [
+        (
+            "rpc_tcp_address = \"127.0.0.1:9\"\n",
+            "rpc_tcp_address and rpc_tcp_secret_file must be configured together",
+        ),
+        (
+            "rpc_tcp_secret_file = \"/nonexistent/tcp.secret\"\n",
+            "rpc_tcp_address and rpc_tcp_secret_file must be configured together",
+        ),
+        (
+            "ingest_socket_path = \"/nonexistent/ingest.sock\"\n",
+            "ingest_socket_path and ingest_socket_gid must be configured together",
+        ),
+        (
+            "ingest_socket_gid = 1\n",
+            "ingest_socket_path and ingest_socket_gid must be configured together",
+        ),
+    ] {
+        std::fs::write(&config, format!("{extra}{base}")).unwrap();
+        let error = sparrow_server::ServerConfig::read(&config)
+            .err()
+            .unwrap_or_else(|| panic!("{extra:?} was accepted"));
+        assert!(error.to_string().contains(expected), "{extra:?}: {error}");
+    }
+}
+
 #[test]
 fn tcp_test_ports_do_not_collide_across_processes() {
     use common::ProcessOutput as _;

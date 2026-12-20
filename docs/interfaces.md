@@ -3923,6 +3923,115 @@ reports the path, group, ceiling, active connections and refused connections,
 which now counts only a peer whose credentials the kernel cannot report; a peer
 over the ceiling waits (see Admission waits).
 
+### Intake transports
+
+Five transports can admit log bytes. Each is off until its configuration key is
+set. Two kinds of failure stay apart. Bytes a transport accepts as a payload
+but cannot interpret (a log line that is not RFC 5424 or RFC 3164, a line in a
+`log` artifact) are admitted as raw bytes and kept exactly as received. A
+transport envelope the daemon cannot decode (a Cap'n Proto request, an event
+batch, an inline request over its bound) is refused with a typed failure and
+stores nothing. The syslog TCP framing sits between the two: a broken frame is
+not refused but kept as received and counted as a framing failure.
+
+| | Private Unix socket | Ingest socket | Public TCP | Syslog TCP | Syslog UDP |
+| --- | --- | --- | --- | --- | --- |
+| Enabled by | `socket_path`, always on | `ingest_socket_path` with `ingest_socket_gid` | `rpc_tcp_address` with `rpc_tcp_secret_file` | `[[syslog]]` with `transport = "tcp"` | `[[syslog]]` with `transport = "udp"` |
+| Reachable by | Mode 0660 in the private store directory | Mode 0660 in a setgid 2750 directory, group `ingest_socket_gid` | Any peer that reaches the address | Loopback address only | Loopback address only |
+| Authentication | Filesystem permission; the kernel reports uid and pid | Filesystem permission; the kernel reports uid, gid and pid | None for producer operations; CHAP with the shared secret for everything else | None | None |
+| Operations | Complete service | Producer operations only | Producer operations anonymous; the complete service after CHAP | Packets of one configured source | Datagrams of one configured source |
+| Source binding class | `private-unix` with the uid | `ingest-socket` with the uid | `anonymous-tcp`, or `chap` after CHAP | Not applicable | Not applicable |
+| Peer recorded in provenance | No | Yes: endpoint, uid, gid and pid | No | No; the listener and its receiver position | No; the listener and its receiver position |
+| Framing | Cap'n Proto RPC | Cap'n Proto RPC | Cap'n Proto RPC | `octet_counting`, `lf` or `cr_lf` | One packet per datagram |
+| Connection ceiling | `max_rpc_connections` | `max_ingest_connections` | None | `max_connections`, 1 to 16 per listener | One reader |
+
+**Source binding.** `[[source_bindings]]` rules apply to the Cap'n Proto
+producer operations: inline ingest, ordinary and sealed events, and staged
+imports. A source that no rule names is admitted for every producer class. A
+rule that names it refuses a caller outside its `allow` list with nonretryable
+`PERMISSION_DENIED` and stores nothing. The class comes from the transport
+the caller used, never from the request, so a producer cannot claim another
+class. Syslog listeners take their `source` from the listener
+configuration and bypass `source_bindings`. A rule that names a listener's
+source constrains RPC producers that send under that label, not the listener.
+The syslog sender is identified only by the loopback binding, and the listener
+records neither its address nor its port.
+
+**Cap'n Proto transports.** A message is read under a 64 MiB traversal limit
+(8 Mi words) and a nesting limit of 64. An inline `ingest` request carries at
+most 16 MiB (`INLINE_ARTIFACT_BYTES`); the bound is inclusive and a larger
+request returns nonretryable `INVALID_ARGUMENT` with the staged import named as
+the alternative. An event batch is bounded at 1 MiB and by its event count; a
+batch that fails to decode is refused with `INVALID_ARGUMENT`. A `log` artifact
+is stored as received: lines the daemon cannot parse are kept as raw bytes, and
+an empty `source` is refused by the client before it is sent.
+Connection deadlines and ceilings are in
+[RPC connection admission and leases](#rpc-connection-admission-and-leases).
+CHAP allows one attempt on a connection: a wrong response returns
+`UNAUTHENTICATED`, and the peer reconnects to try again. A configuration that
+sets only one of `rpc_tcp_address` and `rpc_tcp_secret_file` is refused when it
+is read, as is one that sets only one of `ingest_socket_path` and
+`ingest_socket_gid`.
+
+**Syslog TCP.** Framing is fixed by configuration and never guessed.
+
+| Framing | Packet | At the limit |
+| --- | --- | --- |
+| `octet_counting` | The announced number of bytes after `N `, where `N` is one to five digits and its first digit is not zero | A frame up to 65536 bytes is kept whole, whatever `max_message_bytes` says. Bytes above 65536 are read and dropped in constant memory, and the frame counts in `truncated`. |
+| `lf` | The bytes before the first LF, a preceding CR included | The first `max_message_bytes` bytes are kept, the rest of the line is dropped and counted in `truncated`, and the next line is intact. A line of exactly `max_message_bytes` is not cut. |
+| `cr_lf` | The bytes before the first CRLF; a bare LF is content | As `lf`. |
+
+`max_message_bytes` is 480 to 65536. A bad octet count (a zero or non-digit
+first byte, a count over five digits, a missing space) keeps the line it starts
+as one packet, counts a framing failure and resumes at the next line. A frame
+cut by the end of the stream or by a read error keeps the bytes read, counts a
+framing failure and ends the connection. A frame that stalls for
+`read_timeout_ms` keeps the bytes read, counts `timed_out_connections` and
+closes the connection. A sender idle at a frame boundary has no deadline. A
+frame that fails syslog interpretation is stored as raw bytes and counted in
+`interpretation_failures`. The listener refuses nothing at its connection
+ceiling: an arrival closes the longest-idle connection at its frame boundary.
+Pressure holds and the stop spill are described under
+[Public TCP and syslog packet interpretation](#public-tcp-and-syslog-packet-interpretation).
+
+**Syslog UDP.** One datagram is one packet, kept whole. A datagram never
+exceeds 65507 payload bytes, so the 65536-byte store ceiling cannot be reached
+and nothing is truncated; `max_message_bytes` is validated and otherwise
+unused. An unparsed datagram is stored as raw bytes with an interpretation
+failure. UDP has no acknowledgement, so a datagram has three fates, each
+counted. It is stored (`accepted_messages`). The kernel drops it when the
+socket buffer is full (`kernel_drops`; `kernel_drops_unknown` when the counter
+cannot be read). The daemon holds it in the queue bounded by `hold_bytes` and
+publishes it later. A stop or listener failure that cannot publish the queue
+counts the rest in `lost_at_shutdown` and `lost_at_shutdown_bytes`. A crash,
+kill or out-of-memory kill loses the queue and the kernel buffer uncounted.
+
+Syslog listeners behave as follows. They take their source from the listener
+configuration, not from `source_bindings`. A syslog frame that cannot be
+interpreted is kept as raw bytes and counted as a framing failure, and the
+connection continues at the next line. A syslog sender is identified only by
+the loopback address the listener binds, and only the ingest socket records
+the peer's uid, gid and pid. A UDP datagram is at most 65507 bytes, so no
+datagram reaches the 65536-byte syslog ceiling.
+
+**Not defined in the code.** These limits are absent and are not implied by the
+contract:
+
+- No per-sender limit exists on any transport: not per peer address, per uid,
+  per source or per connection. The ceilings above count connections per
+  listener or per socket.
+- No rate limit exists on any transport. Pressure acts through holds, queue
+  bounds and kernel buffers.
+- No byte limit exists for the lines of a `log` artifact; the whole inline
+  input is bounded by the inline bound.
+- Public TCP has no connection ceiling. It is not enabled in production and
+  is not to be enabled until it has one.
+
+Evidence not yet collected: an end-to-end run through a running unit, and a
+check of the production admitted-batch path that hands accepted batches to the
+durable writer, both of which wait on that writer. Fixture-level tests cover
+the rest of this section.
+
 ### Admission waits
 
 Three limits that used to refuse at once now wait, and every wait is counted.
