@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The shipper's configuration, read from `ship.toml`.
+
+use crate::Error;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// The rule a source's files follow. Each rule maps to one collector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rule {
+    /// Dated files, the newest of which may still be appended to: followed by offset.
+    Daily,
+    /// Rotated segments, finished once `<name>.manifest.json` exists and the file is quiet.
+    Sealed,
+    /// Written-once documents, finished once the file has been quiet for `settle_seconds`.
+    Settled,
+}
+
+/// One producer directory the shipper reads.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Source {
+    /// The source label records carry at intake. Unique within the configuration.
+    pub name: String,
+    /// The directory holding the producer's files.
+    pub dir: PathBuf,
+    /// A file-name pattern with at most one `*`, such as `*.jsonl`.
+    pub pattern: String,
+    /// The rule the files follow.
+    pub rule: Rule,
+    /// The record format at intake: `jsonl`, `log`, `json`, and the other line or document
+    /// formats intake accepts. Line formats are split into chunks; other formats ship whole.
+    pub format: String,
+    /// Seconds a file must be quiet before a `settled` or `sealed` file is finished.
+    pub settle_seconds: u64,
+    /// File names never read.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+/// The shipper's configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Where the shipper keeps its checkpoints. Created if absent.
+    pub state_dir: PathBuf,
+    /// Largest chunk sent at once, in bytes, for line formats.
+    pub max_chunk_bytes: usize,
+    /// Largest chunk sent at once, in records, for line formats.
+    pub max_chunk_lines: usize,
+    /// The producer sources, in order.
+    #[serde(rename = "source")]
+    pub sources: Vec<Source>,
+}
+
+impl Config {
+    /// Read and validate the configuration at `path`.
+    ///
+    /// # Errors
+    /// [`Error::Io`] when the file cannot be read; [`Error::Config`] when it does not parse,
+    /// names no source, repeats a source name, has a zero chunk bound, or gives a pattern
+    /// with more than one `*`.
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse(&text)
+    }
+
+    /// Parse and validate configuration text. See [`Config::read`].
+    ///
+    /// # Errors
+    /// [`Error::Config`] for the same reasons as [`Config::read`].
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let config: Self =
+            toml::from_str(text).map_err(|error| Error::Config(error.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.sources.is_empty() {
+            return Err(Error::Config("no [[source]] is configured".into()));
+        }
+        if self.max_chunk_bytes == 0 || self.max_chunk_lines == 0 {
+            return Err(Error::Config("chunk bounds must be at least one".into()));
+        }
+        for (index, source) in self.sources.iter().enumerate() {
+            if source.rule == Rule::Daily && !crate::run::is_line_format(&source.format) {
+                return Err(Error::Config(format!(
+                    "source {}: a daily source is followed by offset, so its format {} must be a line format",
+                    source.name, source.format
+                )));
+            }
+            if self.sources[..index]
+                .iter()
+                .any(|other| other.name == source.name)
+            {
+                return Err(Error::Config(format!(
+                    "source {} is configured twice",
+                    source.name
+                )));
+            }
+            if source.pattern.matches('*').count() > 1 {
+                return Err(Error::Config(format!(
+                    "source {}: pattern {} has more than one `*`",
+                    source.name, source.pattern
+                )));
+            }
+        }
+        Ok(())
+    }
+}
