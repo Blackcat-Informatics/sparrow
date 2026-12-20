@@ -43,6 +43,7 @@ data_dir = "/SPARROW/store"
 disk_budget = 53687091200
 max_records = 100000
 rpc_tcp_address = "127.0.0.1:518"
+rpc_tcp_secret_file = "/etc/sparrow/tcp.secret"
 ingest_socket_path = "/run/sparrow-ingest/ingest.sock"
 ingest_socket_gid = 1001
 
@@ -106,7 +107,7 @@ STUB
 		grep -q "^dir = \"$archive\"" "$server" || fail "$case_name" "archive dir not the new archive"
 		grep -q "consume" "$server" && fail "$case_name" "a development consume watch was kept"
 		grep -q "^disk_budget = " "$server" || fail "$case_name" "a live setting was dropped"
-		grep -Eq '^(rpc_tcp_address|ingest_socket_path|ingest_socket_gid) = ' "$server" &&
+		grep -Eq '^(rpc_tcp_address|rpc_tcp_secret_file|ingest_socket_path|ingest_socket_gid) = ' "$server" &&
 			fail "$case_name" "a TCP or ingest endpoint was kept"
 		grep -q "^daemon=$installed\$" "$libexec/window-$rev.state" || fail "$case_name" "the record does not state the daemon as $installed"
 		grep -q "^link=$libexec/sparrow-segment-old\$" "$libexec/window-$rev.state" || fail "$case_name" "the record does not state the link target"

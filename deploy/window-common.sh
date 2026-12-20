@@ -25,7 +25,7 @@ window_require_clean() {
 
 # window_generate_server OUT STORE ARCHIVE: the live configuration with the new store and archive,
 # and without its development consume watches. Everything else is kept as the live file has it,
-# except the TCP and ingest-socket endpoints: a user-unit daemon can bind neither (TCP 518 needs
+# except the TCP endpoint with its secret and the ingest-socket endpoint: a user-unit daemon can bind neither (TCP 518 needs
 # privilege, and /run/sparrow-ingest belongs to the system user), so the window serves the private
 # socket under the new store only.
 window_generate_server() {
@@ -48,7 +48,7 @@ def drop_key(block, key):
 head = set_key(head, "socket_path", f"{store}/rpc.sock")
 head = set_key(head, "data_dir", store)
 head = set_key(head, "segment_store_path", f"{store}/segments")
-for key in ("rpc_tcp_address", "ingest_socket_path", "ingest_socket_gid", "max_ingest_connections"):
+for key in ("rpc_tcp_address", "rpc_tcp_secret_file", "ingest_socket_path", "ingest_socket_gid", "max_ingest_connections"):
     head = drop_key(head, key)
 if re.search(r'(?m)^\[archive\]', tables):
     sections = re.split(r'(?m)^(?=\[)', tables)
