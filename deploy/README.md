@@ -15,13 +15,14 @@ names the daemon's consume roots; `sparrow-ship-files --check` refuses a source 
 one, so no record reaches the store twice.
 
 A source with `delete_acknowledged = true` deletes a finished file in two passes once the intake has
-acknowledged its last byte. A writer that keeps the old file open across both passes can lose an
-append that the shipper does not count; the mechanism and this window are stated in
-[docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files). The delete follows the
-intake's receipt, and the segment route syncs on an interval, so a host crash inside that interval
-can lose the last interval of bytes already shipped. The daemon's count of records of unknown
-durability is the only account of that loss. A spool is never the only copy: the journal keeps each
-line until it rotates.
+acknowledged its last byte; no file, empty or not, is deleted on the pass that first sets it aside.
+A writer that keeps the old file open across both passes can lose an append that the shipper does
+not count. The delete follows the intake's receipt, and the segment store syncs on an interval, so a
+host crash inside that interval can lose the last interval of bytes already shipped; the daemon's
+count of records of unknown durability is the only account of that loss. A source whose directory
+does not exist is skipped and counted in the pass's `sources_skipped`. The mechanism is stated in
+[docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files). A spool is never the only
+copy: the journal keeps each line until it rotates.
 
 ## Window: first start on an empty segment store
 
@@ -435,7 +436,7 @@ such a host:
 | `systemd/user/sparrow.service.d/limits.conf` | `~/.config/systemd/user/sparrow.service.d/limits.conf` | `user-unit-upgrade.sh`, in its stopped window |
 | `libexec/katamari-journal-spool` | `~/.local/libexec/sparrow/katamari-journal-spool` | the account, `install -D -m 0755` |
 | `systemd/user/katamari-journal-spool.service` | `~/.config/systemd/user/katamari-journal-spool.service` | the account, `install -D -m 0644` |
-| `bin/sparrow-ship-files-schemaN-REV` | `~/.local/libexec/sparrow/sparrow-ship-files` | `make install-ship-files` (`install-ship-files.sh`), which refuses a dirty tree, a missing candidate and a configuration the candidate's `--check` rejects; `window-start.sh` installs it in the window |
+| `bin/sparrow-ship-files-schemaN-REV` | `~/.local/libexec/sparrow/sparrow-ship-files` | `make install-ship-files` (`install-ship-files.sh`), which refuses a dirty tree, a missing candidate and a configuration the candidate's `--check` rejects, and keeps the revision-qualified copy and any previous image beside it |
 | `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
 
 The store may sit on a separate volume. Point `data_dir` at a directory on that volume and keep

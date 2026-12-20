@@ -32,6 +32,8 @@ pub struct Pass {
     pub oversize_pieces: u64,
     /// Finished files deleted because the intake acknowledged every byte of them.
     pub files_deleted: u64,
+    /// Sources skipped because their directory does not exist. Each skip logs a warning.
+    pub sources_skipped: u64,
 }
 
 /// Formats whose records are lines. Any other format is a document and ships whole, once its
@@ -42,9 +44,12 @@ pub(crate) fn is_line_format(format: &str) -> bool {
 
 /// Run one pass over every source at Unix time `now` (seconds).
 ///
+/// A source whose directory does not exist is skipped with a warning and counted in
+/// [`Pass::sources_skipped`]; the other sources still run.
+///
 /// # Errors
-/// [`Error::Io`] when a source directory or a source file cannot be read, and the errors of
-/// [`Checkpoints::save`]. A chunk intake refuses is not an error: it is counted in the
+/// [`Error::Io`] when an existing source directory or a source file cannot be read, and the
+/// errors of [`Checkpoints::save`]. A chunk intake refuses is not an error: it is counted in the
 /// returned [`Pass`].
 pub fn run_pass(
     config: &Config,
@@ -54,25 +59,24 @@ pub fn run_pass(
 ) -> Result<Pass, Error> {
     let mut pass = Pass::default();
     for source in &config.sources {
+        match fs::metadata(&source.dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                pass.sources_skipped += 1;
+                tracing::warn!(source = %source.name, dir = %source.dir.display(), "the source directory does not exist; the source is skipped");
+                continue;
+            }
+            _ => {}
+        }
         if source.delete_acknowledged {
-            settle_asides(source, checkpoints, &mut pass)?;
+            settle_asides(config, source, intake, checkpoints, now, &mut pass)?;
         }
         for (path, meta) in candidates(source)? {
-            let name = file_name(&path);
-            let manifest = path
-                .with_file_name(format!("{name}.manifest.json"))
-                .is_file();
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |age| age.as_secs());
-            if !collector::finished(source.rule, source.settle_seconds, modified, now, manifest) {
+            if !finished(source, &file_name(&path), &meta, now) {
                 continue;
             }
             ship_file(config, source, intake, checkpoints, &path, &meta, &mut pass)?;
             if source.delete_acknowledged {
-                reap(source, &path, checkpoints, &mut pass)?;
+                reap(source, &path, checkpoints)?;
             }
         }
     }
@@ -109,6 +113,18 @@ fn candidates(source: &Source) -> Result<Vec<(PathBuf, Metadata)>, Error> {
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
+}
+
+/// Whether the file of `source` named `name`, with metadata `meta`, is finished at `now`. A
+/// set-aside file passes its original name, which its manifest is named after.
+fn finished(source: &Source, name: &str, meta: &Metadata, now: u64) -> bool {
+    let manifest = source.dir.join(format!("{name}.manifest.json")).is_file();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |age| age.as_secs());
+    collector::finished(source.rule, source.settle_seconds, modified, now, manifest)
 }
 
 fn ship_file(
@@ -202,19 +218,13 @@ fn ship_file(
 const ASIDE_PREFIX: &str = ".reaping-";
 
 /// Set `path` aside when the intake has acknowledged every byte of it: its checkpoint names this
-/// file identity and its offset equals the file's size now. The file is renamed to a dotted name
-/// and its checkpoint moves with it, so the next pass can delete it only if nothing was appended
-/// in between ([`settle_asides`]). A file that has grown since its chunks were read keeps its
-/// unacknowledged bytes, and the next pass ships them.
-///
-/// A file with no checkpoint is empty or was never read, so nothing is unshipped: it is deleted
-/// at once.
-fn reap(
-    source: &Source,
-    path: &Path,
-    checkpoints: &mut Checkpoints,
-    pass: &mut Pass,
-) -> Result<(), Error> {
+/// file identity and its offset equals the file's size now. An empty file needs no checkpoint.
+/// The file is renamed to a dotted name and its checkpoint moves with it, so a later pass deletes
+/// it only if nothing was appended in between ([`settle_asides`]). No file is deleted on the pass
+/// that sets it aside. A file that has grown since its chunks were read keeps its unacknowledged
+/// bytes, and the next pass ships them. While an earlier set-aside file of the same name remains,
+/// the file waits.
+fn reap(source: &Source, path: &Path, checkpoints: &mut Checkpoints) -> Result<(), Error> {
     let io_error = |source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -227,32 +237,40 @@ fn reap(
     let name = file_name(path);
     let cursor = match checkpoints.cursor(&source.name, &name) {
         Some(cursor) if cursor.dev == meta.dev() && cursor.ino == meta.ino() => cursor,
-        Some(_) => return Ok(()),
-        None => {
-            if meta.len() == 0 {
-                fs::remove_file(path).map_err(io_error)?;
-                pass.files_deleted += 1;
-            }
-            return Ok(());
-        }
+        _ if meta.len() == 0 => Cursor {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            offset: 0,
+        },
+        _ => return Ok(()),
     };
     if cursor.offset != meta.len() {
         return Ok(());
     }
     let aside = path.with_file_name(format!("{ASIDE_PREFIX}{name}"));
+    if fs::symlink_metadata(&aside).is_ok() {
+        return Ok(());
+    }
     fs::rename(path, &aside).map_err(io_error)?;
     checkpoints.remove(&source.name, &name);
     checkpoints.set(&source.name, &format!("{ASIDE_PREFIX}{name}"), cursor);
     checkpoints.save()
 }
 
-/// Settle the files set aside by [`reap`] on an earlier pass. One whose identity and size still
-/// match its checkpoint is deleted. One that grew is put back under its name, so its unshipped
-/// bytes are shipped from the checkpoint; if that name is taken again, it stays aside and a
-/// warning names it.
+/// Settle the files set aside by [`reap`] on an earlier pass.
+///
+/// - One whose identity and size still match its checkpoint is deleted with its checkpoint.
+/// - One that grew ships its bytes past the checkpoint through [`ship_file`] once it is finished,
+///   and is deleted on a later pass by the same checks.
+/// - One with no checkpoint, left by a stop between the rename and the checkpoint's save, gets
+///   its name back so it ships and is set aside again. If that name is taken by another file, it
+///   is kept and a warning names it.
 fn settle_asides(
+    config: &Config,
     source: &Source,
+    intake: &dyn Intake,
     checkpoints: &mut Checkpoints,
+    now: u64,
     pass: &mut Pass,
 ) -> Result<(), Error> {
     let entries = fs::read_dir(&source.dir).map_err(|error| Error::Io {
@@ -269,15 +287,18 @@ fn settle_asides(
         let Some(name) = aside.strip_prefix(ASIDE_PREFIX) else {
             continue;
         };
-        let Some(cursor) = checkpoints.cursor(&source.name, &aside) else {
-            tracing::warn!(source = %source.name, file = %aside, "a set-aside file has no checkpoint; it is kept");
-            continue;
-        };
         let io_error = |error| Error::Io {
             path: aside_path.clone(),
             source: error,
         };
         let meta = fs::symlink_metadata(&aside_path).map_err(io_error)?;
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(cursor) = checkpoints.cursor(&source.name, &aside) else {
+            restore(source, &aside_path, &meta, name)?;
+            continue;
+        };
         if cursor.dev != meta.dev() || cursor.ino != meta.ino() {
             tracing::warn!(source = %source.name, file = %aside, "a set-aside file changed identity; it is kept");
             continue;
@@ -287,19 +308,41 @@ fn settle_asides(
             checkpoints.remove(&source.name, &aside);
             checkpoints.save()?;
             pass.files_deleted += 1;
-            continue;
+        } else if finished(source, name, &meta, now) {
+            ship_file(
+                config,
+                source,
+                intake,
+                checkpoints,
+                &aside_path,
+                &meta,
+                pass,
+            )?;
         }
-        let restored = source.dir.join(name);
-        if fs::symlink_metadata(&restored).is_ok() {
-            tracing::warn!(source = %source.name, file = %name, "a set-aside file grew, and its name is taken; it is kept");
-            continue;
-        }
-        fs::rename(&aside_path, &restored).map_err(io_error)?;
-        checkpoints.remove(&source.name, &aside);
-        checkpoints.set(&source.name, name, cursor);
-        checkpoints.save()?;
     }
     Ok(())
+}
+
+/// Give a set-aside file with no checkpoint its name back. The hard link never replaces another
+/// file of that name; a name that is already this file is a link a stop left behind.
+fn restore(source: &Source, aside_path: &Path, meta: &Metadata, name: &str) -> Result<(), Error> {
+    let io_error = |error| Error::Io {
+        path: aside_path.to_path_buf(),
+        source: error,
+    };
+    let restored = source.dir.join(name);
+    match fs::hard_link(aside_path, &restored) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let taken = fs::symlink_metadata(&restored).map_err(io_error)?;
+            if taken.dev() != meta.dev() || taken.ino() != meta.ino() {
+                tracing::warn!(source = %source.name, file = %name, "a set-aside file has no checkpoint, and its name is taken; it is kept");
+                return Ok(());
+            }
+        }
+        Err(error) => return Err(io_error(error)),
+    }
+    fs::remove_file(aside_path).map_err(io_error)
 }
 
 /// Up to `limit` bytes of `path` from `start`.
@@ -368,6 +411,16 @@ mod tests {
             "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
              [[source]]\nname = \"app\"\ndir = {dir:?}\npattern = \"*\"\nrule = \"{rule}\"\n\
              format = \"{format}\"\nsettle_seconds = {settle}\n"
+        ))
+        .unwrap()
+    }
+
+    /// A settled `jsonl` spool source that deletes acknowledged files.
+    fn spool_config(source: &Path, state: &Path) -> Config {
+        Config::parse(&format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+             [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
+             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
         ))
         .unwrap()
     }
@@ -472,12 +525,7 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         let file = source.join("unit-spool-1.jsonl");
         std::fs::write(&file, b"{\"a\":1}\n{\"b\":2}\n").unwrap();
-        let config = Config::parse(&format!(
-            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
-             [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
-             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
-        ))
-        .unwrap();
+        let config = spool_config(&source, &state);
         let intake = Recorder::default();
         *intake.refuse.borrow_mut() = Some(":0-16".into());
         let mut checkpoints = Checkpoints::load(&state).unwrap();
@@ -499,20 +547,17 @@ mod tests {
         assert!(!source.join(".reaping-unit-spool-1.jsonl").exists());
     }
 
+    /// INVARIANT: a set-aside file that grew ships its appended bytes from its checkpoint, even
+    /// while its name holds a new file, and is deleted on a later pass once it is unchanged.
     #[test]
-    fn a_set_aside_file_that_grew_is_put_back_and_its_tail_ships() {
+    fn a_set_aside_file_that_grew_ships_its_tail_before_it_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let source = dir.path().join("spool");
         std::fs::create_dir(&source).unwrap();
         let file = source.join("unit-spool-1.jsonl");
         std::fs::write(&file, b"{\"a\":1}\n").unwrap();
-        let config = Config::parse(&format!(
-            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
-             [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
-             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
-        ))
-        .unwrap();
+        let config = spool_config(&source, &state);
         let intake = Recorder::default();
         let mut checkpoints = Checkpoints::load(&state).unwrap();
         pass(&config, &intake, &mut checkpoints, 100);
@@ -524,23 +569,118 @@ mod tests {
             .unwrap()
             .write_all(b"{\"b\":2}\n")
             .unwrap();
+        std::fs::write(&file, b"{\"c\":3}\n").unwrap();
         let grown = pass(&config, &intake, &mut checkpoints, 101);
         assert_eq!(grown.files_deleted, 0, "a grown file is not deleted");
+        let offered: Vec<Vec<u8>> = intake
+            .offered
+            .borrow()
+            .iter()
+            .map(|o| o.1.clone())
+            .collect();
         assert!(
-            aside.exists(),
-            "the grown file is set aside again once its tail is acknowledged"
+            offered.contains(&b"{\"b\":2}\n".to_vec()),
+            "the appended record ships"
         );
-        assert_eq!(
-            intake.offered.borrow().last().unwrap().1,
-            b"{\"b\":2}\n",
-            "the appended record is shipped"
+        assert!(
+            offered.contains(&b"{\"c\":3}\n".to_vec()),
+            "the new file ships"
+        );
+        assert!(
+            file.exists(),
+            "the new file waits while the old one is set aside"
         );
         let settled = pass(&config, &intake, &mut checkpoints, 102);
         assert_eq!(
             settled.files_deleted, 1,
-            "the second set-aside is deleted on the next pass"
+            "the unchanged set-aside file is deleted"
+        );
+        assert!(
+            !file.exists() && aside.exists(),
+            "the new file is set aside in its place"
+        );
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 103).files_deleted,
+            1
         );
         assert!(!aside.exists());
+        assert_eq!(intake.offered.borrow().len(), 3, "no record ships twice");
+    }
+
+    /// INVARIANT: a set-aside file without a checkpoint, left by a stop between its rename and
+    /// the checkpoint's save, gets its name back, ships, and is deleted by the two passes.
+    #[test]
+    fn a_set_aside_file_without_a_checkpoint_ships_and_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("spool");
+        std::fs::create_dir(&source).unwrap();
+        let aside = source.join(".reaping-unit-spool-1.jsonl");
+        std::fs::write(&aside, b"{\"a\":1}\n").unwrap();
+        let config = spool_config(&source, &state);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let first = pass(&config, &intake, &mut checkpoints, 100);
+        assert_eq!(first.chunks_sent, 1, "the file ships under its name");
+        assert_eq!(
+            (first.files_deleted, aside.exists()),
+            (0, true),
+            "and is set aside again"
+        );
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 101).files_deleted,
+            1
+        );
+        assert!(!aside.exists() && !source.join("unit-spool-1.jsonl").exists());
+    }
+
+    /// INVARIANT: an empty file is never deleted on the pass that first sees it: it is set aside,
+    /// and deleted on a later pass only if it is still empty.
+    #[test]
+    fn an_empty_file_is_set_aside_before_it_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("spool");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("unit-spool-1.jsonl"), b"").unwrap();
+        let config = spool_config(&source, &state);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 100).files_deleted,
+            0
+        );
+        let aside = source.join(".reaping-unit-spool-1.jsonl");
+        assert!(aside.exists(), "the empty file is set aside");
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 101).files_deleted,
+            1
+        );
+        assert!(!aside.exists());
+    }
+
+    /// INVARIANT: a source whose directory does not exist is skipped and counted, and the other
+    /// sources still ship.
+    #[test]
+    fn a_missing_source_directory_is_skipped_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let missing = dir.path().join("missing");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("events.jsonl"), b"one\n").unwrap();
+        let config = Config::parse(&format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+             [[source]]\nname = \"gone\"\ndir = {missing:?}\npattern = \"*\"\nrule = \"settled\"\n\
+             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n\
+             [[source]]\nname = \"app\"\ndir = {source:?}\npattern = \"*\"\nrule = \"daily\"\n\
+             format = \"jsonl\"\nsettle_seconds = 0\n"
+        ))
+        .unwrap();
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let done = pass(&config, &intake, &mut checkpoints, 1);
+        assert_eq!((done.sources_skipped, done.chunks_sent), (1, 1));
     }
 
     #[test]
