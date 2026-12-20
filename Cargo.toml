@@ -57,5 +57,7 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
 
+# The integration-test package builds at opt-level 1 so each of its targets runs its tests
+# within the gate's per-test bound. The production crates keep the release profile.
 [profile.release.package.sparrow-rpc-tests]
-codegen-units = 256
+opt-level = 1

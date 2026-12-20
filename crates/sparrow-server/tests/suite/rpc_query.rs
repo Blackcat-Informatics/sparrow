@@ -3574,65 +3574,70 @@ async fn a_set_part_committed_without_its_acknowledgement_is_not_stored_twice() 
         .await;
 }
 
-/// INVARIANT (#285): a draft at the frontier that the limits as they stand no longer admit, or
+/// INVARIANT: a draft at the frontier that the limits as they stand no longer admit, or
 /// whose payload is not the file's bytes at its span, is cancelled and waited for, and the part
 /// is cut again at its index under the current limits. The parts read in order are the source.
 #[tokio::test]
-async fn a_frontier_draft_under_shrunk_limits_is_cancelled_and_recut_at_its_index() {
+async fn a_frontier_draft_under_a_ten_line_limit_is_cancelled_and_recut_at_its_index() {
+    frontier_draft_is_cancelled_and_recut_under(10, chunk_lines(20, 20, b'p')).await;
+}
+
+/// The same invariant as the ten-line test, with a limit of twenty lines and a different draft.
+#[tokio::test]
+async fn a_frontier_draft_under_a_twenty_line_limit_is_cancelled_and_recut_at_its_index() {
+    frontier_draft_is_cancelled_and_recut_under(20, chunk_lines(20, 20, b'q')).await;
+}
+
+/// Runs the frontier invariant for one shrunk limit and the draft that the frontier holds.
+async fn frontier_draft_is_cancelled_and_recut_under(shrunk: usize, draft: Vec<u8>) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let input = chunk_lines(0, 50, b'p');
-            // (limits after the draft, the draft's bytes for part 1)
-            for (shrunk, draft) in [
-                (10, chunk_lines(20, 20, b'p')),
-                (20, chunk_lines(20, 20, b'q')),
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let harness = set_harness(dir.path()).await;
-                let mut claim = harness.claim("shrunk.jsonl", "jsonl", &input).await;
-                harness
-                    .publish_prefix(
-                        &claim,
-                        &input,
-                        &[sparrow_client::parts::PartSpan {
-                            index: 0,
-                            start: 0,
-                            length: 20 * 65_536,
-                            format: sparrow_client::Format::Jsonl,
-                        }],
-                    )
-                    .await;
-                let now = sparrow_server::now().unwrap();
-                stage_draft(&harness, &set_part_request(&claim, 1), &draft, now);
-                harness.scale(shrunk);
-                let narrower = harness.reconnect().await;
-                let error = harness
-                    .publish_claim(&narrower, &mut claim)
-                    .await
-                    .unwrap_err();
-                assert!(
-                    pending_text(&error)
-                        .contains("part 1 waits for reclamation of its cancelled draft"),
-                    "{error}"
-                );
-                // Still waiting while the cancelled row is not reclaimed: nothing is begun.
-                let error = harness
-                    .publish_claim(&narrower, &mut claim)
-                    .await
-                    .unwrap_err();
-                assert!(
-                    pending_text(&error).contains("part 1 waits for reclamation"),
-                    "{error}"
-                );
-                assert!(matches!(
-                    harness.part_state(&claim, 1),
-                    sparrow_core::PartReceiptState::Absent
-                ));
-                harness.reclaim();
-                let manifest = harness.publish_claim(&narrower, &mut claim).await.unwrap();
-                harness.parts(&manifest, "jsonl", &input);
-                harness.assert_lines_read_once(&manifest, 50);
-            }
+            let dir = tempfile::tempdir().unwrap();
+            let harness = set_harness(dir.path()).await;
+            let mut claim = harness.claim("shrunk.jsonl", "jsonl", &input).await;
+            harness
+                .publish_prefix(
+                    &claim,
+                    &input,
+                    &[sparrow_client::parts::PartSpan {
+                        index: 0,
+                        start: 0,
+                        length: 20 * 65_536,
+                        format: sparrow_client::Format::Jsonl,
+                    }],
+                )
+                .await;
+            let now = sparrow_server::now().unwrap();
+            stage_draft(&harness, &set_part_request(&claim, 1), &draft, now);
+            harness.scale(shrunk);
+            let narrower = harness.reconnect().await;
+            let error = harness
+                .publish_claim(&narrower, &mut claim)
+                .await
+                .unwrap_err();
+            assert!(
+                pending_text(&error)
+                    .contains("part 1 waits for reclamation of its cancelled draft"),
+                "{error}"
+            );
+            // Still waiting while the cancelled row is not reclaimed: nothing is begun.
+            let error = harness
+                .publish_claim(&narrower, &mut claim)
+                .await
+                .unwrap_err();
+            assert!(
+                pending_text(&error).contains("part 1 waits for reclamation"),
+                "{error}"
+            );
+            assert!(matches!(
+                harness.part_state(&claim, 1),
+                sparrow_core::PartReceiptState::Absent
+            ));
+            harness.reclaim();
+            let manifest = harness.publish_claim(&narrower, &mut claim).await.unwrap();
+            harness.parts(&manifest, "jsonl", &input);
+            harness.assert_lines_read_once(&manifest, 50);
         })
         .await;
 }
