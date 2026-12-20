@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 .DEFAULT_GOAL := check
-.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper
+.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper install-ship-files
 
 all: check
 
@@ -123,6 +123,11 @@ install-hooks:
 	git config --local hook.sparrow-verify.enabled true
 
 # Installs the shipper for the account's user timer; refuses a dirty tree and an
-# installed configuration that the candidate's --check rejects (deploy/install-shipper.sh).
+# installed configuration that the tracked loader rejects (deploy/install-shipper.sh).
 install-shipper:
 	deploy/install-shipper.sh
+
+# Installs the file and journal shipper from the ./bin candidate for HEAD; refuses a dirty tree,
+# a missing candidate and a configuration the candidate's --check rejects (deploy/install-ship-files.sh).
+install-ship-files:
+	deploy/install-ship-files.sh
