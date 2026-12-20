@@ -17,6 +17,7 @@ mod reader;
 mod recover;
 mod sink;
 mod store;
+pub(crate) use layout::RECORD_BYTES_MAX;
 pub(crate) use store::find;
 mod types;
 mod writer;

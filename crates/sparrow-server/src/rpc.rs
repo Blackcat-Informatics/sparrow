@@ -3847,14 +3847,15 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let request = params.get()?.get_request()?;
         let bytes = request.get_bytes()?;
-        // Refuse before copying; the store owns this bound and the staged import has none.
-        if bytes.len() > sparrow_core::INLINE_ARTIFACT_BYTES {
+        // Refuse before copying. The store applies the bound of its own route, which is at most
+        // this value; an instance without a segment store refuses above its own bound.
+        if bytes.len() > sparrow_core::INLINE_REQUEST_BYTES {
             failure(
                 results.get().init_result(),
                 // No retry shortens the request: not retryable (#227).
                 &Error::new(
                     "INVALID_ARGUMENT",
-                    "inline ingestion carries at most 16 MiB; stage a larger artifact through importBegin",
+                    "inline ingestion request is above the largest inline bound of any instance",
                 ),
             );
             return Ok(());

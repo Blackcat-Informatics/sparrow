@@ -547,20 +547,22 @@ format and one finishing rule:
 `state_dir`, which must lie outside every source directory; the shipper refuses a configuration that places it under one.
 
 Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
-`max_chunk_lines`, each ending on a record boundary. `max_chunk_bytes` is at most 16 MiB, the largest
-inline request a daemon accepts; a larger value is refused at startup. A pass reads a line-format file
+`max_chunk_lines`, each ending on a record boundary. `max_chunk_bytes` is at most 64 MiB, the largest
+inline request the production route accepts (one segment record at the record bound); a larger value is
+refused at startup. An instance without a segment store accepts 16 MiB inline, so its shipper's
+`max_chunk_bytes` must not exceed 16 MiB. A pass reads a line-format file
 one `max_chunk_bytes` window at a time, up to the size the file had when the pass listed it, so its
 memory stays bounded by one window. A partial last line of a followed file waits for its newline, and a
 finished file's unterminated last record ships with it. A record longer than `max_chunk_bytes` is never
 cut and never sent: the pass records its file, offset and length in the checkpoints, moves past it, and
 counts it in `lines_held`. The file keeps the bytes, and it is not set aside or deleted while any record
-in it is held. The shipped example sets 16 MiB.
+in it is held. The shipped example sets 64 MiB.
 
-Document formats (`json` and the others) ship whole once the file is finished. The file streams from its
-first byte through the daemon's resumable import, so a document's size does not set the shipper's memory.
-The shipper advances past a document only when the daemon's receipt acknowledges the measured length of
-the file. A document that grows after it was shipped is shipped again whole as a new document, since its
-tail alone is not one.
+Document formats (`json` and the others) ship whole, as one inline request, once the file is finished. A
+document at most `max_chunk_bytes` long is read into one request and acknowledged by the daemon's receipt; a
+document above it is never sent. It is held in place, counted in `documents_held`, and its file is kept.
+A document that grows after it was shipped is shipped again whole as a new document, since its tail alone is
+not one.
 
 `max_pass_bytes` is required. A pass stops before the next window or document once it has shipped that
 many bytes, sets `budget_reached` in its log line, and leaves the rest to the next pass. A pass can exceed

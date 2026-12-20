@@ -22,7 +22,7 @@ pub(super) const PAGE_RECORDS_MAX: usize = 16_384;
 pub(super) const GROUP_PAGES_MAX: usize = 372;
 /// The longest record the writer accepts: PurRDF's default reader admits this
 /// many stored bytes in one frame.
-pub(super) const RECORD_BYTES_MAX: usize = 1 << 26;
+pub(crate) const RECORD_BYTES_MAX: usize = 1 << 26;
 /// The last receipt time a time value holds, in Unix milliseconds: 9999-12-31T23:59:59.999Z,
 /// the last instant PurRDF's `xsd:dateTime` writer formats.
 pub(super) const RECEIVED_AT_MS_MAX: u64 = 253_402_300_799_999;

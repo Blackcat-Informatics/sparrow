@@ -45,9 +45,10 @@ pub struct Source {
     pub delete_acknowledged: bool,
 }
 
-/// The largest inline ingest request a daemon accepts, in bytes: `INLINE_ARTIFACT_BYTES` in
-/// `sparrow-core`, which this crate does not link. A chunk above it is refused on every pass.
-pub const INLINE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// The largest inline ingest request the production route accepts, in bytes: one segment record at
+/// the record bound (`SEGMENT_INLINE_BYTES` in `sparrow-core`, which this crate does not link). An
+/// instance without a segment store accepts 16 MiB; a chunk above its bound is refused on every pass.
+pub const INLINE_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// The shipper's configuration.
 #[derive(Clone, Debug, Deserialize)]

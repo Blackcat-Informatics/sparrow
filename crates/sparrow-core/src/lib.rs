@@ -151,9 +151,9 @@ pub use storage::tail_evidence::{
 pub use storage::tail_filter::{TailFilter, TailMatcher, TailSeverity};
 pub use storage::watch_registry::MAX_WATCH_REGISTRY_BYTES;
 pub use storage::{
-    Artifact, Config, Error, INLINE_ARTIFACT_BYTES, OpenOptions, OpenPhase, Pin,
-    QUERY_SCOPE_PROFILE, QUERY_SCOPE_WORKSPACE_BYTES, RETENTION_MS, Record, RetentionWaker,
-    StagingObserver, StagingRefusal, Store, UnarchivedRetirement,
+    Artifact, Config, Error, INLINE_ARTIFACT_BYTES, INLINE_REQUEST_BYTES, OpenOptions, OpenPhase,
+    Pin, QUERY_SCOPE_PROFILE, QUERY_SCOPE_WORKSPACE_BYTES, RETENTION_MS, Record, RetentionWaker,
+    SEGMENT_INLINE_BYTES, StagingObserver, StagingRefusal, Store, UnarchivedRetirement,
 };
 #[cfg(feature = "test-support")]
 pub use storage::{

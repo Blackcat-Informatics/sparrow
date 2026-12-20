@@ -61,43 +61,4 @@ impl Intake for DaemonIntake<'_> {
             .map(|_| ())
             .map_err(|error| Refusal(error.to_string()))
     }
-
-    /// The file streams through the daemon's resumable import in bounded positional reads.
-    /// The shipper advances its checkpoint only when the daemon acknowledges every byte of the
-    /// file the shipper measured before the upload.
-    ///
-    /// # Errors
-    /// A [`Refusal`] carrying the daemon's error text when the format is unknown, the file
-    /// changed during the upload, the import is refused or the connection fails, and a
-    /// refusal naming both lengths when the daemon acknowledges a different number of bytes.
-    /// The document is then offered again.
-    fn ingest_file(
-        &self,
-        request_id: &str,
-        source: &str,
-        format: &str,
-        file: &mut std::fs::File,
-    ) -> Result<(), Refusal> {
-        let format =
-            sparrow_client::parse_format(format).map_err(|error| Refusal(error.to_string()))?;
-        let expected = file
-            .metadata()
-            .map_err(|error| Refusal(error.to_string()))?
-            .len();
-        let receipt = self
-            .local
-            .block_on(
-                self.runtime,
-                self.client
-                    .import_open_file(request_id, source, format, file),
-            )
-            .map_err(|error| Refusal(error.to_string()))?;
-        if receipt.byte_length != expected {
-            return Err(Refusal(format!(
-                "intake acknowledged {} of {expected} bytes",
-                receipt.byte_length
-            )));
-        }
-        Ok(())
-    }
 }
