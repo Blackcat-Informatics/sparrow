@@ -3,7 +3,11 @@
 
 //! Wire contracts: capability documents, log tails, TCP authentication and the RPC transports.
 
-use crate::common::*;
+#[path = "common.rs"]
+#[allow(dead_code)]
+mod common;
+
+use common::*;
 
 #[path = "rpc/journal.rs"]
 mod journal;
@@ -1895,8 +1899,8 @@ async fn public_tcp_requires_chap_for_reads_and_administration_but_not_ingestion
 
 #[test]
 fn tcp_test_ports_do_not_collide_across_processes() {
-    use crate::common::ProcessOutput as _;
-    use crate::common::tcp_port::{candidates, reserve};
+    use common::ProcessOutput as _;
+    use common::tcp_port::{candidates, reserve};
     use std::process::Command;
 
     const LEASED_PORTS: &str = "SPARROW_RPC_TEST_LEASED_PORTS";

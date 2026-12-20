@@ -3,7 +3,11 @@
 
 //! Ingest paths: the ingest socket, syslog listeners, staged imports and admission.
 
-use crate::common::*;
+#[path = "common.rs"]
+#[allow(dead_code)]
+mod common;
+
+use common::*;
 
 #[tokio::test(flavor = "current_thread")]
 async fn pipelined_calls_on_a_refused_session_reach_no_service() {

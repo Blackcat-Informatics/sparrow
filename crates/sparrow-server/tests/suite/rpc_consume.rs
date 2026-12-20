@@ -3,7 +3,11 @@
 
 //! Consumption: file watches, shipping, claims and the segment set.
 
-use crate::common::*;
+#[path = "common.rs"]
+#[allow(dead_code)]
+mod common;
+
+use common::*;
 
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_handoff_consumes_exact_generations_and_replays_after_removal_and_restart() {
