@@ -212,19 +212,6 @@ impl RetirementShare {
     }
 }
 
-/// Bounds a store derives from its retirement share; returned by the dev-only test
-/// hook that scales them.
-#[cfg(feature = "test-support")]
-#[derive(Clone, Copy, Debug)]
-pub struct RetirementBounds {
-    /// Largest declared import.
-    pub import_bytes: u64,
-    /// Upper bound on pin rows before charging any members.
-    pub pins: usize,
-    /// Upper bound on store-wide members after charging one row.
-    pub pinned_members: usize,
-}
-
 /// Row-only upper bound under the default retirement pin budget. Members
 /// consume the same budget, and expired rows count until expiry deletes them.
 pub const MAX_PINS: usize = RetirementShare::DEFAULT.max_pins();

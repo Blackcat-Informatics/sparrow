@@ -822,7 +822,13 @@ mod tests {
     #[test]
     fn a_retirement_refused_by_the_store_stays_due_and_is_stored_by_the_next_pass() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), sparrow_test_support::storage_config!(Config)).unwrap();
+        let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
+        let store = Store::open_with(
+            dir.path(),
+            sparrow_test_support::storage_config!(Config),
+            free.options(),
+        )
+        .unwrap();
         let mut disabled = managed(false);
         disabled.enabled = false;
         let mut catalog = Catalog {
@@ -837,7 +843,7 @@ mod tests {
             configured: std::collections::BTreeMap::new(),
         };
         let before = store.watch_registry().unwrap();
-        store.space_floor().refuse_writes_for_tests(true);
+        free.set(0);
         let refused = catalog.retire_and_store(&[], |next| next.persist(&store));
         assert!(matches!(refused, Ok(Retirement::Deferred(_))));
         assert_eq!(
@@ -846,7 +852,7 @@ mod tests {
             "a refused write changed the catalog"
         );
         assert_eq!(store.watch_registry().unwrap(), before);
-        store.space_floor().refuse_writes_for_tests(false);
+        free.set(1 << 40);
         let stored = catalog.retire_and_store(&[], |next| next.persist(&store));
         assert!(matches!(stored, Ok(Retirement::Stored)));
         assert!(catalog.watches().is_empty());

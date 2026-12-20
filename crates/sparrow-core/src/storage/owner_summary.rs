@@ -549,42 +549,6 @@ pub fn lower_owner_summary_for_legacy_fixture(db: &DB) -> Result<(), Error> {
     Ok(())
 }
 
-/// Stored and recomputed owner summary rows, by key. Acceptance tests only.
-#[cfg(feature = "test-support")]
-pub type OwnerSummaryAudit = (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>);
-
-#[cfg(feature = "test-support")]
-impl super::Store {
-    /// Every stored owner summary row and the row recomputed from the owner's entry and
-    /// retirement state, under the writer lock. A complete summary stores exactly the
-    /// recomputed rows. Acceptance tests only.
-    pub fn owner_summary_audit_for_tests(&self) -> Result<OwnerSummaryAudit, Error> {
-        let writer = self.lock()?;
-        let reader = Reader::db(&writer.db);
-        let mut stored = BTreeMap::new();
-        reader.scan(PREFIX, None, |key, value| {
-            stored.insert(String::from_utf8_lossy(key).into_owned(), value.to_vec());
-            Ok(true)
-        })?;
-        let mut recomputed = BTreeMap::new();
-        for prefix in [ARTIFACT, RECORD] {
-            reader.scan(prefix, None, |key, value| {
-                let id =
-                    std::str::from_utf8(key).map_err(|_| failure("invalid owner catalog key"))?;
-                let summary = if prefix == ARTIFACT {
-                    let retirement = writer.db.get(retirement_key(id))?;
-                    artifact_summary(id, value, retirement.as_deref())?
-                } else {
-                    record_summary(id, value)?
-                };
-                recomputed.insert(summary_key(id), summary.encode());
-                Ok(true)
-            })?;
-        }
-        Ok((stored, recomputed))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

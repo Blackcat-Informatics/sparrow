@@ -212,39 +212,6 @@ pub(super) type Builds = listing_build::Builds<(SourceSelector, usize, usize), C
 /// Identity kind of a source listing build.
 pub(super) const BUILD: &str = "source-build";
 
-/// Test hook run while a source listing reads its snapshot without the writer lock.
-#[cfg(feature = "test-support")]
-pub(super) type Pause = std::sync::Arc<dyn Fn() + Send + Sync>;
-
-#[cfg(feature = "test-support")]
-impl Store {
-    /// Run `pause` in every later source listing after it has taken its snapshot and released
-    /// the writer lock, and before it reads any row. Acceptance tests only.
-    pub fn pause_source_reads_for_tests(
-        &self,
-        pause: impl Fn() + Send + Sync + 'static,
-    ) -> Result<(), Error> {
-        *self
-            .source_read_pause
-            .lock()
-            .map_err(|_| Error::new("STORAGE_FAILURE", "source read pause poisoned"))? =
-            Some(std::sync::Arc::new(pause));
-        Ok(())
-    }
-
-    fn source_read_paused(&self) -> Result<(), Error> {
-        let pause = self
-            .source_read_pause
-            .lock()
-            .map_err(|_| Error::new("STORAGE_FAILURE", "source read pause poisoned"))?
-            .clone();
-        if let Some(pause) = pause {
-            pause();
-        }
-        Ok(())
-    }
-}
-
 impl Store {
     /// Discover retained provenance and durable mapping declarations atomically.
     /// No successful prefix is published on resource, catalog or identity failure.
@@ -463,10 +430,6 @@ impl Store {
         // The build is retired only once its first page exists: a call that fails to publish
         // it leaves the finished build for the next call on the same cursor.
         let page = self.publish_sources(snapshot, now, cancellation)?;
-        #[cfg(feature = "test-support")]
-        if self.source_builds()?.take_delivery_failure_for_tests() {
-            return Err(Error::new("CANCELLED", "test: the page was not delivered"));
-        }
         self.source_builds()?.remove(id);
         Ok(page)
     }
@@ -530,8 +493,6 @@ impl Store {
                 if let Some(worker) = worker {
                     worker.total(super::source_summary::owed_entries(&reader, &summary)?);
                 }
-                #[cfg(feature = "test-support")]
-                self.source_read_paused()?;
                 super::source_summary::Completion::owed(
                     &reader,
                     &summary,

@@ -239,13 +239,6 @@ impl Store {
         let report = self.expire_bounded(now, EvictionLimits::default())?;
         Ok(report.records + report.artifacts)
     }
-
-    /// Rows expiry has read since the store opened, counted where expiry reads each row.
-    /// Acceptance tests only.
-    #[cfg(feature = "test-support")]
-    pub fn expiry_reads_for_tests(&self) -> Result<u64, Error> {
-        Ok(self.lock()?.expiry.borrow().reads)
-    }
 }
 
 /// What a walk does after one entry.

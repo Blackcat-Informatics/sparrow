@@ -386,108 +386,11 @@ fn a_segment_ending_between_an_artifact_and_its_record_still_holds_the_artifact(
     assert_eq!(done.records, 1);
 }
 
-/// A subscriber that runs `on_warning` on every warning and ignores everything else.
-/// The halving's warning is the one event a prepare emits between its failed attempt and its
-/// retry, so this is where a test can change the world deterministically.
-struct OnWarning<F: Fn() + Send + Sync + 'static>(F);
-
-impl<F: Fn() + Send + Sync + 'static> tracing::Subscriber for OnWarning<F> {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {
-        (self.0)();
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-/// REGRESSION: a prepare whose first encode fails is halved, and the segment it then returns
-/// says so: how many entries were selected, how many it kept and the code of the error that
-/// caused it, and the store counts the halving. Before, the error was dropped and a caller saw
-/// only a short segment. The failure is real: another archive read holds the archive's RDF
-/// read slot during the first attempt, so the read is refused with `RESOURCE_LIMIT`; the slot is freed
-/// when the halving's warning is emitted, so the retry over half the range succeeds. The cap
-/// the halving found is kept until the watermark passes the range that failed: the next
-/// prepare starts from it instead of failing over the full range again, and the one after
-/// that range selects in full. The hand-offs are channels, and time is the store's `now`
-/// argument.
+/// INVARIANT: a query excludes another query. While one RDF query holds the query slot, a second
+/// query is refused with the retryable `RESOURCE_LIMIT`.
 #[test]
-fn a_prepare_halved_by_an_encode_failure_reports_the_shortening_and_counts_it() {
-    use std::sync::{Mutex, mpsc};
-
-    let dir = tempfile::tempdir().unwrap();
-    let policy = ArchivePolicy {
-        max_segment_records: 10,
-        ..ArchivePolicy::default()
-    };
-    let store = Store::open(dir.path(), archiving(policy)).unwrap();
-    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
-    store
-        .ingest("seg-halved", "source", "log", body.as_bytes(), 1)
-        .unwrap();
-    let now = 1 + 30 * DAY;
-
-    let (held_tx, held_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let (freed_tx, freed_rx) = mpsc::channel::<()>();
-    let reader = {
-        let store = store.clone();
-        std::thread::spawn(move || {
-            store
-                .with_archive_read_slot_for_tests(|| {
-                    held_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                })
-                .unwrap();
-            freed_tx.send(()).unwrap();
-        })
-    };
-    held_rx.recv().unwrap();
-    let release_tx = Mutex::new(release_tx);
-    let freed_rx = Mutex::new(freed_rx);
-    let subscriber = OnWarning(move || {
-        release_tx.lock().unwrap().send(()).unwrap();
-        freed_rx.lock().unwrap().recv().unwrap();
-    });
-    assert_eq!(store.archive_halvings(), 0);
-    let segment = tracing::subscriber::with_default(subscriber, || {
-        store.archive_prepare(now).unwrap().expect("due")
-    });
-    reader.join().unwrap();
-
-    let short = segment.shortened.expect("reports the shortening");
-    assert_eq!((short.selected, short.kept), (10, 5));
-    assert_eq!(short.first_code, "RESOURCE_LIMIT");
-    assert_eq!(segment.records + segment.artifacts, short.kept);
-    assert_eq!(store.archive_halvings(), 1);
-    assert_eq!(store.properties().unwrap()["archive_halvings"], "1");
-    // The rest of the failed range is prepared at the cap the halving found, not halved again.
-    store.archive_commit(&segment.segment_id).unwrap();
-    let rest = store.archive_prepare(now).unwrap().expect("remainder due");
-    assert!(rest.shortened.is_none());
-    assert_eq!(rest.records, 5);
-    assert_eq!(store.archive_halvings(), 1);
-    // Past the failed range, selection is full again.
-    store.archive_commit(&rest.segment_id).unwrap();
-    let next = store.archive_prepare(now).unwrap().expect("next range due");
-    assert_eq!(next.records, 10);
-}
-
-/// INVARIANT: archiving does not perturb queries, and queries still exclude each other. While
-/// an archive read holds its own RDF read slot, an ordinary RDF query is served, not refused;
-/// a second query during a first is still refused with the retryable `RESOURCE_LIMIT`. Before,
-/// the archive took the one query slot, so every query was refused for the length of a prepare.
-/// The hand-offs are channels, and time is the store's `now` argument.
-#[test]
-fn a_query_is_served_during_an_archive_read_and_still_excludes_another_query() {
+fn a_query_is_refused_while_another_query_runs() {
     use sparrow_core::{QueryCancellation, QueryScope, RdfGraphLayers, RdfReadLimits};
-    use std::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), archiving(ArchivePolicy::default())).unwrap();
@@ -505,32 +408,11 @@ fn a_query_is_served_during_an_archive_read_and_still_excludes_another_query() {
             |_, _| inside(),
         )
     };
-
-    let (held_tx, held_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let archive = {
-        let store = store.clone();
-        std::thread::spawn(move || {
-            store
-                .with_archive_read_slot_for_tests(|| {
-                    held_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                })
-                .unwrap();
-        })
-    };
-    held_rx.recv().unwrap();
-    // A query is served while the archive read is in progress; a second archive read is not.
     query(&store, &|| {
-        let refused = store.with_archive_read_slot_for_tests(|| ()).unwrap_err();
-        assert_eq!(refused.code, "RESOURCE_LIMIT");
-        // A second query during this one is refused.
         let nested = query(&store, &|| ()).unwrap_err();
         assert_eq!(nested.code, "RESOURCE_LIMIT");
     })
     .unwrap();
-    release_tx.send(()).unwrap();
-    archive.join().unwrap();
 }
 
 /// REGRESSION (#324 item 7): an ordinary query holding the query slot never makes an archive

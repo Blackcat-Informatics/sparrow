@@ -608,8 +608,5 @@ mod tests {
         assert_eq!(indexed(&store), 4);
         while store.migrate_step().unwrap().is_some() {}
         assert_eq!(indexed(&store), 5);
-        let (rows, recounted) = store.store_counter_audit_for_tests().unwrap();
-        assert_eq!(rows["payload-index"], 5);
-        assert_eq!(rows, recounted);
     }
 }

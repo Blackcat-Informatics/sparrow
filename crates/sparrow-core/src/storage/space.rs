@@ -28,15 +28,6 @@ struct Ledger {
     /// Several duties subscribe (maintenance, the consume and tail watches).
     resume_wakers: std::sync::Mutex<Resumers>,
     next_subscription: AtomicU64,
-    /// Dev-only: the free bytes every measurement reports, `u64::MAX` for the real volume.
-    #[cfg(feature = "test-support")]
-    free_override: AtomicU64,
-    /// Dev-only: answer every [`SpaceFloor::check`] as below the floor.
-    #[cfg(feature = "test-support")]
-    forced: AtomicBool,
-    /// Dev-only: the error code the next [`SpaceFloor::check`] answers once, then clears.
-    #[cfg(feature = "test-support")]
-    once: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// The subscribed resume callbacks; a closure has no `Debug`, so this reports only the count.
@@ -76,12 +67,6 @@ impl Ledger {
             refused: AtomicU64::new(0),
             resume_wakers: std::sync::Mutex::new(Resumers(Vec::new())),
             next_subscription: AtomicU64::new(0),
-            #[cfg(feature = "test-support")]
-            free_override: AtomicU64::new(u64::MAX),
-            #[cfg(feature = "test-support")]
-            forced: AtomicBool::new(false),
-            #[cfg(feature = "test-support")]
-            once: std::sync::Mutex::new(None),
         }
     }
 }
@@ -163,16 +148,69 @@ pub struct SpaceFloor {
 #[derive(Debug)]
 struct Place {
     dir: std::path::PathBuf,
+    source: Arc<dyn FreeSpace>,
     ledger: Ledger,
 }
 
+/// Where a [`SpaceFloor`] reads the free bytes of its filesystem. The production source asks
+/// the operating system ([`Statvfs`]); a store opened with another source measures what that
+/// source reports, so a test moves free space without a filesystem that is nearly full.
+pub trait FreeSpace: Send + Sync + std::fmt::Debug {
+    /// Unprivileged free bytes on the filesystem that holds `dir`, or the reason they cannot
+    /// be measured. A failed measurement is an error, never zero.
+    fn free(&self, dir: &Path) -> Result<u64, Error>;
+}
+
+/// The operating system's measurement of the filesystem holding a directory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Statvfs;
+
+impl FreeSpace for Statvfs {
+    /// Measured at the nearest existing ancestor, which shares the filesystem of a store
+    /// directory that has not been created yet.
+    fn free(&self, dir: &Path) -> Result<u64, Error> {
+        let measured = dir
+            .ancestors()
+            // A relative directory's last ancestor is empty: the working directory.
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    path
+                }
+            })
+            .find(|path| path.exists())
+            .ok_or_else(|| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    "store directory has no existing ancestor",
+                )
+            })?;
+        let stat = rustix::fs::statvfs(measured).map_err(|error| {
+            Error::new(
+                "STORAGE_FAILURE",
+                format!("free space of {}: {error}", measured.display()),
+            )
+        })?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+}
+
 impl SpaceFloor {
-    /// A floor for the filesystem that holds (or will hold) `dir`.
+    /// A floor for the filesystem that holds (or will hold) `dir`, measured by the operating
+    /// system.
     #[must_use]
     pub fn new(dir: &Path, min_free: u64) -> Self {
+        Self::with_source(dir, min_free, Arc::new(Statvfs))
+    }
+
+    /// A floor whose free space `source` reports, for the filesystem that holds `dir`.
+    #[must_use]
+    pub fn with_source(dir: &Path, min_free: u64, source: Arc<dyn FreeSpace>) -> Self {
         Self {
             place: Arc::new(Place {
                 dir: dir.to_path_buf(),
+                source,
                 ledger: Ledger::new(),
             }),
             min_free,
@@ -181,22 +219,6 @@ impl SpaceFloor {
 
     /// Refuse while unprivileged free space is below the floor.
     pub fn check(&self) -> Result<(), Error> {
-        #[cfg(feature = "test-support")]
-        if let Some(code) = self
-            .place
-            .ledger
-            .once
-            .lock()
-            .ok()
-            .and_then(|mut once| once.take())
-        {
-            return Err(Error::new(code, "write refused once by a test"));
-        }
-        #[cfg(feature = "test-support")]
-        if self.place.ledger.forced.load(Ordering::Acquire) {
-            self.place.ledger.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(floor_refusal("write refused by a test"));
-        }
         match self.shortfall()? {
             Some(shortfall) => {
                 self.place.ledger.refused.fetch_add(1, Ordering::Relaxed);
@@ -282,32 +304,6 @@ impl SpaceFloor {
         }
     }
 
-    /// Dev-only: report `free` bytes free on every measurement (`None` measures the real
-    /// volume), so a test moves the observed pause and its end the way free space does.
-    #[cfg(feature = "test-support")]
-    pub fn set_free_for_tests(&self, free: Option<u64>) {
-        self.place
-            .ledger
-            .free_override
-            .store(free.unwrap_or(u64::MAX), Ordering::Release);
-    }
-
-    /// Dev-only: refuse (or again admit) every write at the admission check, as a store under
-    /// pressure does, without moving the measured free space the floor observers read.
-    #[cfg(feature = "test-support")]
-    pub fn refuse_writes_for_tests(&self, refused: bool) {
-        self.place.ledger.forced.store(refused, Ordering::Release);
-    }
-
-    /// Dev-only: answer the next write admission check with `code` once, as a refusal no
-    /// retry changes would (the one after it is admitted again).
-    #[cfg(feature = "test-support")]
-    pub fn refuse_next_write_for_tests(&self, code: &'static str) {
-        if let Ok(mut once) = self.place.ledger.once.lock() {
-            *once = Some(code);
-        }
-    }
-
     /// The pauses and refusals recorded so far.
     #[must_use]
     pub fn status(&self) -> FloorStatus {
@@ -362,48 +358,35 @@ impl SpaceFloor {
         }))
     }
 
-    /// Measured at the nearest existing ancestor, which shares the filesystem
-    /// of a store directory that has not been created yet.
+    /// The free bytes the floor's source reports for its directory.
     fn free(&self) -> Result<u64, Error> {
-        #[cfg(feature = "test-support")]
-        {
-            let free = self.place.ledger.free_override.load(Ordering::Acquire);
-            if free != u64::MAX {
-                return Ok(free);
-            }
-        }
-        let measured = self
-            .place
-            .dir
-            .ancestors()
-            // A relative directory's last ancestor is empty: the working directory.
-            .map(|path| {
-                if path.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    path
-                }
-            })
-            .find(|path| path.exists())
-            .ok_or_else(|| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    "store directory has no existing ancestor",
-                )
-            })?;
-        let stat = rustix::fs::statvfs(measured).map_err(|error| {
-            Error::new(
-                "STORAGE_FAILURE",
-                format!("free space of {}: {error}", measured.display()),
-            )
-        })?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+        self.place.source.free(&self.place.dir)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A free-space source the test sets; the floor measures what it reports.
+    #[derive(Debug)]
+    struct Fixed(AtomicU64);
+
+    impl Fixed {
+        fn new(free: u64) -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(free)))
+        }
+
+        fn set(&self, free: u64) {
+            self.0.store(free, Ordering::Release);
+        }
+    }
+
+    impl FreeSpace for Fixed {
+        fn free(&self, _dir: &Path) -> Result<u64, Error> {
+            Ok(self.0.load(Ordering::Acquire))
+        }
+    }
 
     // Value: a floor pause left no trace in status (#211). Protects: a pause and its end
     // are each counted once however many duties observe the floor, the pause carries the
@@ -479,27 +462,26 @@ mod tests {
     // compaction need. Protects: above the floor a read stages what it asked for; while paused
     // all reads together stage at most PAUSED_READ_STAGING_BYTES, and none so much that free
     // space falls below half the floor.
-    #[cfg(feature = "test-support")]
     #[test]
     fn paused_reads_stage_a_bounded_share_and_leave_half_the_floor_alone() {
         const MIB: u64 = 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
-        let floor = SpaceFloor::new(dir.path(), 1024 * MIB);
-        floor.set_free_for_tests(Some(2048 * MIB));
+        let free = Fixed::new(2048 * MIB);
+        let floor = SpaceFloor::with_source(dir.path(), 1024 * MIB, free.clone());
         assert_eq!(
             floor.read_staging_allowance(64 * MIB, 500 * MIB).unwrap(),
             64 * MIB
         );
-        floor.set_free_for_tests(Some(1024 * MIB - 1));
+        free.set(1024 * MIB - 1);
         assert_eq!(floor.read_staging_allowance(64 * MIB, 0).unwrap(), 32 * MIB);
         assert_eq!(
             floor.read_staging_allowance(64 * MIB, 30 * MIB).unwrap(),
             2 * MIB
         );
         assert_eq!(floor.read_staging_allowance(64 * MIB, 32 * MIB).unwrap(), 0);
-        floor.set_free_for_tests(Some(513 * MIB));
+        free.set(513 * MIB);
         assert_eq!(floor.read_staging_allowance(64 * MIB, 0).unwrap(), MIB);
-        floor.set_free_for_tests(Some(100 * MIB));
+        free.set(100 * MIB);
         assert_eq!(floor.read_staging_allowance(64 * MIB, 0).unwrap(), 0);
     }
 
@@ -547,14 +529,13 @@ mod tests {
     // each concurrent read saw the whole headroom and together they could pass it (10 MiB of
     // headroom gave 10, 10, 10 and 2 MiB). Protects: reads that reserve in turn, each told the
     // bytes already reserved, are given no more than the headroom between them.
-    #[cfg(feature = "test-support")]
     #[test]
     fn concurrent_paused_reads_together_stay_inside_the_headroom() {
         const MIB: u64 = 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
-        let floor = SpaceFloor::new(dir.path(), 1024 * MIB);
         // Nothing reserved has been written, so the volume shows the same headroom to all.
-        floor.set_free_for_tests(Some(512 * MIB + 10 * MIB));
+        let free = Fixed::new(512 * MIB + 10 * MIB);
+        let floor = SpaceFloor::with_source(dir.path(), 1024 * MIB, free);
         let mut reserved = 0;
         for _ in 0..4 {
             reserved += floor.read_staging_allowance(64 * MIB, reserved).unwrap();

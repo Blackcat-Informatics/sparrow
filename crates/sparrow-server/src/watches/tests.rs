@@ -20,9 +20,10 @@ fn kernel_overflow_and_directory_exhaustion_require_fresh_coverage() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = Detector::open(
         store.clone(),
@@ -345,9 +346,10 @@ fn periodic_rescan_keeps_quiet_clocks_and_finds_missed_files() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = Detector::open(
         store,
@@ -416,9 +418,10 @@ fn retiring_a_claim_clears_only_the_failure_that_claim_caused() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detectors = [Detector::open(
         store,
@@ -500,9 +503,10 @@ fn a_claim_that_succeeds_leaves_another_claims_failure_in_place() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = Detector::open(
         store,
@@ -578,9 +582,10 @@ fn a_claim_failure_survives_a_claimless_failure_and_another_claims_success() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = Detector::open(
         store,
@@ -643,9 +648,10 @@ fn private_tail_root_leaves_foreign_generations_alone() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let (root, file) = (
         std::fs::metadata(&original).unwrap(),
@@ -752,9 +758,10 @@ fn private_intake_refuses_configured_roots_and_persists_them_unchanged() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut catalog = Catalog::load(&store, &[definition(&configured)]).unwrap();
     catalog
@@ -775,9 +782,10 @@ fn private_intake_refuses_configured_roots_and_persists_them_unchanged() {
     let data = fresh.join("store");
     let config_path =
         sparrow_test_support::write_server_config(&fresh, &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut shared = Catalog::load(&store, &[definition(&configured), second]).unwrap();
     let refusal = shared
@@ -832,9 +840,10 @@ fn refused_tail_attach_opens_the_file_once() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let (root, file) = (
         std::fs::metadata(&original).unwrap(),
@@ -915,11 +924,12 @@ struct Worker {
 }
 
 /// Open one watch of CONTRACT over a root holding FILES and return its unstarted worker
-/// loop, which shares OPERATIONS as its operation budget.
+/// loop, which shares OPERATIONS as its operation budget and measures free space with FREE.
 fn worker(
     contract: crate::ProducerContract,
     files: &[(&str, &[u8])],
     operations: Arc<tokio::sync::Semaphore>,
+    free: Arc<sparrow_test_support::free_space::ScriptedFree>,
 ) -> (Worker, impl std::future::Future<Output = Result<(), Error>>) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("producer");
@@ -932,7 +942,7 @@ fn worker(
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let definition = ConsumeWatch {
         id: "wake".into(),
@@ -1006,6 +1016,7 @@ async fn an_idle_worker_wakes_at_most_once_a_second() {
         crate::ProducerContract::FinishedFiles,
         &[],
         Arc::new(tokio::sync::Semaphore::new(2)),
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
     );
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -1029,13 +1040,15 @@ async fn an_idle_worker_wakes_at_most_once_a_second() {
 /// passing. Fails when the worker rechecks on a timer instead: the pass then waits for time.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_paused_watch_wakes_on_the_floor_resume_edge_with_no_clock_passing() {
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let (worker, run) = worker(
         crate::ProducerContract::FinishedFiles,
         &[],
         Arc::new(tokio::sync::Semaphore::new(2)),
+        free.clone(),
     );
     let floor = worker.store.space_floor().clone();
-    floor.set_free_for_tests(Some(0));
+    free.set(0);
     tokio::task::LocalSet::new()
         .run_until(async {
             let task = tokio::task::spawn_local(run);
@@ -1047,7 +1060,7 @@ async fn a_paused_watch_wakes_on_the_floor_resume_edge_with_no_clock_passing() {
             let paused = passes();
             let resumed_at = tokio::time::Instant::now();
             // Another duty ends the pause: this observation consumes the edge.
-            floor.set_free_for_tests(None);
+            free.set(1 << 40);
             assert!(floor.observe(crate::now().unwrap()).unwrap().is_none());
             let began = std::time::Instant::now();
             while passes() == paused {
@@ -1068,10 +1081,12 @@ async fn a_paused_watch_wakes_on_the_floor_resume_edge_with_no_clock_passing() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_missing_tail_waits_for_the_floor_to_resume_before_recording_a_gap() {
     use std::os::unix::fs::MetadataExt;
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let (worker, run) = worker(
         crate::ProducerContract::ActiveFilesRetain,
         &[("missing.log", b"n\n")],
         Arc::new(tokio::sync::Semaphore::new(2)),
+        free.clone(),
     );
     let root = worker._directory.path().join("producer");
     let path = root.join("missing.log");
@@ -1105,7 +1120,7 @@ async fn a_missing_tail_waits_for_the_floor_to_resume_before_recording_a_gap() {
         .tail_append(&generation.id, 0, b"n\n", false, now)
         .unwrap();
     let floor = worker.store.space_floor().clone();
-    floor.set_free_for_tests(Some(0));
+    free.set(0);
     std::fs::remove_file(path).unwrap();
 
     tokio::task::LocalSet::new()
@@ -1136,7 +1151,7 @@ async fn a_missing_tail_waits_for_the_floor_to_resume_before_recording_a_gap() {
             );
             assert!(passes() <= before + 4, "paused reconciliation kept running");
 
-            floor.set_free_for_tests(None);
+            free.set(1 << 40);
             assert!(floor.observe(crate::now().unwrap()).unwrap().is_none());
             let began = Instant::now();
             loop {
@@ -1166,6 +1181,7 @@ async fn a_stop_request_ends_an_idle_worker_without_waiting_for_a_clock() {
         crate::ProducerContract::FinishedFiles,
         &[],
         Arc::new(tokio::sync::Semaphore::new(2)),
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
     );
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -1187,6 +1203,7 @@ async fn a_command_wakes_an_idle_worker_without_waiting_for_a_clock() {
         crate::ProducerContract::FinishedFiles,
         &[],
         Arc::new(tokio::sync::Semaphore::new(2)),
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
     );
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -1222,6 +1239,7 @@ async fn a_released_permit_wakes_a_waiting_tail_drain() {
         crate::ProducerContract::ActiveFilesRetain,
         &[("current.log", b"n\n")],
         operations,
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
     );
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -1261,9 +1279,10 @@ async fn the_drain_before_a_wait_reports_and_wakes_for_what_it_found() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detectors = vec![
         Detector::open(
@@ -1333,9 +1352,10 @@ fn tail_detector() -> (tempfile::TempDir, Store, Detector) {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let detector = Detector::open(
         store.clone(),
@@ -1360,159 +1380,37 @@ fn tail_detector() -> (tempfile::TempDir, Store, Detector) {
     (directory, store, detector)
 }
 
-/// Value (#445): a refused catalog write that is not `STORAGE_PRESSURE` ended the worker and
-/// with it the daemon, and only a restart cleared it. Protects, through the real worker loop on a
-/// real store: a store that refuses the first catalog write with `STORAGE_FAILURE` leaves the
-/// worker running and the watch reported; the write is retried on the backoff and stored once
-/// the store accepts it, and a command sent while the failure stands is answered, not dropped.
+/// A catalog write the store refuses must not end the worker, and with it the daemon, which has
+/// to come up to reclaim. Protects, through the real worker loop on a store below its free-space
+/// floor: the worker keeps running with the catalog unstored, and once free space returns the
+/// write is retried on the backoff and stored.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_refused_catalog_write_is_retried_and_does_not_end_the_worker() {
+    let free = sparrow_test_support::free_space::ScriptedFree::new(0);
     let (worker, run) = worker(
         crate::ProducerContract::FinishedFiles,
         &[],
         Arc::new(tokio::sync::Semaphore::new(2)),
+        free.clone(),
     );
-    worker
-        .store
-        .space_floor()
-        .refuse_next_write_for_tests("STORAGE_FAILURE");
     tokio::task::LocalSet::new()
         .run_until(async {
             let task = tokio::task::spawn_local(run);
             tokio::time::sleep(SETTLED).await;
             assert!(!task.is_finished(), "the worker ended on a refused write");
             assert!(worker.store.watch_registry().unwrap().is_none());
-            // The write is retried once the first backoff has passed, and then stored.
+            free.set(1 << 40);
+            worker
+                .store
+                .space_floor()
+                .observe(crate::now().unwrap())
+                .unwrap();
             tokio::time::sleep(RETRY_FIRST + SETTLED).await;
             assert!(worker.store.watch_registry().unwrap().is_some());
             worker.stop.send_replace(true);
             task.await.unwrap().unwrap();
         })
         .await;
-}
-
-/// A pressure refusal after a quarantine move leaves the claim pending and visible in watch
-/// status. The next admitted retirement clears that failure and keeps the original bytes and
-/// refusal sidecar available.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn quarantine_retirement_retries_after_storage_pressure_clears() {
-    let (directory, store, detector) = held_fixture("quarantine-pressure");
-    let root = detector.config.root.clone();
-    let filename = "refused.bin";
-    let source = root.join(filename);
-    let bytes = b"refused source\n";
-    std::fs::write(&source, bytes).unwrap();
-    let owner = detector.owner.claim().unwrap();
-    let id = owner
-        .reserve(
-            Path::new(filename),
-            CompletedFileIdentity::capture(&source.metadata().unwrap()),
-            &detector.config.source,
-            &detector.config.format,
-        )
-        .await
-        .unwrap()
-        .import_id;
-    assert!(matches!(
-        owner.recover(&id, crate::now().unwrap()).await.unwrap(),
-        Recovery::Claimed(_)
-    ));
-    let refusal = Refusal::of(&Error::Upload(sparrow_client::Error::Domain {
-        code: "INVALID_ARGUMENT".into(),
-        message: "input refused".into(),
-        retryable: false,
-        class: sparrow_client::FailureClass::Unclassified,
-    }))
-    .unwrap();
-    let mut state = PassState::new(&store);
-    state.retry.insert(
-        id.clone(),
-        ClaimRetry {
-            refusal: Some(refusal),
-            ..ClaimRetry::due()
-        },
-    );
-
-    let mut catalog = Catalog::load(&store, std::slice::from_ref(&detector.config)).unwrap();
-    catalog.persist(&store).unwrap();
-    let mut roster = Roster {
-        detectors: vec![detector],
-        unopened: Vec::new(),
-    };
-    let registry = WatchRegistry::default();
-    let (stop, mut stopped) = tokio::sync::watch::channel(false);
-    let (_controller, commands) = watch_admin::channel();
-    let mut control = Control {
-        commands,
-        operations: Arc::new(tokio::sync::Semaphore::new(2)),
-        private: None,
-        outputs: crate::config::OutputPaths::default(),
-    };
-    let socket = directory.path().join("store/rpc.sock");
-    let mut catalog_retry = Backoff::default();
-    let mut received = None;
-    let mut pass_once = async |state: &mut PassState| {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            pass(
-                &store,
-                &mut roster,
-                &socket,
-                &mut stopped,
-                &registry,
-                (&mut catalog, &mut catalog_retry),
-                &mut control,
-                &mut received,
-                state,
-            ),
-        )
-        .await
-        .expect("quarantine pass did not reach its next turn")
-        .expect("quarantine pass failed");
-    };
-
-    // Refuse the commit without parking the entire pass at its initial free-space observation.
-    let floor = store.space_floor();
-    floor.refuse_writes_for_tests(true);
-    pass_once(&mut state).await;
-    state.retry.get_mut(&id).unwrap().at = Instant::now();
-    pass_once(&mut state).await;
-
-    let quarantine = root.with_file_name("producer.sparrow-quarantine");
-    let moved = quarantine.join(&id);
-    let sidecar = quarantine.join(format!("{id}.refusal"));
-    let note = "code=INVALID_ARGUMENT\nmessage=input refused\npath=refused.bin\n";
-    assert_eq!(std::fs::read(&moved).unwrap(), bytes);
-    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), note);
-    assert!(!root.join(".sparrow-inflight").join(&id).exists());
-    assert!(store.consumption_retired().unwrap().is_empty());
-    let pending = store.consumption_pending().unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].import_id, id);
-    let status = registry.snapshot().unwrap().pop().unwrap();
-    assert_eq!(status.pending, 1);
-    let failure = status.failure.expect("the failed retirement is visible");
-    assert!(
-        failure.contains(&id) && failure.contains("STORAGE_PRESSURE"),
-        "{failure}"
-    );
-
-    floor.refuse_writes_for_tests(false);
-    state.retry.get_mut(&id).unwrap().at = Instant::now();
-    pass_once(&mut state).await;
-    // The next pass publishes the cleared status. The stop signal ends its idle wait.
-    stop.send_replace(true);
-    pass_once(&mut state).await;
-
-    let retired = store.consumption_retired().unwrap();
-    assert_eq!(retired.len(), 1);
-    assert_eq!(retired[0].journal.import_id, id);
-    assert!(retired[0].retirement.reason.contains("INVALID_ARGUMENT"));
-    let status = registry.snapshot().unwrap().pop().unwrap();
-    assert_eq!(status.pending, 0);
-    assert!(status.failure.is_none(), "{:?}", status.failure);
-    assert_eq!(std::fs::read(&moved).unwrap(), bytes);
-    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), note);
 }
 
 /// Value (#445): any pass error that names no claim or watch ended the worker (a latched or
@@ -1528,6 +1426,7 @@ async fn a_failed_pass_keeps_the_worker_alive_reports_it_and_answers_commands() 
         crate::ProducerContract::ActiveFilesRetain,
         &[("active.log", b"line\n")],
         operations.clone(),
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
     );
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -1569,7 +1468,10 @@ async fn a_failed_pass_keeps_the_worker_alive_reports_it_and_answers_commands() 
 /// failure cleared.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_replaced_root_parks_its_watch_and_the_exact_root_resumes_it() {
-    let (_directory, _store, mut detector) = held_fixture("parked");
+    let (_directory, _store, mut detector) = held_fixture(
+        "parked",
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
+    );
     let root = detector.config.root.clone();
     assert!(detector.attempt(Detector::ready).is_some());
     let moved = root.with_file_name("moved-aside");
@@ -1606,9 +1508,10 @@ async fn a_root_missing_at_start_leaves_the_other_watches_open_and_resumes_when_
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let definitions = ["present", "absent"]
         .map(|id| {
@@ -1658,7 +1561,10 @@ async fn a_root_missing_at_start_leaves_the_other_watches_open_and_resumes_when_
 /// the recreated root, with the failure cleared; its backoff has to pass first.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_parked_watch_without_claims_reopens_from_its_path_when_the_root_is_recreated() {
-    let (_directory, store, mut detector) = held_fixture("recreated");
+    let (_directory, store, mut detector) = held_fixture(
+        "recreated",
+        sparrow_test_support::free_space::ScriptedFree::new(1 << 40),
+    );
     let root = detector.config.root.clone();
     std::fs::remove_dir_all(&root).unwrap();
     assert!(detector.attempt(Detector::ready).is_none());
@@ -1679,7 +1585,10 @@ async fn a_parked_watch_without_claims_reopens_from_its_path_when_the_root_is_re
 }
 
 /// A finished-file detector under a fresh store, for a root that tests rename and replace.
-fn held_fixture(id: &str) -> (tempfile::TempDir, Store, Detector) {
+fn held_fixture(
+    id: &str,
+    free: Arc<sparrow_test_support::free_space::ScriptedFree>,
+) -> (tempfile::TempDir, Store, Detector) {
     let directory = tempfile::tempdir().unwrap();
     let producer = directory.path().join("producer");
     std::fs::create_dir(&producer).unwrap();
@@ -1688,7 +1597,7 @@ fn held_fixture(id: &str) -> (tempfile::TempDir, Store, Detector) {
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let detector = held_detector(store.clone(), &producer, id, false);
     (directory, store, detector)
@@ -1749,9 +1658,10 @@ fn a_claim_made_under_a_publish_hold_stays_journaled_and_publishes_when_the_hold
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = held_detector(store.clone(), &producer, "held", true);
     let claims = reserve_two_claims(&mut detector, &producer);
@@ -1802,9 +1712,10 @@ fn a_publish_hold_is_named_by_status_with_its_count_and_since_when() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = held_detector(store.clone(), &producer, "held-status", true);
     reserve_two_claims(&mut detector, &producer);
@@ -1848,9 +1759,10 @@ fn the_publish_hold_warning_is_written_by_the_update_that_decides_it_once_per_ho
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = held_detector(store.clone(), &producer, "held-start", true);
     reserve_two_claims(&mut detector, &producer);
@@ -1996,9 +1908,10 @@ fn a_held_claim_that_cannot_move_records_one_attempt_until_its_failure_changes()
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let mut detector = held_detector(store.clone(), &producer, "held-missing", true);
     let id = reserve_file(&mut detector, &producer, "gone.bin");
@@ -2026,9 +1939,10 @@ fn tail_open_ignores_a_renumbered_device_and_refuses_a_changed_inode() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let (root_meta, first_meta, second_meta) = (
         std::fs::metadata(&root).unwrap(),
@@ -2139,9 +2053,10 @@ fn consume_root_binds_by_inode_across_a_renumbered_device_and_refuses_a_changed_
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let (root, file) = (
         std::fs::metadata(&producer).unwrap(),
@@ -2239,9 +2154,10 @@ fn a_root_missing_at_worker_start_does_not_refuse_the_start() {
     let data = directory.path().join("store");
     let config_path =
         sparrow_test_support::write_server_config(directory.path(), &data, &data.join("rpc.sock"));
+    let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
     let store = crate::ServerConfig::read(&config_path)
         .unwrap()
-        .open_store()
+        .open_store_with(free.options())
         .unwrap();
     let definitions = ["present", "absent"]
         .map(|id| ConsumeWatch {

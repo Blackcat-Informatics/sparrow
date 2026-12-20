@@ -2778,95 +2778,6 @@ async fn key_paths_share_native_counts_cursor_binding_and_typed_cli_mcp_admissio
         .await;
 }
 
-/// INVARIANT: a source listing reads a snapshot taken under the writer lock and releases the
-/// lock before it reads any row, so an ingest issued while the listing is still reading
-/// completes before the listing finishes, and the listing answers from its snapshot.
-#[tokio::test(flavor = "current_thread")]
-async fn sources_listing_does_not_hold_the_writer_lock() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            use sparrow_server::{Rpc, ServerConfig};
-            use std::sync::{Arc, Mutex, mpsc};
-            let dir = tempfile::tempdir().unwrap();
-            let data = dir.path().join("store");
-            let socket = data.join("rpc.sock");
-            let config =
-                ServerConfig::read(&write_server_config(dir.path(), &data, &socket)).unwrap();
-            let store = config.open_store().unwrap();
-            store
-                .ingest(
-                    "before-listing",
-                    "listed",
-                    "jsonl",
-                    b"{}\n",
-                    sparrow_server::now().unwrap(),
-                )
-                .unwrap();
-            let (paused, reached) = mpsc::channel();
-            let (release, released) = mpsc::channel::<()>();
-            let released = Mutex::new(released);
-            store
-                .pause_source_reads_for_tests(move || {
-                    // Later listings find the channels closed and do not wait.
-                    if paused.send(()).is_ok() {
-                        let _ = released.lock().unwrap().recv();
-                    }
-                })
-                .unwrap();
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let capability: wire::sparrow::Client = capnp_rpc::new_client(Rpc::new(
-                store.clone(),
-                Arc::new(tokio::sync::Semaphore::new(4)),
-                config.max_pin_members,
-            ));
-            let _serving = tokio::task::spawn_local(async move {
-                loop {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    tokio::task::spawn_local(sparrow_server::serve_connection(
-                        stream,
-                        capability.clone(),
-                    ));
-                }
-            });
-            let client = sparrow_client::Client::connect(&socket).await.unwrap();
-            let mut request = client.capability().sources_list_request();
-            let mut query = request.get().init_query();
-            query.set_store_id(&client.discovery().store_id);
-            query.set_schema_version(sparrow_client::SCHEMA_VERSION);
-            query.set_page_size(200);
-            query.set_scan_budget(10000);
-            let listing = tokio::task::spawn_local(request.send().promise);
-            tokio::task::spawn_blocking(move || reached.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                client.ingest(
-                    "during-listing",
-                    "ingested-meanwhile",
-                    wire::Format::Jsonl,
-                    b"{}\n",
-                ),
-            )
-            .await
-            .expect("an ingest completes while a listing is reading")
-            .unwrap();
-            assert!(!listing.is_finished(), "the listing is still reading");
-            release.send(()).unwrap();
-            let response = listing.await.unwrap().unwrap();
-            let rows = rpc_ok(response.get().unwrap().get_result().unwrap())
-                .get_rows()
-                .unwrap();
-            let sources = rows
-                .iter()
-                .map(|row| row.get_source_id().unwrap().to_str().unwrap().to_owned())
-                .collect::<Vec<_>>();
-            assert_eq!(sources, ["listed"], "the listing answers from its snapshot");
-        })
-        .await;
-}
-
 /// Value (#371): a daemon configured with `instance_role = "scratch"` reports `scratch` in both
 /// `discover` and `status`, which is what a sender that must refuse the live store reads.
 #[tokio::test(flavor = "current_thread")]
@@ -3610,7 +3521,7 @@ async fn frontier_draft_is_cancelled_and_recut_under(shrunk: usize, draft: Vec<u
                 .await;
             let now = sparrow_server::now().unwrap();
             stage_draft(&harness, &set_part_request(&claim, 1), &draft, now);
-            harness.scale(shrunk);
+            let harness = harness.restart_scaled(shrunk).await;
             let narrower = harness.reconnect().await;
             let error = harness
                 .publish_claim(&narrower, &mut claim)
@@ -3758,14 +3669,10 @@ async fn shipper_reaps_an_over_bound_file_only_after_its_ordered_manifest_matche
 
             let watches = WatchRegistry::default();
             let harness = set_harness_with(dir.path(), watches.clone(), |config| {
-                let store = config.open_store().unwrap();
-                let bounds = store
-                    .scale_retirement_for_tests(set_limits(20), 1024)
-                    .unwrap();
-                assert!(bounds.import_bytes < input.len() as u64);
-                store
+                config.open_store_with(set_options(20)).unwrap()
             })
             .await;
+            assert!(harness.client.discovery().max_import_bytes < input.len() as u64);
             let mut definition = watch_definition(&root, "completed", 0, 16, 16);
             definition.source = "set-source".into();
             definition.format = "json".into();

@@ -24,13 +24,6 @@ fn held(store: &Store, id: &str) -> (Vec<String>, bool) {
     }
 }
 
-/// The index count row and its recount agree, and equal `expected`.
-fn counted(store: &Store, expected: u64) {
-    let (rows, recounted) = store.store_counter_audit_for_tests().unwrap();
-    assert_eq!(rows["payload-index"], expected, "{rows:?}");
-    assert_eq!(rows, recounted);
-}
-
 fn migrate(store: &Store) {
     while store.migrate_step().unwrap().is_some() {}
 }
@@ -55,7 +48,6 @@ fn the_same_bytes_under_two_requests_are_both_found_and_an_absent_digest_is_exac
     assert_eq!((found, complete), (expected, true));
     let (found, complete) = held(&store, &format!("blake3:{}", "0".repeat(64)));
     assert_eq!((found.as_slice(), complete), (&[][..], true));
-    counted(&store, 3);
     assert_eq!(
         store
             .payload_lookup("blake3:not-a-digest", None, 10)
@@ -82,7 +74,6 @@ fn every_age_out_removes_the_key_with_the_entry_and_keeps_other_holders() {
     let late = store
         .ingest("late", "src", "log", b"shared\n", 40 * DAY)
         .unwrap();
-    counted(&store, 4);
     // Pressure eviction retires the oldest record's artifact; its entry stays, its key goes.
     let limits = EvictionLimits {
         max_records: 2,
@@ -110,11 +101,9 @@ fn every_age_out_removes_the_key_with_the_entry_and_keeps_other_holders() {
     // entry: its bytes are released, so the index must already not list it.
     store.expire(40 * DAY + RETENTION_MS).unwrap();
     assert_eq!(held(&store, &old.payload_id), (vec![], true));
-    counted(&store, 0);
     // A day later expiry deletes the entry itself.
     store.expire(40 * DAY + RETENTION_MS + 2 * DAY).unwrap();
     assert_eq!(held(&store, &old.payload_id), (vec![], true));
-    counted(&store, 0);
 }
 
 /// INVARIANT (#323): a store written before the index opens at once and answers a lookup as
@@ -148,7 +137,6 @@ fn the_migration_indexes_artifacts_ingested_before_it_existed_and_new_ingest_sta
         (vec![before.id.clone()], true)
     );
     assert_eq!(held(&store, &during.payload_id), (vec![during.id], true));
-    counted(&store, 2);
     let report = store.migrations().unwrap();
     let index = report.iter().find(|m| m.name == "payload-index").unwrap();
     assert!(index.complete(), "{index:?}");

@@ -7,6 +7,51 @@ use super::{Artifact, Error, Store, Writer};
 use rocksdb::{WriteBatch, WriteBatchIteratorCf, WriteOptions};
 use std::{collections::BTreeMap, time::Instant};
 
+/// Makes the writes a store has accepted durable in its write-ahead log. Every explicit log
+/// synchronization of an open store goes through it, and a failure latches durability
+/// uncertain. [`RocksWal`] is the daemon's.
+pub trait WalSync: Send + Sync + std::fmt::Debug {
+    /// Synchronize `wal` to stable storage.
+    ///
+    /// # Errors
+    /// The failure that leaves durability uncertain.
+    fn synchronize(&self, wal: Wal<'_>) -> Result<(), Error>;
+}
+
+/// The write-ahead log of an open store, handed to a [`WalSync`].
+pub struct Wal<'a>(&'a rocksdb::DB);
+
+impl std::fmt::Debug for Wal<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Wal").field(&self.0.path()).finish()
+    }
+}
+
+impl Wal<'_> {
+    /// Synchronize the log to stable storage.
+    ///
+    /// # Errors
+    /// `STORAGE_FAILURE` with RocksDB's cause.
+    pub fn flush(self) -> Result<(), Error> {
+        Ok(self.0.flush_wal(true)?)
+    }
+}
+
+/// Synchronizes the RocksDB write-ahead log.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RocksWal;
+
+impl WalSync for RocksWal {
+    fn synchronize(&self, wal: Wal<'_>) -> Result<(), Error> {
+        wal.flush()
+    }
+}
+
+/// Synchronize `db`'s log through `sync`.
+pub(super) fn sync_wal(sync: &dyn WalSync, db: &rocksdb::DB) -> Result<(), Error> {
+    sync.synchronize(Wal(db))
+}
+
 /// Maximum accepted writes awaiting an explicit synchronization boundary.
 pub const MAX_BUFFERED_WRITES: usize = 256;
 /// Maximum admitted atomic batch bytes awaiting synchronization.
@@ -81,8 +126,6 @@ pub(super) struct State {
     failure: Option<String>,
     latches: u64,
     recoveries: u64,
-    #[cfg(feature = "test-support")]
-    synchronizations: u64,
 }
 /// What durability status reads (#146): the ledger's counts and oldest acceptance, not the
 /// ledger itself.
@@ -139,8 +182,6 @@ impl State {
             failure: None,
             latches: 0,
             recoveries: 0,
-            #[cfg(feature = "test-support")]
-            synchronizations: 0,
         }
     }
     /// Refuse while durability is latched uncertain (see [`uncertain`]).
@@ -334,16 +375,12 @@ impl Writer {
 
     pub(super) fn synchronize(&self) -> Result<DurabilityWatermark, Error> {
         self.durability.borrow().check()?;
-        if let Err(error) = self.db.flush_wal(true) {
-            return Err(self.durability.borrow_mut().latch(error.to_string()));
+        if let Err(error) = sync_wal(self.wal.as_ref(), &self.db) {
+            return Err(self.durability.borrow_mut().latch(error.message));
         }
         let sequence = self.db.latest_sequence_number();
         {
             let mut durability = self.durability.borrow_mut();
-            #[cfg(feature = "test-support")]
-            {
-                durability.synchronizations += 1;
-            }
             durability.reached(sequence);
         }
         Ok(self.watermark(sequence))
@@ -368,11 +405,15 @@ impl Writer {
                 &super::family_handles(&self.db)?,
                 &rocksdb::FlushOptions::default(),
             )
-            .and_then(|()| self.db.flush_wal(true));
+            .map_err(Error::from)
+            .and_then(|()| sync_wal(self.wal.as_ref(), &self.db));
         if let Err(error) = proven {
             return Err(Error::new(
                 "STORAGE_FAILURE",
-                format!("durability not re-established: {error}; latched by: {cause}"),
+                format!(
+                    "durability not re-established: {}; latched by: {cause}",
+                    error.message
+                ),
             ));
         }
         let sequence = self.db.latest_sequence_number();
@@ -464,24 +505,6 @@ impl Store {
             .max(self.unlocked.config.min_free_bytes)
             .max(ROCKSDB_RECOVERY_BUFFER_BYTES);
         Ok(self.space_floor().shortfall_below(needed)?.is_some())
-    }
-
-    /// Dev-only: latch durability uncertain with `cause`, as a failed write or WAL sync does,
-    /// while RocksDB itself still accepts writes on this handle.
-    #[cfg(feature = "test-support")]
-    pub fn latch_durability_for_tests(&self, cause: &str) -> Result<(), Error> {
-        let writer = self.lock()?;
-        drop(writer.durability.borrow_mut().latch(cause.to_owned()));
-        Ok(())
-    }
-
-    /// Count explicit WAL synchronizations this handle has performed, for tests that assert
-    /// a path performs none. Synchronized batch writes are not counted.
-    #[cfg(feature = "test-support")]
-    pub fn wal_synchronizations_for_tests(&self) -> Result<u64, Error> {
-        let writer = self.lock()?;
-        let count = writer.durability.borrow().synchronizations;
-        Ok(count)
     }
 
     /// Intended periodic boundary; does no I/O when there is no pending buffered intake.

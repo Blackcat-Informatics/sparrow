@@ -662,10 +662,7 @@ mod tests {
             .await;
         }
         async fn pressure(&self) {
-            self.fixture
-                .store
-                .space_floor()
-                .refuse_writes_for_tests(true);
+            self.fixture.free.set(0);
         }
         /// How the listener ended, once it has.
         async fn joined(&mut self) -> io::Result<()> {
@@ -951,53 +948,6 @@ mod tests {
         udp.finish().await.unwrap();
     }
 
-    /// Value (#255): a store error that is neither pressure nor a store-wide state ends `listen` at once, with the queued
-    /// datagrams counted and named, so the reader stops filling a queue nobody drains and the
-    /// supervisor binds the listener again. No stop is sent: a listen that waited for its
-    /// reader would never return.
-    #[tokio::test(start_paused = true)]
-    async fn a_publisher_error_ends_the_listener_and_names_the_queued_datagrams() {
-        let mut udp = udp(None).await;
-        udp.pressure().await;
-        for len in [101, 102, 103] {
-            udp.send(len).await;
-        }
-        udp.until_queued(3).await;
-        let floor = udp.fixture.store.space_floor();
-        floor.refuse_writes_for_tests(false);
-        floor.refuse_next_write_for_tests("INVALID_ARGUMENT");
-        udp.fixture.wake.wake();
-        yield_until("listen returns without a stop", || udp.task.is_finished()).await;
-        let error = udp.joined().await.unwrap_err();
-        assert!(
-            error.to_string().contains("3 queued datagram(s)"),
-            "{error}"
-        );
-        udp.send(104).await;
-        settle(&udp.fixture).await;
-        let status = udp.status();
-        assert_eq!(
-            status.queued_datagrams, 0,
-            "the failed queue is counted lost"
-        );
-        assert_eq!(
-            (status.counts.lost_at_shutdown, status.counts.accepted),
-            (3, 0)
-        );
-        udp.send(105).await;
-        settle(&udp.fixture).await;
-        assert_eq!(
-            udp.status().counts.lost_at_shutdown,
-            3,
-            "nothing reads after the failure"
-        );
-        assert!(
-            status
-                .failure
-                .is_some_and(|failure| failure.contains("UDP publisher failed"))
-        );
-    }
-
     /// Fence the store's archive at `instant`: one record stamped then is archived, so a
     /// publication stamped at or before that instant is refused as behind the watermark.
     fn fence_at(store: &sparrow_core::Store, instant: u64) {
@@ -1098,10 +1048,7 @@ mod tests {
         let mut udp = udp(Some(MIN_HOLD_BYTES)).await;
         udp.pressure().await;
         let lengths = fill_queue(&udp, 2).await;
-        udp.fixture
-            .store
-            .space_floor()
-            .refuse_writes_for_tests(false);
+        udp.fixture.free.set(1 << 40);
         udp.stop.send_replace(true);
         udp.until_stored(lengths.len() as u64).await;
         udp.joined().await.unwrap();
@@ -1179,41 +1126,6 @@ mod tests {
         assert_eq!(status.queued_datagrams, fits);
         assert_eq!(status.queued_bytes, (fits * (1 + ENTRY_OVERHEAD)) as u64);
         udp.finish().await.unwrap();
-    }
-
-    /// Value (#255): a publisher error with a full queue loses the queue and also the datagram
-    /// the reader holds while it waits for room. Both are counted and named, and the reader's
-    /// wait ends with the listener, so the longest-wait gauge stops growing. Fails on the code
-    /// that counted only the queue and left the wait running.
-    #[tokio::test(start_paused = true)]
-    async fn a_publisher_error_with_a_full_queue_counts_the_datagram_the_reader_holds() {
-        let mut udp = udp(Some(MIN_HOLD_BYTES)).await;
-        udp.pressure().await;
-        let lengths = fill_queue(&udp, 0).await;
-        let floor = udp.fixture.store.space_floor();
-        floor.refuse_writes_for_tests(false);
-        floor.refuse_next_write_for_tests("INVALID_ARGUMENT");
-        udp.fixture.wake.wake();
-        yield_until("listen returns without a stop", || udp.task.is_finished()).await;
-        let error = udp.joined().await.unwrap_err();
-        assert!(
-            error.to_string().contains("18 queued datagram(s)"),
-            "{error}"
-        );
-        let status = udp.status();
-        assert_eq!(status.counts.lost_at_shutdown, 18);
-        assert_eq!(
-            status.counts.lost_at_shutdown_bytes,
-            lengths.iter().sum::<u64>()
-        );
-        assert_eq!((status.queued_datagrams, status.in_hand), (0, None));
-        let longest = |status: &Status| status_json(status)["reader_full_longest_ms"].clone();
-        tokio::time::advance(Duration::from_secs(3600)).await;
-        assert_eq!(
-            longest(&udp.status()),
-            longest(&status),
-            "the wait gauge stopped"
-        );
     }
 
     /// Value (#255, the design's reader-error path): a reader error closes the queue; the

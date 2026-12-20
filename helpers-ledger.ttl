@@ -1,7 +1,8 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a66e901ee78611cfeac6b9cda60c9810d6233e2cf27a6e8ec7f86dcf90c46648>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab326576a94a254edc2f0a14b56d28b2bb8cb940f9cf3aedae8ca7234>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
+<> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/1> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-checkpoint-attachment> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/active-file-descriptor-draining> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/admitted-query-candidate-order> .
@@ -242,6 +243,8 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a66e901ee78611
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/rpc-syslog-config-fixture> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scoped-native-sparql-read> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scoped-rdf-physical-cursor-merge> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scripted-free-space-source> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scripted-wal-sync-source> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/sealed-producer-publication> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/segment-daemon-test-fixture> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/set-part-artifact-state> .
@@ -356,6 +359,14 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a66e901ee78611
 <#distinct/0> <https://blackcatinformatics.ca/raf/report/1#memberSymbol> "sparrow_server::rpc::Rpc::auth_challenge" .
 <#distinct/0> <https://blackcatinformatics.ca/raf/report/1#memberSymbol> "sparrow_server::rpc::Rpc::authenticate" .
 <#distinct/0> <https://blackcatinformatics.ca/raf/report/1#reason> "The generated Sparrow server trait requires one method per schema ordinal with distinct result types; both CHAP methods refuse through the one shared chap_unsupported failure on Unix and session capabilities." .
+<#distinct/1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Distinct> .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#anchor> <urn:raf:code:sparrow_test_support::free_space::ScriptedFree::new> .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#criterion> "layering" .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#kind> "shim" .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#memberSymbol> "sparrow_core::segment::store::tests::TestClock::at" .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#memberSymbol> "sparrow_core::storage::space::tests::Fixed::new" .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#memberSymbol> "sparrow_test_support::free_space::ScriptedFree::new" .
+<#distinct/1> <https://blackcatinformatics.ca/raf/report/1#reason> "Each wraps one atomic cell a test sets. The two sparrow-core unit-test copies cannot use sparrow-test-support, which links a second sparrow-core whose FreeSpace and clock types differ from the crate under test; the segment clock serves a different contract that shares only the constructor shape." .
 <#job/active-file-checkpoint-attachment> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/active-file-checkpoint-attachment> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/active-file-checkpoint-attachment> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::watches::Detector::candidate" .
@@ -3515,6 +3526,24 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a66e901ee78611
 <#job/scoped-rdf-physical-cursor-merge> <https://blackcatinformatics.ca/raf/report/1#summary> "Unbound statement reads merge the existing selected graph-prefixed storage cursors in physical SPOG order, retaining native quad identity and the existing default-union projection without scanning foreign statement rows or materializing a second RDF corpus." .
 <#job/scoped-rdf-physical-cursor-merge> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/src/storage/rdf_index.rs" .
 <#job/scoped-rdf-physical-cursor-merge> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
+<#job/scripted-free-space-source> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::free_space::ScriptedFree::new" .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(FixedFree|FakeFree|MockFree|set_free_for_tests)$" .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::free_space::ScriptedFree::free" .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#jobId> "scripted-free-space-source" .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#specRef> "crates/sparrow-test-support/src/free_space.rs module documentation; docs/deployment.md: min_free_bytes." .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#summary> "Tests move the free space a store measures through one dev-only source the store is opened with, so the floor pauses and resumes on its production path." .
+<#job/scripted-free-space-source> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
+<#job/scripted-wal-sync-source> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::wal::ScriptedWal::new" .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(FailingWal|FakeWal|MockWal|latch_durability_for_tests)$" .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::wal::ScriptedWal::synchronize" .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#jobId> "scripted-wal-sync-source" .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#specRef> "crates/sparrow-test-support/src/wal.rs module documentation; AGENTS.md: evidence and verification." .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#summary> "Tests fail or count the log synchronizations a store asks for through one dev-only source the store is opened with, so durability latches on its production error path." .
+<#job/scripted-wal-sync-source> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
 <#job/sealed-producer-publication> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::Store::sealed_event_deadline" .
@@ -3880,10 +3909,10 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a66e901ee78611
 <#job/store-free-space-floor> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#forbiddenPattern> "store-free-space-statvfs" .
-<#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::space::SpaceFloor::free" .
+<#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::space::Statvfs::free" .
 <#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#jobId> "store-free-space-floor" .
 <#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/deployment.md: min_free_bytes." .
-<#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#summary> "Measure available bytes on the store filesystem through the shared free-space floor." .
+<#job/store-free-space-floor> <https://blackcatinformatics.ca/raf/report/1#summary> "Measure available bytes on the store filesystem through the one operating-system free-space source the floor reads." .
 <#job/store-session-close> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/store-session-close> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/store-session-close> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::Store::pending_durability_occurrences" .
@@ -4836,5 +4865,5 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/a66e901ee78611
 <#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#includePath> "crates/sparrow-server/src" .
 <#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#patternId> "store-free-space-statvfs" .
 <#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#shippingOnly> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#summary> "Route production store free-space measurements through SpaceFloor." .
+<#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#summary> "Route production store free-space measurements through the Statvfs free-space source." .
 <#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#tokens> "rustix::fs::statvfs" .

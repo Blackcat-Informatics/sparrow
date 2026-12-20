@@ -5,6 +5,8 @@
 
 /// Hang guard for event-driven tests under plain `cargo test`.
 pub mod deadline;
+pub mod free_space;
+pub mod wal;
 
 /// Process-crash coordination for test-only production checkpoints.
 pub mod crash;

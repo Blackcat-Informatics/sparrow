@@ -596,18 +596,6 @@ fn count(reader: &Reader<'_>, term: &Term, low: &Bound, high: &Bound) -> Result<
     Ok(total)
 }
 
-/// The value a counter row holds: its keys through each term's bound, which the seeding
-/// position caps as it caps the row. Audits only; no runtime path recounts (#146).
-#[cfg(feature = "test-support")]
-fn recount(reader: &Reader<'_>, positions: &Positions, counter: Counter) -> Result<u64, Error> {
-    counter.terms().iter().try_fold(0_u64, |total, term| {
-        let value = count(reader, term, &Bound::Nothing, &positions.bound(term))?;
-        total
-            .checked_add(value)
-            .ok_or_else(|| failure("store counter recount overflow"))
-    })
-}
-
 /// Read one counter row; a missing or malformed row refuses.
 pub(super) fn stored(reader: &Reader<'_>, counter: Counter) -> Result<u64, Error> {
     let bytes = reader.get(counter.key().as_bytes())?.ok_or_else(|| {
@@ -823,29 +811,4 @@ pub fn remove_store_counters_for_legacy_fixture(db: &DB) -> Result<(), Error> {
     );
     db.write(batch)?;
     Ok(())
-}
-
-/// Stored and recounted counter rows, by name.
-#[cfg(feature = "test-support")]
-pub type StoreCounterAudit = (BTreeMap<String, u64>, BTreeMap<String, u64>);
-
-#[cfg(feature = "test-support")]
-impl super::Store {
-    /// Every counter row and a recount of the same counters from the keys they count, read
-    /// from one snapshot. Acceptance tests only.
-    pub fn store_counter_audit_for_tests(&self) -> Result<StoreCounterAudit, Error> {
-        let snapshot = self.unlocked.db.snapshot();
-        let reader = Reader::snapshot(&snapshot);
-        let positions = Positions::read(|key| reader.get(key.as_bytes()))?;
-        let mut rows = BTreeMap::new();
-        let mut recounted = BTreeMap::new();
-        for counter in Counter::ALL {
-            rows.insert(counter.name().to_owned(), stored(&reader, counter)?);
-            recounted.insert(
-                counter.name().to_owned(),
-                recount(&reader, &positions, counter)?,
-            );
-        }
-        Ok((rows, recounted))
-    }
 }

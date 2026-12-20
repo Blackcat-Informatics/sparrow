@@ -26,13 +26,13 @@ mod tracing_rdf;
 #[cfg(feature = "test-support")]
 pub use artifact_rdf::retire_artifact_rdf_for_legacy_fixture;
 #[cfg(feature = "test-support")]
-pub use owner_summary::{OwnerSummaryAudit, lower_owner_summary_for_legacy_fixture};
+pub use owner_summary::lower_owner_summary_for_legacy_fixture;
 #[cfg(feature = "test-support")]
 pub use payload_index::remove_payload_index_for_legacy_fixture;
 #[cfg(feature = "test-support")]
-pub use source_summary::{SourceCountAudit, remove_source_summary_for_legacy_fixture};
+pub use source_summary::remove_source_summary_for_legacy_fixture;
 #[cfg(feature = "test-support")]
-pub use store_counters::{StoreCounterAudit, remove_store_counters_for_legacy_fixture};
+pub use store_counters::remove_store_counters_for_legacy_fixture;
 pub(crate) mod artifact_read;
 pub(crate) mod catalog_lease;
 mod catalog_upgrade;
@@ -452,6 +452,68 @@ pub struct Config {
     pub instance_role: Option<instance_role::InstanceRole>,
 }
 
+/// Construction choices a store keeps for as long as it is open. The default is the
+/// daemon's: the operating system measures free space, admission is sized from the
+/// production retirement limits, and RocksDB synchronizes the write-ahead log.
+#[derive(Clone, Debug)]
+pub struct OpenOptions {
+    free_space: Arc<dyn space::FreeSpace>,
+    retirement: eviction::RetirementShare,
+    wal: Arc<dyn durability::WalSync>,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            free_space: Arc::new(space::Statvfs),
+            retirement: eviction::RetirementShare::DEFAULT,
+            wal: Arc::new(durability::RocksWal),
+        }
+    }
+}
+
+impl OpenOptions {
+    /// Measure the free-space floor with `source`. Every path measures through it.
+    #[must_use]
+    pub fn free_space(mut self, source: Arc<dyn space::FreeSpace>) -> Self {
+        self.free_space = source;
+        self
+    }
+
+    /// Synchronize the write-ahead log with `sync` on every explicit durability path.
+    #[must_use]
+    pub fn wal_sync(mut self, sync: Arc<dyn durability::WalSync>) -> Self {
+        self.wal = sync;
+        self
+    }
+
+    /// Size import admission, the retirement row budget and the pin budget from `limits`,
+    /// reserving `record_reserve` catalog bytes of each pass's evidence budget for one record
+    /// row. Expiry and eviction passes the caller runs must use the same `limits`.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` when a limit is outside its supported bounds or `record_reserve`
+    /// leaves no part of `max_catalog_bytes`.
+    pub fn retirement(
+        mut self,
+        limits: eviction::EvictionLimits,
+        record_reserve: usize,
+    ) -> Result<Self, Error> {
+        limits.validate()?;
+        if record_reserve >= limits.max_catalog_bytes {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "record row reserve must leave part of the evidence budget",
+            ));
+        }
+        self.retirement = eviction::RetirementShare {
+            limits,
+            record_reserve,
+        };
+        Ok(self)
+    }
+}
+
 impl Config {
     /// The retirement value a test fixture's store configuration carries. Only test-support
     /// builds have it, so shipped code cannot construct it.
@@ -682,12 +744,6 @@ pub struct Store {
     /// `status` counts handles here, so it never waits on a registry a listing holds while
     /// it waits for the writer.
     lease_ledgers: Arc<[catalog_lease::Ledger; 5]>,
-    /// Runs while a source listing reads its snapshot without the writer lock.
-    #[cfg(feature = "test-support")]
-    source_read_pause: Arc<Mutex<Option<source_read::Pause>>>,
-    /// Owed index rows one artifact listing window holds, when a test lowers it.
-    #[cfg(feature = "test-support")]
-    owed_window: Arc<std::sync::atomic::AtomicUsize>,
     open_phases: Arc<[OpenPhase]>,
     /// Archive prepares that halved their range after an encode error; clones share it.
     archive_halvings: Arc<std::sync::atomic::AtomicU64>,
@@ -754,15 +810,14 @@ struct Writer {
     /// Greatest expiry among event receipts physically deleted since sealed replay was enabled.
     retry_gc_clock: std::cell::Cell<Option<u64>>,
     recompression: writer_queue::Observed<recompression::State>,
-    /// Dev-only: how long each migration page holds the writer before it commits.
-    #[cfg(feature = "test-support")]
-    page_hold: std::cell::Cell<Option<std::time::Duration>>,
     /// Present exactly when the store archives before deleting.
     archive: Option<std::cell::RefCell<archive::ArchiveState>>,
     query_staging: Arc<std::sync::atomic::AtomicU64>,
-    /// Retirement share the import bound and pin charge derive from: production
-    /// defaults except where the dev-only test hook scales them for one open store.
-    retirement: std::cell::Cell<eviction::RetirementShare>,
+    /// Retirement share the import bound and pin charge derive from, fixed when the store
+    /// opens.
+    retirement: eviction::RetirementShare,
+    /// Synchronizes the write-ahead log on every explicit durability path.
+    wal: Arc<dyn durability::WalSync>,
     /// Shared with `Unlocked`; counts every over-bound declaration this writer refuses.
     import_ledger: Arc<import::ImportLedger>,
     /// Shared with `Unlocked`; every intake's RDF write counts its staging refusals here.
@@ -1340,7 +1395,7 @@ impl Writer {
         current_pins: usize,
         current_members: usize,
     ) -> Result<(), Error> {
-        let limits = self.retirement.get().limits;
+        let limits = self.retirement.limits;
         let charge = eviction::pin_capture_charge(pins, members);
         if pins > limits.scan_budget || charge > limits.max_pin_catalog_bytes {
             return Err(Error::new(
@@ -1777,9 +1832,22 @@ impl Store {
         Ok(self.lock()?.db.path().to_path_buf())
     }
 
-    /// Open a single-writer RocksDB store with an explicit disk budget.
+    /// Open a single-writer RocksDB store with an explicit disk budget and the default
+    /// [`OpenOptions`].
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
-        Self::open_store(path.as_ref(), config, None)
+        Self::open_with(path, config, OpenOptions::default())
+    }
+
+    /// Open a single-writer RocksDB store with the construction choices in `options`.
+    ///
+    /// # Errors
+    /// The same errors as [`Store::open`].
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        config: Config,
+        options: OpenOptions,
+    ) -> Result<Self, Error> {
+        Self::open_store(path.as_ref(), config, None, options)
     }
 
     /// Reopen the expected persistent store after the previous session has closed.
@@ -1793,13 +1861,27 @@ impl Store {
         config: Config,
         expected_store_id: &str,
     ) -> Result<Self, Error> {
-        Self::open_store(path.as_ref(), config, Some(expected_store_id))
+        Self::reopen_with(path, config, expected_store_id, OpenOptions::default())
+    }
+
+    /// Reopen the expected persistent store with the construction choices in `options`.
+    ///
+    /// # Errors
+    /// The same errors as [`Store::reopen`].
+    pub fn reopen_with(
+        path: impl AsRef<Path>,
+        config: Config,
+        expected_store_id: &str,
+        options: OpenOptions,
+    ) -> Result<Self, Error> {
+        Self::open_store(path.as_ref(), config, Some(expected_store_id), options)
     }
 
     fn open_store(
         path: &Path,
         config: Config,
         expected_store_id: Option<&str>,
+        open: OpenOptions,
     ) -> Result<Self, Error> {
         let mut timer = OpenTimer::start();
         config.validate()?;
@@ -1819,7 +1901,11 @@ impl Store {
                 format!("store {expected} is unavailable at {}", path.display()),
             ));
         }
-        let space = space::SpaceFloor::new(path, config.min_free_bytes);
+        let space = space::SpaceFloor::with_source(
+            path,
+            config.min_free_bytes,
+            Arc::clone(&open.free_space),
+        );
         let open_files = open_files::OpenFiles::from_process()?;
         let options = table_options::database(open_files.max_open_files, !exists)?;
         let mut descriptors = table_options::descriptors();
@@ -1975,7 +2061,7 @@ impl Store {
         }
         timer.lap("archive");
         // Recovered buffered writes are certified only after a real synchronization.
-        db.flush_wal(true)?;
+        durability::sync_wal(open.wal.as_ref(), &db)?;
         timer.lap("wal_sync");
         let durability = writer_queue::Observed::new(durability::State::new(
             random_id("session")?,
@@ -1997,7 +2083,7 @@ impl Store {
         let retention_waker = Arc::new(Mutex::new(None));
         let forced = forced_compaction::Forced::new(Arc::clone(&retention_waker));
         let pressure_request_waker = Arc::new(Mutex::new(None));
-        let import_ledger = Arc::new(import::ImportLedger::default());
+        let import_ledger = Arc::new(import::ImportLedger::new(open.retirement));
         let staging = Arc::new(staging_refusal::StagingLedger::default());
         let mut store = Self {
             id: Arc::from(id.as_str()),
@@ -2043,11 +2129,10 @@ impl Store {
                 eviction: std::cell::RefCell::new(eviction::Cursor::default()),
                 expiry: std::cell::RefCell::new(expiry::Cursor::default()),
                 recompression,
-                #[cfg(feature = "test-support")]
-                page_hold: std::cell::Cell::new(None),
                 archive: archive.map(std::cell::RefCell::new),
                 query_staging,
-                retirement: std::cell::Cell::new(eviction::RetirementShare::DEFAULT),
+                retirement: open.retirement,
+                wal: Arc::clone(&open.wal),
                 import_ledger,
                 staging,
                 unrecorded: std::cell::RefCell::new(Vec::new()),
@@ -2068,10 +2153,6 @@ impl Store {
             source_reads: Arc::new(Mutex::new(source_reads)),
             record_reads: Arc::new(Mutex::new(record_reads)),
             sparql_reads: Arc::new(Mutex::new(sparql_reads)),
-            #[cfg(feature = "test-support")]
-            source_read_pause: Arc::new(Mutex::new(None)),
-            #[cfg(feature = "test-support")]
-            owed_window: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             open_phases: Arc::new([]),
             archive_halvings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             archive_cap: Arc::new(Mutex::new(None)),
@@ -3817,162 +3898,6 @@ impl Store {
         )
         .into();
         Ok(((status, migrations), reader.keys()))
-    }
-
-    /// Dev-only: run `operation` while this thread holds the archive's RDF read slot, as an
-    /// archive prepare does. A second archive read is refused meanwhile; a query is not.
-    #[cfg(feature = "test-support")]
-    pub fn with_archive_read_slot_for_tests<T>(
-        &self,
-        operation: impl FnOnce() -> T,
-    ) -> Result<T, Error> {
-        let _lease = self
-            .rdf_read_lease(rdf_view::ReadSlot::Archive)
-            .map_err(|error| Error::clone(&error))?;
-        Ok(operation())
-    }
-
-    /// Dev-only: overwrite one catalog row in the running store, as a repair of corrupt
-    /// metadata does.
-    #[cfg(feature = "test-support")]
-    pub fn put_raw_for_tests(&self, key: &str, value: &[u8]) -> Result<(), Error> {
-        Ok(self.lock()?.db.put(key, value)?)
-    }
-
-    /// Dev-only: poison the writer lock, as a writer that panicked while holding it does.
-    #[cfg(feature = "test-support")]
-    pub fn poison_writer_for_tests(&self) {
-        let joined = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let _writer = self.inner.lock();
-                    panic!("a writer panics while it holds the catalog writer");
-                })
-                .join()
-        });
-        assert!(joined.is_err() && self.inner.is_poisoned());
-    }
-
-    /// Dev-only: hold every later listing build's thread with `hold` once it has read `entry`
-    /// entries, so a test can observe a running build's progress.
-    #[cfg(feature = "test-support")]
-    pub fn hold_listing_builds_for_tests(
-        &self,
-        entry: u64,
-        hold: impl Fn() + Send + Sync + 'static,
-    ) -> Result<(), Error> {
-        let poisoned = || Error::new("STORAGE_FAILURE", "listing builds poisoned");
-        let hold: listing_build::Hold = (entry, std::sync::Arc::new(hold));
-        self.unlocked
-            .source_builds
-            .lock()
-            .map_err(|_| poisoned())?
-            .hold_for_tests(hold.clone());
-        self.unlocked
-            .artifact_builds
-            .lock()
-            .map_err(|_| poisoned())?
-            .hold_for_tests(hold);
-        Ok(())
-    }
-
-    /// Dev-only: make the next source or artifact listing call that finds its build finished
-    /// fail after its page is built and before the build is retired, as a failed delivery does.
-    #[cfg(feature = "test-support")]
-    pub fn fail_next_listing_delivery_for_tests(&self) -> Result<(), Error> {
-        let poisoned = || Error::new("STORAGE_FAILURE", "listing builds poisoned");
-        self.unlocked
-            .source_builds
-            .lock()
-            .map_err(|_| poisoned())?
-            .fail_next_delivery_for_tests();
-        self.unlocked
-            .artifact_builds
-            .lock()
-            .map_err(|_| poisoned())?
-            .fail_next_delivery_for_tests();
-        Ok(())
-    }
-
-    /// Dev-only: make every source and artifact listing call wait at most `wait` for its
-    /// build before it answers with the build's cursor.
-    #[cfg(feature = "test-support")]
-    pub fn set_listing_build_wait_for_tests(&self, wait: std::time::Duration) -> Result<(), Error> {
-        let poisoned = || Error::new("STORAGE_FAILURE", "listing builds poisoned");
-        self.unlocked
-            .source_builds
-            .lock()
-            .map_err(|_| poisoned())?
-            .set_wait_for_tests(wait);
-        self.unlocked
-            .artifact_builds
-            .lock()
-            .map_err(|_| poisoned())?
-            .set_wait_for_tests(wait);
-        Ok(())
-    }
-
-    /// Dev-only: signal once a caller has entered an artifact listing build poll.
-    #[cfg(feature = "test-support")]
-    pub fn notify_artifact_listing_poll_for_tests(
-        &self,
-        started: impl FnOnce() + Send + 'static,
-    ) -> Result<(), Error> {
-        self.artifact_builds()?.notify_poll_for_tests(started);
-        Ok(())
-    }
-
-    /// Dev-only: source then artifact listing builds, each as registered builds, threads
-    /// still running and builds ever started.
-    #[cfg(feature = "test-support")]
-    pub fn listing_builds_for_tests(&self) -> Result<[(usize, usize, u64); 2], Error> {
-        let poisoned = || Error::new("STORAGE_FAILURE", "listing builds poisoned");
-        Ok([
-            self.unlocked
-                .source_builds
-                .lock()
-                .map_err(|_| poisoned())?
-                .census(),
-            self.unlocked
-                .artifact_builds
-                .lock()
-                .map_err(|_| poisoned())?
-                .census(),
-        ])
-    }
-
-    /// Dev-only: catalog entries every finished source, then artifact, listing build has
-    /// read, across its re-bases.
-    #[cfg(feature = "test-support")]
-    pub fn listing_build_entries_for_tests(&self) -> Result<[u64; 2], Error> {
-        let poisoned = || Error::new("STORAGE_FAILURE", "listing builds poisoned");
-        Ok([
-            self.unlocked
-                .source_builds
-                .lock()
-                .map_err(|_| poisoned())?
-                .entries(),
-            self.unlocked
-                .artifact_builds
-                .lock()
-                .map_err(|_| poisoned())?
-                .entries(),
-        ])
-    }
-
-    /// Dev-only: drop every read handle and listing build whose lease ended by `now`, as
-    /// the maintenance worker's lease duty does.
-    #[cfg(feature = "test-support")]
-    pub fn purge_read_leases_for_tests(&self, now: u64) -> Result<(), Error> {
-        self.purge_read_leases(now)
-    }
-
-    /// Dev-only: hold at most `rows` owed index rows in one artifact listing window, so a
-    /// small store crosses window ends; 0 restores the production window.
-    #[cfg(feature = "test-support")]
-    pub fn set_owed_window_for_tests(&self, rows: usize) {
-        self.owed_window
-            .store(rows, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

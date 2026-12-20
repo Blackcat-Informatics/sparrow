@@ -339,12 +339,6 @@ impl<S: Selector, B: PageBody> Reads<S, B> {
     }
 
     #[cfg(test)]
-    pub(super) fn insert_for_tests(&mut self, snapshot: Snapshot<S, B>) {
-        self.snapshots.insert(snapshot.id.clone(), snapshot);
-        self.mirror();
-    }
-
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.snapshots.is_empty()
     }

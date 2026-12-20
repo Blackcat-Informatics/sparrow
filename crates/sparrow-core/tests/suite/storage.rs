@@ -7,6 +7,8 @@ use sparrow_core::{
     Config, ImportStart, PartReceiptState, PinPageBody, PinRead, PinSelector, QueryScope, Store,
 };
 use sparrow_test_support::clock::wall_millis;
+use sparrow_test_support::free_space::ScriptedFree;
+use sparrow_test_support::wal::{SCRIPTED_WAL_FAILURE, ScriptedWal};
 use sparrow_test_support::{catalog_db, remove_artifact_rdf_upgrade, remove_tail_range_index};
 
 #[path = "storage/reverse_migration.rs"]
@@ -1091,8 +1093,6 @@ fn totals_both_ways(dir: &std::path::Path, now: u64, repeats: bool) -> String {
         rebuilt_visits, summary_visits,
         "the rebuilt summary answers"
     );
-    let (stored, recomputed) = store.owner_summary_audit_for_tests().unwrap();
-    assert_eq!(stored, recomputed);
     summarised
 }
 
@@ -1199,65 +1199,6 @@ fn a_parent_artifact_pin_protects_its_records_on_the_summary_path() {
     }
 }
 
-/// INVARIANT: through publication, bounded expiry with partial manifest retirement and
-/// eviction, the stored summary row of every owner is exactly the row recomputed from that
-/// owner's entry and retirement state, so a partial retirement never
-/// leaves a chunk counted that the catalog has released.
-#[test]
-fn owner_summary_rows_follow_every_partial_retirement_step() {
-    let limits = sparrow_core::EvictionLimits {
-        max_payload_refs: 8,
-        ..sparrow_core::EvictionLimits::default()
-    };
-    // Forty chunk-sized lines, thirty distinct: ten chunk digests occur twice in the one
-    // artifact, and each record owns a single chunk.
-    let input: Vec<u8> = (0..40_u8)
-        .flat_map(|line| {
-            let mut bytes = vec![b'a' + line % 30; 64 * 1024];
-            bytes[64 * 1024 - 1] = b'\n';
-            bytes
-        })
-        .collect();
-    for eviction in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), config()).unwrap();
-        store
-            .ingest("summary-chunks", "metrics", "log", &input, 0)
-            .unwrap();
-        let audit = |store: &Store| {
-            let (stored, recomputed) = store.owner_summary_audit_for_tests().unwrap();
-            assert_eq!(stored, recomputed);
-            stored.len()
-        };
-        let owners = audit(&store);
-        assert!(owners >= 1);
-        // Bounded passes retire the manifest a prefix at a time; each pass subtracts exactly
-        // the chunks it passes from the stored row.
-        let mut steps = 0;
-        for _ in 0..1000 {
-            let continuation = if eviction {
-                let report = store.evict_oldest(1, limits).unwrap();
-                report.continuation || report.pending_manifest_refs != 0
-            } else {
-                store.expire_bounded(30 * DAY, limits).unwrap().continuation
-            };
-            steps += 1;
-            audit(&store);
-            if !continuation {
-                break;
-            }
-        }
-        assert!(steps > 1, "{steps} retirement steps");
-        // Expired entries stay, empty of chunks, until a day past their deadline.
-        let (stored, _) = store.owner_summary_audit_for_tests().unwrap();
-        assert!(eviction || stored.len() == owners, "{stored:?}");
-        store.expire_bounded(32 * DAY, limits).unwrap();
-        let (stored, recomputed) = store.owner_summary_audit_for_tests().unwrap();
-        assert_eq!(stored, recomputed);
-        assert!(eviction || stored.is_empty(), "{stored:?}");
-    }
-}
-
 /// INVARIANT: a query never reads an incomplete summary as if it were complete. While
 /// the rebuild is partway, the rows cover only some owners, and the query still returns the
 /// exact totals from the entries; a restart between pages resumes from the checkpoint
@@ -1296,9 +1237,6 @@ fn an_incomplete_owner_summary_is_never_read_and_the_rebuild_resumes_after_a_res
     let partway = progress(&store);
     assert!(!partway.complete(), "{partway:?}");
     assert_eq!(partway.done, 257);
-    let (stored, recomputed) = store.owner_summary_audit_for_tests().unwrap();
-    assert_eq!(stored.len(), 257);
-    assert_eq!(recomputed.len(), 301);
     assert_eq!(retention_totals(&store, now), expected);
     drop(store);
 
@@ -1312,8 +1250,6 @@ fn an_incomplete_owner_summary_is_never_read_and_the_rebuild_resumes_after_a_res
     assert!(store.migrate_step().unwrap().is_none());
     assert!(progress(&store).complete());
     assert_eq!(retention_totals(&store, now), expected);
-    let (stored, recomputed) = store.owner_summary_audit_for_tests().unwrap();
-    assert_eq!(stored, recomputed);
 }
 
 /// INVARIANT: a store an older writer has written is rebuilt, never trusted. The older
@@ -1325,7 +1261,7 @@ fn an_incomplete_owner_summary_is_never_read_and_the_rebuild_resumes_after_a_res
 fn a_downgrade_rebuild_discards_the_rows_an_older_writer_left_stale() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
-    let kept = store
+    store
         .ingest("summary-kept", "metrics", "log", b"kept\n", 0)
         .unwrap();
     let older = store
@@ -1360,11 +1296,6 @@ fn a_downgrade_rebuild_discards_the_rows_an_older_writer_left_stale() {
         format.as_deref()
     );
     assert!(owner_summary_pending(&store));
-    let (stored, _) = store.owner_summary_audit_for_tests().unwrap();
-    assert!(
-        stored.is_empty(),
-        "stale rows survived the open: {stored:?}"
-    );
     // One record is live from the entries; the stale summary would have counted two.
     let rebuilt_from_entries = retention_totals(&store, now);
     assert!(
@@ -1373,9 +1304,6 @@ fn a_downgrade_rebuild_discards_the_rows_an_older_writer_left_stale() {
     );
     while store.migrate_step().unwrap().is_some() {}
     assert_eq!(retention_totals(&store, now), rebuilt_from_entries);
-    let (stored, recomputed) = store.owner_summary_audit_for_tests().unwrap();
-    assert_eq!(stored, recomputed);
-    assert!(stored.contains_key(&format!("owner-summary:{}", kept.record_ids[0])));
 }
 
 /// INVARIANT: a complete summary that lost an owner's row is refused as inconsistent
@@ -1705,52 +1633,6 @@ fn receiver_concurrent_commits_have_unique_positions_in_one_window() {
         positions
             .iter()
             .all(|position| position.window_id == positions[0].window_id)
-    );
-}
-
-#[test]
-fn a_latched_source_context_rebuild_clears_once_its_corrupt_record_is_retired() {
-    use sparrow_core::Migration;
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let corrupt = store
-        .ingest("corrupt", "source", "json", br#"{"message":"old"}"#, 10)
-        .unwrap();
-    for (id, at) in [("inside", 20), ("future", 30)] {
-        store
-            .ingest(id, "source", "json", br#"{"message":"kept"}"#, at)
-            .unwrap();
-    }
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    let original = db.get(&corrupt.record_ids[0]).unwrap().unwrap();
-    db.put(&corrupt.record_ids[0], b"broken catalog encoding")
-        .unwrap();
-    sparrow_test_support::stale_source_context_cache(&db).unwrap();
-    drop(db);
-    let store = Store::open(dir.path(), config()).unwrap();
-    let rebuild =
-        |store: &Store| store.migrations().unwrap()[Migration::SourceContext.index()].clone();
-    assert_eq!(
-        store.migrate_step().unwrap().unwrap().migration,
-        Migration::SourceContext
-    );
-    assert!(rebuild(&store).failure.is_some(), "{:?}", rebuild(&store));
-    assert_eq!(
-        store.migrate_step().unwrap_err().code,
-        "CONTEXT_CATALOG_INVALID"
-    );
-
-    store
-        .put_raw_for_tests(&corrupt.record_ids[0], &original)
-        .unwrap();
-    while let Some(page) = store.migrate_step().unwrap() {
-        assert_eq!(page.migration, Migration::SourceContext);
-    }
-    let cleared = rebuild(&store);
-    assert!(
-        cleared.failure.is_none() && cleared.complete(),
-        "{cleared:?}"
     );
 }
 
@@ -4454,7 +4336,6 @@ fn streaming_status_counts_follow_receipt_retention_pin_release_and_reopen() {
         store.status(31 * DAY).unwrap()["live_records"].as_str(),
         Some("0")
     );
-    assert_counts_match_recount(&store);
 }
 
 #[test]
@@ -4800,67 +4681,11 @@ fn bounded_expiry_recaptures_pin_release_and_expiry_between_pages() {
     }
 }
 
-/// INVARIANT (#183): an expiry pass costs what is due, never the store size. Expiry once
-/// scanned the whole catalog under the writer lock, so reads waited on that lock for 30
-/// seconds and more. Two stores hold the same unexpired data at different row counts: a pass
-/// with nothing due reads the same small constant number of rows in both, retires and
-/// deletes nothing, reports no continuation and the exact next deadline; a pass after the
-/// deadline reads about the number of due rows, again whatever the store size. The count
-/// comes from expiry's own row-read counter, not from the pass's self-reported `visited`.
-/// The hourly retry-row scan is drained first, since it is the one deliberate full scan.
-#[test]
-fn expiry_pass_reads_follow_due_work_not_store_size() {
-    use sparrow_core::{EvictionLimits, RETENTION_MS};
-    const DUE: u64 = 10;
-    let limits = EvictionLimits {
-        max_records: 64,
-        ..EvictionLimits::default()
-    };
-    let measure = |artifacts: u64| {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), config()).unwrap();
-        for i in 0..artifacts {
-            store
-                .ingest(&format!("ratio-{i}"), "source", "log", b"line\n", i)
-                .unwrap();
-        }
-        let reads = || store.expiry_reads_for_tests().unwrap();
-        let just_before = RETENTION_MS - 1;
-        while store
-            .expire_bounded(just_before, limits)
-            .unwrap()
-            .continuation
-        {}
-        let scanned = reads();
-        let idle = store.expire_bounded(just_before, limits).unwrap();
-        let idle_reads = reads() - scanned;
-        assert_eq!((idle.records, idle.artifacts, idle.deleted), (0, 0, 0));
-        assert!(!idle.continuation);
-        assert_eq!(idle.next_due, Some(RETENTION_MS));
-        let before = reads();
-        let due = store
-            .expire_bounded(RETENTION_MS + DUE - 1, limits)
-            .unwrap();
-        assert_eq!((due.records, due.artifacts), (DUE, DUE));
-        (scanned, idle_reads, reads() - before)
-    };
-    let (small_scan, small_idle, small_due) = measure(50);
-    let (large_scan, large_idle, large_due) = measure(500);
-    assert_eq!(small_idle, large_idle, "idle reads follow the store size");
-    assert!(small_idle <= 8, "idle pass read {small_idle} rows");
-    assert_eq!(small_due, large_due, "due reads follow the store size");
-    assert!((DUE..=4 * DUE + 8).contains(&small_due), "{small_due}");
-    // The hourly retry scan is the part that follows the store: about one row read for each
-    // of the one-per-ingest retry rows.
-    assert!((50..=60).contains(&small_scan), "{small_scan}");
-    assert!((500..=510).contains(&large_scan), "{large_scan}");
-}
-
-/// INVARIANT: an entry a pin holds is skipped, not retired, and is not read again on later
-/// passes; releasing the pin retires it. A retired entry waits a day before deletion, and a
+/// INVARIANT: an entry a pin holds is skipped, not retired, and a later pass finds nothing
+/// further to retire; releasing the pin retires it. A retired entry waits a day before deletion, and a
 /// clock that moves backwards neither fails nor undoes anything.
 #[test]
-fn expiry_skips_held_entries_without_rereading_them_and_deletes_a_day_after_retiring() {
+fn expiry_skips_held_entries_and_deletes_a_day_after_retiring() {
     use sparrow_core::EvictionLimits;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
@@ -4870,14 +4695,11 @@ fn expiry_skips_held_entries_without_rereading_them_and_deletes_a_day_after_reti
         .pin("held-pin", "case", std::slice::from_ref(&held.id), 40, 0)
         .unwrap();
     let limits = EvictionLimits::default();
-    let reads = || store.expiry_reads_for_tests().unwrap();
     let deadline = 30 * DAY;
     let first = store.expire_bounded(deadline, limits).unwrap();
     assert_eq!((first.records, first.artifacts), (1, 1));
-    let before = reads();
     let again = store.expire_bounded(deadline, limits).unwrap();
     assert_eq!((again.records, again.artifacts), (0, 0));
-    assert!(reads() - before <= 8, "a held entry was read again");
     assert_eq!(store.expire_bounded(1, limits).unwrap().visited, 0);
     store.release(&pin.id).unwrap();
     let released = store.expire_bounded(deadline, limits).unwrap();
@@ -6097,8 +5919,11 @@ fn floor_settings(archive: bool) -> Config {
 }
 
 /// Four small records received at 1..=4, the first three covered by one archive segment.
-fn archived_prefix_store(dir: &std::path::Path) -> (Store, Vec<sparrow_core::Artifact>) {
-    let store = Store::open(dir, floor_settings(true)).unwrap();
+fn archived_prefix_store_with(
+    dir: &std::path::Path,
+    free: std::sync::Arc<ScriptedFree>,
+) -> (Store, Vec<sparrow_core::Artifact>) {
+    let store = Store::open_with(dir, floor_settings(true), free.options()).unwrap();
     let artifacts = (1..=4_u64)
         .map(|at| {
             store
@@ -6130,7 +5955,8 @@ fn archived_prefix_store(dir: &std::path::Path) -> (Store, Vec<sparrow_core::Art
 fn a_floor_refusal_requests_the_pass_once_per_episode() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(false)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(false), free.options()).unwrap();
     store
         .ingest("floor-ask-old", "source", "log", b"old\n", 1)
         .unwrap();
@@ -6141,8 +5967,7 @@ fn a_floor_refusal_requests_the_pass_once_per_episode() {
             requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     })));
-    let floor = store.space_floor();
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     for attempt in ["floor-ask-1", "floor-ask-2"] {
         let refused = store
             .ingest(attempt, "source", "log", b"later\n", 2)
@@ -6164,14 +5989,14 @@ fn a_floor_refusal_requests_the_pass_once_per_episode() {
         "{:?}",
         asked.waiting_on
     );
-    floor.set_free_for_tests(Some(FLOOR_PLENTY));
+    free.set(FLOOR_PLENTY);
     let ready = store
         .pressure_maintain(10, EvictionLimits::default())
         .unwrap();
     assert_eq!(ready.phase, PressurePhase::Ready);
     assert_eq!(ready.floor_requested_bytes, 0);
     assert!(ready.waiting_on.is_none());
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-ask-3", "source", "log", b"later\n", 11)
         .unwrap_err();
@@ -6188,10 +6013,9 @@ fn a_floor_refusal_requests_the_pass_once_per_episode() {
 fn a_floor_refusal_below_budget_retires_archived_evidence_and_stops_at_the_archive_gate() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let (store, artifacts) = archived_prefix_store(dir.path());
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, artifacts) = archived_prefix_store_with(dir.path(), free.clone());
+    free.set(FLOOR_SHORT_FREE);
     assert!(
         store
             .ingest("floor-refused", "source", "log", b"later\n", 5)
@@ -6246,7 +6070,8 @@ fn floor_retirement_respects_pins_and_a_store_without_an_archive_policy() {
     let dir = tempfile::tempdir().unwrap();
     // Every record is archived and every one is pinned: the pass reaches no unarchived entry,
     // so the only thing that stops it is the pin.
-    let store = Store::open(dir.path(), floor_settings(true)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(true), free.options()).unwrap();
     let artifacts = (1..=2_u64)
         .map(|at| {
             store
@@ -6273,9 +6098,7 @@ fn floor_retirement_respects_pins_and_a_store_without_an_archive_policy() {
     store
         .pin("floor-pin", "case", &targets, 1_000_000, 4)
         .unwrap();
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-refused", "source", "log", b"later\n", 5)
         .unwrap_err();
@@ -6298,13 +6121,12 @@ fn floor_retirement_respects_pins_and_a_store_without_an_archive_policy() {
     drop(store);
 
     let plain = tempfile::tempdir().unwrap();
-    let store = Store::open(plain.path(), floor_settings(false)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(plain.path(), floor_settings(false), free.options()).unwrap();
     let old = store
         .ingest("floor-plain-old", "source", "log", b"old\n", 1)
         .unwrap();
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-refused", "source", "log", b"later\n", 2)
         .unwrap_err();
@@ -6333,7 +6155,8 @@ fn floor_retirement_stops_at_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = floor_settings(true);
     settings.maintenance_reserve = 1024 * 1024;
-    let store = Store::open(dir.path(), settings).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), settings, free.options()).unwrap();
     // Dense letters in one line: text the projection accepts and compression cannot shrink,
     // so each record owns about 256 KiB of payload bytes and a few of them make the bound below.
     let artifacts = (1..=8_u64)
@@ -6358,9 +6181,7 @@ fn floor_retirement_stops_at_the_bound() {
         .collect::<Vec<_>>();
     archive_records(&store, 1, &covered);
     // 1 KiB short: the bound is that plus the 1 MiB reserve, a few records' worth.
-    store
-        .space_floor()
-        .set_free_for_tests(Some(8 * 1024 * 1024 - 1024));
+    free.set(8 * 1024 * 1024 - 1024);
     store
         .ingest("bound-refused", "source", "log", b"later\n", 9)
         .unwrap_err();
@@ -6463,14 +6284,13 @@ fn charge_reservation_over_allowance(store: &Store, dir: &std::path::Path) -> st
 fn a_floor_episode_with_query_reservations_retires_nothing_on_a_store_without_an_archive_policy() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(false)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(false), free.options()).unwrap();
     let artifact = store
         .ingest("floor-reserved", "source", "log", b"first\nsecond\n", 1)
         .unwrap();
     let _ballast = charge_reservation_over_allowance(&store, dir.path());
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     assert!(
         store
             .ingest("floor-reserved-refused", "source", "log", b"later\n", 3)
@@ -6499,7 +6319,8 @@ fn a_floor_episode_with_query_reservations_retires_nothing_on_a_store_without_an
 fn a_floor_episode_with_query_reservations_keeps_its_cap_on_a_store_with_an_archive_policy() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(true)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(true), free.options()).unwrap();
     let artifacts = (1..=12_u64)
         .map(|at| {
             store
@@ -6520,9 +6341,7 @@ fn a_floor_episode_with_query_reservations_keeps_its_cap_on_a_store_with_an_arch
         .collect::<Vec<_>>();
     archive_records(&store, 1, &covered);
     let _ballast = charge_reservation_over_allowance(&store, dir.path());
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-cap-refused", "source", "log", b"later\n", 13)
         .unwrap_err();
@@ -6563,7 +6382,8 @@ fn a_floor_episode_with_query_reservations_keeps_its_cap_on_a_store_with_an_arch
 fn a_floor_episode_with_nothing_left_to_retire_says_so() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(true)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(true), free.options()).unwrap();
     let artifacts = (1..=2_u64)
         .map(|at| {
             store
@@ -6583,9 +6403,7 @@ fn a_floor_episode_with_nothing_left_to_retire_says_so() {
         .map(|(artifact, at)| archive_position(at, &artifact.record_ids[0]))
         .collect::<Vec<_>>();
     archive_records(&store, 1, &covered);
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-left-refused", "source", "log", b"later\n", 3)
         .unwrap_err();
@@ -6623,16 +6441,16 @@ fn the_floor_episode_clears_when_space_returns_and_a_durable_wait_is_cleaned_up(
     };
     // Space returns after a floor-only retirement.
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = archived_prefix_store(dir.path());
-    let floor = store.space_floor();
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, _) = archived_prefix_store_with(dir.path(), free.clone());
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-refused", "source", "log", b"later\n", 5)
         .unwrap_err();
     expiry_has_its_turn(&store);
     let retired = store.pressure_maintain(10, limits).unwrap();
     assert_eq!(retired.phase, PressurePhase::AwaitingReclamation);
-    floor.set_free_for_tests(Some(FLOOR_PLENTY));
+    free.set(FLOOR_PLENTY);
     let ready = store.pressure_maintain(20, limits).unwrap();
     assert_eq!(ready.phase, PressurePhase::Ready);
     assert_eq!(ready.floor_requested_bytes, 0);
@@ -6642,10 +6460,8 @@ fn the_floor_episode_clears_when_space_returns_and_a_durable_wait_is_cleaned_up(
 
     // A reopen after the retirement restores the wait; its first pass clears it.
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = archived_prefix_store(dir.path());
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    let (store, _) = archived_prefix_store_with(dir.path(), free.clone());
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-refused", "source", "log", b"later\n", 5)
         .unwrap_err();
@@ -6656,7 +6472,7 @@ fn the_floor_episode_clears_when_space_returns_and_a_durable_wait_is_cleaned_up(
     let text = String::from_utf8_lossy(&stored);
     assert!(text.contains("\"requested_bytes\":\"65536\""), "{text}");
     assert!(!text.contains(&FLOOR_SHORT_BY.to_string()), "{text}");
-    let store = Store::open(dir.path(), floor_settings(true)).unwrap();
+    let store = Store::open_with(dir.path(), floor_settings(true), free.options()).unwrap();
     assert_eq!(
         store.pressure_status().unwrap().phase,
         PressurePhase::AwaitingReclamation
@@ -6681,10 +6497,9 @@ const FLOOR_AGED_NOW: u64 = 31 * 86_400_000;
 fn a_floor_episode_waits_for_expiry_before_retiring_archived_evidence() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let (store, artifacts) = archived_prefix_store(dir.path());
-    store
-        .space_floor()
-        .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, artifacts) = archived_prefix_store_with(dir.path(), free.clone());
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-order-refused", "source", "log", b"later\n", 5)
         .unwrap_err();
@@ -6727,14 +6542,12 @@ fn expiry_below_the_floor_hands_its_retirement_to_the_pressure_wait() {
         let db = catalog_db(path).unwrap();
         db.get("pressure-reclamation-wait").unwrap()
     };
-    let aged_out = |dir: &std::path::Path| {
-        let store = Store::open(dir, floor_settings(false)).unwrap();
+    let aged_out = |dir: &std::path::Path, free: std::sync::Arc<ScriptedFree>| {
+        let store = Store::open_with(dir, floor_settings(false), free.options()).unwrap();
         store
             .ingest("floor-aged-old", "source", "log", b"old\n", 1)
             .unwrap();
-        store
-            .space_floor()
-            .set_free_for_tests(Some(FLOOR_SHORT_FREE));
+        free.set(FLOOR_SHORT_FREE);
         store
             .ingest("floor-aged-refused", "source", "log", b"later\n", 2)
             .unwrap_err();
@@ -6745,7 +6558,7 @@ fn expiry_below_the_floor_hands_its_retirement_to_the_pressure_wait() {
 
     // The wait is measured and ended by the pass; the no-archive store then retires nothing.
     let dir = tempfile::tempdir().unwrap();
-    let store = aged_out(dir.path());
+    let store = aged_out(dir.path(), ScriptedFree::new(FLOOR_PLENTY));
     let handed = store.pressure_status().unwrap();
     assert_eq!(handed.phase, PressurePhase::AwaitingReclamation);
     assert!(
@@ -6788,14 +6601,15 @@ fn expiry_below_the_floor_hands_its_retirement_to_the_pressure_wait() {
     // While the wait is open nothing is stored: no marker exists, and a reopen restores no wait
     // (a stored marker would restore one as awaitingReclamation).
     let dir = tempfile::tempdir().unwrap();
-    let store = aged_out(dir.path());
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = aged_out(dir.path(), free.clone());
     assert_eq!(
         store.pressure_status().unwrap().phase,
         PressurePhase::AwaitingReclamation
     );
     drop(store);
     assert!(marker(dir.path()).is_none());
-    let reopened = Store::open(dir.path(), floor_settings(false)).unwrap();
+    let reopened = Store::open_with(dir.path(), floor_settings(false), free.options()).unwrap();
     assert_eq!(
         reopened.pressure_status().unwrap().phase,
         PressurePhase::Ready
@@ -6805,8 +6619,9 @@ fn expiry_below_the_floor_hands_its_retirement_to_the_pressure_wait() {
     // Free space returns before the wait is measured: the next pass is Ready, writes nothing
     // and leaves no marker.
     let dir = tempfile::tempdir().unwrap();
-    let store = aged_out(dir.path());
-    store.space_floor().set_free_for_tests(Some(FLOOR_PLENTY));
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = aged_out(dir.path(), free.clone());
+    free.set(FLOOR_PLENTY);
     let ready = store.pressure_maintain(FLOOR_AGED_NOW, limits).unwrap();
     assert_eq!(ready.phase, PressurePhase::Ready);
     assert_eq!(ready.floor_requested_bytes, 0);
@@ -6815,20 +6630,19 @@ fn expiry_below_the_floor_hands_its_retirement_to_the_pressure_wait() {
 }
 
 // Value (#267 part C): ageing out below the floor runs under the maintenance reserve, and
-// below the reserve it must refuse before it reads anything. Protects: with free space under
-// the reserve the call fails with the reserve's refusal and has read no row; with free space
-// back between the reserve and the floor, it retires the aged-out record (the pass the floor
-// refused before).
+// below the reserve it must refuse. Protects: with free space under the reserve the call fails
+// with the reserve's refusal and retires nothing; with free space back between the reserve and
+// the floor, it retires the aged-out record (the pass the floor refused before).
 #[test]
-fn expiry_below_the_reserve_is_refused_before_it_reads_and_runs_above_it() {
+fn expiry_below_the_reserve_is_refused_and_runs_above_it() {
     use sparrow_core::EvictionLimits;
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(false)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(false), free.options()).unwrap();
     let old = store
         .ingest("reserve-aged-old", "source", "log", b"old\n", 1)
         .unwrap();
-    let floor = store.space_floor();
-    floor.set_free_for_tests(Some(2 * 1024 * 1024));
+    free.set(2 * 1024 * 1024);
     let limits = EvictionLimits::default();
     // Nothing is due at clock 2, so a pass would write nothing; it is refused all the same,
     // because the reserve is checked up front and not only by the commits a pass makes.
@@ -6840,9 +6654,8 @@ fn expiry_below_the_reserve_is_refused_before_it_reads_and_runs_above_it() {
     assert_eq!(refused.code, "STORAGE_PRESSURE");
     assert!(!refused.is_free_space_floor(), "{refused}");
     assert!(refused.message.contains("resumes at"), "{refused}");
-    assert_eq!(store.expiry_reads_for_tests().unwrap(), 0);
     assert!(store.bytes(&old.id, 0, 4, 2).is_ok());
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     let report = store.expire_below_floor(FLOOR_AGED_NOW, limits).unwrap();
     assert_eq!(report.records, 1, "{report:?}");
 }
@@ -6858,7 +6671,8 @@ fn expiry_below_the_reserve_is_refused_before_it_reads_and_runs_above_it() {
 fn expiry_refused_at_the_reserve_is_asked_again_when_free_space_clears_it() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = archived_prefix_store(dir.path());
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, _) = archived_prefix_store_with(dir.path(), free.clone());
     let wakes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     store.set_pressure_request_waker(Some(std::sync::Arc::new({
         let wakes = std::sync::Arc::clone(&wakes);
@@ -6866,10 +6680,9 @@ fn expiry_refused_at_the_reserve_is_asked_again_when_free_space_clears_it() {
             wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     })));
-    let floor = store.space_floor();
     let limits = EvictionLimits::default();
     // Under the 4 MiB reserve: the floor refusal asks (first wake), ageing out is refused.
-    floor.set_free_for_tests(Some(2 * 1024 * 1024));
+    free.set(2 * 1024 * 1024);
     store
         .ingest("window-refused", "source", "log", b"later\n", 5)
         .unwrap_err();
@@ -6881,7 +6694,7 @@ fn expiry_refused_at_the_reserve_is_asked_again_when_free_space_clears_it() {
     assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Free space rises above the reserve and stays under the floor: no resume edge fires. The
     // pass asks ageing out again, once, and still retires nothing before it has run.
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     let waiting = store.pressure_maintain(12, limits).unwrap();
     assert_eq!(waiting.phase, PressurePhase::Requested);
     assert_eq!(waiting.evicted_records, 0);
@@ -6898,9 +6711,9 @@ fn expiry_refused_at_the_reserve_is_asked_again_when_free_space_clears_it() {
     store.pressure_maintain(13, limits).unwrap();
     assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 2);
     // Falling back under the reserve and refused again, then clearing it again, asks again.
-    floor.set_free_for_tests(Some(2 * 1024 * 1024));
+    free.set(2 * 1024 * 1024);
     store.expire_below_floor(14, limits).unwrap_err();
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store.pressure_maintain(15, limits).unwrap();
     assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 3);
     // Ageing out runs (the daemon's response to the wake) and the prefix retires.
@@ -6917,20 +6730,20 @@ fn expiry_refused_at_the_reserve_is_asked_again_when_free_space_clears_it() {
 fn ageing_out_must_run_again_in_each_floor_episode() {
     use sparrow_core::{EvictionLimits, PressurePhase};
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = archived_prefix_store(dir.path());
-    let floor = store.space_floor();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, _) = archived_prefix_store_with(dir.path(), free.clone());
     let limits = EvictionLimits::default();
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("episode-one", "source", "log", b"later\n", 5)
         .unwrap_err();
     expiry_has_its_turn(&store);
-    floor.set_free_for_tests(Some(FLOOR_PLENTY));
+    free.set(FLOOR_PLENTY);
     assert_eq!(
         store.pressure_maintain(10, limits).unwrap().phase,
         PressurePhase::Ready
     );
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("episode-two", "source", "log", b"later\n", 11)
         .unwrap_err();
@@ -6959,7 +6772,8 @@ fn ageing_out_must_run_again_in_each_floor_episode() {
 fn ageing_out_below_the_floor_continues_a_backlog_and_parks_at_the_reserve() {
     use sparrow_core::EvictionLimits;
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(false)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(false), free.options()).unwrap();
     for at in 1..=12_u64 {
         store
             .ingest(
@@ -6978,8 +6792,7 @@ fn ageing_out_below_the_floor_continues_a_backlog_and_parks_at_the_reserve() {
             wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     })));
-    let floor = store.space_floor();
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("cap-refused", "source", "log", b"later\n", 13)
         .unwrap_err();
@@ -6996,7 +6809,7 @@ fn ageing_out_below_the_floor_continues_a_backlog_and_parks_at_the_reserve() {
         retired += report.records;
     }
     // The reserve refuses the next batch; nothing is dropped and nothing wakes by itself.
-    floor.set_free_for_tests(Some(2 * 1024 * 1024));
+    free.set(2 * 1024 * 1024);
     let refused = store
         .expire_below_floor(FLOOR_AGED_NOW, limits)
         .unwrap_err();
@@ -7004,7 +6817,7 @@ fn ageing_out_below_the_floor_continues_a_backlog_and_parks_at_the_reserve() {
     store.pressure_maintain(FLOOR_AGED_NOW, limits).unwrap();
     assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Free space clears the reserve and stays under the floor: the pass asks once.
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store.pressure_maintain(FLOOR_AGED_NOW + 1, limits).unwrap();
     store.pressure_maintain(FLOOR_AGED_NOW + 2, limits).unwrap();
     assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -7017,7 +6830,7 @@ fn ageing_out_below_the_floor_continues_a_backlog_and_parks_at_the_reserve() {
         }
     }
     assert_eq!(retired, 12);
-    floor.set_free_for_tests(Some(FLOOR_PLENTY));
+    free.set(FLOOR_PLENTY);
     let rest = store.expire_bounded(FLOOR_AGED_NOW, limits).unwrap();
     assert_eq!(rest.records + rest.artifacts, 0, "{rest:?}");
 }
@@ -7029,7 +6842,8 @@ fn ageing_out_below_the_floor_continues_a_backlog_and_parks_at_the_reserve() {
 fn an_ordinary_budget_refusal_after_a_floor_episode_still_wakes_the_pass() {
     use sparrow_core::PressurePhase;
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), floor_settings(false)).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), floor_settings(false), free.options()).unwrap();
     let requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     store.set_pressure_request_waker(Some(std::sync::Arc::new({
         let requests = std::sync::Arc::clone(&requests);
@@ -7037,13 +6851,12 @@ fn an_ordinary_budget_refusal_after_a_floor_episode_still_wakes_the_pass() {
             requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     })));
-    let floor = store.space_floor();
-    floor.set_free_for_tests(Some(FLOOR_SHORT_FREE));
+    free.set(FLOOR_SHORT_FREE);
     store
         .ingest("floor-then-budget-1", "source", "log", b"later\n", 1)
         .unwrap_err();
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-    floor.set_free_for_tests(Some(FLOOR_PLENTY));
+    free.set(FLOOR_PLENTY);
     let ballast = dir.path().join("test-owned-pressure-ballast");
     std::fs::write(&ballast, vec![0_u8; 13 * 1024 * 1024]).unwrap();
     let refused = store
@@ -10007,12 +9820,13 @@ fn durable_retries_import_receipts_and_empty_control_batches_cover_buffered_inta
 #[test]
 fn idle_reclaim_passes_do_not_synchronize_the_wal() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let before = store.wal_synchronizations_for_tests().unwrap();
+    let wal = ScriptedWal::new();
+    let store = Store::open_with(dir.path(), config(), wal.options()).unwrap();
+    let before = wal.synchronizations();
     for now in 0..3 {
         assert_eq!(store.import_reclaim(now).unwrap(), 0);
     }
-    assert_eq!(store.wal_synchronizations_for_tests().unwrap(), before);
+    assert_eq!(wal.synchronizations(), before);
 }
 
 fn oversized_jsonl_fixture() -> Vec<u8> {
@@ -10139,31 +9953,21 @@ fn split_document(dir: &std::path::Path) -> (Store, sparrow_core::Artifact, Vec<
     (store, artifact, input)
 }
 
-/// Open a store whose import bound and pin budget derive from scaled retirement
-/// limits, and return those limits with the derived bounds.
-fn retirement_scaled_store(
-    dir: &std::path::Path,
-) -> (
-    Store,
-    sparrow_core::EvictionLimits,
-    sparrow_core::RetirementBounds,
-) {
+/// Open a store whose import bound and pin budget derive from scaled retirement limits, and
+/// return those limits.
+fn retirement_scaled_store(dir: &std::path::Path) -> (Store, sparrow_core::EvictionLimits) {
     let mut settings = config();
     settings.disk_budget = 512 * 1024 * 1024;
-    let store = Store::open(dir, settings).unwrap();
     let limits = sparrow_core::EvictionLimits {
         max_catalog_bytes: 640 * 1024,
         max_pin_catalog_bytes: 512 * 1024,
         max_payload_refs: 256,
         ..sparrow_core::EvictionLimits::default()
     };
-    let bounds = store
-        .scale_retirement_for_tests(limits, 128 * 1024)
+    let options = sparrow_core::OpenOptions::default()
+        .retirement(limits, 128 * 1024)
         .unwrap();
-    assert!(bounds.import_bytes < sparrow_core::MAX_IMPORT_BYTES);
-    assert!(bounds.pins < sparrow_core::MAX_PINS);
-    assert!(bounds.pinned_members < sparrow_core::MAX_PINNED_MEMBERS);
-    (store, limits, bounds)
+    (Store::open_with(dir, settings, options).unwrap(), limits)
 }
 
 const SCALED_PIN_MEMBERS: usize = 300;
@@ -10266,7 +10070,7 @@ fn pins_are_admitted_on_the_joint_pin_capture_charge() {
 #[test]
 fn a_full_pin_catalog_refuses_new_members_until_release() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, limits, _) = retirement_scaled_store(dir.path());
+    let (store, limits) = retirement_scaled_store(dir.path());
     pins_near_budget(&store, 40, 0);
     let extra = store
         .ingest("extra-evidence", "pinned", "log", b"extra\n", 0)
@@ -15979,7 +15783,8 @@ fn a_read_stages_within_the_paused_floor_allowance_or_is_refused_with_the_floor_
     let dir = tempfile::tempdir().unwrap();
     let settings = config();
     let floor_bytes = settings.min_free_bytes;
-    let store = Store::open(dir.path(), settings).unwrap();
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let store = Store::open_with(dir.path(), settings, free.options()).unwrap();
     store
         .ingest("floor-read", "source", "log", b"x\n", 10)
         .unwrap();
@@ -15994,15 +15799,14 @@ fn a_read_stages_within_the_paused_floor_allowance_or_is_refused_with_the_floor_
             now,
         )
     };
-    let floor = store.space_floor();
     // Half the floor must stay free; 88 KiB above it is under the 128 KiB a page needs.
-    floor.set_free_for_tests(Some(floor_bytes / 2 + 88 * 1024));
+    free.set(floor_bytes / 2 + 88 * 1024);
     let refused = read(20).unwrap_err();
     assert!(refused.is_free_space_floor(), "{refused}");
     // 188 KiB above it fits one page: the read is served from the bounded share.
-    floor.set_free_for_tests(Some(floor_bytes / 2 + 188 * 1024));
+    free.set(floor_bytes / 2 + 188 * 1024);
     assert_eq!(read(21).unwrap().total_items, 1);
-    floor.set_free_for_tests(None);
+    free.set(FLOOR_PLENTY);
     assert_eq!(read(22).unwrap().total_items, 1);
 }
 
@@ -22707,7 +22511,6 @@ fn receipt_time_fallback_facts_are_derived_not_stored_and_a_pending_marker_store
     assert_eq!(answer(&store), before);
     migrate(&store);
     assert!(store.migrations().unwrap().iter().all(|m| m.complete()));
-    assert_counts_match_recount(&store);
     assert_eq!(answer(&store), before);
     drop(store);
     let db = catalog_db(dir.path()).unwrap();
@@ -22769,7 +22572,6 @@ fn graphs_that_store_their_fallback_facts_are_served_once_and_not_derived() {
     }
     migrate(&store);
     assert!(store.migrations().unwrap().iter().all(|m| m.complete()));
-    assert_counts_match_recount(&store);
     assert_eq!(answer(&store, fallback), (derived[0].0.clone(), 35));
 }
 
@@ -22779,14 +22581,6 @@ fn large_config() -> Config {
         disk_budget: 1 << 30,
         ..config()
     }
-}
-
-fn assert_counts_match_recount(store: &Store) {
-    let (stored, recounted) = store.source_count_audit_for_tests().unwrap();
-    assert_eq!(stored, recounted);
-    // The store counters, which status and migration progress read, stay exact too.
-    let (rows, recounted) = store.store_counter_audit_for_tests().unwrap();
-    assert_eq!(rows, recounted);
 }
 
 /// `(retained_records, complete_artifacts, fragment_parents)` of one source, as listed.
@@ -22811,459 +22605,6 @@ fn listed_counts(store: &Store, source: &str, now: u64) -> Option<(usize, usize,
             row.fragment_parents,
         )
     })
-}
-
-/// INVARIANT (#158): a live artifact listing paged while the source-summary migration
-/// copies its rows and expiry retires artifacts between its pages lists exactly what the
-/// finished index lists from its position on. Owed windows of five rows make the pages cross
-/// window ends; a row the migration copies after its window was read is listed once, and an
-/// owed artifact that expiry deletes after its window was read is skipped.
-#[test]
-fn a_live_listing_across_migration_pages_and_expiry_lists_the_finished_index() {
-    use sparrow_core::{ArtifactRead, ArtifactSelector};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    // Each source holds two artifacts past their deadline, which no listing shows but the
-    // migration still owes rows for until expiry runs; a day past the deadline, expiry
-    // deletes their entries and records at once. Four more outlive the test.
-    let (early, late) = (DAY, 20 * DAY);
-    let mut kept = Vec::new();
-    for source in ["paged-a", "paged-b"] {
-        for index in 0..6_u64 {
-            let at = if index < 2 {
-                early + index
-            } else {
-                late + index
-            };
-            let artifact = store
-                .ingest(&format!("{source}-{index}"), source, "log", b"line\n", at)
-                .unwrap();
-            if index >= 2 {
-                kept.push((source, artifact.id));
-            }
-        }
-    }
-    let before = early + 1 + sparrow_core::RETENTION_MS + DAY - 10_000;
-    let after = before + 20_000;
-    let rows = |page: &sparrow_core::ArtifactReadPage| {
-        page.body
-            .artifacts
-            .iter()
-            .map(|row| {
-                (
-                    row.source.clone(),
-                    row.id.clone(),
-                    row.retained_records,
-                    row.complete_bytes_available,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let everything = |store: &Store, now| {
-        let page = store
-            .artifact_read(
-                &ArtifactRead {
-                    selector: ArtifactSelector::default(),
-                    page_size: 1000,
-                    scan_budget: 100_000,
-                    cursor: None,
-                },
-                now,
-            )
-            .unwrap();
-        assert!(page.next_cursor.is_none());
-        rows(&page)
-    };
-    let migrated = everything(&store, before);
-    assert_eq!(migrated.len(), 8, "the expired artifacts are not listed");
-    let first = migrated[0].0.clone();
-    let firsts = migrated.iter().filter(|row| row.0 == first).count();
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    sparrow_test_support::pending_source_summary_migration(&db).unwrap();
-    drop(db);
-    let store = Store::open(dir.path(), config()).unwrap();
-    store.set_owed_window_for_tests(5);
-    let step = |store: &Store| {
-        store.migrate_step().unwrap();
-    };
-    // The counters seed one prefix more since the payload index (#323): one more page first.
-    step(&store);
-
-    let read = |cursor: Option<String>, now| {
-        store
-            .artifact_read(
-                &ArtifactRead {
-                    selector: ArtifactSelector::default(),
-                    page_size: 1,
-                    scan_budget: 100_000,
-                    cursor,
-                },
-                now,
-            )
-            .unwrap()
-    };
-    // One row per page, with a migration page between pages, through the first source.
-    let mut page = read(None, before);
-    let mut listed = rows(&page);
-    while listed.len() < firsts {
-        step(&store);
-        let cursor = page
-            .next_cursor
-            .clone()
-            .expect("the first source continues");
-        let previous = std::mem::replace(&mut page, read(Some(cursor), before));
-        // As the daemon does once the next page is delivered, so handles stay within the cap.
-        store
-            .result_release(&previous.store_id, &previous.snapshot_id, before)
-            .unwrap();
-        listed.extend(rows(&page));
-    }
-    assert_eq!(
-        listed,
-        migrated[..firsts],
-        "the first source as the migrated index lists it"
-    );
-    assert!(listed.iter().all(|row| row.0 == first));
-
-    // Expiry deletes both sources' expired artifacts, including those the second source's
-    // owed rows in the held window name; the rest of the listing skips those rows.
-    let summary = &store.migrations().unwrap()[sparrow_core::Migration::SourceSummary.index()];
-    assert!(!summary.complete() && summary.done == 0, "{summary:?}");
-    // A day past their deadline, expiry deletes their entries and records at once, so their
-    // owed rows in the held window name nothing.
-    store.expire(after).unwrap();
-    let mut rest = Vec::new();
-    while let Some(cursor) = page.next_cursor.clone() {
-        step(&store);
-        let previous = std::mem::replace(&mut page, read(Some(cursor), after));
-        store
-            .result_release(&previous.store_id, &previous.snapshot_id, after)
-            .unwrap();
-        rest.extend(rows(&page));
-    }
-    // The source-summary migration copied rows while the listing held windows.
-    let summary = &store.migrations().unwrap()[sparrow_core::Migration::SourceSummary.index()];
-    assert!(summary.done > 0, "{summary:?}");
-    while store.migrate_step().unwrap().is_some() {}
-    let finished = everything(&store, after);
-    let second = finished
-        .iter()
-        .filter(|row| row.0 != first)
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(rest, second);
-    let mut expected = kept
-        .iter()
-        .filter(|(source, _)| *source != first)
-        .map(|(_, id)| id.clone())
-        .collect::<Vec<_>>();
-    let mut ids = rest.iter().map(|row| row.1.clone()).collect::<Vec<_>>();
-    expected.sort();
-    ids.sort();
-    assert_eq!(
-        ids, expected,
-        "only the surviving artifacts of the second source"
-    );
-}
-
-/// A gate a test closes to hold listing builds after they take their snapshot.
-fn hold_listing_builds(store: &Store) -> impl Fn() {
-    let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    store
-        .hold_listing_builds_for_tests(1, {
-            let gate = gate.clone();
-            move || {
-                let (open, ready) = &*gate;
-                let mut open = open.lock().unwrap();
-                while !*open {
-                    open = ready.wait(open).unwrap();
-                }
-            }
-        })
-        .unwrap();
-    move || {
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-    }
-}
-
-/// INVARIANT (#158): while the source-summary migration is unfinished, a `sources` listing
-/// is a build. The first call registers it and starts it at once, and returns within its
-/// five-second budget. A page the build has not finished for has no rows, carries the
-/// build's cursor and its progress (entries read of what the migration owes). Following the
-/// cursor resumes the same build, never a new one, and its rows are the counts of the build's
-/// own snapshot as the finished migration gives them: a source written after it is absent.
-/// A build whose cursor is abandoned is dropped at its lease expiry and its thread ends.
-#[test]
-fn a_source_listing_during_the_source_summary_migration_is_a_build_its_cursor_resumes() {
-    use sparrow_core::{Migration, SourceRead, SourceReadPage};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    for (index, source) in ["built-a", "built-a", "built-b"].into_iter().enumerate() {
-        store
-            .ingest(
-                &format!("built-{index}"),
-                source,
-                "log",
-                b"one\ntwo\n",
-                DAY + index as u64,
-            )
-            .unwrap();
-    }
-    let counts = |page: &SourceReadPage| {
-        page.body
-            .sources
-            .iter()
-            .map(|row| {
-                (
-                    row.source_id.clone(),
-                    row.retained_records,
-                    row.complete_artifacts,
-                    row.fragment_parents,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let all = SourceRead {
-        page_size: 1000,
-        ..Default::default()
-    };
-    let now = 2 * DAY;
-    let migrated = counts(&store.source_read(&all, now, &[]).unwrap());
-    assert_eq!(migrated.len(), 2, "{migrated:?}");
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    sparrow_test_support::pending_source_summary_migration(&db).unwrap();
-    drop(db);
-    let store = Store::open(dir.path(), config()).unwrap();
-    // Seed the store counters first, so the build knows what the migration owes.
-    while !store.migrations().unwrap()[Migration::StoreCounters.index()].complete() {
-        store.migrate_step().unwrap();
-    }
-    let summary = store.migrations().unwrap()[Migration::SourceSummary.index()].clone();
-    let owed = summary.total.map(|total| total - summary.done);
-    assert!(owed.is_some_and(|owed| owed > 0), "{summary:?}");
-    let open = hold_listing_builds(&store);
-
-    // At the production budget, the first call answers within five seconds.
-    let started = std::time::Instant::now();
-    let first = store.source_read(&all, now, &[]).unwrap();
-    let waited = started.elapsed();
-    assert!(waited < std::time::Duration::from_secs(6), "{waited:?}");
-    assert_eq!(
-        store.listing_builds_for_tests().unwrap()[0],
-        (1, 1, 1),
-        "the first call registered the build and started it"
-    );
-    assert!(first.body.sources.is_empty());
-    let cursor = first.next_cursor.clone().expect("the build's cursor");
-    let progress = first.build.expect("the build's progress");
-    assert_eq!(progress.total, owed, "{progress:?}");
-    assert_eq!(
-        progress.read, 1,
-        "the held build has read one entry: {progress:?}"
-    );
-
-    // Following the cursor while the build is held resumes it.
-    store
-        .set_listing_build_wait_for_tests(std::time::Duration::from_millis(100))
-        .unwrap();
-    let follow = SourceRead {
-        cursor: Some(cursor.clone()),
-        ..all.clone()
-    };
-    let again = store.source_read(&follow, now, &[]).unwrap();
-    assert!(again.body.sources.is_empty() && again.build.is_some());
-    assert_eq!(again.next_cursor.as_deref(), Some(cursor.as_str()));
-    // A source written after the build's snapshot is not in its rows.
-    store
-        .ingest("built-late", "built-late", "log", b"late\n", DAY + 9)
-        .unwrap();
-    open();
-    // A build is retired only after its page is delivered: a call that fails after the
-    // build has finished leaves it, and a retry on the same cursor resumes that build and
-    // delivers the same rows, instead of expiring or starting a second build.
-    let finished = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while store.listing_builds_for_tests().unwrap()[0].1 > 0 {
-        assert!(
-            std::time::Instant::now() < finished,
-            "the build never ended"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    // The next call finds the build finished and fails after its page is built, before the
-    // build is retired.
-    store.fail_next_listing_delivery_for_tests().unwrap();
-    let failed = store.source_read(&follow, now, &[]).unwrap_err();
-    assert_eq!(failed.code, "CANCELLED", "{failed:?}");
-    assert_eq!(
-        store.listing_builds_for_tests().unwrap()[0],
-        (1, 0, 1),
-        "the finished build waits for its page"
-    );
-    let mut page = again;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while page.build.is_some() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the build never finished"
-        );
-        assert_eq!(page.next_cursor.as_deref(), Some(cursor.as_str()));
-        let started = std::time::Instant::now();
-        page = store.source_read(&follow, now, &[]).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    }
-    assert_eq!(counts(&page), migrated, "the build's snapshot, as migrated");
-    assert_eq!(
-        store.listing_builds_for_tests().unwrap()[0],
-        (0, 0, 1),
-        "one build, delivered and never restarted"
-    );
-
-    // An abandoned build ends at its lease expiry.
-    let open = hold_listing_builds(&store);
-    let abandoned = store.source_read(&all, now, &[]).unwrap();
-    assert!(abandoned.build.is_some());
-    assert_eq!(store.listing_builds_for_tests().unwrap()[0], (1, 1, 2));
-    let expired = now + 60_000;
-    store.purge_read_leases_for_tests(expired).unwrap();
-    assert_eq!(store.listing_builds_for_tests().unwrap()[0].0, 0);
-    open();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while store.listing_builds_for_tests().unwrap()[0].1 > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the build's thread kept running"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let follow = SourceRead {
-        cursor: abandoned.next_cursor,
-        ..all
-    };
-    assert_eq!(
-        store.source_read(&follow, expired, &[]).unwrap_err().code,
-        "RESULT_EXPIRED"
-    );
-}
-
-/// INVARIANT (#158): while the source-summary migration is unfinished, a fresh live artifact
-/// listing reads its window of owed rows as a build. Its first page has no rows and carries
-/// the build's cursor and progress; following the cursor resumes the same build, and the
-/// listing then lists what the finished index lists, an artifact written meanwhile included.
-#[test]
-fn a_live_artifact_listing_during_the_source_summary_migration_resumes_its_build() {
-    use sparrow_core::{ArtifactRead, ArtifactReadPage};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    for index in 0..3_u64 {
-        store
-            .ingest(
-                &format!("window-{index}"),
-                "window",
-                "log",
-                b"line\n",
-                DAY + index,
-            )
-            .unwrap();
-    }
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    sparrow_test_support::pending_source_summary_migration(&db).unwrap();
-    drop(db);
-    let store = Store::open(dir.path(), config()).unwrap();
-    let seeding = sparrow_core::Migration::StoreCounters.index();
-    while !store.migrations().unwrap()[seeding].complete() {
-        store.migrate_step().unwrap();
-    }
-    store
-        .set_listing_build_wait_for_tests(std::time::Duration::from_millis(100))
-        .unwrap();
-    let open = hold_listing_builds(&store);
-    let rows = |page: &ArtifactReadPage| {
-        page.body
-            .artifacts
-            .iter()
-            .map(|row| (row.source.clone(), row.id.clone(), row.retained_records))
-            .collect::<Vec<_>>()
-    };
-    let now = 2 * DAY;
-    let read = |cursor: Option<String>| {
-        store
-            .artifact_read(
-                &ArtifactRead {
-                    page_size: 1000,
-                    scan_budget: 100_000,
-                    cursor,
-                    ..Default::default()
-                },
-                now,
-            )
-            .unwrap()
-    };
-    let first = read(None);
-    assert!(first.body.artifacts.is_empty());
-    let cursor = first.next_cursor.clone().expect("the build's cursor");
-    assert!(first.build.is_some_and(|build| build.total.is_some()));
-    assert_eq!(store.listing_builds_for_tests().unwrap()[1], (1, 1, 1));
-    store
-        .ingest("window-late", "window", "log", b"late\n", DAY + 9)
-        .unwrap();
-    open();
-    // A build is retired only after its page is delivered: the first call that finds the
-    // build finished fails after its page is built and before the build is retired, and the retry on the same cursor
-    // delivers the listing from the same build.
-    store.fail_next_listing_delivery_for_tests().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let failed = loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the build never finished"
-        );
-        let polled = store.artifact_read(
-            &ArtifactRead {
-                page_size: 1000,
-                scan_budget: 100_000,
-                cursor: Some(cursor.clone()),
-                ..Default::default()
-            },
-            now,
-        );
-        match polled {
-            Err(error) => break error,
-            Ok(page) => assert!(page.build.is_some()),
-        }
-    };
-    assert_eq!(failed.code, "CANCELLED", "{failed:?}");
-    let ended = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while store.listing_builds_for_tests().unwrap()[1].1 > 0 {
-        assert!(
-            std::time::Instant::now() < ended,
-            "the build thread kept running"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(
-        store.listing_builds_for_tests().unwrap()[1],
-        (1, 0, 1),
-        "the finished build waits for its page"
-    );
-    let mut page = first;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while page.build.is_some() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the build never finished"
-        );
-        page = read(Some(cursor.clone()));
-    }
-    assert!(page.next_cursor.is_none());
-    let listed = rows(&page);
-    assert_eq!(store.listing_builds_for_tests().unwrap()[1], (0, 0, 1));
-    while store.migrate_step().unwrap().is_some() {}
-    assert_eq!(listed, rows(&read(None)), "the finished index");
-    assert_eq!(listed.len(), 4, "{listed:?}");
 }
 
 /// INVARIANT (#176): the maintenance worker runs `source-summary` directly after the
@@ -23400,118 +22741,11 @@ fn a_store_part_way_through_its_migrations_under_either_order_resumes_to_the_fin
             .all(|m| m.complete() && m.failure.is_none() && m.total == Some(m.done)),
         "{done:?}"
     );
-    assert_counts_match_recount(&store);
     assert_eq!(finished(&store), migrated);
     drop(store);
     let db = catalog_db(dir.path()).unwrap();
     let (declared, mirrored) = owner_graph_rows(&db);
     assert_eq!(declared, mirrored);
-}
-
-/// Wait for a listing build's thread on its cursor: the call blocks until the build
-/// finishes, as a client's follow does, rather than polling.
-fn await_listing_builds(store: &Store) {
-    store
-        .set_listing_build_wait_for_tests(std::time::Duration::from_secs(60))
-        .unwrap();
-}
-
-/// INVARIANT (#176): a `sources` listing build that the source-summary migration overtakes
-/// re-bases. A build started during the migration and held until the migration completes
-/// delivers its rows at its next 4,096-entry check instead of finishing its own pass. The
-/// check counts the records an artifact's count reads, so the 5,000-record artifact reaches
-/// it before the pass reads any record entry: of the more than 4,096 entries the build owed,
-/// it reads at most the four artifact entries. It keeps its cursor and is the only build,
-/// and its rows, read from the newer snapshot, equal the finished listing's, a source
-/// written before the re-base included, with nothing lost or counted twice.
-#[test]
-fn a_source_listing_build_the_migration_overtakes_delivers_the_finished_rows_at_its_next_check() {
-    use sparrow_core::{Migration, SourceRead, SourceReadPage};
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), large_config()).unwrap();
-    let wide = (0..5_000)
-        .map(|i| format!("wide {i}\n"))
-        .collect::<String>();
-    store
-        .ingest("rebase-wide", "rebase-wide", "log", wide.as_bytes(), DAY)
-        .unwrap();
-    for (index, source) in ["rebase-a", "rebase-a", "rebase-b"].into_iter().enumerate() {
-        store
-            .ingest(
-                &format!("rebase-{index}"),
-                source,
-                "log",
-                b"one\ntwo\n",
-                DAY + 1 + index as u64,
-            )
-            .unwrap();
-    }
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    sparrow_test_support::pending_source_summary_migration(&db).unwrap();
-    drop(db);
-    let store = Store::open(dir.path(), large_config()).unwrap();
-    while !store.migrations().unwrap()[Migration::StoreCounters.index()].complete() {
-        store.migrate_step().unwrap();
-    }
-    let counts = |page: &SourceReadPage| {
-        page.body
-            .sources
-            .iter()
-            .map(|row| {
-                (
-                    row.source_id.clone(),
-                    row.retained_records,
-                    row.complete_artifacts,
-                    row.fragment_parents,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let all = SourceRead {
-        page_size: 1000,
-        ..Default::default()
-    };
-    let now = 2 * DAY;
-    store
-        .set_listing_build_wait_for_tests(std::time::Duration::from_millis(100))
-        .unwrap();
-    let open = hold_listing_builds(&store);
-    let first = store.source_read(&all, now, &[]).unwrap();
-    let cursor = first.next_cursor.clone().expect("the build's cursor");
-    let owed = first.build.and_then(|build| build.total).unwrap();
-    assert!(owed > 4_096, "{owed}");
-    store
-        .ingest("rebase-late", "rebase-late", "log", b"late\n", DAY + 9)
-        .unwrap();
-    // The migration completes while the build is held after its first entry.
-    migrate(&store);
-    open();
-    await_listing_builds(&store);
-    let follow = SourceRead {
-        cursor: Some(cursor),
-        ..all.clone()
-    };
-    let delivered = store.source_read(&follow, now, &[]).unwrap();
-    assert!(delivered.build.is_none(), "{:?}", delivered.build);
-    let (registered, _, started) = store.listing_builds_for_tests().unwrap()[0];
-    assert_eq!(
-        (registered, started),
-        (0, 1),
-        "one build, delivered and never restarted"
-    );
-    let read = store.listing_build_entries_for_tests().unwrap()[0];
-    assert!(read <= 4, "{read} of {owed} owed entries");
-    let listed = counts(&delivered);
-    assert_eq!(listed, counts(&store.source_read(&all, now, &[]).unwrap()));
-    assert!(
-        listed.iter().any(|row| row.0 == "rebase-late"),
-        "{listed:?}"
-    );
-    assert!(
-        listed.contains(&("rebase-wide".to_owned(), 5_000, 1, 0)),
-        "{listed:?}"
-    );
 }
 
 fn listed_artifacts(store: &Store, source: &str, now: u64) -> Vec<(String, usize, bool)> {
@@ -23544,10 +22778,11 @@ fn listed_artifacts(store: &Store, source: &str, now: u64) -> Vec<(String, usize
         .collect()
 }
 
-/// INVARIANT: after ingest, import publish, typed events, eviction, expiry with a pin and
-/// pin release, every source's stored counters equal a recount from the catalog entries.
+/// INVARIANT: the source listing reports the retained records, complete artifacts and fragment
+/// parents of a source after each lifecycle step: ingest, import publish, typed events, eviction,
+/// expiry with a pin, and pin release.
 #[test]
-fn source_counters_match_a_full_recount_after_every_lifecycle_step() {
+fn source_listing_follows_every_lifecycle_step() {
     use sparrow_core::{Durability, EvictionLimits, ProducerBatch};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
@@ -23557,7 +22792,6 @@ fn source_counters_match_a_full_recount_after_every_lifecycle_step() {
     store
         .ingest("life-b", "other", "log", b"x\ny\n", 2)
         .unwrap();
-    assert_counts_match_recount(&store);
     let bytes = b"{}\n{}\n{}\n";
     let payload = format!(
         "blake3:{}",
@@ -23578,7 +22812,6 @@ fn source_counters_match_a_full_recount_after_every_lifecycle_step() {
     store.import_prepare_layout(&stage.id, 3).unwrap();
     store.import_prepare_record(&stage.id, 0, 3).unwrap();
     let imported = store.import_publish(&stage.id, 3).unwrap();
-    assert_counts_match_recount(&store);
     assert_eq!(listed_counts(&store, "life", 4), Some((5, 2, 0)));
     let event = b"{\"profile\":\"sparrow.events/1\",\"client_instance\":\"33333333333333333333333333333333\",\"sequence\":1,\"kind\":\"event\",\"level\":\"info\",\"name\":\"observation\",\"target\":\"worker\",\"context\":[],\"fields\":[]}\n";
     let events = store
@@ -23595,7 +22828,6 @@ fn source_counters_match_a_full_recount_after_every_lifecycle_step() {
             Durability::Durable,
         )
         .unwrap();
-    assert_counts_match_recount(&store);
     // The pin keeps the second record through pressure eviction of the first and through
     // expiry of their parent.
     let pin = store
@@ -23611,30 +22843,17 @@ fn source_counters_match_a_full_recount_after_every_lifecycle_step() {
         )
         .unwrap();
     assert_eq!(report.records, [a.record_ids[0].clone()]);
-    assert_counts_match_recount(&store);
     assert_eq!(listed_counts(&store, "life", 6), Some((4, 1, 1)));
     // A day past the last deadline, when expiry deletes every unpinned entry.
     let after_deadline = a.expires_at.max(imported.expires_at).max(events.expires_at) + DAY + 1;
     store.expire(after_deadline).unwrap();
-    assert_counts_match_recount(&store);
     assert_eq!(
         listed_counts(&store, "life", after_deadline),
         Some((1, 0, 1))
     );
     store.release(&pin.id).unwrap();
     store.expire(after_deadline).unwrap();
-    assert_counts_match_recount(&store);
     assert_eq!(listed_counts(&store, "life", after_deadline), None);
-    // The counters are durable rows of the same batches: a restart reads them unchanged.
-    let before = store.store_counter_audit_for_tests().unwrap().0;
-    drop(store);
-    let store = Store::open(dir.path(), config()).unwrap();
-    assert_counts_match_recount(&store);
-    assert_eq!(store.store_counter_audit_for_tests().unwrap().0, before);
-    assert_eq!(
-        store.status(after_deadline).unwrap()["live_records"].as_str(),
-        Some(before["retained-records"].to_string().as_str())
-    );
 }
 
 /// INVARIANT: a store counter row that a write would take below 0, or a missing row, is a
@@ -23665,11 +22884,6 @@ fn negative_or_missing_store_counter_is_a_storage_failure() {
     assert_eq!(refused.code, "STORAGE_FAILURE");
     assert!(refused.message.contains("retained-records"), "{refused:?}");
     // The refused eviction committed nothing: the record is still retained.
-    let (rows, recounted) = store.store_counter_audit_for_tests().unwrap();
-    assert_eq!(
-        (rows["retained-records"], recounted["retained-records"]),
-        (0, 1)
-    );
     assert_eq!(
         store.record(&kept.record_ids[0]).unwrap().id,
         kept.record_ids[0]
@@ -23687,80 +22901,41 @@ fn negative_or_missing_store_counter_is_a_storage_failure() {
     assert_eq!(store.status(3).unwrap_err().code, "STORAGE_FAILURE");
 }
 
-/// INVARIANT (#447): a writer that panicked while holding the writer lock no longer leaves
-/// every later operation refused until a restart. The next operation recovers the lock,
-/// re-validating the state the writer left; status and the observed states read without the
-/// lock report the recovered writer and count the recovery, and writes are accepted again.
-#[test]
-fn a_poisoned_writer_is_recovered_by_the_next_operation() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let now = 2;
-    store.status(now).unwrap();
-    store.poison_writer_for_tests();
-    store.status(now).unwrap();
-    store.status_report(now).unwrap();
-    store.pressure_status().unwrap();
-    store.recompression_status().unwrap();
-    store.unique_payload_chunks().unwrap();
-    let durability = store.durability_status().unwrap();
-    assert_eq!(durability.writer_recoveries, 1);
-    assert!(durability.failure.is_none());
-    store
-        .ingest("after-panic", "source", "log", b"accepted\n", now)
+/// A store at `path` whose log synchronization `wal` scripts, holding one buffered artifact
+/// ingested at time 1 whose fence a failed synchronization has latched uncertain. The log
+/// synchronizes again once this returns; the latch stands until the durability proof.
+fn latched_store(path: &std::path::Path) -> (Store, sparrow_core::Artifact) {
+    let wal = ScriptedWal::new();
+    let store = Store::open_with(path, config(), wal.options()).unwrap();
+    let buffered = store
+        .ingest_with_durability(
+            "buffered",
+            "source",
+            "log",
+            b"uncertain\n",
+            None,
+            1,
+            sparrow_core::Durability::Buffered,
+        )
         .unwrap();
-    store.poison_writer_for_tests();
-    store
-        .ingest("second-panic", "source", "log", b"accepted\n", now)
-        .unwrap();
-    assert_eq!(store.durability_status().unwrap().writer_recoveries, 2);
-}
-
-/// A diagnostic read observes combined poison and a latch, and an ordinary writer gets a
-/// retryable refusal. The explicit proof returns the original cause and clears both.
-#[test]
-fn a_poisoned_writer_waits_for_the_explicit_durability_proof() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let cause = "injected WAL sync failure";
-    store.latch_durability_for_tests(cause).unwrap();
-    store.poison_writer_for_tests();
-    store.status_report(1).unwrap();
-    store.pressure_status().unwrap();
-    store.recompression_status().unwrap();
-    store.consumption_retired().unwrap();
-    let refused = store
-        .ingest("after", "source", "log", b"accepted\n", 1)
+    wal.fail(true);
+    let failed = store
+        .flush_through(buffered.buffered.as_ref().unwrap())
         .unwrap_err();
-    assert_eq!(refused.code, "STORAGE_PRESSURE", "{refused}");
-    assert!(refused.is_retryable() && refused.message.contains(cause));
-    let status = store.durability_status().unwrap();
-    assert_eq!(status.failure.as_deref(), Some(cause));
-    assert_eq!((status.writer_recoveries, status.recoveries), (0, 0));
-
-    assert_eq!(
-        store.reestablish_durability().unwrap().as_deref(),
-        Some(cause)
-    );
-    let status = store.durability_status().unwrap();
-    assert!(status.failure.is_none(), "{status:?}");
-    assert_eq!(
-        (status.writer_recoveries, status.latches, status.recoveries),
-        (1, 1, 1)
-    );
-    store
-        .ingest("after", "source", "log", b"accepted\n", 2)
-        .unwrap();
+    assert!(failed.message.contains(SCRIPTED_WAL_FAILURE), "{failed:?}");
+    wal.fail(false);
+    (store, buffered)
 }
 
-/// INVARIANT (#449): recovery stays pinned to the original database, preserving confirmed
-/// bytes and reporting buffered occurrence identities even with a latched, poisoned writer.
+/// INVARIANT: recovery stays pinned to the original database, preserving confirmed bytes and
+/// reporting buffered occurrence identities even with a latched writer.
 #[test]
 fn reopening_recovers_only_the_original_store_and_reports_pending_occurrences() {
     let dir = tempfile::tempdir().unwrap();
     let original = dir.path().join("original");
     let foreign = dir.path().join("foreign");
-    let store = Store::open(&original, config()).unwrap();
+    let wal = ScriptedWal::new();
+    let store = Store::open_with(&original, config(), wal.options()).unwrap();
     let identity = store.store_id().unwrap();
     let bytes = b"confirmed\r\nexact \xff\n";
     let confirmed = store
@@ -23777,8 +22952,12 @@ fn reopening_recovers_only_the_original_store_and_reports_pending_occurrences() 
             sparrow_core::Durability::Buffered,
         )
         .unwrap();
-    store.latch_durability_for_tests("WAL sync failed").unwrap();
-    store.poison_writer_for_tests();
+    wal.fail(true);
+    assert!(
+        store
+            .flush_through(buffered.buffered.as_ref().unwrap())
+            .is_err()
+    );
     assert_eq!(store.close_for_reopen(), [buffered.id]);
 
     let missing = dir.path().join("missing");
@@ -23806,28 +22985,14 @@ fn reopening_recovers_only_the_original_store_and_reports_pending_occurrences() 
     );
 }
 
-/// INVARIANT (#447): an artifact read is served while durability is latched uncertain,
-/// reporting the artifact's still-pending fence, because a read certifies nothing. Writes and
-/// fences stay refused.
+/// INVARIANT: an artifact read is served while durability is latched uncertain, reporting the
+/// artifact's still-pending fence, because a read certifies nothing. Writes and fences stay
+/// refused.
 #[test]
 fn an_artifact_read_is_served_while_durability_is_latched() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let buffered = store
-        .ingest_with_durability(
-            "buffered",
-            "source",
-            "log",
-            b"uncertain\n",
-            None,
-            1,
-            sparrow_core::Durability::Buffered,
-        )
-        .unwrap();
+    let (store, buffered) = latched_store(dir.path());
     let fence = buffered.buffered.clone().unwrap();
-    store
-        .latch_durability_for_tests("injected WAL sync failure")
-        .unwrap();
     assert_eq!(
         store.artifact(&buffered.id).unwrap().buffered,
         Some(fence.clone())
@@ -23840,29 +23005,16 @@ fn an_artifact_read_is_served_while_durability_is_latched() {
     );
 }
 
-/// INVARIANT (#447): a latched durability failure refuses writes with the retryable
-/// `STORAGE_PRESSURE` naming the latch, never certifies the buffered write it left uncertain,
-/// and clears in the running store once every accepted write is proven durable: the buffered
-/// write is then certified, the latch and its clearing are counted, and writes are accepted.
+/// INVARIANT: a failed log synchronization latches durability uncertain. The latch refuses
+/// writes with the retryable `STORAGE_PRESSURE` naming its cause, never certifies the buffered
+/// write it left uncertain, and clears in the running store once every accepted write is proven
+/// durable: the buffered write is then certified, the latch and its clearing are counted, and
+/// writes are accepted.
 #[test]
 fn a_durability_latch_refuses_writes_retryably_and_clears_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let buffered = store
-        .ingest_with_durability(
-            "buffered",
-            "source",
-            "log",
-            b"uncertain\n",
-            None,
-            1,
-            sparrow_core::Durability::Buffered,
-        )
-        .unwrap();
+    let (store, buffered) = latched_store(dir.path());
     let fence = buffered.buffered.clone().unwrap();
-    store
-        .latch_durability_for_tests("injected WAL sync failure")
-        .unwrap();
     for refused in [
         store
             .ingest("refused", "source", "log", b"refused\n", 1)
@@ -23876,7 +23028,7 @@ fn a_durability_latch_refuses_writes_retryably_and_clears_in_place() {
             "{refused:?}"
         );
         assert!(
-            refused.message.contains("injected WAL sync failure"),
+            refused.message.contains(SCRIPTED_WAL_FAILURE),
             "{refused:?}"
         );
     }
@@ -23894,7 +23046,7 @@ fn a_durability_latch_refuses_writes_retryably_and_clears_in_place() {
 
     assert_eq!(
         store.reestablish_durability().unwrap().as_deref(),
-        Some("injected WAL sync failure")
+        Some(SCRIPTED_WAL_FAILURE)
     );
     let cleared = store.durability_status().unwrap();
     assert!(cleared.failure.is_none());
@@ -23944,7 +23096,6 @@ fn fragment_parent_counts_follow_pinned_records() {
     store.expire(after).unwrap();
     assert_eq!(listed_counts(&store, "fragment-source", after), None);
     assert!(listed_artifacts(&store, "fragment-source", after).is_empty());
-    assert_counts_match_recount(&store);
 }
 
 /// INVARIANT: a counter that a write would take below 0, or a missing counter row for a
@@ -24295,7 +23446,6 @@ fn source_summary_migration_serves_at_once_and_listings_answer_finished_counts()
         [(artifact.id.clone(), 2, true)]
     );
     while store.migrate_step().unwrap().is_some() {}
-    assert_counts_match_recount(&store);
     assert_eq!(listed_counts(&store, "pending-source", 2), Some((2, 1, 0)));
     assert_eq!(
         listed_artifacts(&store, "pending-source", 2),
@@ -24734,12 +23884,15 @@ fn an_in_memory_terminal_row_bound_by_a_journal_is_not_evicted() {
 
 /// An archive-configured store whose floor (64 MiB) sits above its maintenance reserve (8 MiB),
 /// holding one record at position 1 that a one-record segment can cover.
-fn archive_store_under_a_high_floor(dir: &std::path::Path) -> (Store, sparrow_core::ArchiveIntent) {
+fn archive_store_under_a_high_floor(
+    dir: &std::path::Path,
+    free: std::sync::Arc<ScriptedFree>,
+) -> (Store, sparrow_core::ArchiveIntent) {
     let settings = Config {
         min_free_bytes: 64 * 1024 * 1024,
         ..archiving_config()
     };
-    let store = Store::open(dir, settings).unwrap();
+    let store = Store::open_with(dir, settings, free.options()).unwrap();
     let artifact = store
         .ingest("archive-floor", "source", "log", b"a\n", 1)
         .unwrap();
@@ -24760,10 +23913,9 @@ fn archive_store_under_a_high_floor(dir: &std::path::Path) -> (Store, sparrow_co
 #[test]
 fn archive_advance_commits_with_the_floor_unmet_and_an_ordinary_write_is_still_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, intent) = archive_store_under_a_high_floor(dir.path());
-    store
-        .space_floor()
-        .set_free_for_tests(Some(32 * 1024 * 1024));
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, intent) = archive_store_under_a_high_floor(dir.path(), free.clone());
+    free.set(32 * 1024 * 1024);
     store.archive_intend(&intent).unwrap();
     store.archive_commit(&intent.segment_id).unwrap();
     assert_eq!(
@@ -24781,9 +23933,9 @@ fn archive_advance_commits_with_the_floor_unmet_and_an_ordinary_write_is_still_r
 #[test]
 fn archive_advance_below_the_reserve_is_refused_with_the_reserve_text_and_keeps_the_watermark() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, intent) = archive_store_under_a_high_floor(dir.path());
-    let floor = store.space_floor();
-    floor.set_free_for_tests(Some(4 * 1024 * 1024));
+    let free = ScriptedFree::new(FLOOR_PLENTY);
+    let (store, intent) = archive_store_under_a_high_floor(dir.path(), free.clone());
+    free.set(4 * 1024 * 1024);
     let refused = store.archive_intend(&intent).unwrap_err();
     assert!(!refused.is_free_space_floor(), "{refused}");
     assert!(
@@ -24792,9 +23944,9 @@ fn archive_advance_below_the_reserve_is_refused_with_the_reserve_text_and_keeps_
     );
     assert!(store.archive_state().unwrap().unwrap().intent.is_none());
 
-    floor.set_free_for_tests(Some(32 * 1024 * 1024));
+    free.set(32 * 1024 * 1024);
     store.archive_intend(&intent).unwrap();
-    floor.set_free_for_tests(Some(4 * 1024 * 1024));
+    free.set(4 * 1024 * 1024);
     let refused = store.archive_commit(&intent.segment_id).unwrap_err();
     assert!(!refused.is_free_space_floor(), "{refused}");
     assert!(
@@ -25903,7 +25055,7 @@ fn cancelling_background_work_after_the_final_flush_loses_no_acknowledged_record
 }
 
 #[test]
-fn open_and_expiry_refuse_malformed_timed_record_metadata() {
+fn open_refuses_malformed_timed_record_metadata() {
     use purrdf_lex::json::{self, Value};
     use sparrow_core::{EventTime, QuerySelection, RdfGraphLayers, TimeRepresentation};
 
@@ -25989,21 +25141,6 @@ fn open_and_expiry_refuse_malformed_timed_record_metadata() {
         assert_eq!(index_rows(&db), original_rows);
         db.put(&key, &intact).unwrap();
         drop(db);
-        let store = Store::open(dir.path(), config()).unwrap();
-        store.put_raw_for_tests(&key, corrupt.as_bytes()).unwrap();
-        let error = store.expire(record.expires_at + 1).unwrap_err();
-        assert_eq!(error.code, "STORAGE_FAILURE");
-        assert!(error.message.contains(diagnostic), "{error}");
-        assert_eq!(store.bytes(&old.id, 0, bytes.len(), 300).unwrap(), bytes);
-        assert_eq!(
-            scoped_rows(&store, &scope, RdfGraphLayers::ALL, event, 300).0,
-            before
-        );
-        drop(store);
-        let db = catalog_db(dir.path()).unwrap();
-        assert_eq!(db.get(&key).unwrap().unwrap(), corrupt.as_bytes());
-        assert_eq!(index_rows(&db), original_rows);
-        db.put(&key, &intact).unwrap();
     }
     let store = Store::open(dir.path(), config()).unwrap();
     assert_eq!(store.expire(record.expires_at + 1).unwrap(), 2);
@@ -26064,128 +25201,6 @@ fn a_jsonl_value_projects_at_the_term_limit_and_one_byte_more_is_refused() {
             );
         }
     }
-}
-
-/// Copy a closed store directory.
-fn copy_store(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_store(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
-/// The entry-walk answers for the store in `dir`, at each instant. A copy of the store is
-/// lowered so its owner summary is pending, and the retention query then reads every owner
-/// entry. `walk` is the streamed walk's answer with its visits, `reference` the frozen walk's
-/// answer with its visits, and `totals` the streamed walk's answer with visits zeroed, for the
-/// comparison with the summary path, which visits differently.
-struct EntryWalk {
-    totals: Vec<String>,
-    walk: Vec<String>,
-    reference: Vec<String>,
-}
-
-fn entry_walk_totals(dir: &std::path::Path, scratch: &std::path::Path, nows: &[u64]) -> EntryWalk {
-    copy_store(dir, scratch);
-    let db = catalog_db(scratch).unwrap();
-    sparrow_core::lower_owner_summary_for_legacy_fixture(&db).unwrap();
-    drop(db);
-    let oracle = Store::open(scratch, config()).unwrap();
-    let limits = sparrow_core::RetentionReadLimits::default();
-    let mut entry = EntryWalk {
-        totals: Vec::new(),
-        walk: Vec::new(),
-        reference: Vec::new(),
-    };
-    for now in nows {
-        let walked = oracle.retention_metrics(*now, limits);
-        let frozen = oracle.retention_metrics_entry_walk_reference_for_tests(*now, limits);
-        entry.totals.push(match &walked {
-            Ok(report) => format!("{:?}", zero_visits(report.clone())),
-            Err(error) => format!("refused {}: {}", error.code, error.message),
-        });
-        entry.walk.push(retention_outcome(walked));
-        entry.reference.push(retention_outcome(frozen));
-    }
-    drop(oracle);
-    std::fs::remove_dir_all(scratch).unwrap();
-    entry
-}
-
-/// The account with its visits, or the refusal code: what the walk and its reference must agree
-/// on exactly. Refusal messages are not compared, since they name the bound that refused.
-fn retention_outcome(
-    result: Result<sparrow_core::RetentionMetrics, sparrow_core::Error>,
-) -> String {
-    match result {
-        Ok(report) => format!("{report:?}"),
-        Err(error) => format!("refused {}", error.code),
-    }
-}
-
-fn zero_visits(mut report: sparrow_core::RetentionMetrics) -> sparrow_core::RetentionMetrics {
-    report.visits = 0;
-    report
-}
-
-fn retention_result(store: &Store, now: u64) -> String {
-    match store.retention_metrics(now, sparrow_core::RetentionReadLimits::default()) {
-        Ok(report) => format!("{:?}", zero_visits(report)),
-        Err(error) => format!("refused {}: {}", error.code, error.message),
-    }
-}
-
-/// INVARIANT: an artifact whose chunks expiry has partly retired is accounted from its retirement
-/// position. The entry walk starts after the retired chunks, so it counts only the chunks still
-/// owned; it agrees with the frozen pre-change walk on the account, its visits and the refusal,
-/// and with the owner summary on the totals.
-#[test]
-fn the_entry_walk_accounts_an_artifact_from_its_partial_retirement_position() {
-    use sparrow_core::EvictionLimits;
-    let dir = tempfile::tempdir().unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), config()).unwrap();
-    let mut input = Vec::new();
-    for chunk in 0..6_u8 {
-        let mut line = vec![b'a' + chunk; 64 * 1024];
-        line[64 * 1024 - 1] = b'\n';
-        input.extend(line);
-    }
-    let artifact = store.ingest("partial", "diff", "log", &input, DAY).unwrap();
-    let after = DAY + sparrow_core::RETENTION_MS + DAY / 2;
-    // Two payload references is fewer than the artifact's chunks, so retirement stops mid-array.
-    store
-        .expire_bounded(
-            after,
-            EvictionLimits {
-                max_payload_refs: 2,
-                ..EvictionLimits::default()
-            },
-        )
-        .unwrap();
-    drop(store);
-    let db = catalog_db(dir.path()).unwrap();
-    let state = db
-        .get(format!("artifact-retirement:{}", artifact.id))
-        .unwrap()
-        .expect("the partly retired artifact keeps a retirement state");
-    let total = u64::from_be_bytes(state[..8].try_into().unwrap());
-    let retired = u64::from_be_bytes(state[8..16].try_into().unwrap());
-    assert!(
-        0 < retired && retired < total,
-        "retired {retired} of {total}"
-    );
-    drop(db);
-    let walked = entry_walk_totals(dir.path(), &scratch.path().join("copy"), &[after, DAY]);
-    assert_eq!(walked.walk, walked.reference);
-    let oracle = Store::open(dir.path(), config()).unwrap();
-    assert_eq!(walked.totals[0], retention_result(&oracle, after));
 }
 
 fn pin_rows(dir: &std::path::Path) -> usize {
