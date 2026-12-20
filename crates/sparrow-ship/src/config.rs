@@ -105,7 +105,7 @@ impl Config {
                 .find(|root| source.dir.starts_with(root))
             {
                 return Err(Error::Config(format!(
-                    "source {}: directory {} lies under {}, which another shipper owns",
+                    "source {}: directory {} lies under {}, a reserved consume root",
                     source.name,
                     source.dir.display(),
                     root.display()

@@ -1184,6 +1184,7 @@ async fn a_full_generation_registry_still_tails_a_file_and_status_names_it() {
 /// (`sourceTimeLoss`, kind `source_time`) and rendered. The earlier test only saw the field
 /// empty, so an enum or render mapping error would have passed.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "runs longer than the ten-second default; run it with make test-long"]
 async fn a_full_source_mapping_registry_still_takes_a_batch_and_status_names_the_source() {
     tokio::task::LocalSet::new()
         .run_until(async {

@@ -91,7 +91,7 @@ spool and shipper state. Step 5 reads the store. Each live step needs its own or
     once the unit has written a line.
 - Leaves: a running user unit, spool files, a cursor file. A first start with no cursor spools the unit's retained journal.
 - Undo: `systemctl --user disable --now sparrow-spool@UNIT.service`. Keep the spool directory and the cursor file; the
-  shipper deletes a spool file only after the intake has acknowledged its last byte (step 4).
+  shipper deletes a spool file only after the intake has acknowledged its last byte, in two passes (step 4).
 
 ### 4. Add the shipper source (live)
 
@@ -123,10 +123,10 @@ never written in place.
   Check: the `--check` command of step b, run on `ship-files.toml`, exits 0.
 - Leaves: one source added, and the entry file.
 - Effect: a bucket ships `settle_seconds` (900) after its last write, plus one shipper run. Once the intake has
-  acknowledged a file's last byte, the shipper deletes the file and its checkpoint; the pass's `files_deleted` field in
-  `journalctl --user -u sparrow-ship-files.service` counts them. The delete follows the intake's receipt, so a host crash
-  inside the segment store's sync interval can lose the last interval of bytes already shipped; the journal keeps each
-  line until it rotates.
+  acknowledged a file's last byte, the shipper sets the file aside and, on the next pass, deletes it with its checkpoint.
+  The pass's `files_deleted` field in `journalctl --user -u sparrow-ship-files.service` counts the deletes. The window
+  of that delete, and a host crash inside the sync interval, are stated in
+  [docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files); the journal keeps each line until it rotates.
 - Undo: build a candidate from the live file with the entry removed. The entry must be found exactly once, or the
   candidate is not written:
 

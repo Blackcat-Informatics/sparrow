@@ -14,11 +14,14 @@ them, and delivers each complete record to the daemon's producer socket. Its `re
 names the daemon's consume roots; `sparrow-ship-files --check` refuses a source that lies under
 one, so no record reaches the store twice.
 
-A source with `delete_acknowledged = true` has each file deleted once the intake has acknowledged
-its last byte. The delete follows the intake's receipt, and the segment route syncs on an interval,
-so a host crash inside that interval can lose the last interval of bytes already shipped. The
-daemon's count of records of unknown durability is the only account of that loss. A spool is never
-the only copy: the journal keeps each line until it rotates.
+A source with `delete_acknowledged = true` deletes a finished file in two passes once the intake has
+acknowledged its last byte. A writer that keeps the old file open across both passes can lose an
+append that the shipper does not count; the mechanism and this window are stated in
+[docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files). The delete follows the
+intake's receipt, and the segment route syncs on an interval, so a host crash inside that interval
+can lose the last interval of bytes already shipped. The daemon's count of records of unknown
+durability is the only account of that loss. A spool is never the only copy: the journal keeps each
+line until it rotates.
 
 ## Window: first start on an empty segment store
 
@@ -498,9 +501,9 @@ activation uses it.
 #### Retention of spool files
 
 The installed spool units remove nothing. The shipper deletes a file of a source with
-`delete_acknowledged = true` once the intake has acknowledged its last byte, and removes its
-checkpoint with it ([Shippers](#shippers) states the durability of that delete). A file that the
-spool still writes, or whose bytes the intake has not acknowledged, stays.
+`delete_acknowledged = true` in two passes once the intake has acknowledged its last byte
+([Shippers](#shippers) states the window of that delete). A file whose bytes the intake has not
+acknowledged stays.
 
 `sudo deploy/uninstall.sh --account ACCOUNT` removes what `install.sh` installed (the system
 units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-reload` and gives

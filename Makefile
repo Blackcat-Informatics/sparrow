@@ -74,7 +74,10 @@ test-long:
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact large_json_disk_pages_share_tcp_unix_cli_mcp_and_typed_limits; \
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts; \
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact over_bound_non_line_consume_file_is_taken_as_opaque_parts; \
-	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_reoffers_a_reclaimed_part_and_preserves_its_certified_prefix
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_reoffers_a_reclaimed_part_and_preserves_its_certified_prefix ; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_producer -- --ignored --exact direct_promises_and_mcp_notifications_cancel_captures_without_closing_the_session; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_producer -- --ignored --exact typed_upload_resumes_chunks_and_native_preparation_after_daemon_crashes; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact a_full_source_mapping_registry_still_takes_a_batch_and_status_names_the_source
 
 # Shell tests of the deploy scripts. Each runs in staging mode or without host state.
 deploy-test:

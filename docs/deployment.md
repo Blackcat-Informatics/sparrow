@@ -533,8 +533,8 @@ schema N build installs as `sparrowd-schemaN-REV` and `sparrow-schemaN-REV`.
 
 `sparrow-ship-files` (crate `sparrow-ship`) reads producer directories and delivers each complete
 record to the daemon's producer socket. It only reads the originals, except that a source with
-`delete_acknowledged = true` has each finished file deleted once the intake has acknowledged its
-last byte. Each `[[source]]` in its TOML configuration (see `deploy/config/ship-files.toml.example`)
+`delete_acknowledged = true` deletes its finished files in two passes ([Deleting acknowledged
+files](#deleting-acknowledged-files)). Each `[[source]]` in its TOML configuration (see `deploy/config/ship-files.toml.example`)
 names the source label records carry, the directory, a file-name pattern with at most one `*`, the
 format and one finishing rule:
 
@@ -543,21 +543,35 @@ format and one finishing rule:
 - `sealed`: rotated segments, finished once `NAME.manifest.json` exists and the file is quiet.
 - `settled`: written-once documents, finished once the file has been quiet for `settle_seconds`.
 
-Line formats (`jsonl`, `log`) are sent in chunks of at most `max_chunk_bytes` and
+Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
 `max_chunk_lines`, each ending on a record boundary; a partial last line of a followed file waits
-for its newline, and a finished file's unterminated last record ships with it. Other formats ship
-whole once the file is finished. The shipper keeps one checkpoint per file in `state_dir`: the
+for its newline, and a finished file's unterminated last record ships with it. Document formats
+(`json` and the others) ship whole once the file is finished. The shipper keeps one checkpoint per file in `state_dir`: the
 file's device, inode and the first byte the intake has not accepted. The checkpoint moves past a
 chunk only after the intake accepts it, so a refused chunk is offered again on the next pass under
 the same request identity. A file replaced under the same name is a new file and is read from its
 first byte; a file that shrinks under its checkpoint is counted as a truncation and read again.
 
-`delete_acknowledged` is refused with `rule = "daily"`, whose newest file is still appended to. A
-file is deleted only when its checkpoint names the same device and inode and its offset equals the
-file's size; its checkpoint is removed with it. The delete follows the intake's receipt, and the
-segment route syncs on an interval, so a host crash inside that interval can lose the last interval
-of bytes already shipped. The daemon's count of records of unknown durability is the only account
-of that loss.
+`delete_acknowledged` is refused with `rule = "daily"`, whose newest file is still appended to.
+
+#### Deleting acknowledged files
+
+On the pass where a finished file's checkpoint names its device and inode and its offset equals the
+file's size, the shipper renames the file to `.reaping-NAME` in the same directory and moves its
+checkpoint with it. On the next pass it deletes the set-aside file only if its device, inode and size
+still match that checkpoint, and removes the checkpoint with it; the pass counts the delete in
+`files_deleted`. If the set-aside file has grown, the shipper renames it back to `NAME`, so the
+appended bytes ship from the checkpoint and the file is set aside again once they are acknowledged.
+If `NAME` exists again by then, the set-aside file stays and a warning names it.
+
+The window that remains is a writer that holds the old inode open across both passes: an append to
+it after the second check reaches a file that is then deleted, and the line is lost. Nothing in the
+shipper counts that loss; `files_deleted` counts deletes, not appends. A writer that reopens its
+file by name after the rename creates a new file, which ships whole.
+
+The delete follows the intake's receipt, and the segment route syncs on an interval, so a host
+crash inside that interval can lose the last interval of bytes already shipped. The daemon's count
+of records of unknown durability is the only account of that loss.
 
 `reserved_roots` lists the daemon's consume roots; the shipper refuses a source that lies under one,
 so no record reaches the store twice. `sparrow-ship-files --check CONFIG` validates a configuration

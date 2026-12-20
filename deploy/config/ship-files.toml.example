@@ -40,5 +40,5 @@ pattern = "*.json"
 rule = "settled"
 format = "json"
 settle_seconds = 600
-# Delete each file once the intake has acknowledged its last byte (not allowed with rule = "daily").
-delete_acknowledged = true
+# Left unset: a producer's own documents are never deleted by the shipper. Set delete_acknowledged = true
+# only on a spool the shipper owns (not allowed with rule = "daily").

@@ -1554,8 +1554,7 @@ exit status. Retention can run between verification and readback.
 Append `--match-stdin` and give the command the original bytes on standard
 input to also compare each span against its durable artifact digest. The report
 includes `matches_input`. A changed, short or longer input fails, as does an
-unavailable manifest or member. The shipper uses this mode for ordered spool
-acknowledgments.
+unavailable manifest or member.
 
 ### Query-only daemon (schema 67)
 

@@ -2553,6 +2553,7 @@ async fn interrupt_during_startup_is_retained_until_owned_teardown() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "runs longer than the ten-second default; run it with make test-long"]
 async fn typed_upload_resumes_chunks_and_native_preparation_after_daemon_crashes() {
     tokio::task::LocalSet::new().run_until(async {
         let dir = tempfile::tempdir().unwrap();
@@ -3028,6 +3029,7 @@ async fn mcp_cancellation_admission_and_partial_frames_do_not_lose_messages() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "runs longer than the ten-second default; run it with make test-long"]
 async fn direct_promises_and_mcp_notifications_cancel_captures_without_closing_the_session() {
     use purrdf_lex::json::{Object, Value};
     use sparrow_test_support::anonymous_query_files;
