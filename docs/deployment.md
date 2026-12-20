@@ -678,9 +678,9 @@ no consume root and no watch.
   the new source, so every change is made on a candidate and checked before it is renamed into place.
 - In flight: a run moves a file's checkpoint only past chunks the intake accepted. A stop between an accepted chunk and
   the checkpoint save offers that chunk again on the next run under the same request identity. Neither loses a record.
-- Deletion: each spool source sets `delete_acknowledged = true`, so the shipper deletes a bucket once the intake has
-  acknowledged its last byte ([Shipping files from producers that keep them](#shipping-files-from-producers-that-keep-them)
-  states the durability of that delete).
+- Deletion: each spool source sets `delete_acknowledged = true`, so the shipper deletes a bucket in two passes once the
+  intake has acknowledged its last byte ([Deleting acknowledged files](#deleting-acknowledged-files) states what that
+  delete can lose).
 - Waiting: nothing on the write path waits on the shipper. The sync writes to the journal whether or not the spool
   or shipper runs. The journal keeps unread lines only within its own retention limits, so a spool that stays
   stopped longer than that loses the lines it has not read.

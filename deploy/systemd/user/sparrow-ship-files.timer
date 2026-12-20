@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Runs sparrow-ship-files.service five minutes after boot and every five minutes after each run.
-# Enabled by deploy/window-start.sh only after the daemon's check passes.
+# Enabled with systemctl --user enable --now sparrow-ship-files.timer once the daemon answers.
 
 [Unit]
 Description=Run the file and journal shipper every five minutes
