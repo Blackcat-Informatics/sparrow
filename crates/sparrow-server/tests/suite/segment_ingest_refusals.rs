@@ -7,10 +7,10 @@ use super::daemon::start_daemon;
 use sparrow_server::sparrow_capnp as wire;
 
 /// INVARIANT: a producer whose records are refused gets a typed, retry-classified refusal for each
-/// kind of refusal, and a valid record sent after them is still accepted. The three refusals are a
-/// malformed record (an empty source, refused by the client before it is sent), an unauthorized one
-/// (a source bound to an allow list the caller is not on) and an oversized one (one byte above the
-/// inline request bound). A record above 16 MiB is accepted inline on an instance with a segment store.
+/// kind of refusal, and a valid record sent after them is still accepted. The two refusals are a
+/// malformed record (an empty source, refused by the client before it is sent) and an unauthorized
+/// one (a source bound to an allow list the caller is not on). The size bounds of the inline route
+/// are checked in-process, without a socket, by the storage suite.
 #[tokio::test(flavor = "current_thread")]
 async fn refused_records_are_classified_and_valid_input_still_lands() {
     tokio::task::LocalSet::new()
@@ -45,23 +45,6 @@ async fn refused_records_are_classified_and_valid_input_still_lands() {
                 matches!(&unauthorized, sparrow_client::Error::Domain { code, retryable: false, .. } if code == "PERMISSION_DENIED"),
                 "unauthorized: {unauthorized:?}"
             );
-
-            let oversized_bytes = vec![b'x'; sparrow_core::INLINE_REQUEST_BYTES + 1];
-            let oversized = producer
-                .ingest("oversized", "source", wire::Format::Opaque, &oversized_bytes)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(&oversized, sparrow_client::Error::Domain { code, retryable: false, .. } if code == "INVALID_ARGUMENT"),
-                "oversized: {oversized:?}"
-            );
-
-            // A record above the 16 MiB bound of an instance without a segment store is one segment record here.
-            let above_sixteen = vec![b'y'; sparrow_core::INLINE_ARTIFACT_BYTES + 1];
-            producer
-                .ingest("above-sixteen", "source", wire::Format::Opaque, &above_sixteen)
-                .await
-                .expect("a record above 16 MiB is accepted inline on a segment-store instance");
 
             // Valid input after the three refusals is accepted, so the refusals did not stop intake.
             producer
