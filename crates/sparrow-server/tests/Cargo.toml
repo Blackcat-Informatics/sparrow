@@ -54,23 +54,3 @@ tempfile = "3"
 
 [lints]
 workspace = true
-
-[[test]]
-name = "rpc_wire"
-path = "suite/rpc_wire.rs"
-
-[[test]]
-name = "rpc_ingest"
-path = "suite/rpc_ingest.rs"
-
-[[test]]
-name = "rpc_consume"
-path = "suite/rpc_consume.rs"
-
-[[test]]
-name = "rpc_producer"
-path = "suite/rpc_producer.rs"
-
-[[test]]
-name = "rpc_query"
-path = "suite/rpc_query.rs"

@@ -3,11 +3,7 @@
 
 //! Producer delivery: spools, relays, refusals and producer recovery.
 
-#[path = "common.rs"]
-#[allow(dead_code)]
-mod common;
-
-use common::*;
+use crate::common::*;
 
 /// A small inline ingest whose reply is lost after the daemon accepted it: the CLI falls
 /// through to the staged route under the same request ID, and the receipt it returns is the

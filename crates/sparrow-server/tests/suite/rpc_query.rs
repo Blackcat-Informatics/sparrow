@@ -3,11 +3,7 @@
 
 //! Query surfaces: artifacts, records, graphs, pages and store status.
 
-#[path = "common.rs"]
-#[allow(dead_code)]
-mod common;
-
-use common::*;
+use crate::common::*;
 
 #[tokio::test(flavor = "current_thread")]
 async fn event_window_reads_a_receipt_inside_the_allowance_before_its_start() {
