@@ -17,8 +17,7 @@ mod shutdown;
 
 /// Also the contract the deploy scripts read to tell an image with query-only mode and, for
 /// migration measurements, an image with `--no-intake` or `--private-intake`.
-const USAGE: &str =
-    "usage: sparrowd --config FILE.toml [--query-only | --no-intake | --private-intake DIR]";
+const USAGE: &str = "usage: sparrowd --config FILE.toml [--query-only | --no-intake | --private-intake DIR] | sparrowd --check-config FILE.toml";
 
 /// The daemon's mode, from its command line.
 enum Mode {
@@ -54,6 +53,23 @@ static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    // `--check-config FILE` validates the configuration the daemon would start with and exits,
+    // without opening a store or binding a socket. Exit status 78 names an invalid configuration.
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, path] = arguments.as_slice()
+        && flag == "--check-config"
+    {
+        return match sparrow_server::ServerConfig::read(Path::new(path)) {
+            Ok(_) => {
+                eprintln!("sparrowd: configuration is valid: {path}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("sparrowd: configuration is invalid: {error}");
+                std::process::ExitCode::from(78)
+            }
+        };
+    }
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // A start failure not named as deterministic keeps the ordinary failure status.

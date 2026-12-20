@@ -20,6 +20,23 @@ The end state is one shipper. The spool helpers move to the Rust shipper, and th
 its tests are then removed. That move is an open item in the project tracker, not a step of this
 document.
 
+## Window: first start on an empty segment store
+
+`deploy/window-start.sh --rev REV --store DIR --archive DIR --previous IMAGE` starts the daemon on a
+new segment store and then enables the file shipper's timer. `deploy/window-revert.sh --rev REV`
+restores the previous configuration and daemon image and starts the previous daemon. REV is the
+seven-character revision the start printed.
+
+`--previous` names the daemon image the live configuration runs now. On this host none is installed
+under `~/.local/libexec/sparrow/sparrowd` today: that directory holds only `sparrow-segment-45c35591`.
+The window therefore names an image explicitly, and the start refuses to run without one. The
+operator names the image the live unit ran before the window, such as the image in the host's
+previous install, and the start copies it to `sparrowd.before-REV` for the way back.
+
+The start writes `~/.config/sparrow/server.toml` from the live file with the new store and archive,
+without its development consume watches, and checks it with the candidate's `--check-config` before
+any change. The shipper's configuration is checked with its `--check` the same way.
+
 ## Shard release
 
 Install matching binaries and provision separate local state and NAS roots. Verify fresh identities and log coverage before enabling sources. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).

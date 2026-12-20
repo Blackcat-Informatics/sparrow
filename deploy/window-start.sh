@@ -2,75 +2,90 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# First start of the daemon on an empty segment store, run by the account that owns the user units.
-# Only runs when a window is ordered. Usage:
-#   deploy/window-start.sh --rev REV --store DIR --archive DIR
+# First start of the daemon on an empty segment store, and of the file shipper beside it. Runs only
+# when a window is ordered. Usage:
+#   deploy/window-start.sh --rev REV --store DIR --archive DIR --previous IMAGE
 # REV is the commit whose ./bin images (make install-bin) are installed; the tree must be clean.
-# Steps stop on the first failure, so the previous configuration is never left half-replaced.
+# IMAGE is the daemon image the live configuration runs now; the way back restores it.
+# Every check runs before the first change; a failure after that leaves the previous daemon
+# restorable by deploy/window-revert.sh --rev REV.
 set -eu
 
-rev= store= archive=
+. "$(dirname -- "$0")/window-common.sh"
+
+rev= store= archive= previous=
 while [ $# -gt 0 ]; do
 	case $1 in
 		--rev) rev=$2; shift 2 ;;
 		--store) store=$2; shift 2 ;;
 		--archive) archive=$2; shift 2 ;;
-		*) echo "usage: $0 --rev REV --store DIR --archive DIR" >&2; exit 2 ;;
+		--previous) previous=$2; shift 2 ;;
+		*) echo "usage: $0 --rev REV --store DIR --archive DIR --previous IMAGE" >&2; exit 2 ;;
 	esac
 done
-[ -n "$rev" ] && [ -n "$store" ] && [ -n "$archive" ] || { echo "usage: $0 --rev REV --store DIR --archive DIR" >&2; exit 2; }
+[ -n "$rev" ] && [ -n "$store" ] && [ -n "$archive" ] && [ -n "$previous" ] ||
+	{ echo "usage: $0 --rev REV --store DIR --archive DIR --previous IMAGE" >&2; exit 2; }
 
-root=$(git rev-parse --show-toplevel)
-[ -z "$(git -C "$root" status --porcelain)" ] || { echo "error: the working tree is dirty" >&2; exit 1; }
+root=$(window_root)
+window_require_clean "$root"
 full=$(git -C "$root" rev-parse --short=7 "$rev")
-schema=$(sed -n 's/^pub const SCHEMA_VERSION: u32 = \([0-9]*\);/\1/p' "$root/crates/sparrow-client/src/lib.rs")
-bin="$root/bin"
-daemon="$bin/sparrowd-schema$schema-$full"
-cli="$bin/sparrow-schema$schema-$full"
-shipper="$bin/sparrow-ship-files-schema$schema-$full"
+schema=$(window_schema "$root")
+bin=${SPARROW_WINDOW_BIN:-$root/bin}
+daemon=$bin/sparrowd-schema$schema-$full
+cli=$bin/sparrow-schema$schema-$full
+shipper=$bin/sparrow-ship-files-schema$schema-$full
+libexec=$HOME/.local/libexec/sparrow
+units=$HOME/.config/systemd/user
 for image in "$daemon" "$cli" "$shipper"; do
 	[ -x "$image" ] || { echo "error: $image is missing; run make install-bin at $rev" >&2; exit 1; }
 done
+[ -x "$previous" ] || { echo "error: --previous $previous is not an executable image" >&2; exit 1; }
+[ -f "$HOME/.config/sparrow/server.toml" ] || { echo "error: the live configuration is missing" >&2; exit 1; }
 
-# Preconditions: the daemon and shipper are not running, the store is new, and the archive is NFS.
-for unit in sparrow.service sparrow-ship-files.service sparrow-ship-files.timer; do
-	state=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+# Preconditions: nothing running, the store is new, and the archive is on NFS.
+for unit in sparrow.service sparrow-ship-files.timer; do
+	state=$($SYSTEMCTL --user is-active "$unit" 2>/dev/null || true)
 	[ "$state" = inactive ] || [ "$state" = failed ] || { echo "error: $unit is $state; stop it first" >&2; exit 1; }
 done
 [ ! -e "$store" ] || { echo "error: $store exists; a new store needs an absent directory" >&2; exit 1; }
-findmnt -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$' || { echo "error: $archive is not on an NFS mount" >&2; exit 1; }
+$FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$' || { echo "error: $archive is not on an NFS mount" >&2; exit 1; }
 
-# Install the candidates under their own names, then point the stable link at the CLI.
-libexec="$HOME/.local/libexec/sparrow"
-mkdir -p "$libexec" "$HOME/.local/bin" "$HOME/.config/sparrow"
-# The user units run the stable names: sparrowd for the daemon, sparrow-ship-files for the shipper.
-# The revision-qualified copies stay beside them for the way back.
-[ ! -f "$libexec/sparrowd" ] || cp -p "$libexec/sparrowd" "$libexec/sparrowd.before-$full"
+# Generate both configurations in scratch files and check them with the candidates, before anything
+# is installed or replaced.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+window_generate_server "$work/server.toml" "$store" "$archive"
+window_generate_ship "$work/ship-files.toml" "$store" "$root/deploy/config/ship-files.toml.example"
+"$daemon" --check-config "$work/server.toml"
+"$shipper" --check "$work/ship-files.toml"
+
+# Install: the stable names the units run, and the revision-qualified copies beside them.
+mkdir -p "$libexec" "$HOME/.local/bin" "$HOME/.config/sparrow" "$units" "$HOME/.local/state/sparrow/ship-files"
+[ -f "$libexec/sparrowd" ] || { echo "error: $libexec/sparrowd is absent; the previous image is not installed by this window" >&2; exit 1; }
+cp -p "$libexec/sparrowd" "$libexec/sparrowd.before-$full"
+cp -p "$HOME/.config/sparrow/server.toml" "$HOME/.config/sparrow/server.toml.before-$full"
 install -m 0755 "$daemon" "$libexec/$(basename "$daemon")"
 install -m 0755 "$daemon" "$libexec/sparrowd"
 install -m 0755 "$cli" "$libexec/$(basename "$cli")"
 install -m 0755 "$shipper" "$libexec/$(basename "$shipper")"
 install -m 0755 "$shipper" "$libexec/sparrow-ship-files"
 ln -sfn "$libexec/$(basename "$cli")" "$HOME/.local/bin/sparrow"
+install -m 0600 "$work/server.toml" "$HOME/.config/sparrow/server.toml"
+[ -f "$HOME/.config/sparrow/ship-files.toml" ] || install -m 0600 "$work/ship-files.toml" "$HOME/.config/sparrow/ship-files.toml"
+install -m 0644 "$root/deploy/systemd/user/sparrow-ship-files.service" "$units/"
+install -m 0644 "$root/deploy/systemd/user/sparrow-ship-files.timer" "$units/"
+$SYSTEMCTL --user daemon-reload
 
-# The configuration: a new store and its segment route. The previous file is kept for the way back.
-cfg="$HOME/.config/sparrow/server.toml"
-[ ! -f "$cfg" ] || cp -p "$cfg" "$cfg.before-$full"
+# The store directory and the daemon: start it alone, then wait for its socket and check it answers.
 install -d -m 0700 "$store" "$store/segments"
-cat >"$cfg.candidate" <<CONF
-socket_path = "$store/rpc.sock"
-data_dir = "$store"
-segment_store_path = "$store/segments"
-instance_role = "production"
-archive_dir = "$archive"
-CONF
-mv -f "$cfg.candidate" "$cfg"
-
-# Start the daemon alone, then check the identity it reports.
-systemctl --user start sparrow.service
+$SYSTEMCTL --user start sparrow.service
+tries=0
+until [ -e "$store/rpc.sock" ]; do
+	tries=$((tries + 1))
+	[ "$tries" -le 60 ] || { echo "error: the daemon did not open $store/rpc.sock; see journalctl --user -u sparrow.service" >&2; exit 1; }
+	sleep 1
+done
 "$HOME/.local/bin/sparrow" "$store/rpc.sock" status
-# The shipper's own check comes before its timer is enabled: it refuses a configuration that loads
-# under the Python shipper's roots or names a missing directory.
-"$libexec/sparrow-ship-files" --check "$HOME/.config/sparrow/ship-files.toml"
-systemctl --user enable --now sparrow-ship-files.timer
-echo "daemon started at $full on $store; the file and journal shipper timer is enabled"
+# The shipper's timer comes last, after the daemon answers.
+$SYSTEMCTL --user enable --now sparrow-ship-files.timer
+echo "daemon and file shipper started at $full on $store; the way back is: deploy/window-revert.sh --rev $full"
