@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bytes_sent = pass.bytes_sent,
         chunks_refused = pass.chunks_refused,
         truncations = pass.truncations,
-        oversize_pieces = pass.oversize_pieces,
+        lines_held = pass.lines_held,
         files_deleted = pass.files_deleted,
         sources_skipped = pass.sources_skipped,
         budget_reached = pass.budget_reached,

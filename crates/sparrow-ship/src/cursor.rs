@@ -21,6 +21,20 @@ pub struct Cursor {
     pub offset: u64,
 }
 
+/// A record longer than the chunk bound, left in its file. The shipper never reads it into a
+/// chunk; the file keeps its bytes at `offset` for `length` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldLine {
+    /// The device the file was read on when the record was held.
+    pub dev: u64,
+    /// The inode the file was read under when the record was held.
+    pub ino: u64,
+    /// The first byte of the record.
+    pub offset: u64,
+    /// The record's length in bytes, including its newline.
+    pub length: u64,
+}
+
 const FILE: &str = "checkpoints.toml";
 
 /// Every source's checkpoints, persisted in the state directory.
@@ -30,6 +44,8 @@ pub struct Checkpoints {
     state_dir: PathBuf,
     #[serde(default)]
     sources: BTreeMap<String, BTreeMap<String, Cursor>>,
+    #[serde(default)]
+    held: BTreeMap<String, BTreeMap<String, Vec<HeldLine>>>,
 }
 
 impl Checkpoints {
@@ -70,6 +86,25 @@ impl Checkpoints {
             .entry(source.to_owned())
             .or_default()
             .insert(file.to_owned(), cursor);
+    }
+
+    /// Record `line` as held in `file` of `source`. Not persisted until [`Checkpoints::save`].
+    pub fn hold(&mut self, source: &str, file: &str, line: HeldLine) {
+        self.held
+            .entry(source.to_owned())
+            .or_default()
+            .entry(file.to_owned())
+            .or_default()
+            .push(line);
+    }
+
+    /// The records held in `file` of `source`, in file order. Empty when none is held.
+    #[must_use]
+    pub fn held(&self, source: &str, file: &str) -> &[HeldLine] {
+        self.held
+            .get(source)
+            .and_then(|files| files.get(file))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Forget the checkpoint of `file` in `source`. Not persisted until [`Checkpoints::save`].

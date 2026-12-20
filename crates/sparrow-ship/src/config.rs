@@ -44,6 +44,10 @@ pub struct Source {
     pub delete_acknowledged: bool,
 }
 
+/// The largest inline ingest request a daemon accepts, in bytes: `INLINE_ARTIFACT_BYTES` in
+/// `sparrow-core`, which this crate does not link. A chunk above it is refused on every pass.
+pub const INLINE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
 /// The shipper's configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +56,8 @@ pub struct Config {
     pub socket: PathBuf,
     /// Where the shipper keeps its checkpoints. Created if absent.
     pub state_dir: PathBuf,
-    /// Largest chunk sent at once, in bytes, for line formats.
+    /// Largest chunk sent at once, in bytes, for line formats. At most [`INLINE_REQUEST_BYTES`].
+    /// A record longer than this is held in its file and never sent.
     pub max_chunk_bytes: usize,
     /// Largest chunk sent at once, in records, for line formats.
     pub max_chunk_lines: usize,
@@ -101,6 +106,12 @@ impl Config {
         }
         if self.max_chunk_bytes == 0 || self.max_chunk_lines == 0 {
             return Err(Error::Config("chunk bounds must be at least one".into()));
+        }
+        if self.max_chunk_bytes > INLINE_REQUEST_BYTES {
+            return Err(Error::Config(format!(
+                "max_chunk_bytes is {} and above {INLINE_REQUEST_BYTES}, the largest inline ingest request a daemon accepts; a larger chunk is refused",
+                self.max_chunk_bytes
+            )));
         }
         if self.max_pass_bytes == 0 {
             return Err(Error::Config("max_pass_bytes must be at least one".into()));
@@ -152,7 +163,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, INLINE_REQUEST_BYTES};
 
     /// The shipped example is the configuration a window installs, so it must parse and validate.
     #[test]
@@ -168,5 +179,17 @@ mod tests {
         ))
         .expect("the example configuration is valid");
         assert_eq!(config.sources.len(), 3);
+    }
+    /// INVARIANT: a chunk above the daemon's inline request bound is refused at startup, and a
+    /// chunk at the bound is accepted, so no configured chunk is refused on every pass.
+    #[test]
+    fn a_chunk_bound_above_the_inline_request_limit_is_refused_at_startup() {
+        let text = |bytes: usize| {
+            format!(
+                "socket = \"/s.sock\"\nstate_dir = \"/st\"\nmax_chunk_bytes = {bytes}\nmax_chunk_lines = 1\nmax_pass_bytes = 1\nreserved_roots = [\"/var/intake\"]\n[[source]]\nname = \"a\"\ndir = \"/var/a\"\npattern = \"*\"\nrule = \"settled\"\nformat = \"json\"\nsettle_seconds = 1\n"
+            )
+        };
+        assert!(Config::parse(&text(INLINE_REQUEST_BYTES)).is_ok());
+        assert!(Config::parse(&text(INLINE_REQUEST_BYTES + 1)).is_err());
     }
 }

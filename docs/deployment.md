@@ -544,12 +544,14 @@ format and one finishing rule:
 - `settled`: written-once documents, finished once the file has been quiet for `settle_seconds`.
 
 Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
-`max_chunk_lines`, each ending on a record boundary. A pass reads a line-format file one
-`max_chunk_bytes` window at a time, up to the size the file had when the pass listed it, so its memory
-stays bounded by one window. A partial last line of a followed file waits for its newline, and a
-finished file's unterminated last record ships with it. A record longer than `max_chunk_bytes` is cut at
-the window boundary and sent as an oversize piece, which the pass counts in `oversize_pieces`; set
-`max_chunk_bytes` above the longest record of each source. The shipped example sets 64 MiB.
+`max_chunk_lines`, each ending on a record boundary. `max_chunk_bytes` is at most 16 MiB, the largest
+inline request a daemon accepts; a larger value is refused at startup. A pass reads a line-format file
+one `max_chunk_bytes` window at a time, up to the size the file had when the pass listed it, so its
+memory stays bounded by one window. A partial last line of a followed file waits for its newline, and a
+finished file's unterminated last record ships with it. A record longer than `max_chunk_bytes` is never
+cut and never sent: the pass records its file, offset and length in the checkpoints, moves past it, and
+counts it in `lines_held`. The file keeps the bytes, and it is not set aside or deleted while any record
+in it is held. The shipped example sets 16 MiB.
 
 Document formats (`json` and the others) ship whole once the file is finished. The file streams from its
 first byte through the daemon's resumable import, so a document's size does not set the shipper's memory.
@@ -601,8 +603,8 @@ the daemon's count of records of unknown durability is the only account of that 
 `reserved_roots` lists the daemon's consume roots; the shipper refuses a source that lies under one,
 so no record reaches the store twice. `sparrow-ship-files --check CONFIG` validates a configuration
 and exits nonzero on any refusal, before anything ships. Each pass logs one `shipping pass finished`
-line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`, `oversize_pieces`,
-`files_deleted` and `sources_skipped`.
+line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`,
+`lines_held`, `files_deleted` and `sources_skipped`.
 
 The shipper runs as the user unit `sparrow-ship-files.service`, started by
 `sparrow-ship-files.timer` five minutes after boot and five minutes after each run.

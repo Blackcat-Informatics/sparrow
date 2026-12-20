@@ -2513,3 +2513,58 @@ fn a_document_streams_through_the_daemon_import_as_one_acknowledged_artifact() {
     sparrow_ship::sink::Intake::ingest_file(&intake, "report-0-len", "report", "json", &mut file)
         .unwrap();
 }
+
+/// INVARIANT: on a daemon with a segment store, which takes inline ingest only, a shipper pass
+/// ships the records within the inline bound and holds the record above it in its file. The
+/// daemon refuses no chunk, so the pass has no refusal and the held record is never sent.
+#[test]
+fn a_segment_store_daemon_takes_the_shipped_records_and_holds_a_record_above_the_inline_bound() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("store");
+    let socket = data.join("rpc.sock");
+    let (config, _segments) =
+        sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+    let (_daemon, client) = local.block_on(&runtime, async {
+        let daemon = start(&config, &socket).await;
+        let client = sparrow_client::Client::connect_producer(&sparrow_client::Endpoint::Unix(
+            socket.clone(),
+        ))
+        .await
+        .unwrap();
+        (daemon, client)
+    });
+    let source = dir.path().join("spool");
+    std::fs::create_dir(&source).unwrap();
+    let inline = sparrow_ship::config::INLINE_REQUEST_BYTES;
+    let mut contents = b"{\"n\":1}\n".to_vec();
+    contents.extend(std::iter::repeat_n(b'x', inline + 1));
+    contents.extend_from_slice(b"\n{\"n\":2}\n");
+    std::fs::write(source.join("events.jsonl"), &contents).unwrap();
+    let state = dir.path().join("state");
+    let shipper = sparrow_ship::config::Config::parse(&format!(
+        "socket = {socket:?}\nstate_dir = {state:?}\nmax_chunk_bytes = {inline}\nmax_chunk_lines = 32768\nmax_pass_bytes = 1073741824\n\
+         [[source]]\nname = \"segment-test\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
+         format = \"jsonl\"\nsettle_seconds = 0\n"
+    ))
+    .unwrap();
+    let intake = sparrow_ship::daemon::DaemonIntake::new(&client, &local, &runtime);
+    let mut checkpoints = sparrow_ship::cursor::Checkpoints::load(&state).unwrap();
+    let pass = sparrow_ship::run_pass(&shipper, &intake, &mut checkpoints, 4_000_000_000).unwrap();
+    assert_eq!(
+        (pass.chunks_sent, pass.chunks_refused, pass.lines_held),
+        (2, 0, 1),
+        "the two records within the bound ship, and the record above it is held: {pass:?}"
+    );
+    let held = checkpoints.held("segment-test", "events.jsonl");
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].offset, held[0].length), (8, inline as u64 + 2));
+    assert_eq!(
+        std::fs::read(source.join("events.jsonl")).unwrap(),
+        contents
+    );
+}
