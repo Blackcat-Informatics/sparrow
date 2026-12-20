@@ -4,9 +4,10 @@
 #
 # First start of the daemon on an empty segment store, and of the file shipper beside it. Runs only
 # when a window is ordered. Usage:
-#   deploy/window-start.sh --rev REV --store DIR --archive DIR --previous IMAGE
+#   deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]
 # REV is the commit whose ./bin images (make install-bin) are installed; the tree must be clean.
-# IMAGE is the daemon image the live configuration runs now; the way back restores it.
+# The start records the pre-window state, which the way back restores: a daemon image that was
+# installed, or none. --previous optionally names the image to keep as that state.
 # Every check runs before the first change; a failure after that leaves the previous daemon
 # restorable by deploy/window-revert.sh --rev REV.
 set -eu
@@ -20,11 +21,11 @@ while [ $# -gt 0 ]; do
 		--store) store=$2; shift 2 ;;
 		--archive) archive=$2; shift 2 ;;
 		--previous) previous=$2; shift 2 ;;
-		*) echo "usage: $0 --rev REV --store DIR --archive DIR --previous IMAGE" >&2; exit 2 ;;
+		*) echo "usage: $0 --rev REV --store DIR --archive DIR [--previous IMAGE]" >&2; exit 2 ;;
 	esac
 done
-[ -n "$rev" ] && [ -n "$store" ] && [ -n "$archive" ] && [ -n "$previous" ] ||
-	{ echo "usage: $0 --rev REV --store DIR --archive DIR --previous IMAGE" >&2; exit 2; }
+[ -n "$rev" ] && [ -n "$store" ] && [ -n "$archive" ] ||
+	{ echo "usage: $0 --rev REV --store DIR --archive DIR [--previous IMAGE]" >&2; exit 2; }
 
 root=$(window_root)
 window_require_clean "$root"
@@ -39,7 +40,7 @@ units=$HOME/.config/systemd/user
 for image in "$daemon" "$cli" "$shipper"; do
 	[ -x "$image" ] || { echo "error: $image is missing; run make install-bin at $rev" >&2; exit 1; }
 done
-[ -x "$previous" ] || { echo "error: --previous $previous is not an executable image" >&2; exit 1; }
+[ -z "$previous" ] || [ -x "$previous" ] || { echo "error: --previous $previous is not an executable image" >&2; exit 1; }
 [ -f "$HOME/.config/sparrow/server.toml" ] || { echo "error: the live configuration is missing" >&2; exit 1; }
 
 # Preconditions: nothing running, the store is new, and the archive is on NFS.
@@ -61,8 +62,20 @@ window_generate_ship "$work/ship-files.toml" "$store" "$root/deploy/config/ship-
 
 # Install: the stable names the units run, and the revision-qualified copies beside them.
 mkdir -p "$libexec" "$HOME/.local/bin" "$HOME/.config/sparrow" "$units" "$HOME/.local/state/sparrow/ship-files"
-[ -f "$libexec/sparrowd" ] || { echo "error: $libexec/sparrowd is absent; the previous image is not installed by this window" >&2; exit 1; }
-cp -p "$libexec/sparrowd" "$libexec/sparrowd.before-$full"
+# The pre-window state: a daemon image is kept for the way back when one is installed or named;
+# otherwise the way back leaves the unit inactive with no image installed, as the host is today.
+if [ -n "$previous" ]; then
+	cp -p "$previous" "$libexec/sparrowd.before-$full"
+	daemon_before=present
+elif [ -f "$libexec/sparrowd" ]; then
+	cp -p "$libexec/sparrowd" "$libexec/sparrowd.before-$full"
+	daemon_before=present
+else
+	daemon_before=absent
+fi
+units_before=absent
+[ -f "$units/sparrow-ship-files.timer" ] && units_before=present
+printf 'daemon=%s\nunits=%s\n' "$daemon_before" "$units_before" >"$libexec/window-$full.state"
 cp -p "$HOME/.config/sparrow/server.toml" "$HOME/.config/sparrow/server.toml.before-$full"
 install -m 0755 "$daemon" "$libexec/$(basename "$daemon")"
 install -m 0755 "$daemon" "$libexec/sparrowd"
