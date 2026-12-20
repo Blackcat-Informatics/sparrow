@@ -5,7 +5,8 @@
 # Installs the Rust log shipper for the account that runs it. The candidate is the image that
 # `make install-bin` keeps in ./bin for HEAD, so the installed bytes are the ones the revision names.
 # Refuses a dirty tree and a missing candidate, then dry-reads the installed configuration with the
-# candidate's own `--check` before any file is replaced.
+# candidate's own `--check` before any file is replaced. The revision-qualified copy is kept beside
+# the stable name, and a previous stable image is kept as sparrow-ship-files.before-REV.
 set -eu
 
 root=$(git rev-parse --show-toplevel)
@@ -36,5 +37,12 @@ if ! "$src" --check "$cfg"; then
 fi
 
 mkdir -p "$dest"
+if [ -f "$dest/sparrow-ship-files" ]; then
+	cp -p "$dest/sparrow-ship-files" "$dest/sparrow-ship-files.before-$rev"
+	back="mv -f $dest/sparrow-ship-files.before-$rev $dest/sparrow-ship-files"
+else
+	back="rm -f $dest/sparrow-ship-files"
+fi
+install -m 0755 "$src" "$dest/$(basename "$src")"
 install -m 0755 "$src" "$dest/sparrow-ship-files"
-echo "installed $dest/sparrow-ship-files at $rev (schema $schema)"
+echo "installed $dest/sparrow-ship-files at $rev (schema $schema); the way back is: $back"
