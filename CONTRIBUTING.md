@@ -83,7 +83,7 @@ make test-long      # the tests excluded from make check for their run time
 
 `make check` is the whole gate. It runs the checks that need no build first: the
 census self-tests and pinned cross-workspace check, formatting, and the deploy
-shell and Python tests. A failure there stops the gate before any build is
+shell tests. A failure there stops the gate before any build is
 admitted. The gate then checks the build with release-profile Clippy over every
 target and each shipped crate with warnings denied, and runs the release test
 suite. `make all` runs the same gate. Release builds of RocksDB are slow the

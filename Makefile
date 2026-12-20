@@ -13,8 +13,8 @@ export STAGE_CARGO_TMPDIR := $(shell realpath -m "$${STAGE_CARGO_TMPDIR:-/bt}")
 
 # Two gates. `precommit` is what the pre-commit hook runs: tool presence,
 # formatting and the release clippy over all targets; no tests and no cargo
-# lock. `check` is the full gate (hook-check first, so a checkout without the
-# hook cannot pass silently); it must pass on a change's head before merge.
+# lock. `check` is the full gate; its check-compile stage runs hook-check, so a checkout
+# without the hook cannot pass silently. It must pass on a change's head before merge.
 precommit: tools-check fmt-check lint
 # Each stage runs as its own make invocation under tools/gate-stage.sh, which prints one
 # `gate-stage:` line with its UTC start and end, wall seconds and exit status. Stages run in order.
@@ -117,7 +117,7 @@ census-cross: tools-check census-tool-check
 # only when one of those differs from CENSUS_BASE; otherwise it is skipped with one printed line.
 # A failing git comparison runs the check, so an unknown base never skips it.
 CENSUS_BASE ?= main
-CENSUS_INPUTS := crates Cargo.toml Cargo.lock helpers-ledger.ttl registry
+CENSUS_INPUTS := crates Cargo.toml Cargo.lock Makefile helpers-ledger.ttl registry
 census-check: tools-check census-tool-check
 	$(CENSUS) self-test
 	@if git diff --quiet $(CENSUS_BASE) -- $(CENSUS_INPUTS) 2>/dev/null; then \
