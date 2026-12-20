@@ -50,6 +50,14 @@ case $socket_wait in ''|*[!0-9]*) echo "error: SPARROW_WINDOW_SOCKET_WAIT must b
 state=$($SYSTEMCTL --user is-active sparrow.service 2>/dev/null || true)
 [ "$state" = inactive ] || [ "$state" = failed ] || { echo "error: sparrow.service is $state; stop it first" >&2; exit 1; }
 [ ! -e "$store" ] || { echo "error: $store exists; a new store needs an absent directory" >&2; exit 1; }
+# The daemon's socket sits directly in the store. Linux refuses a Unix socket path of 108 bytes or
+# more, the terminating NUL included, so the path is checked before anything changes.
+socket_path=$store/rpc.sock
+socket_bytes=$(printf '%s' "$socket_path" | wc -c)
+[ "$socket_bytes" -le 107 ] || {
+	echo "error: the socket $socket_path is $socket_bytes bytes; Linux allows 107, so give --store a shorter path" >&2
+	exit 1
+}
 $FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$' || { echo "error: $archive is not on an NFS mount" >&2; exit 1; }
 if [ -L "$link" ]; then
 	link_before=$(readlink "$link")

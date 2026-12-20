@@ -27,8 +27,11 @@ install or enable the file shipper, and it does not change `sparrow.service`.
 
 `deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]` requires:
 
-- `--store DIR`: an absent directory on the volume for the new store. The daemon's `data_dir` and
-  its private socket `DIR/rpc.sock` are both under it. The store holds its segments in `DIR/segments`.
+- `--store DIR`: an absent directory on the volume for the new store. It is the daemon's `data_dir`,
+  and its private socket is `DIR/rpc.sock`. The store holds its segments in `DIR/segments`. Linux
+  allows a Unix socket path of 107 bytes, so the start refuses a `DIR` that makes `DIR/rpc.sock`
+  longer, before any change, and names the length. The window's `data_dir` is the path given here;
+  the host's store is `/mnt/xfs-2/sparrow/store-main-REV`-style and is not fixed by this section.
 - `--archive DIR`: a directory on an NFS mount, written to the `[archive]` table.
 - `--rev REV`: the commit whose `bin/` candidates `make install-bin` built; the tree must be clean.
 - `--previous IMAGE`: optional. It names a daemon image to keep as the previous daemon instead of

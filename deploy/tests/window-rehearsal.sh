@@ -155,3 +155,28 @@ rehearse present-ok present ok
 rehearse absent-ok absent ok
 rehearse present-nobind present nobind
 rehearse absent-nobind absent nobind
+
+# A store whose socket path is over the Unix limit is refused before the first change.
+work=$(mktemp -d)
+home=$work/home
+mkdir -p "$home/.config/sparrow" "$home/.local/libexec/sparrow" "$work/bin" "$work/archive"
+printf 'socket_path = "/SPARROW/store/rpc.sock"\ndata_dir = "/SPARROW/store"\n[archive]\ndir = "/net/old/archive"\n' >"$home/.config/sparrow/server.toml"
+for image in "sparrowd-schema$schema-$rev" "sparrow-schema$schema-$rev"; do
+	printf '#!/bin/sh\nexit 0\n' >"$work/bin/$image"
+	chmod 0755 "$work/bin/$image"
+done
+printf '#!/bin/sh\necho inactive\n' >"$work/systemctl"; chmod 0755 "$work/systemctl"
+printf '#!/bin/sh\necho nfs4\n' >"$work/findmnt"; chmod 0755 "$work/findmnt"
+long=$work/$(printf 'x%.0s' $(seq 1 90))
+(
+	export HOME="$home" SYSTEMCTL="$work/systemctl" FINDMNT="$work/findmnt" SPARROW_WINDOW_BIN="$work/bin" SPARROW_WINDOW_REHEARSAL=1
+	cd "$root"
+	if sh deploy/window-start.sh --rev "$rev" --store "$long" --archive "$work/archive" >"$work/start.out" 2>&1; then
+		fail long-socket "a store with a socket path over 107 bytes was accepted"
+	fi
+)
+grep -q 'Linux allows 107' "$work/start.out" || fail long-socket "the refusal does not name the limit"
+[ ! -e "$home/.local/libexec/sparrow/window-$rev.state" ] || fail long-socket "a record was written before the refusal"
+grep -q '^dir = "/net/old/archive"' "$home/.config/sparrow/server.toml" || fail long-socket "the configuration changed before the refusal"
+rm -rf "$work"
+echo "window-rehearsal: long-socket PASS"
