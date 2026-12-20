@@ -6,7 +6,7 @@
 
 use crate::collector::{self, Collector};
 use crate::config::{Config, Source};
-use crate::cursor::{Checkpoints, Cursor};
+use crate::cursor::{Checkpoints, Cursor, HeldLine};
 use crate::pattern;
 use crate::sink::{Intake, Refusal};
 use crate::{Error, split};
@@ -28,8 +28,9 @@ pub struct Pass {
     pub chunks_refused: u64,
     /// Files that shrank under their checkpoint and were read again from the start.
     pub truncations: u64,
-    /// Windows that held no complete record and were sent as one oversize piece.
-    pub oversize_pieces: u64,
+    /// Records longer than the chunk bound. Each is left in its file and recorded in the
+    /// checkpoints, and the pass moves on to the next record. Their file is kept.
+    pub lines_held: u64,
     /// Finished files deleted because the intake acknowledged every byte of them.
     pub files_deleted: u64,
     /// Sources skipped because their directory does not exist. Each skip logs a warning.
@@ -186,16 +187,29 @@ fn ship_file(
         // Only a window that reaches the listed end may end on an unterminated record; an
         // earlier window ends inside a line that the next window continues.
         let final_piece = finished && start + window.len() as u64 >= size;
-        let (mut chunks, mut consumed) = split::lines(
+        let (chunks, consumed) = split::lines(
             &window,
             config.max_chunk_bytes,
             config.max_chunk_lines,
             final_piece,
         );
         if chunks.is_empty() && window.len() == config.max_chunk_bytes && !final_piece {
-            pass.oversize_pieces += 1;
-            chunks.push(0..window.len());
-            consumed = window.len();
+            // The window starts on a record boundary and holds no newline, so the record at
+            // `start` is longer than the chunk bound. It is held in place, never cut.
+            let Some(length) =
+                held_record_length(path, start, config.max_chunk_bytes as u64, size, finished)?
+            else {
+                return Ok(());
+            };
+            let held = HeldLine {
+                dev,
+                ino,
+                offset: start,
+                length,
+            };
+            hold(source, checkpoints, &name, held, start + length, pass)?;
+            start += length;
+            continue;
         }
         debug_assert!(consumed <= window.len());
         for range in chunks {
@@ -288,6 +302,70 @@ fn refused(source: &Source, from: u64, to: u64, refusal: &Refusal, pass: &mut Pa
     tracing::warn!(source = %source.name, from, to, %refusal, "intake refused a chunk; it is offered again");
 }
 
+/// Record a record longer than the chunk bound as held in place, and move the checkpoint of its
+/// file past it to `cursor`. The file keeps the bytes; no chunk carries them.
+fn hold(
+    source: &Source,
+    checkpoints: &mut Checkpoints,
+    name: &str,
+    held: HeldLine,
+    next: u64,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    pass.lines_held += 1;
+    tracing::warn!(
+        source = %source.name,
+        file = %name,
+        offset = held.offset,
+        length = held.length,
+        "a record is longer than the intake chunk bound; it is held in place and its file is kept"
+    );
+    checkpoints.hold(&source.name, name, held);
+    checkpoints.set(
+        &source.name,
+        name,
+        Cursor {
+            dev: held.dev,
+            ino: held.ino,
+            offset: next,
+        },
+    );
+    checkpoints.save()
+}
+
+/// The length in bytes of the record that starts at `start`, when it is longer than `bound` and
+/// its end is known: a newline past `bound` bytes, or the end of a finished file. `None` while a
+/// file that is still being written has no end yet. The scan reads in fixed blocks, so the record
+/// is never held in memory.
+fn held_record_length(
+    path: &Path,
+    start: u64,
+    bound: u64,
+    size: u64,
+    finished: bool,
+) -> Result<Option<u64>, Error> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io_error)?;
+    let mut position = start + bound;
+    file.seek(SeekFrom::Start(position)).map_err(io_error)?;
+    let mut block = vec![0_u8; 64 << 10];
+    while position < size {
+        let want = block.len().min((size - position) as usize);
+        let read = file.read(&mut block[..want]).map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        if let Some(index) = block[..read].iter().position(|&byte| byte == b'\n') {
+            return Ok(Some(position + index as u64 + 1 - start));
+        }
+        position += read as u64;
+    }
+    Ok((finished && position >= size).then_some(size - start))
+}
+
 /// The name a finished file is set aside under before its deletion. The dot prefix keeps it out
 /// of every source listing.
 const ASIDE_PREFIX: &str = ".reaping-";
@@ -319,7 +397,7 @@ fn reap(source: &Source, path: &Path, checkpoints: &mut Checkpoints) -> Result<(
         },
         _ => return Ok(()),
     };
-    if cursor.offset != meta.len() {
+    if cursor.offset != meta.len() || !checkpoints.held(&source.name, &name).is_empty() {
         return Ok(());
     }
     let aside = path.with_file_name(format!("{ASIDE_PREFIX}{name}"));
@@ -378,7 +456,7 @@ fn settle_asides(
             tracing::warn!(source = %source.name, file = %aside, "a set-aside file changed identity; it is kept");
             continue;
         }
-        if meta.len() == cursor.offset {
+        if meta.len() == cursor.offset && checkpoints.held(&source.name, &aside).is_empty() {
             fs::remove_file(&aside_path).map_err(io_error)?;
             checkpoints.remove(&source.name, &aside);
             checkpoints.save()?;
@@ -900,5 +978,98 @@ mod tests {
             pass(&config, &intake, &mut checkpoints, 1_000_000).chunks_sent,
             1
         );
+    }
+    /// INVARIANT: a record longer than the chunk bound is never sent or cut. It is held in its
+    /// file, the pass moves past it, and the records on either side ship whole. A record of
+    /// exactly the bound, newline included, still ships.
+    #[test]
+    fn a_record_longer_than_the_chunk_bound_is_held_in_place_and_the_rest_ships() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let mut contents = b"a\n".to_vec();
+        contents.extend(std::iter::repeat_n(b'x', 3000));
+        contents.push(b'\n');
+        let mut exact = vec![b'y'; 1023];
+        exact.push(b'\n');
+        contents.extend_from_slice(&exact);
+        contents.extend_from_slice(b"b\n");
+        std::fs::write(source.join("spool.jsonl"), &contents).unwrap();
+        let config = config(&source, &state, "settled", "jsonl", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let first = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!(first.lines_held, 1);
+        let offered = intake.offered.borrow();
+        let joined: Vec<u8> = offered
+            .iter()
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect();
+        let expected: Vec<u8> = [b"a\n".as_slice(), &exact, b"b\n"].concat();
+        assert_eq!(
+            joined, expected,
+            "the held record's bytes are never offered"
+        );
+        drop(offered);
+        let held = checkpoints.held("app", "spool.jsonl");
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].offset, held[0].length), (2, 3001));
+        assert_eq!(
+            checkpoints.cursor("app", "spool.jsonl").unwrap().offset,
+            contents.len() as u64
+        );
+        let second = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!((second.chunks_sent, second.lines_held), (0, 0));
+    }
+
+    /// INVARIANT: a set-aside or spool file with a held record is never deleted, even when every
+    /// other byte of it is acknowledged; the held record is the file's only copy in the source.
+    #[test]
+    fn a_file_with_a_held_record_is_never_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let mut contents = b"a\n".to_vec();
+        contents.extend(std::iter::repeat_n(b'x', 3000));
+        contents.push(b'\n');
+        std::fs::write(source.join("spool.jsonl"), &contents).unwrap();
+        let config = spool_config(&source, &state);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        for _ in 0..2 {
+            let shipped = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
+            assert_eq!(shipped.files_deleted, 0);
+        }
+        assert_eq!(std::fs::read(source.join("spool.jsonl")).unwrap(), contents);
+    }
+
+    /// INVARIANT: a record longer than the bound in a file still being written is not held until
+    /// the file is finished, because its end is not yet known.
+    #[test]
+    fn a_growing_record_is_held_only_once_its_file_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("app.jsonl"), vec![b'x'; 3000]).unwrap();
+        let config = config(&source, &state, "settled", "jsonl", 3600);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let written = std::fs::metadata(source.join("app.jsonl"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let waiting = pass(&config, &intake, &mut checkpoints, written);
+        assert_eq!((waiting.lines_held, waiting.chunks_sent), (0, 0));
+        assert!(checkpoints.held("app", "app.jsonl").is_empty());
+        let finished = pass(&config, &intake, &mut checkpoints, written + 7200);
+        assert_eq!(finished.lines_held, 1);
+        let held = checkpoints.held("app", "app.jsonl");
+        assert_eq!((held[0].offset, held[0].length), (0, 3000));
     }
 }

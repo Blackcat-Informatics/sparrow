@@ -10,8 +10,9 @@ use std::ops::Range;
 ///
 /// A record is a newline-terminated line. When `final_piece` is set, an unterminated last
 /// line is a record too and is consumed; otherwise it is left for a later window, because the
-/// producer may still be writing it. A single record longer than `max_bytes` forms a chunk of
-/// its own, since a record is never cut: intake refuses or accepts it whole.
+/// producer may still be writing it. A record is never cut. The caller holds a record that is
+/// longer than `max_bytes` in its file, so a window starting on a record boundary that holds no
+/// complete record is never split here.
 pub(crate) fn lines(
     window: &[u8],
     max_bytes: usize,
