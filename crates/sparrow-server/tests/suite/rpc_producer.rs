@@ -9,6 +9,11 @@ mod common;
 
 use common::*;
 
+/// The longest a producer-delivery test waits for one of its events. Both tests that use it finish
+/// in about five seconds when the host is idle, so a stalled run fails at this bound rather than at
+/// the hang guard.
+const FAST_WAIT: std::time::Duration = std::time::Duration::from_secs(9);
+
 /// A small inline ingest whose reply is lost after the daemon accepted it: the CLI falls
 /// through to the staged route under the same request ID, and the receipt it returns is the
 /// one the daemon stored, not a second artifact.
@@ -779,7 +784,7 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
             Duration::from_millis(30),
             Duration::from_millis(30),
         );
-        let deadline = HANG_GUARD;
+        let deadline = FAST_WAIT;
         let delivery = Delivery::start_async(config.clone()).await.unwrap();
         delivery.ready().await.unwrap();
         delivery
@@ -926,7 +931,7 @@ async fn missing_producer_profile_resumes_with_negotiated_limits_and_immutable_r
         for _ in 0..5 {
             admit(&delivery, delivery_event("queued across upgrade"));
         }
-        let deadline = HANG_GUARD;
+        let deadline = FAST_WAIT;
         tokio::time::timeout(deadline, state.discovered.notified())
             .await
             .expect("the producer did not discover the profile before the hang guard");

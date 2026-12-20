@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# First start of the daemon on an empty segment store, and of the file shipper beside it. Runs only
-# when a window is ordered. Usage:
+# First start of the daemon on an empty segment store. Runs only when a window is ordered. Usage:
 #   deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]
 # REV is the commit whose ./bin images (make install-bin) are installed; the tree must be clean.
-# The start records the pre-window state, which the way back restores: a daemon image that was
-# installed, or none. --previous optionally names the image to keep as that state.
-# Every check runs before the first change; a failure after that leaves the previous daemon
-# restorable by deploy/window-revert.sh --rev REV.
+# The start records the pre-window state, which the way back restores: the daemon image that was
+# installed or none, and the target of the sparrow link or none. --previous optionally names the
+# image to keep as the previous daemon. Every check runs before the first change. Any failure after
+# the first change runs deploy/window-revert.sh, so the recorded state is restored without a second
+# command. SPARROW_WINDOW_SOCKET_WAIT (seconds, default 60) bounds the wait for the daemon's socket.
+# The file shipper is not installed by this script.
 set -eu
 
 . "$(dirname -- "$0")/window-common.sh"
@@ -34,36 +35,58 @@ schema=$(window_schema "$root")
 bin=${SPARROW_WINDOW_BIN:-$root/bin}
 daemon=$bin/sparrowd-schema$schema-$full
 cli=$bin/sparrow-schema$schema-$full
-shipper=$bin/sparrow-ship-files-schema$schema-$full
 libexec=$HOME/.local/libexec/sparrow
-units=$HOME/.config/systemd/user
-for image in "$daemon" "$cli" "$shipper"; do
+link=$HOME/.local/bin/sparrow
+socket_wait=${SPARROW_WINDOW_SOCKET_WAIT:-60}
+for image in "$daemon" "$cli"; do
 	[ -x "$image" ] || { echo "error: $image is missing; run make install-bin at $rev" >&2; exit 1; }
 done
 [ -z "$previous" ] || [ -x "$previous" ] || { echo "error: --previous $previous is not an executable image" >&2; exit 1; }
 [ -f "$HOME/.config/sparrow/server.toml" ] || { echo "error: the live configuration is missing" >&2; exit 1; }
+case $socket_wait in ''|*[!0-9]*) echo "error: SPARROW_WINDOW_SOCKET_WAIT must be a whole number of seconds" >&2; exit 2 ;; esac
 
-# Preconditions: nothing running, the store is new, and the archive is on NFS.
-for unit in sparrow.service sparrow-ship-files.timer; do
-	state=$($SYSTEMCTL --user is-active "$unit" 2>/dev/null || true)
-	[ "$state" = inactive ] || [ "$state" = failed ] || { echo "error: $unit is $state; stop it first" >&2; exit 1; }
-done
+# Preconditions: sparrow.service is not running, the store is new, the archive is on NFS, and the
+# link can be restored, which needs it to be a symbolic link or absent.
+state=$($SYSTEMCTL --user is-active sparrow.service 2>/dev/null || true)
+[ "$state" = inactive ] || [ "$state" = failed ] || { echo "error: sparrow.service is $state; stop it first" >&2; exit 1; }
 [ ! -e "$store" ] || { echo "error: $store exists; a new store needs an absent directory" >&2; exit 1; }
+# The daemon's socket sits directly in the store. Linux refuses a Unix socket path of 108 bytes or
+# more, the terminating NUL included, so the path is checked before anything changes.
+socket_path=$store/rpc.sock
+socket_bytes=$(printf '%s' "$socket_path" | wc -c)
+[ "$socket_bytes" -le 107 ] || {
+	echo "error: the socket $socket_path is $socket_bytes bytes; Linux allows 107, so give --store a shorter path" >&2
+	exit 1
+}
 $FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$' || { echo "error: $archive is not on an NFS mount" >&2; exit 1; }
+if [ -L "$link" ]; then
+	link_before=$(readlink "$link")
+elif [ -e "$link" ]; then
+	echo "error: $link is not a symbolic link; the way back could not restore it" >&2; exit 1
+else
+	link_before=absent
+fi
 
-# Generate both configurations in scratch files and check them with the candidates, before anything
-# is installed or replaced.
+# Generate the daemon configuration in a scratch file and check it with the candidate, before any
+# change.
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+started=0
+on_exit() {
+	status=$?
+	rm -rf "$work"
+	if [ "$status" -ne 0 ] && [ "$started" = 1 ]; then
+		echo "error: the start failed; restoring the recorded state" >&2
+		sh "$(dirname -- "$0")/window-revert.sh" --rev "$full" ||
+			echo "error: the revert failed; run deploy/window-revert.sh --rev $full by hand" >&2
+	fi
+	exit "$status"
+}
+trap on_exit EXIT
 window_generate_server "$work/server.toml" "$store" "$archive"
-window_generate_ship "$work/ship-files.toml" "$store" "$root/deploy/config/ship-files.toml.example"
 "$daemon" --check-config "$work/server.toml"
-"$shipper" --check "$work/ship-files.toml"
 
-# Install: the stable names the units run, and the revision-qualified copies beside them.
-mkdir -p "$libexec" "$HOME/.local/bin" "$HOME/.config/sparrow" "$units" "$HOME/.local/state/sparrow/ship-files"
-# The pre-window state: a daemon image is kept for the way back when one is installed or named;
-# otherwise the way back leaves the unit inactive with no image installed, as the host is today.
+# Record the pre-window state and keep the backups before the first change.
+mkdir -p "$libexec" "$HOME/.local/bin" "$HOME/.config/sparrow"
 if [ -n "$previous" ]; then
 	cp -p "$previous" "$libexec/sparrowd.before-$full"
 	daemon_before=present
@@ -73,32 +96,27 @@ elif [ -f "$libexec/sparrowd" ]; then
 else
 	daemon_before=absent
 fi
-units_before=absent
-[ -f "$units/sparrow-ship-files.timer" ] && units_before=present
-printf 'daemon=%s\nunits=%s\n' "$daemon_before" "$units_before" >"$libexec/window-$full.state"
 cp -p "$HOME/.config/sparrow/server.toml" "$HOME/.config/sparrow/server.toml.before-$full"
+printf 'daemon=%s\nlink=%s\n' "$daemon_before" "$link_before" >"$libexec/window-$full.state"
+started=1
+
+# Install: the stable name the unit runs, the revision-qualified copies beside it, and the link.
 install -m 0755 "$daemon" "$libexec/$(basename "$daemon")"
 install -m 0755 "$daemon" "$libexec/sparrowd"
 install -m 0755 "$cli" "$libexec/$(basename "$cli")"
-install -m 0755 "$shipper" "$libexec/$(basename "$shipper")"
-install -m 0755 "$shipper" "$libexec/sparrow-ship-files"
-ln -sfn "$libexec/$(basename "$cli")" "$HOME/.local/bin/sparrow"
+ln -sfn "$libexec/$(basename "$cli")" "$link"
 install -m 0600 "$work/server.toml" "$HOME/.config/sparrow/server.toml"
-[ -f "$HOME/.config/sparrow/ship-files.toml" ] || install -m 0600 "$work/ship-files.toml" "$HOME/.config/sparrow/ship-files.toml"
-install -m 0644 "$root/deploy/systemd/user/sparrow-ship-files.service" "$units/"
-install -m 0644 "$root/deploy/systemd/user/sparrow-ship-files.timer" "$units/"
-$SYSTEMCTL --user daemon-reload
 
-# The store directory and the daemon: start it alone, then wait for its socket and check it answers.
+# The store directory and the daemon: start it, wait for its socket, and check that it answers.
 install -d -m 0700 "$store" "$store/segments"
 $SYSTEMCTL --user start sparrow.service
 tries=0
 until [ -e "$store/rpc.sock" ]; do
 	tries=$((tries + 1))
-	[ "$tries" -le 60 ] || { echo "error: the daemon did not open $store/rpc.sock; see journalctl --user -u sparrow.service" >&2; exit 1; }
+	[ "$tries" -le "$socket_wait" ] || { echo "error: the daemon did not open $store/rpc.sock; see journalctl --user -u sparrow.service" >&2; exit 1; }
 	sleep 1
 done
-"$HOME/.local/bin/sparrow" "$store/rpc.sock" status
-# The shipper's timer comes last, after the daemon answers.
-$SYSTEMCTL --user enable --now sparrow-ship-files.timer
-echo "daemon and file shipper started at $full on $store; the way back is: deploy/window-revert.sh --rev $full"
+state=$($SYSTEMCTL --user is-active sparrow.service 2>/dev/null || true)
+[ "$state" = active ] || { echo "error: sparrow.service is $state after its socket opened" >&2; exit 1; }
+"$link" "$store/rpc.sock" status
+echo "daemon started at $full on $store; the way back is: deploy/window-revert.sh --rev $full"
