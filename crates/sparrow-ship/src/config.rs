@@ -44,6 +44,8 @@ pub struct Source {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// The daemon's producer socket that every chunk is delivered to.
+    pub socket: PathBuf,
     /// Where the shipper keeps its checkpoints. Created if absent.
     pub state_dir: PathBuf,
     /// Largest chunk sent at once, in bytes, for line formats.

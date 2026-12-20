@@ -252,7 +252,7 @@ mod tests {
 
     fn config(dir: &Path, state: &Path, rule: &str, format: &str, settle: u64) -> Config {
         Config::parse(&format!(
-            "state_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
              [[source]]\nname = \"app\"\ndir = {dir:?}\npattern = \"*\"\nrule = \"{rule}\"\n\
              format = \"{format}\"\nsettle_seconds = {settle}\n"
         ))

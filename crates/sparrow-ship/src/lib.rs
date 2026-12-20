@@ -8,6 +8,7 @@
 pub mod collector;
 pub mod config;
 pub mod cursor;
+pub mod daemon;
 pub mod error;
 pub mod sink;
 
