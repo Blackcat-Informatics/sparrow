@@ -4006,19 +4006,26 @@ publishes it later. A stop or listener failure that cannot publish the queue
 counts the rest in `lost_at_shutdown` and `lost_at_shutdown_bytes`. A crash,
 kill or out-of-memory kill loses the queue and the kernel buffer uncounted.
 
+Syslog listeners behave as follows. They take their source from the listener
+configuration, not from `source_bindings`. A syslog frame that cannot be
+interpreted is kept as raw bytes and counted as a framing failure, and the
+connection continues at the next line. A syslog sender is identified only by
+the loopback address the listener binds, and only the ingest socket records
+the peer's uid, gid and pid. A UDP datagram is at most 65507 bytes, so no
+datagram reaches the 65536-byte syslog ceiling.
+
 **Not defined in the code.** These limits are absent and are not implied by the
 contract:
 
 - No per-sender limit exists on any transport: not per peer address, per uid,
-  per source or per connection on public TCP, which has no connection ceiling.
-  The ceilings above count connections per listener or per socket.
+  per source or per connection. The ceilings above count connections per
+  listener or per socket.
 - No rate limit exists on any transport. Pressure acts through holds, queue
   bounds and kernel buffers.
 - No byte limit exists for the lines of a `log` artifact; the whole inline
   input is bounded by the inline bound.
-- A syslog listener has no per-source authentication and no source binding.
-- No device identity is checked beyond the transport class and, for the ingest
-  socket, the kernel-reported uid, gid and pid.
+- Public TCP has no connection ceiling. It is not enabled in production and
+  is not to be enabled until it has one.
 
 Evidence not yet collected: an end-to-end run through a running unit, and a
 check of the production admitted-batch path that hands accepted batches to the
