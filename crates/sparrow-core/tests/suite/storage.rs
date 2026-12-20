@@ -24978,6 +24978,42 @@ fn eviction_clears_a_records_chunk_list_in_the_write_that_marks_it_evicted() {
 /// Protects: a production instance, a scratch instance and an instance with no role all open
 /// one; a second open is refused; each acceptance is appended with its record ordinals and
 /// stores no database row, and a retried request id is appended again (at-least-once).
+/// INVARIANT: on an instance with a segment store, an inline request above the segment record bound
+/// is refused before any record is written, and a record of 16 MiB + 1 bytes, above the bound of an
+/// instance without a segment store, is one segment record.
+#[test]
+fn a_segment_store_route_takes_a_record_above_sixteen_mib_and_refuses_one_above_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), config()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
+    let refused = store
+        .ingest(
+            "too-big",
+            "source",
+            "opaque",
+            &vec![b'x'; sparrow_core::SEGMENT_INLINE_BYTES + 1],
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "RESOURCE_LIMIT", "{refused}");
+    assert!(!refused.is_retryable(), "{refused}");
+    assert_eq!(store.segment_store().unwrap().stats().records, 0);
+    let accepted = store
+        .ingest(
+            "above-sixteen",
+            "source",
+            "opaque",
+            &vec![b'y'; sparrow_core::INLINE_ARTIFACT_BYTES + 1],
+            2,
+        )
+        .unwrap();
+    assert!(accepted.segment_receipt.is_some());
+    assert_eq!(store.segment_store().unwrap().stats().records, 1);
+}
+
 #[test]
 fn any_instance_opens_a_segment_store_once_and_appends_new_acceptances() {
     use sparrow_core::InstanceRole;
