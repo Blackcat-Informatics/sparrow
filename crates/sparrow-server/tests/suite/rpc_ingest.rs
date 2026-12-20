@@ -2486,7 +2486,7 @@ async fn daemon_pressure_worker_evicts_only_after_its_segment_is_written() {
 /// and the shipper advances only when the daemon acknowledges every byte. The document is
 /// large enough for the streamed import to take several reads.
 #[test]
-fn a_document_streams_through_the_daemon_import_as_one_acknowledged_artifact() {
+fn a_document_ships_whole_inline_to_a_segment_store_daemon() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2495,7 +2495,8 @@ fn a_document_streams_through_the_daemon_import_as_one_acknowledged_artifact() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("store");
     let socket = data.join("rpc.sock");
-    let config = write_server_config(dir.path(), &data, &socket);
+    let (config, _segments) =
+        sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
     let (_daemon, client) = local.block_on(&runtime, async {
         let daemon = start(&config, &socket).await;
         let client = sparrow_client::Client::connect_producer(&sparrow_client::Endpoint::Unix(
@@ -2505,13 +2506,27 @@ fn a_document_streams_through_the_daemon_import_as_one_acknowledged_artifact() {
         .unwrap();
         (daemon, client)
     });
-    let document = dir.path().join("report.json");
+    let source = dir.path().join("reports");
+    std::fs::create_dir(&source).unwrap();
     let body = format!("{{\"rows\":[{}]}}", vec!["7"; 150_000].join(","));
-    std::fs::write(&document, &body).unwrap();
-    let mut file = std::fs::File::open(&document).unwrap();
+    std::fs::write(source.join("report.json"), &body).unwrap();
+    let shipper = sparrow_ship::config::Config::parse(&format!(
+        "socket = {socket:?}\nstate_dir = {:?}\nmax_chunk_bytes = {}\nmax_chunk_lines = 32768\nmax_pass_bytes = 1073741824\n\
+         [[source]]\nname = \"reports\"\ndir = {source:?}\npattern = \"*.json\"\nrule = \"settled\"\n\
+         format = \"json\"\nsettle_seconds = 0\n",
+        dir.path().join("state"),
+        sparrow_ship::config::INLINE_REQUEST_BYTES,
+    ))
+    .unwrap();
     let intake = sparrow_ship::daemon::DaemonIntake::new(&client, &local, &runtime);
-    sparrow_ship::sink::Intake::ingest_file(&intake, "report-0-len", "report", "json", &mut file)
-        .unwrap();
+    let mut checkpoints =
+        sparrow_ship::cursor::Checkpoints::load(&dir.path().join("state")).unwrap();
+    let pass = sparrow_ship::run_pass(&shipper, &intake, &mut checkpoints, 4_000_000_000).unwrap();
+    assert_eq!(
+        (pass.chunks_sent, pass.chunks_refused, pass.documents_held),
+        (1, 0, 0),
+        "the document ships as one request the segment store accepts: {pass:?}"
+    );
 }
 
 /// INVARIANT: on a daemon with a segment store, which takes inline ingest only, a shipper pass

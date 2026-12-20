@@ -56,7 +56,9 @@ where
         writer,
         rpc_twoparty_capnp::Side::Server,
         capnp::message::ReaderOptions {
-            traversal_limit_in_words: Some(8 * 1024 * 1024),
+            // An inline request carries its bytes in one field, so the limit admits the largest
+            // inline request with 1 MiB of framing.
+            traversal_limit_in_words: Some((sparrow_core::INLINE_REQUEST_BYTES + (1 << 20)) / 8),
             nesting_limit: 64,
         },
     );

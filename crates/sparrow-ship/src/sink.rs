@@ -5,7 +5,6 @@
 //! depends only on this trait, so the reading and checkpoint logic runs without a store.
 
 use std::fmt;
-use std::fs::File;
 
 /// A chunk the intake did not accept. The shipper keeps the chunk and offers it again on a
 /// later pass.
@@ -35,19 +34,5 @@ pub trait Intake {
         source: &str,
         format: &str,
         bytes: &[u8],
-    ) -> Result<(), Refusal>;
-
-    /// Offer the whole of the finished file `file`, from its first byte, as one document of
-    /// `source` in `format`. The intake reads the file itself, so the shipper never holds the
-    /// document in memory.
-    ///
-    /// # Errors
-    /// A [`Refusal`] when the intake did not accept the document.
-    fn ingest_file(
-        &self,
-        request_id: &str,
-        source: &str,
-        format: &str,
-        file: &mut File,
     ) -> Result<(), Refusal>;
 }

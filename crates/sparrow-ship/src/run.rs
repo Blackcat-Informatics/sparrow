@@ -31,6 +31,8 @@ pub struct Pass {
     /// Records longer than the chunk bound. Each is left in its file and recorded in the
     /// checkpoints, and the pass moves on to the next record. Their file is kept.
     pub lines_held: u64,
+    /// Documents larger than the chunk bound, held in place like a record above it.
+    pub documents_held: u64,
     /// Finished files deleted because the intake acknowledged every byte of them.
     pub files_deleted: u64,
     /// Sources skipped because their directory does not exist. Each skip logs a warning.
@@ -178,7 +180,7 @@ fn ship_file(
     }
     if !is_line_format(&source.format) {
         if finished {
-            ship_document(source, intake, checkpoints, path, &name, pass)?;
+            ship_document(config, source, intake, checkpoints, path, &name, pass)?;
         }
         return Ok(());
     }
@@ -253,6 +255,7 @@ fn ship_file(
 /// its size never sets the shipper's memory. A document that grew after it was shipped is
 /// offered again whole under a new request identity, since its tail alone is not a document.
 fn ship_document(
+    config: &Config,
     source: &Source,
     intake: &dyn Intake,
     checkpoints: &mut Checkpoints,
@@ -264,11 +267,49 @@ fn ship_document(
         path: path.to_path_buf(),
         source,
     };
-    let mut file = File::open(path).map_err(io_error)?;
-    let meta = file.metadata().map_err(io_error)?;
+    let meta = fs::metadata(path).map_err(io_error)?;
     let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    if len > config.max_chunk_bytes as u64 {
+        // A document is one request, so one above the chunk bound is never sent. It is held in
+        // place, as a record above the bound is, and the pass moves on.
+        if checkpoints.held(&source.name, name).is_empty() {
+            let held = HeldLine {
+                dev,
+                ino,
+                offset: 0,
+                length: len,
+            };
+            pass.documents_held += 1;
+            tracing::warn!(
+                source = %source.name,
+                file = %name,
+                length = len,
+                "a document is larger than the chunk bound; it is held in place and its file is kept"
+            );
+            checkpoints.hold(&source.name, name, held);
+            checkpoints.set(
+                &source.name,
+                name,
+                Cursor {
+                    dev,
+                    ino,
+                    offset: len,
+                },
+            );
+            checkpoints.save()?;
+        }
+        return Ok(());
+    }
+    let mut body = Vec::with_capacity(len as usize);
+    File::open(path)
+        .and_then(|file| file.take(len).read_to_end(&mut body))
+        .map_err(io_error)?;
+    if body.len() as u64 != len {
+        // The file shrank since it was measured; the next pass reads it again.
+        return Ok(());
+    }
     let request_id = format!("{}:{dev}:{ino}:0-{len}", source.name);
-    match intake.ingest_file(&request_id, &source.name, &source.format, &mut file) {
+    match intake.ingest(&request_id, &source.name, &source.format, &body) {
         Ok(()) => accepted(
             source,
             checkpoints,
@@ -563,19 +604,6 @@ mod tests {
                 .borrow_mut()
                 .push((request_id.to_owned(), bytes.to_vec()));
             Ok(())
-        }
-
-        /// A document is recorded as the whole file it read, like one chunk.
-        fn ingest_file(
-            &self,
-            request_id: &str,
-            source: &str,
-            format: &str,
-            file: &mut std::fs::File,
-        ) -> Result<(), Refusal> {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(file, &mut bytes).unwrap();
-            self.ingest(request_id, source, format, &bytes)
         }
     }
 
@@ -1078,5 +1106,34 @@ mod tests {
         assert_eq!(finished.lines_held, 1);
         let held = checkpoints.held("app", "app.jsonl");
         assert_eq!((held[0].offset, held[0].length), (0, 3000));
+    }
+    /// INVARIANT: a settled document at or under the chunk bound ships whole as one request; one
+    /// above the bound is never sent. It is held in its file and counted once, and later passes
+    /// leave it alone.
+    #[test]
+    fn a_document_above_the_chunk_bound_is_held_and_a_smaller_one_ships_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let small = b"{\"small\":true}".to_vec();
+        std::fs::write(source.join("small.json"), &small).unwrap();
+        std::fs::write(source.join("big.json"), vec![b'{'; 2000]).unwrap();
+        let config = config(&source, &state, "settled", "json", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let first = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!((first.chunks_sent, first.documents_held), (1, 1));
+        let offered = intake.offered.borrow();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(
+            offered[0].1, small,
+            "the document under the bound ships whole"
+        );
+        drop(offered);
+        let held = checkpoints.held("app", "big.json");
+        assert_eq!((held.len(), held[0].offset, held[0].length), (1, 0, 2000));
+        let second = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!((second.chunks_sent, second.documents_held), (0, 0));
     }
 }

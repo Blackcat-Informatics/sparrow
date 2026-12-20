@@ -106,6 +106,12 @@ const BYTE_READ_BYTES: usize = 1024 * 1024;
 /// Largest artifact accepted as one in-memory batch. Larger artifacts stream
 /// through the staged import, within the disk budget and `MAX_IMPORT_BYTES`.
 pub const INLINE_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+/// Largest request ingested inline on an instance with a segment store: one segment record at the
+/// record bound, the longest record the segment writer accepts.
+pub const SEGMENT_INLINE_BYTES: usize = crate::segment::RECORD_BYTES_MAX;
+/// Largest inline request the server reads before a route checks its own bound. Every route's bound
+/// is at most this value.
+pub const INLINE_REQUEST_BYTES: usize = SEGMENT_INLINE_BYTES;
 const CATALOG_STRING_BYTES: usize = 16 * 1024 * 1024;
 const CATALOG_LIMITS: json::Limits = json::Limits {
     max_depth: 128,
@@ -1267,6 +1273,7 @@ fn store_properties(
     imports: &import::ImportLedger,
     staging: &staging_refusal::StagingLedger,
     archive_halvings: u64,
+    inline_bytes: usize,
 ) -> Result<Object, Error> {
     let (refused, last) = staging.snapshot();
     let last = last.unwrap_or(StagingRefusal {
@@ -1292,10 +1299,7 @@ fn store_properties(
         .with("retry_window_seconds", (RETRY_WINDOW / 1000).to_string())
         .with("retention_seconds", (RETENTION_MS / 1000).to_string())
         .with("disk_budget", config.disk_budget.to_string())
-        .with(
-            "max_inline_artifact_bytes",
-            INLINE_ARTIFACT_BYTES.to_string(),
-        )
+        .with("max_inline_artifact_bytes", inline_bytes.to_string())
         .with("max_records_per_artifact", config.max_records.to_string())
         .with("max_import_bytes", imports.bound().to_string())
         .with("import_over_bound_refusals", imports.refusals().to_string())
@@ -2297,10 +2301,10 @@ impl Store {
         intake: Option<intake::Intake>,
         now: u64,
     ) -> Result<Artifact, Error> {
-        if bytes.len() > INLINE_ARTIFACT_BYTES {
+        if bytes.len() > SEGMENT_INLINE_BYTES {
             return Err(batch_bound(
                 origin,
-                "inline ingestion carries at most 16 MiB; stage a larger artifact through import_begin",
+                "inline ingestion carries at most 64 MiB on an instance with a segment store",
             ));
         }
         if let Some(input) = origin.tail()
@@ -3602,6 +3606,16 @@ impl Store {
         self.unlocked.db.cancel_all_background_work(false);
     }
 
+    /// The largest inline ingest request this instance's route accepts: one segment record on an
+    /// instance with a segment store, and `INLINE_ARTIFACT_BYTES` otherwise.
+    fn inline_bytes(&self) -> usize {
+        if self.segments.is_some() {
+            SEGMENT_INLINE_BYTES
+        } else {
+            INLINE_ARTIFACT_BYTES
+        }
+    }
+
     /// Read constant-size store and admission properties without scanning evidence or
     /// taking the writer lock. Does not measure physical bytes or count records, pins,
     /// references or projections.
@@ -3613,6 +3627,7 @@ impl Store {
             &self.unlocked.import_ledger,
             &self.unlocked.staging,
             self.archive_halvings(),
+            self.inline_bytes(),
         )?
         .into())
     }
@@ -3821,6 +3836,7 @@ impl Store {
             &self.unlocked.import_ledger,
             &self.unlocked.staging,
             self.archive_halvings(),
+            self.inline_bytes(),
         )?
         .with("source_read_handles", source_handles.to_string())
         .with("source_read_bytes", source_bytes.to_string())
