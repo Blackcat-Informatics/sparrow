@@ -137,7 +137,14 @@ fn finished(source: &Source, name: &str, meta: &Metadata, now: u64) -> bool {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |age| age.as_secs());
-    collector::finished(source.rule, source.settle_seconds, modified, now, manifest)
+    // Validation requires `settle_seconds` for every finished-file rule; `daily` never reads it.
+    collector::finished(
+        source.rule,
+        source.settle_seconds.unwrap_or_default(),
+        modified,
+        now,
+        manifest,
+    )
 }
 
 fn ship_file(

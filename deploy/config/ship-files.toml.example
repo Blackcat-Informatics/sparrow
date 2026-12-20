@@ -22,7 +22,6 @@ dir = "/var/lib/app/events"
 pattern = "*.jsonl"
 rule = "daily"
 format = "jsonl"
-settle_seconds = 7200
 exclude = []
 
 # sealed: rotated segments, finished once NAME.manifest.json exists.

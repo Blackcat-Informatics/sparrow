@@ -33,8 +33,9 @@ pub struct Source {
     /// The record format at intake: `jsonl`, `log`, `json`, and the other line or document
     /// formats intake accepts. Line formats are split into chunks; other formats ship whole.
     pub format: String,
-    /// Seconds a file must be quiet before a `settled` or `sealed` file is finished.
-    pub settle_seconds: u64,
+    /// Seconds a file must be quiet before a `settled` or `sealed` file is finished. Required for
+    /// those rules; a `daily` source never reads it.
+    pub settle_seconds: Option<u64>,
     /// File names never read.
     #[serde(default)]
     pub exclude: Vec<String>,
@@ -135,6 +136,20 @@ impl Config {
                     source.name, source.format
                 )));
             }
+            if source.settle_seconds.is_none() && source.rule != Rule::Daily {
+                return Err(Error::Config(format!(
+                    "source {}: settle_seconds is required for a settled or sealed source",
+                    source.name
+                )));
+            }
+            if self.state_dir.starts_with(&source.dir) {
+                return Err(Error::Config(format!(
+                    "source {}: state_dir {} lies under the source directory {}; checkpoints are kept outside every source",
+                    source.name,
+                    self.state_dir.display(),
+                    source.dir.display()
+                )));
+            }
             if source.delete_acknowledged && source.rule == Rule::Daily {
                 return Err(Error::Config(format!(
                     "source {}: delete_acknowledged needs a finished-file rule, not daily",
@@ -191,5 +206,38 @@ mod tests {
         };
         assert!(Config::parse(&text(INLINE_REQUEST_BYTES)).is_ok());
         assert!(Config::parse(&text(INLINE_REQUEST_BYTES + 1)).is_err());
+    }
+    /// The configuration text of one source with the given rule and optional settle line.
+    fn one_source(state: &str, dir: &str, rule: &str, settle: &str) -> String {
+        format!(
+            "socket = \"/s.sock\"\nstate_dir = \"{state}\"\nmax_chunk_bytes = 1\nmax_chunk_lines = 1\nmax_pass_bytes = 1\n\
+             [[source]]\nname = \"a\"\ndir = \"{dir}\"\npattern = \"*.jsonl\"\nrule = \"{rule}\"\nformat = \"jsonl\"\n{settle}"
+        )
+    }
+
+    /// INVARIANT: a `daily` source is followed by offset and never reads `settle_seconds`, so it
+    /// needs none; a finished-file source must state its quiet period.
+    #[test]
+    fn settle_seconds_is_required_only_for_a_finished_file_rule() {
+        assert!(Config::parse(&one_source("/st", "/var/a", "daily", "")).is_ok());
+        assert!(Config::parse(&one_source("/st", "/var/a", "settled", "")).is_err());
+        assert!(Config::parse(&one_source("/st", "/var/a", "sealed", "")).is_err());
+        assert!(
+            Config::parse(&one_source(
+                "/st",
+                "/var/a",
+                "settled",
+                "settle_seconds = 0\n"
+            ))
+            .is_ok()
+        );
+    }
+
+    /// INVARIANT: checkpoints are kept outside every source directory, so a configuration that
+    /// places them under a source is refused at startup.
+    #[test]
+    fn a_state_dir_under_a_source_directory_is_refused() {
+        assert!(Config::parse(&one_source("/var/a/state", "/var/a", "daily", "")).is_err());
+        assert!(Config::parse(&one_source("/st", "/var/a", "daily", "")).is_ok());
     }
 }
