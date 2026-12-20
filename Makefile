@@ -40,7 +40,7 @@ build-runtime: tools-check
 # (tools/install-bin.sh); deploy/install.sh installs from there.
 install-bin: tools-check
 	@git diff --quiet HEAD -- || { echo "error: commit first; ./bin names images for HEAD"; exit 1; }
-	cargo build --locked --release -p sparrow-access -p sparrow-server --bins --example recovery --example stamp
+	cargo build --locked --release -p sparrow-access -p sparrow-server -p sparrow-ship --bins --example recovery --example stamp
 	tools/install-bin.sh
 
 tools-check:
@@ -123,6 +123,6 @@ install-hooks:
 	git config --local hook.sparrow-verify.enabled true
 
 # Installs the shipper for the account's user timer; refuses a dirty tree and an
-# installed configuration that the tracked loader rejects (deploy/install-shipper.sh).
+# installed configuration that the candidate's --check rejects (deploy/install-shipper.sh).
 install-shipper:
 	deploy/install-shipper.sh

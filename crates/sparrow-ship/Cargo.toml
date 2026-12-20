@@ -13,7 +13,7 @@ publish = false
 license.workspace = true
 
 [[bin]]
-name = "sparrow-ship"
+name = "sparrow-ship-files"
 path = "src/main.rs"
 
 [dependencies]

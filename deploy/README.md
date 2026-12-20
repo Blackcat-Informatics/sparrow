@@ -5,6 +5,21 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Deploying Sparrow
 
+## Shippers
+
+Two shippers run during the transition, and their sources never overlap.
+
+- The Python shipper, `sparrow-ship` (`libexec/sparrow-ship`), owns the unit-spool and Katamari
+  spool roots, with its `ship.toml` and its `delete_acknowledged` acknowledgment.
+- The Rust shipper, `sparrow-ship-files` (`bin/sparrow-ship-files-schemaN-REV`, installed by
+  `deploy/install-shipper.sh`), owns the file and journal sources in `~/.config/sparrow/ship-files.toml`.
+  Its `reserved_roots` list names the Python intake roots; `sparrow-ship-files --check` refuses a
+  source that lies under one, so no record ships twice.
+
+The end state is one shipper. The spool helpers move to the Rust shipper, and the Python shipper and
+its tests are then removed. That move is an open item in the project tracker, not a step of this
+document.
+
 ## Shard release
 
 Install matching binaries and provision separate local state and NAS roots. Verify fresh identities and log coverage before enabling sources. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).

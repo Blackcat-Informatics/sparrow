@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+# SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+#
+# The file and journal shipper: reads the sources in ~/.config/sparrow/ship-files.toml and delivers
+# each complete record to the daemon's producer socket. It runs once per timer activation.
+# Installed by deploy/install-shipper.sh; started only by deploy/window-start.sh after its check.
+
+[Unit]
+Description=Ship file and journal sources to the Sparrow daemon
+Documentation=file:///home/%u/.local/share/doc/sparrow/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/sparrow/sparrow-ship-files %h/.config/sparrow/ship-files.toml
+UMask=0077
+MemoryMax=512M
+TimeoutStartSec=30min
