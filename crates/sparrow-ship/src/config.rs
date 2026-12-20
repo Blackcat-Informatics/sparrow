@@ -52,6 +52,9 @@ pub struct Config {
     pub max_chunk_bytes: usize,
     /// Largest chunk sent at once, in records, for line formats.
     pub max_chunk_lines: usize,
+    /// Directories another shipper owns. No source may lie under one, so no file ships twice.
+    #[serde(default)]
+    pub reserved_roots: Vec<PathBuf>,
     /// The producer sources, in order.
     #[serde(rename = "source")]
     pub sources: Vec<Source>,
@@ -91,6 +94,18 @@ impl Config {
             return Err(Error::Config("chunk bounds must be at least one".into()));
         }
         for (index, source) in self.sources.iter().enumerate() {
+            if let Some(root) = self
+                .reserved_roots
+                .iter()
+                .find(|root| source.dir.starts_with(root))
+            {
+                return Err(Error::Config(format!(
+                    "source {}: directory {} lies under {}, which another shipper owns",
+                    source.name,
+                    source.dir.display(),
+                    root.display()
+                )));
+            }
             if source.rule == Rule::Daily && !crate::run::is_line_format(&source.format) {
                 return Err(Error::Config(format!(
                     "source {}: a daily source is followed by offset, so its format {} must be a line format",
@@ -114,5 +129,26 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    /// The shipped example is the configuration a window installs, so it must parse and validate.
+    #[test]
+    fn a_source_under_a_reserved_root_is_refused() {
+        let text = "socket = \"/s.sock\"\nstate_dir = \"/st\"\nmax_chunk_bytes = 1\nmax_chunk_lines = 1\nreserved_roots = [\"/var/intake\"]\n[[source]]\nname = \"a\"\ndir = \"/var/intake/a\"\npattern = \"*\"\nrule = \"settled\"\nformat = \"json\"\nsettle_seconds = 1\n";
+        assert!(Config::parse(text).is_err());
+    }
+
+    #[test]
+    fn the_shipped_example_parses_and_validates() {
+        let config = Config::parse(include_str!(
+            "../../../deploy/config/ship-files.toml.example"
+        ))
+        .expect("the example configuration is valid");
+        assert_eq!(config.sources.len(), 3);
     }
 }

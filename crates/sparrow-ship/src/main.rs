@@ -17,10 +17,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     let _console = local.block_on(&runtime, Console::install_auto("sparrow.ship"))?;
-    let path = std::env::args_os()
-        .nth(1)
-        .map_or_else(|| PathBuf::from("/etc/sparrow/ship.toml"), PathBuf::from);
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    let check_only = first.as_deref() == Some(std::ffi::OsStr::new("--check"));
+    let path = if check_only {
+        arguments.next().map(PathBuf::from)
+    } else {
+        first.map(PathBuf::from)
+    }
+    .unwrap_or_else(|| PathBuf::from("/etc/sparrow/ship.toml"));
     let config = Config::read(&path)?;
+    if check_only {
+        tracing::info!(path = %path.display(), sources = config.sources.len(), "configuration is valid");
+        return Ok(());
+    }
     std::fs::create_dir_all(&config.state_dir)?;
     let mut checkpoints = Checkpoints::load(&config.state_dir)?;
     let client = local.block_on(

@@ -11,6 +11,7 @@
 #   bin/sparrow-schemaN-REV           the CLI
 #   bin/sparrow-recovery-schemaN-REV  the restored-store probe (deploy/RECOVERY.md)
 #   bin/sparrow-stamp-schemaN-REV     the offline instance-role stamp (docs/deployment.md)
+#   bin/sparrow-ship-files-schemaN-REV  the file and journal shipper (deploy/install-ship-files.sh)
 #   bin/lexicons-PURRDF_REV/          the five native CBOR lexicons, with provenance and licenses
 #
 # N is sparrow_client::SCHEMA_VERSION and REV the short commit. The tree must be clean, since
@@ -43,6 +44,7 @@ keep target/release/sparrowd "bin/sparrowd-schema$schema-$rev"
 keep target/release/sparrow "bin/sparrow-schema$schema-$rev"
 keep target/release/examples/recovery "bin/sparrow-recovery-schema$schema-$rev"
 keep target/release/examples/stamp "bin/sparrow-stamp-schema$schema-$rev"
+keep target/release/sparrow-ship-files "bin/sparrow-ship-files-schema$schema-$rev"
 
 # The registry crates exclude the lexicons, so tools/purrdf-lexicons.sh archives them from the PurRDF
 # repository at the revision that published the locked release (refusing when the registry, the lock

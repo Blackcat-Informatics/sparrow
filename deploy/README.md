@@ -5,6 +5,47 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Deploying Sparrow
 
+## Shippers
+
+Two shippers run during the transition, and their sources never overlap.
+
+- The Python shipper, `sparrow-ship` (`libexec/sparrow-ship`), owns the unit-spool and Katamari
+  spool roots, with its `ship.toml` and its `delete_acknowledged` acknowledgment.
+- The Rust shipper, `sparrow-ship-files` (`bin/sparrow-ship-files-schemaN-REV`, installed by
+  `deploy/install-ship-files.sh`), owns the file and journal sources in `~/.config/sparrow/ship-files.toml`.
+  Its `reserved_roots` list names the Python intake roots; `sparrow-ship-files --check` refuses a
+  source that lies under one, so no record ships twice.
+
+The end state is one shipper. The spool helpers move to the Rust shipper, and the Python shipper and
+its tests are then removed. That move is an open item in the project tracker, not a step of this
+document.
+
+## Window: first start on an empty segment store
+
+`deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]` starts the daemon
+on a new segment store and then enables the file shipper's timer. `deploy/window-revert.sh --rev
+REV` restores the state the start recorded. REV is the seven-character revision the start printed.
+
+Before its first change, the start records the pre-window state in
+`~/.local/libexec/sparrow/window-REV.state`: whether a daemon image was installed under
+`~/.local/libexec/sparrow/sparrowd`, and whether the shipper's units were installed. It keeps the
+configuration as `server.toml.before-REV` and any installed image as `sparrowd.before-REV`.
+`--previous` names a different image to keep instead.
+
+The way back reads that record and refuses to stop anything when it is missing:
+
+- When a daemon image was installed, the revert stops the candidate, restores the configuration and
+  the image, and starts the previous daemon.
+- When no image was installed, the revert stops the candidate, restores the configuration, removes
+  the installed candidate names, the `sparrow` link and the shipper units the start added, and
+  leaves `sparrow.service` inactive.
+
+`deploy/tests/window-rehearsal.sh` runs both cases against stub images and a stub `systemctl`.
+
+The start writes `~/.config/sparrow/server.toml` from the live file with the new store and archive,
+without its development consume watches, and checks it with the candidate's `--check-config` before
+any change. The shipper's configuration is checked with its `--check` the same way.
+
 ## Shard release
 
 Install matching binaries and provision separate local state and NAS roots. Verify fresh identities and log coverage before enabling sources. See the [reset runbook](../MIGRATION.md) and [layout](../docs/deployment.md#shard-deployment).
@@ -389,6 +430,7 @@ such a host:
 | `libexec/katamari-journal-spool` | `~/.local/libexec/sparrow/katamari-journal-spool` | the account, `install -D -m 0755` |
 | `systemd/user/katamari-journal-spool.service` | `~/.config/systemd/user/katamari-journal-spool.service` | the account, `install -D -m 0644` |
 | `libexec/sparrow-ship` | `~/.local/libexec/sparrow/sparrow-ship` | `make install-shipper` (`install-shipper.sh`), which refuses a dirty tree and a configuration the tracked loader rejects, and keeps the previous copy as `sparrow-ship.pre-REV` |
+| `bin/sparrow-ship-files-schemaN-REV` | `~/.local/libexec/sparrow/sparrow-ship-files` | `make install-ship-files` (`install-ship-files.sh`), which refuses a dirty tree, a missing candidate and a configuration the candidate's `--check` rejects; `window-start.sh` installs it in the window |
 | `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
 
 The store may sit on a separate volume. Point `data_dir` at a directory on that volume and keep

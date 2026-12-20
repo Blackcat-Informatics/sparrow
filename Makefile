@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 .DEFAULT_GOAL := check
-.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper
+.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper install-ship-files
 
 all: check
 
@@ -40,7 +40,7 @@ build-runtime: tools-check
 # (tools/install-bin.sh); deploy/install.sh installs from there.
 install-bin: tools-check
 	@git diff --quiet HEAD -- || { echo "error: commit first; ./bin names images for HEAD"; exit 1; }
-	cargo build --locked --release -p sparrow-access -p sparrow-server --bins --example recovery --example stamp
+	cargo build --locked --release -p sparrow-access -p sparrow-server -p sparrow-ship --bins --example recovery --example stamp
 	tools/install-bin.sh
 
 tools-check:
@@ -126,3 +126,8 @@ install-hooks:
 # installed configuration that the tracked loader rejects (deploy/install-shipper.sh).
 install-shipper:
 	deploy/install-shipper.sh
+
+# Installs the file and journal shipper from the ./bin candidate for HEAD; refuses a dirty tree,
+# a missing candidate and a configuration the candidate's --check rejects (deploy/install-ship-files.sh).
+install-ship-files:
+	deploy/install-ship-files.sh
