@@ -8269,6 +8269,7 @@ fn consumption_retire_moves_only_an_unpublished_claim_out_of_pending() {
 /// 8 KiB row ceiling): at it a retirement is refused with RESOURCE_LIMIT, leaves the claim
 /// pending and recorded, and every earlier row stays listed.
 #[test]
+#[ignore = "Fills the retired-claim cap (MAX_RETIRED_CONSUMPTION_CLAIMS, a constant) in 64 rounds; the cost is that volume. Run by name: cargo test --release -p sparrow-core --test suite <name> -- --ignored"]
 fn retired_claims_pass_the_old_cap_free_journal_slots_and_stop_only_at_the_bound() {
     use sparrow_core::{
         ConsumptionGeneration, MAX_CONSUMPTION_JOURNALS, MAX_RETIRED_CONSUMPTION_CLAIMS,

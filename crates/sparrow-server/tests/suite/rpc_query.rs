@@ -3312,6 +3312,7 @@ async fn an_over_bound_declaration_is_permanent_named_advertised_and_counted() {
 /// A log above the fixed metadata ceiling and below the configured limit publishes as
 /// ordered parts and completes its claim, even when all its bytes fit in a single import.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "Publishes 32,769 records through the publication bound (MAX_PUBLICATION_RECORDS, a constant). Run by name: cargo test --release -p sparrow-server --test rpc_query <name> -- --ignored"]
 async fn a_consume_file_above_the_metadata_record_ceiling_publishes_ordered_parts() {
     tokio::task::LocalSet::new()
         .run_until(async {

@@ -22,68 +22,12 @@ pub use sparrow_core::DEFAULT_IMPORT_JOURNALS;
 /// Native analyzer resolver used by the shared storage fixture macro.
 pub use sparrow_core::resolve_text_analyzer;
 
-fn canonical_checkout(checkout: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let output = std::process::Command::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/canonical-checkout.sh"
-    ))
-    .arg(checkout)
-    .env_remove("GIT_DIR")
-    .env_remove("GIT_WORK_TREE")
-    .env_remove("GIT_COMMON_DIR")
-    .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim_end(),
-        ));
-    }
-    let root = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
-    Ok(std::path::PathBuf::from(root.trim_end_matches('\n')))
-}
-
-#[cfg(test)]
-#[test]
-fn canonical_root_fails_when_the_checkout_has_no_git_parent() {
-    let directory = tempfile::tempdir().unwrap();
-    let error = canonical_checkout(directory.path()).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("cannot find the Git common directory"),
-        "{error}"
-    );
-}
-
-/// Baseline native analyzer artifacts for workspace storage fixtures. The registry crates
-/// exclude the lexicons, so `tools/purrdf-lexicons.sh` archives them from the PurRDF repository
-/// at the revision that published the locked release (refusing when the registry, `Cargo.lock`
-/// and the crate's `.cargo_vcs_info.json` disagree) into `bin/lexicons-<revision>` of the
-/// canonical checkout root, and prints that directory. A linked worktree uses Git's common directory to find the
-/// canonical root's `bin/`; `make install-bin` instead places
-/// the same bundle in the invoking checkout's own `bin/`, beside the images. They are never read
-/// from a PurRDF working tree.
+/// Baseline native analyzer artifacts for workspace storage fixtures. `build.rs` resolves
+/// them once per build through `tools/purrdf-lexicons.sh` (from the canonical checkout root's
+/// `bin/lexicons-<revision>`) and exports the directory as `SPARROW_TEXT_LEXICON_DIR`, so no
+/// test process runs the resolver. They are never read from a PurRDF working tree.
 pub fn text_lexicon_dir() -> &'static std::path::Path {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let checkout = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
-        let root = canonical_checkout(checkout).unwrap_or_else(|error| {
-            panic!("resolve test checkout {}: {error}", checkout.display())
-        });
-        let output = std::process::Command::new(checkout.join("tools/purrdf-lexicons.sh"))
-            .arg(&root)
-            .arg(root.join("bin"))
-            .stderr(std::process::Stdio::inherit())
-            .output()
-            .expect("INVARIANT: tools/purrdf-lexicons.sh runs");
-        assert!(
-            output.status.success(),
-            "tools/purrdf-lexicons.sh refused or failed for {}",
-            root.display()
-        );
-        let dest = String::from_utf8(output.stdout)
-            .expect("INVARIANT: the lexicon directory path is UTF-8");
-        std::path::Path::new(dest.trim_end()).join("artifacts")
-    })
+    std::path::Path::new(env!("SPARROW_TEXT_LEXICON_DIR"))
 }
 
 /// One configuration law for core unit and integration fixtures.

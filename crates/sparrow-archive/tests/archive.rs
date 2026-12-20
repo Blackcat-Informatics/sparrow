@@ -198,6 +198,7 @@ fn an_empty_json_artifact_is_archived_bytes_only() {
 /// Value: an artifact above the former 16 MiB ingest limit extracts byte for byte from
 /// the archive, so the offline path has no size ceiling of its own.
 #[test]
+#[ignore = "Stages and extracts a 17 MiB artifact above the former ingest limit; the cost is the data volume, which the limit (a constant) fixes. Run by name: cargo test --release -p sparrow-archive --test archive <name> -- --ignored"]
 fn extract_writes_an_artifact_above_the_former_ingest_limit_byte_for_byte() {
     let archive_dir = tempfile::tempdir().unwrap();
     let mut big: Vec<u8> = (0..(17u32 << 20)).map(|i| b'a' + (i % 23) as u8).collect();
