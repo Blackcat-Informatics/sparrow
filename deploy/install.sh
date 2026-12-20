@@ -89,11 +89,9 @@ installed, examples = map(Path, sys.argv[1:])
 expect = os.environ.get("SPARROW_LAYOUT_EXPECT", "")
 layouts = {
     "server.toml": ("data_dir", "socket_path"),
-    "ship.toml": ("intake_root", "state_dir"),
 }
 problems = []
 try:
-    server = tomllib.loads((examples / "server.toml.example").read_text())
     for name, keys in layouts.items():
         path = installed / name
         if not path.exists():
@@ -107,8 +105,6 @@ try:
         # The unit and the profile grant the store directory, so only the example's segment store.
         if name == "server.toml" and "segment_store_path" in config and "segment_store_path" in example:
             expected["segment_store_path"] = example["segment_store_path"]
-        if name == "ship.toml" and "socket" in config:
-            expected["socket"] = server["socket_path"]
         for key, value in expected.items():
             actual = config.get(key)
             if not isinstance(actual, str) or Path(actual) != Path(value):
@@ -232,7 +228,6 @@ if [[ -n $ARCHIVE ]]; then
 fi
 template "$server_template" /etc/sparrow/server.toml
 [[ $server_template == "$DEPLOY_DIR"/* ]] || rm -f -- "$server_template"
-template "$DEPLOY_DIR/config/ship.toml.example" /etc/sparrow/ship.toml
 if ! grep -q '^segment_store_path' "$DEST/etc/sparrow/server.toml"; then
     note "/etc/sparrow/server.toml sets no segment_store_path, so intake goes to the database; add segment_store_path = \"/var/lib/sparrow/store/segments\" to take intake on the segment route"
 fi
@@ -241,7 +236,7 @@ if grep -q '^rpc_tcp_address' "$DEST/etc/sparrow/server.toml" && [[ ! -f $secret
 fi
 
 # 4. Units.
-for unit in "$DEPLOY_DIR"/systemd/*.service "$DEPLOY_DIR"/systemd/*.timer; do
+for unit in "$DEPLOY_DIR"/systemd/*.service; do
     if put "$unit" "/etc/systemd/system/${unit##*/}" 0644; then UNITS_CHANGED=1; fi
 done
 # The host's archive directory: a unit drop-in that mounts it writable and waits for its mount.
@@ -274,10 +269,7 @@ if ((PROFILE_CHANGED)); then
     host apparmor_parser -r -W /etc/apparmor.d/sparrow
 fi
 
-# 6. Helpers run by the timers.
-if put "$DEPLOY_DIR/libexec/sparrow-ship" "$PREFIX/libexec/sparrow/sparrow-ship" 0755; then :; fi
-
-# 7. The image pair, under its own names; the stable links only when none exist yet.
+# 6. The image pair, under its own names; the stable links only when none exist yet.
 for image in "$daemon" "$cli"; do
     [[ -e $LIBEXEC/${image##*/} ]] || CHANGED+=("$PREFIX/libexec/sparrow/${image##*/}")
 done
@@ -292,7 +284,7 @@ else
     CHANGED+=("image links -> ${daemon##*/}")
 fi
 
-# 8. The lexicon bundle for the PurRDF revision the images were built against.
+# 7. The lexicon bundle for the PurRDF revision the images were built against.
 for bundle in "${bundles[@]}"; do
     target=$DEST$PREFIX/share/sparrow/${bundle##*/}
     [[ ! -d $target ]] || continue
@@ -307,17 +299,17 @@ for bundle in "${bundles[@]}"; do
     CHANGED+=("$PREFIX/share/sparrow/${bundle##*/}")
 done
 
-# 9. These documents, for a host without the repository.
+# 8. These documents, for a host without the repository.
 for document in "$DEPLOY_DIR"/*.md; do
     if put "$document" "$PREFIX/share/doc/sparrow/deploy/${document#"$DEPLOY_DIR"/}" 0644; then :; fi
 done
 
-# 10. systemd.
+# 9. systemd.
 if ((UNITS_CHANGED)); then
     host systemctl daemon-reload
 fi
 if ((ENABLE)); then
-    host systemctl enable sparrow.service sparrow-ship.timer
+    host systemctl enable sparrow.service
 fi
 
 # The commands under "ran" re-assert state on every run, and their effects are not itemized: on a

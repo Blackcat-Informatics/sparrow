@@ -4,7 +4,7 @@
 #
 # Post-deploy verification of a running Sparrow: the unit, the images, the socket's and store's
 # permissions, the daemon's typed status (pressure, durability, store identity, watches), the
-# unit's systemd-analyze exposure, AppArmor confinement and denials, and the timers.
+# unit's systemd-analyze exposure, and AppArmor confinement and denials.
 # Exit 0: every check passed. 1: a check failed. 2: nothing failed, but a check needs root.
 set -euo pipefail
 umask 022
@@ -115,15 +115,8 @@ if [[ $SPARROW_SCOPE == system ]]; then
         denials=$(journalctl -k --since "$since" --no-pager -o cat | grep -c 'apparmor="DENIED".*profile="sparrow"' || true)
         if ((denials == 0)); then pass "no AppArmor denials since $since"; else fail "$denials AppArmor denial(s) since $since (RECOVERY.md)"; fi
     fi
-    for timer in sparrow-ship.timer; do
-        if systemctl is-active --quiet "$timer"; then
-            pass "$timer active, next $(systemctl show -p NextElapseUSecRealtime --value "$timer")"
-        else
-            fail "$timer is $(systemctl is-active "$timer" || true)"
-        fi
-    done
 else
-    unchecked "AppArmor and the timers (a user-scope test unit has none of them)"
+    unchecked "AppArmor (a user-scope test unit has no profile)"
 fi
 
 if ((FAILED)); then

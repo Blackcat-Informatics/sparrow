@@ -501,8 +501,7 @@ checks refuses real-time policies; `SCHED_OTHER` is not one. `ioprio_set`, also 
 `@resources`, stays denied because the store never lowers I/O priority.
 `deploy/install.sh` installs `deploy/systemd/sparrow.service` as
 `/etc/systemd/system/sparrow.service`; `deploy/test-instance.sh` renders the
-test unit from the same file, so both carry the entry. `sparrow-ship.service` runs no RocksDB and keeps the two-entry
-filter.
+test unit from the same file, so both carry the entry.
 
 After a release that changes the table options profile, the daemon rewrites
 older table files once in the background. `sparrow SOCKET status` reports it as
@@ -530,96 +529,75 @@ number as a total: the closing line logs `unique_payload_chunks=pending`.
 `tools/install-bin.sh` names the pair from `SCHEMA_VERSION`, so a
 schema N build installs as `sparrowd-schemaN-REV` and `sparrow-schemaN-REV`.
 
-## Shipping finished files from producers that keep them
+## Shipping files from producers that keep them
 
-A consume watch owns its root: it deletes each file after publication. Never make a producer's own directory a consume root.
-`deploy/libexec/sparrow-ship` copies finished files from such directories
-into a private queue under its `state_dir`, then feeds queued items into
-Sparrow-owned roots. It only reads the originals. Each `[[source]]` in its
-TOML configuration (see `deploy/config/ship.toml.example`) names the consume
-root `intake_root/NAME`, the source directory, a glob and one finishing rule:
+`sparrow-ship-files` (crate `sparrow-ship`) reads producer directories and delivers each complete
+record to the daemon's producer socket. It only reads the originals, except that a source with
+`delete_acknowledged = true` deletes its finished files in two passes ([Deleting acknowledged
+files](#deleting-acknowledged-files)). Each `[[source]]` in its TOML configuration (see `deploy/config/ship-files.toml.example`)
+names the source label records carry, the directory, a file-name pattern with at most one `*`, the
+format and one finishing rule:
 
-- `daily`: dated files; the newest name may still be appended to.
-- `sealed`: rotated segments, finished once `NAME.manifest.json` exists.
-- `settled`: written-once documents, finished after a quiet period.
+- `daily`: dated files; the newest name may still be appended to, so each file is followed by
+  byte offset.
+- `sealed`: rotated segments, finished once `NAME.manifest.json` exists and the file is quiet.
+- `settled`: written-once documents, finished once the file has been quiet for `settle_seconds`.
 
-Every rule also requires `settle_seconds` without modification. Small files are
-reflink copies, sharing extents on btrfs. Line-oriented files (`jsonl`, `log`)
-above `max_chunk_bytes` or `max_chunk_lines` are split on line boundaries into
-`NAME.partNNNNN.EXT` chunks. An unterminated final line counts as a record.
-Set `max_chunk_lines` to an integer from 1 through 32,768.
-Other formats, such as single JSON documents, ship whole. A file above the
-daemon's single-import limit arrives in the watch root unchanged. The consume
-watch publishes its parts in order and publishes the manifest only after the
-parts are durable. Remove `max_whole_bytes` from the shipper configuration.
-The shipper refuses a configuration that still sets it before anything ships.
-The consume worker moves a file
-the daemon refuses at an input bound, such as one over the record limit, into a quarantine
-directory beside the watch root and retires its claim; it is never published (see
+Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
+`max_chunk_lines`, each ending on a record boundary; a partial last line of a followed file waits
+for its newline, and a finished file's unterminated last record ships with it. Document formats
+(`json` and the others) ship whole once the file is finished. The shipper keeps one checkpoint per file in `state_dir`: the
+file's device, inode and the first byte the intake has not accepted. The checkpoint moves past a
+chunk only after the intake accepts it, so a refused chunk is offered again on the next pass under
+the same request identity. A file replaced under the same name is a new file and is read from its
+first byte; a file that shrinks under its checkpoint is counted as a truncation and read again.
+
+`delete_acknowledged` is refused with `rule = "daily"`, whose newest file is still appended to.
+
+#### Deleting acknowledged files
+
+On the pass where a finished file's checkpoint names its device and inode and its offset equals the
+file's size, the shipper renames the file to `.reaping-NAME` in the same directory and moves its
+checkpoint with it. On the next pass it deletes the set-aside file only if its device, inode and size
+still match that checkpoint, and removes the checkpoint with it; the pass counts the delete in
+`files_deleted`. If the set-aside file has grown, the shipper renames it back to `NAME`, so the
+appended bytes ship from the checkpoint and the file is set aside again once they are acknowledged.
+If `NAME` exists again by then, the set-aside file stays and a warning names it.
+
+The window that remains is a writer that holds the old inode open across both passes: an append to
+it after the second check reaches a file that is then deleted, and the line is lost. Nothing in the
+shipper counts that loss; `files_deleted` counts deletes, not appends. A writer that reopens its
+file by name after the rename creates a new file, which ships whole.
+
+The delete follows the intake's receipt, and the segment route syncs on an interval, so a host
+crash inside that interval can lose the last interval of bytes already shipped. The daemon's count
+of records of unknown durability is the only account of that loss.
+
+`reserved_roots` lists the daemon's consume roots; the shipper refuses a source that lies under one,
+so no record reaches the store twice. `sparrow-ship-files --check CONFIG` validates a configuration
+and exits nonzero on any refusal, before anything ships. Each pass logs one `shipping pass finished`
+line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`, `oversize_pieces` and
+`files_deleted`.
+
+The shipper runs as the user unit `sparrow-ship-files.service`, started by
+`sparrow-ship-files.timer` five minutes after boot and five minutes after each run.
+`deploy/install-ship-files.sh` installs the binary. Shipped data arrives when its producer finishes
+a file, or for a `daily` source at the next pass.
+
+### Consume roots
+
+The daemon's consume watches remain: a consume watch owns its root and deletes each file after
+publication, so never make a producer's own directory a consume root. No shipper in this
+repository writes to a consume root. `sparrowd` refuses a consume or tail watch root that equals,
+contains or lies inside `data_dir`, `socket_path`, `ingest_socket_path` or `archive.dir`, naming
+the watch and both paths. It applies the rule to the `consume` seeds in `server.toml` when it loads
+them, to the stored catalog at startup, and to every `watch put`. The check is lexical.
+`server.toml` names no log file, so the daemon cannot check where its standard error is redirected;
+keep any such file outside every watch root. The consume worker moves a file the daemon refuses at
+an input bound into a quarantine directory beside the watch root and retires its claim (see
 [Quarantining a permanently refused source](interfaces.md#quarantining-a-permanently-refused-source)).
-Every other failed publication retries without limit, backing off from five seconds to one
-attempt every 15 minutes after consecutive failures. Deadline expiries back off too, even when the
-resumed claim advances, so a chunk that needs many attempts finishes later. Keep
-`max_chunk_lines` below the server's `max_records`. A consume publication has a
-45-second deadline.
-Retries resume the durable upload and preparation, but each expiry spends the
-single consume worker. Ingest time grows faster than artifact size for deeply
-nested JSON: under a host load average near 45, 17 KiB-per-line
-records took 1.5 seconds for 0.95 MB, 19 seconds for 2.2 MB and 47 seconds for
-4.4 MB. The example's 1 MiB `max_chunk_bytes` keeps such chunks well inside the
-deadline.
-
-`sparrow-ship` refuses its configuration at load, before it reads or writes anything,
-when a source `dir` equals, contains or lies inside `intake_root` or `state_dir`. It
-compares real paths, so a symlink does not hide the overlap, and the error names the
-source, both paths and the key. Such a source would ship the shipper's own queue,
-ledgers and intake items again on every run.
-
-`sparrowd` refuses a consume or tail watch root that equals, contains or lies inside
-`data_dir`, `socket_path`, `ingest_socket_path` or `archive.dir`, naming
-the watch and both paths. It applies the rule to the `consume` seeds in `server.toml`
-when it loads them, to the stored catalog at startup, and to every `watch put`. The
-check is lexical. `server.toml` names no log file, so the daemon cannot check where its
-standard error is redirected; keep any such file outside every watch root.
-
-Each file is staged completely and checked against the original's size and
-identity before any part of it is queued. Its copies or chunks then enter the
-queue together, the queue directory is synchronized, and a per-source ledger
-under `state_dir` records the shipped identity (inode, size,
-modification time). The device number is not part of it, because it can change
-at boot; older four-field ledger lines that lead with the device are read as the
-same entry. Inode reuse after a delete and create is not detected, and the
-device number never detected that either. A crash between queueing and recording
-the identity queues the file again. Each run
-then feeds the oldest queued items into their roots while the bytes waiting in
-each root stay within `max_pending_bytes`; an item larger than that budget is
-fed only into an empty root. A root at its budget waits, and the other roots keep
-feeding. Each move synchronizes the root and the
-queue. An identical item already waiting under the same name is dropped as a
-leftover of an interrupted run, and a different one waits until Sparrow
-consumes the earlier copy. A finished file that changes later has a new
-identity and is shipped again whole, so its earlier records appear twice.
-`max_files_per_run` bounds queueing per run, and `max_queue_bytes` bounds the
-queue of each source, so a backlog drains over successive runs and one full
-queue does not stop another source. Failures exit nonzero and leave originals untouched for
-the next run.
-
-If a source ledger cannot be read or has a malformed entry, the shipper names
-the source and ledger and pauses queueing and reaping for that source. It still
-feeds previously staged items and processes healthy sources. Restore the
-affected ledger before the next run to resume queueing and reaping.
-
-`state_dir` must be on the same filesystem as `intake_root`, because each
-queued item is renamed into its root; production keeps both under `/var/lib/sparrow`.
-The daemon runs as its own user and reads each item through its group, so the
-shipper sets every staged item to mode 0640, and `state_dir` is setgid to the
-daemon's group (`deploy/README.md`, "Permissions"). Create each consume root
-and its watch before the first run. `deploy/install.sh` installs the shipper
-and `sparrow-ship.service`, a system unit that runs it as the `sparrow-ship` user,
-with `sparrow-ship.timer`.
-
-The timer runs five minutes after each completed run. Shipped data arrives when
-its producer finishes a file, not as it is written.
+Every other failed publication retries without limit, backing off from five seconds to one attempt
+every 15 minutes. A consume publication has a 45-second deadline.
 
 ### Spooling one unit's journal lines
 
@@ -681,20 +659,18 @@ jq -c 'select(.unit == "UNIT.service")' ~/.local/state/sparrow/unit-spool/UNIT.s
 
 #### The shipper
 
-On a host whose shipper runs in the user manager (`sparrow-ship.timer`, configuration `~/.config/sparrow/ship.toml`,
-consume roots under `~/.local/state/sparrow/intake`), the shipper is `~/.local/libexec/sparrow/sparrow-ship`. The
-system-install paths of this document (`/etc/sparrow`, `/var/lib/sparrow`) apply only to a system install.
+The shipper is `~/.local/libexec/sparrow/sparrow-ship-files`, run by the user timer `sparrow-ship-files.timer` with the
+configuration `~/.config/sparrow/ship-files.toml`. It delivers to the daemon's producer socket, so a spool source needs
+no consume root and no watch.
 
-- Configuration: the shipper reads its configuration on each run, so a new `[[source]]` takes effect at the next run
-  without a restart.
-- Required directories: a source's `dir` must exist when the configuration is loaded. Its consume root
-  `intake_root/NAME` must exist when a run starts. A missing consume root aborts that run before any source is
-  queued, so it fails every source, not only the new one.
-- Watch: the consume root needs a consume watch on the daemon. A new watch takes expected revision `0`. Adding it is
-  a live store operation: it registers one more consume root with the running daemon, without a restart, and the
-  other watches keep running. This document does not record a measurement of the daemon during that operation.
-- In flight: a run holds the shipper's lock. A stop leaves queued items queued. A stop between queueing a file and
-  recording it in the ledger can queue that file again on the next run. Neither loses a record.
+- Configuration: the shipper reads its configuration at the start of each run, so a new `[[source]]` takes effect at the
+  next run without a restart. A configuration that `sparrow-ship-files --check` refuses fails the whole run, not only
+  the new source, so every change is made on a candidate and checked before it is renamed into place.
+- In flight: a run moves a file's checkpoint only past chunks the intake accepted. A stop between an accepted chunk and
+  the checkpoint save offers that chunk again on the next run under the same request identity. Neither loses a record.
+- Deletion: each spool source sets `delete_acknowledged = true`, so the shipper deletes a bucket once the intake has
+  acknowledged its last byte ([Shipping files from producers that keep them](#shipping-files-from-producers-that-keep-them)
+  states the durability of that delete).
 - Waiting: nothing on the write path waits on the shipper. The sync writes to the journal whether or not the spool
   or shipper runs. The journal keeps unread lines only within its own retention limits, so a spool that stays
   stopped longer than that loses the lines it has not read.
@@ -706,132 +682,33 @@ system-install paths of this document (`/etc/sparrow`, `/var/lib/sparrow`) apply
 
 #### Install
 
-Each step has a check that it took and the single command that undoes it. Stop at the first failed check and undo
-that step before anything else. Step 1 creates a consume root, step 2 registers a watch on the running daemon, step 4 starts the unit, and step 6
-replaces the live shipper configuration. Each of these needs its own explicit authorization.
+[Install a unit spool](../deploy/install-unit-spool.md) gives the steps, each with its check and undo: install the
+program and the template, start the instance, and add the source to the shipper configuration through a checked
+candidate. The source entry is:
 
-0. Back up the shipper configuration; the backup is kept until the removal step deletes it.
-   `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-NAME`
-   Check: `cmp ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-NAME` prints nothing.
-   Undo: `rm -f ~/.config/sparrow/ship.toml.pre-NAME`
-
-1. Create the consume root, with the mode the other roots use.
-   `install -d -m 0700 ~/.local/state/sparrow/intake/NAME`
-   Check: `test -d ~/.local/state/sparrow/intake/NAME`
-   Undo: `rmdir ~/.local/state/sparrow/intake/NAME` (removes it only while empty)
-
-2. Register the consume watch on the production daemon. The definition copies an existing watch definition, with
-   its source and root changed to `NAME` and `~/.local/state/sparrow/intake/NAME`. The expected revision is `0`.
-   `sparrow SOCKET watch put REQUEST_ID 0 DEFINITION.toml`
-   Check: `sparrow SOCKET watch list` shows a watch with that root, enabled.
-   Undo: `sparrow SOCKET watch remove REQUEST_ID WATCH_ID REVISION`, with the watch ID and current revision that
-   `watch list` reports.
-
-3. Install the program and the template unit, not started. Install the template once: a second unit needs only
-   step 4 for its own instance.
-   `install -D -m 0755 REPO/deploy/libexec/sparrow-unit-spool ~/.local/libexec/sparrow/sparrow-unit-spool`
-   `install -D -m 0644 REPO/deploy/systemd/user/sparrow-spool@.service ~/.config/systemd/user/sparrow-spool@.service`
-   `systemctl --user daemon-reload`
-   Check: `cmp` of each installed file against its repository file prints nothing.
-   Undo: `rm -f ~/.local/libexec/sparrow/sparrow-unit-spool ~/.config/systemd/user/sparrow-spool@.service`
-   (while no other instance uses them), then `systemctl --user daemon-reload`.
-
-4. Start the spool unit (authorized by the sync's install).
-   `systemctl --user enable --now sparrow-spool@UNIT.service`
-   Check: `systemctl --user is-active sparrow-spool@UNIT.service` prints `active`, and
-   `test -d ~/.local/state/sparrow/unit-spool/UNIT.service` succeeds. The directory exists once the unit has started,
-   whether or not the sync has logged yet.
-   Undo: `systemctl --user disable --now sparrow-spool@UNIT.service`
-
-5. Write the candidate beside the live file, with the entry below appended. Validate it with the installed shipper's
-   loader, which writes nothing. The loader checks the entry's spool directory, which step 4 creates.
-   ```toml
-   [[source]]
-   name = "NAME"
-   dir = "/home/USER/.local/state/sparrow/unit-spool/UNIT.service"
-   pattern = "unit-spool-*.jsonl"
-   rule = "settled"
-   format = "jsonl"
-   settle_seconds = 900
-   ```
-   Check: `test -d ~/.local/state/sparrow/intake/NAME` (step 1), `deploy/tests/spool-settle.sh ~/.config/sparrow/ship.toml.candidate`
-   prints PASS, and the loader prints `valid`:
-   `python3 -I -B -c 'import importlib.machinery,importlib.util,sys; l=importlib.machinery.SourceFileLoader("ship",sys.argv[1]); s=importlib.util.spec_from_loader("ship",l); m=importlib.util.module_from_spec(s); l.exec_module(m); m.load_config(sys.argv[2]); print("valid")' ~/.local/libexec/sparrow/sparrow-ship ~/.config/sparrow/ship.toml.candidate`
-   Undo: `rm -f ~/.config/sparrow/ship.toml.candidate`
-
-6. Save the live file, then rename the candidate into place. The rename is atomic within the directory; the live
-   file is never written in place.
-   `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-swap-NAME`
-   `mv -f ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml`
-   Check: the validation command of step 5, on `ship.toml`, prints `valid`. The next timer run logs `NAME:` in
-   `journalctl --user -u sparrow-ship.service`.
-   Undo: `cp -p ~/.config/sparrow/ship.toml.pre-swap-NAME ~/.config/sparrow/ship.toml.restore && mv -f ~/.config/sparrow/ship.toml.restore ~/.config/sparrow/ship.toml`
-
-The source has no `delete_acknowledged` key: the existing configuration has no store socket or CLI for reaping, so
-the spool's files are kept.
+```toml
+[[source]]
+name = "NAME"
+dir = "/home/USER/.local/state/sparrow/unit-spool/UNIT.service"
+pattern = "unit-spool-*.jsonl"
+rule = "settled"
+format = "jsonl"
+settle_seconds = 900
+delete_acknowledged = true
+```
 
 #### Arrival check
 
-After step 6, expect nothing in the store for the first minutes. A bucket reaches the store `settle_seconds` (900)
-after its last write, plus one shipper run, so the first arrival takes about 15 minutes. Silence in that time is not a
-failure.
+After the source is added, expect nothing in the store for the first minutes. A bucket reaches the store
+`settle_seconds` (900) after its last write, plus one shipper run, so the first arrival takes about 15 minutes. Silence
+in that time is not a failure.
 
 - In the spool, for one unit's lines: `jq -c 'select(.unit == "UNIT.service")' ~/.local/state/sparrow/unit-spool/UNIT.service/*.jsonl`
 - In the store: `sparrow SOCKET records --text UNIT.service`. Its `total_items` grows as lines arrive. A stored
   record's Sparrow `source` is the shipper source name. Read one record back with `bytes`: the spool line inside it
   has `"source":"systemd-unit"` for the unit's own lines and `"unit":"UNIT.service"`.
-
-#### Separate step: the bucket rule of a source whose files grow
-
-This step is declined independently of the install above. It changes two lines of the shipper configuration and is
-made only after install steps 0 to 6 have held.
-
-A. Back up the configuration next to the live file.
-   `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-SOURCE-settled`
-   Check: `cmp` of the two files prints nothing.
-   Undo: `rm -f ~/.config/sparrow/ship.toml.pre-SOURCE-settled`
-
-B. Write a candidate beside the live file, with two lines changed in the `[[source]]` block whose name is
-   `SOURCE`: `rule` becomes `"settled"` and `settle_seconds` becomes `900`, which is at least 300 seconds
-   after the spool's 600-second quiet period. No other line changes.
-   Validate it with the loader command of install step 5.
-   Undo: `rm -f ~/.config/sparrow/ship.toml.candidate`
-
-C. Rename the candidate into place: `mv -f ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml`.
-   Check: the next timer run logs `SOURCE: queued` in `journalctl --user -u sparrow-ship.service`. After that
-   run, each bucket file settled past `settle_seconds` appears in the ledger exactly once, and the repeated-path
-   count does not grow: `cut -f2 ~/.local/state/sparrow/ship/SOURCE.ledger | sort | uniq -d | wc -l`.
-   Undo: `cp -p ~/.config/sparrow/ship.toml.pre-SOURCE-settled ~/.config/sparrow/ship.toml.restore && mv -f ~/.config/sparrow/ship.toml.restore ~/.config/sparrow/ship.toml`
-
-Under the settled rule with `settle_seconds = 900`, the newest bucket reaches Sparrow about 15 minutes after its
-last line, whether or not a newer bucket exists. That delay is the expected behaviour, not a fault.
-
-#### Remove
-
-Undo the install in reverse order. Each step has a check that it took. Do not restore a whole saved configuration
-to remove an entry: that would also revert any later change to the file. Remove the entry by a candidate instead.
-
-1. Remove the source entry: write a candidate without the `[[source]]` block, validate it with the loader, and rename
-   it into place atomically.
-   Check: the loader prints `valid`, and the next run no longer logs `NAME:`.
-2. Stop and disable the unit: `systemctl --user disable --now sparrow-spool@UNIT.service`.
-   Check: `systemctl --user is-enabled sparrow-spool@UNIT.service` prints `disabled` or reports no such unit, and
-   `systemctl --user is-active sparrow-spool@UNIT.service` prints `inactive`.
-3. Remove the program and the template unit file (while no other instance uses them), then
-   `systemctl --user daemon-reload`.
-   Check: `test ! -e ~/.local/libexec/sparrow/sparrow-unit-spool && test ! -e ~/.config/systemd/user/sparrow-spool@.service`.
-4. Wait until the consume root is empty, so that every item already fed has been consumed.
-   Check: `find ~/.local/state/sparrow/intake/NAME -mindepth 1 -print -quit` prints nothing.
-5. Remove the watch: `sparrow SOCKET watch remove REQUEST_ID WATCH_ID REVISION`, with the values `watch list`
-   reports.
-   Check: `watch list` no longer shows the root.
-6. Remove the consume root: `rmdir ~/.local/state/sparrow/intake/NAME` (only while empty).
-   Check: `test ! -e ~/.local/state/sparrow/intake/NAME`.
-7. Remove both configuration backups: `rm -f ~/.config/sparrow/ship.toml.pre-NAME ~/.config/sparrow/ship.toml.pre-swap-NAME`.
-   Check: `ls ~/.config/sparrow/ship.toml.pre-*NAME` finds neither.
-
-The spool directory, the cursor file, and the shipper's ledger and queue stay. The spool files hold records the store
-may not yet hold; whether to remove them is a separate decision, made outside this procedure.
+- In the shipper's journal: `journalctl --user -u sparrow-ship-files.service` shows each run's `shipping pass finished`
+  line; `files_deleted` counts the buckets deleted after acknowledgment.
 
 #### Moving an existing spool unit to the tracked program
 
@@ -891,89 +768,20 @@ authorization for the window in which it is run. Placeholders: `EXISTING_UNIT` i
    `unit-spool-*.jsonl` once the unit's next entry is written.
    Undo: `systemctl --user stop EXISTING_UNIT`
 
-5. Let the old files finish shipping, then move the source to the new file pattern. Two candidate writes, each
-   changing the `[[source]]` entry's lines named below, each candidate validated by the loader command of the install's
-   step 5 and renamed into place.
-   a. Set `rule = "settled"` for SOURCE, unless step 0 recorded it as settled already. The old files are no longer
-      appended to, so a settled rule ships the newest one; a daily rule would hold it indefinitely. Check: after a
-      shipper run that reports no further queued files for SOURCE and neither a per-run file limit nor a full queue, every
-      name matching `OLD_PATTERN` in `EXISTING_DIR` is in the ledger, by its path: `ls EXISTING_DIR/OLD_PATTERN | xargs -n1 basename` against
-      `cut -f2 ~/.local/state/sparrow/ship/SOURCE.ledger`.
-      Undo: write the candidate with the rule step 0 recorded, `OLD_RULE`.
-   b. Set `pattern = "unit-spool-*.jsonl"`, `rule = "settled"` and `settle_seconds = 900` for SOURCE, three lines in one
-      candidate. Check: `deploy/tests/spool-settle.sh CANDIDATE` prints PASS, and after a shipper run more than 900
-      seconds after the first `unit-spool-*.jsonl` file's last write, the ledger names that file. The run's
-      `SOURCE: queued N` line alone does not prove this, because the shipper prints it with N = 0.
-      Undo: write one candidate with the pattern step 0 recorded, `OLD_PATTERN_IN_SOURCE`, the rule `OLD_RULE` and
-      `settle_seconds` `OLD_SETTLE`.
+5. Move the source to the new file pattern, by a candidate checked with `sparrow-ship-files --check` and renamed into
+   place. Set `pattern = "unit-spool-*.jsonl"`, `rule = "settled"`, `settle_seconds = 900` and
+   `delete_acknowledged = true` for SOURCE in one candidate, after every file matching `OLD_PATTERN` in `EXISTING_DIR`
+   has shipped. Check: `deploy/tests/spool-settle.sh CANDIDATE` prints PASS, and after a shipper run more than 900
+   seconds after the first `unit-spool-*.jsonl` file's last write, that file is gone from the spool directory and the
+   run's `files_deleted` is at least 1.
+   Undo: write one candidate with the pattern step 0 recorded, `OLD_PATTERN_IN_SOURCE`, the rule `OLD_RULE` and
+   `settle_seconds` `OLD_SETTLE`, without `delete_acknowledged`.
 
-Each undo changes the recorded lines by a candidate (step 5b changes three lines together, and its undo does the same),
-never by restoring a saved whole file, so a later change to the configuration survives.
+The undo changes the recorded lines by a candidate, never by restoring a saved whole file, so a later change to the
+configuration survives.
 
-Until step 5b is complete, the new files are not shipped; the old files are shipped by the old pattern. A file
+Until step 5 is complete, the new files are not shipped; the old files are shipped by the old pattern. A file
 under both names is never shipped twice, because each name is matched by one pattern only.
-
-### Deleting acknowledged spool files
-
-A source with `delete_acknowledged = true` is a spool the shipper owns, such as
-a spool of another service's journal lines; never set it on a producer's own directory.
-At the end of each run the shipper deletes a finished file of that source once
-the store holds every byte of it, and nothing else ever deletes one. It hashes
-each part the file ships as (the whole file, or each line-bounded part, split
-exactly as when it was queued) with `b3sum` and asks the store
-`sparrow SOCKET payload STORE_ID blake3:HEX`. The file goes only when every part
-lists an artifact, which the store answers only while it holds all of that
-artifact's bytes ([Payload id index](interfaces.md#payload-id-index-store-format)).
-The shipper also accepts a matching whole-file artifact for files an earlier shipper
-sent whole because it excluded the unterminated last record from the count.
-
-For a whole file above the discovered import limit, the reaper finds its
-completed claim by consume root and relative path. The claim must name a durable
-ordered manifest in its source. The verifier compares the original against each
-held member's digest in manifest order and requires the lengths to cover the
-entire file. The shipper saves that manifest identity before setting the file
-aside, and verifies the manifest and current bytes again on the next run.
-If the saved receipt is missing, the shipper restores the original for a new
-two-run confirmation. Use a CLI and daemon that support exact claim lookup and input matching.
-
-An unacknowledged file stays in the spool. The ledger keeps its entry. If a
-completed claim expires before the reaper captures its manifest identity,
-re-offer a copy under its original intake name. For a file below a producer
-subdirectory, the intake name replaces each path separator with `__`. Prepare
-the copy outside the consume root on the same filesystem and rename it into
-place once the target path is free. Leave the original and ledger in place
-while the watch processes the fresh copy.
-
-The source needs the top-level keys `sparrow` (the CLI) and `socket` (the store
-socket the CLI queries), and `b3sum` on the path; the configuration is refused
-at load without them. While the store does not answer, the run reports
-`store unreachable` and deletes nothing, however long the outage lasts, without
-failing.
-
-Deletion takes two runs, because a spool script opens a file by name and appends
-a line a moment later, so a line can land in a file the store already holds. In
-the run that finds every part of a file held, the shipper links the file to
-`.reaping-NAME` and unlinks NAME, which neither the shipper nor the spool scripts read; a script
-that opens NAME afterwards creates a new file under it. At its next run the
-shipper looks at each `.reaping-` file again and deletes it only if the store
-holds the entire file and its identity is stable through the lookup.
-A file that now holds a line the store
-lacks goes back under NAME (under `NAME-late-NS` when NAME exists again) and
-ships like any finished file, so those lines appear twice at most. A file whose
-parts the store held and has since retired goes back too and stays in the spool.
-The run reports how many files it deleted, set aside, and did not find
-acknowledged. The parts are cut with the shipper's current `max_chunk_bytes` and
-`max_chunk_lines`. A change can make the reaper hash a different partition from
-the one originally queued. The ledger still skips the unchanged original.
-
-For a quarantined spool file, find the retired claim with `watch list` and
-read its `.refusal` sidecar. Correct the source format or chunk limits as
-needed. Prepare parts that match the corrected shipper settings outside the
-watch root on the same filesystem. Rename the completed parts into the
-matching consume root under fresh names. Keep the original and its ledger
-entry. Verify each part through the payload lookup. Until all current parts
-are held, the shipper reports the original as `not yet acknowledged` on each
-run. Once they are held, the two-run deletion applies.
 
 ## Forwarding the systemd journals
 

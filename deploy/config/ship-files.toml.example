@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-# Installed as /etc/sparrow/ship.toml (root:sparrow 0640) by the shipper's install step when absent.
+# The shipper's sources, at ~/.config/sparrow/ship-files.toml for the user unit sparrow-ship-files.service.
 # Each [[source]] is read by its rule and delivered to the daemon's producer socket.
 # state_dir holds the shipper's checkpoints; it is created if absent.
-socket = "/var/lib/sparrow/store/rpc.sock"
-state_dir = "/var/lib/sparrow/ship"
+# ACCOUNT is the account that runs the user units; socket is DATA_DIR/rpc.sock of its server.toml.
+socket = "/home/ACCOUNT/.local/state/sparrow/store/rpc.sock"
+state_dir = "/home/ACCOUNT/.local/state/sparrow/ship-files"
 max_chunk_bytes = 1048576      # line formats are split above 1 MiB ...
 max_chunk_lines = 32768        # ... or above 32,768 records; other formats ship whole
-# Directories the Python shipper owns (its intake roots). No source may lie under one.
-reserved_roots = ["/var/lib/sparrow/intake"]
+# The daemon's consume roots. No source may lie under one, so no record reaches the store twice.
+reserved_roots = ["/home/ACCOUNT/.local/state/sparrow/intake"]
 
 # The producer directories below are examples; replace them with your own.
 # daily: dated files; the newest name may still be appended to; followed by byte offset.
@@ -39,3 +40,5 @@ pattern = "*.json"
 rule = "settled"
 format = "json"
 settle_seconds = 600
+# Left unset: a producer's own documents are never deleted by the shipper. Set delete_acknowledged = true
+# only on a spool the shipper owns (not allowed with rule = "daily").

@@ -7,18 +7,21 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Shippers
 
-Two shippers run during the transition, and their sources never overlap.
+One shipper runs: `sparrow-ship-files` (`bin/sparrow-ship-files-schemaN-REV`, installed by
+`deploy/install-ship-files.sh`), a user unit started by `sparrow-ship-files.timer`. It reads the
+sources in `~/.config/sparrow/ship-files.toml`, the unit-spool and Katamari spool directories among
+them, and delivers each complete record to the daemon's producer socket. Its `reserved_roots` list
+names the daemon's consume roots; `sparrow-ship-files --check` refuses a source that lies under
+one, so no record reaches the store twice.
 
-- The Python shipper, `sparrow-ship` (`libexec/sparrow-ship`), owns the unit-spool and Katamari
-  spool roots, with its `ship.toml` and its `delete_acknowledged` acknowledgment.
-- The Rust shipper, `sparrow-ship-files` (`bin/sparrow-ship-files-schemaN-REV`, installed by
-  `deploy/install-ship-files.sh`), owns the file and journal sources in `~/.config/sparrow/ship-files.toml`.
-  Its `reserved_roots` list names the Python intake roots; `sparrow-ship-files --check` refuses a
-  source that lies under one, so no record ships twice.
-
-The end state is one shipper. The spool helpers move to the Rust shipper, and the Python shipper and
-its tests are then removed. That move is an open item in the project tracker, not a step of this
-document.
+A source with `delete_acknowledged = true` deletes a finished file in two passes once the intake has
+acknowledged its last byte. A writer that keeps the old file open across both passes can lose an
+append that the shipper does not count; the mechanism and this window are stated in
+[docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files). The delete follows the
+intake's receipt, and the segment route syncs on an interval, so a host crash inside that interval
+can lose the last interval of bytes already shipped. The daemon's count of records of unknown
+durability is the only account of that loss. A spool is never the only copy: the journal keeps each
+line until it rotates.
 
 ## Window: first start on an empty segment store
 
@@ -94,11 +97,11 @@ lives.
 | `check.sh` | Post-deploy verification. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
 | `lib.sh` | Code shared by the scripts above. |
-| `systemd/` | `sparrow.service`, `sparrow-ship.{service,timer}`. |
-| `systemd/user/` | User units: `sparrow-spool@.service`, `katamari-journal-spool.service`, and the `sparrow.service.d/limits.conf` drop-in. |
+| `systemd/` | `sparrow.service`, `sparrow-journal@.service`. |
+| `systemd/user/` | User units: `sparrow-ship-files.{service,timer}`, `sparrow-spool@.service`, `katamari-journal-spool.service`, and the `sparrow.service.d/limits.conf` drop-in. |
 | `apparmor/sparrow` | The daemon's AppArmor profile, enforce mode. |
-| `config/` | Templates: server, shipper, watch, sysusers and tmpfiles configuration. |
-| `libexec/` | `sparrow-ship`, the shipper; `sparrow-unit-spool` and `katamari-journal-spool`, the journal spools. |
+| `config/` | Templates: server, shipper (`ship-files.toml.example`), watch, sysusers and tmpfiles configuration. |
+| `libexec/` | `sparrow-unit-spool` and `katamari-journal-spool`, the journal spools. |
 | `tests/` | Checks of the deploy scripts that need no host state; each prints PASS or names its failure. |
 
 The units are the source of truth. The scripts are thin wrappers over them
@@ -115,8 +118,8 @@ and over the kept images in `./bin`.
   refused.
 - The public Cap'n Proto listener on port 518 stays. The unit grants the bind
   capability as an ambient capability; no file capability is set on images.
-- Only the administrator and the shipper reach the private socket, for the CLI and
-  administration, through a group, with filesystem ACLs where they help.
+- Only the administrator reaches the private socket, for the CLI and administration, through a
+  group, with filesystem ACLs where they help.
   Producers ingest through the ingest-only group socket
   ([Ingest socket](../docs/deployment.md#ingest-only-group-socket)), never the private socket; this
   directory does not configure it.
@@ -156,11 +159,9 @@ by byte for `--keep-copy`.
 | `/usr/local/libexec/sparrow/sparrowd` | link | The selected daemon image; `sparrowd.previous` is the rollback. |
 | `/usr/local/libexec/sparrow/sparrow` | link | The matching CLI image; `sparrow.previous` is the rollback. |
 | `/usr/local/bin/sparrow` | link | The CLI on `PATH`, through the link above. |
-| `/usr/local/libexec/sparrow/sparrow-ship` | root, 0755 | The timer's helper, from `libexec/`. |
 | `/usr/local/share/sparrow/lexicons-PURRDF_REV/` | root, 0755 | The five native CBOR lexicons; `PURRDF_REV` is the full PurRDF commit the images were built against. |
 | `/usr/local/share/doc/sparrow/deploy/` | root, 0644 | Copies of these documents. |
 | `/etc/sparrow/server.toml` | root:sparrow, 0640 | The daemon's configuration. |
-| `/etc/sparrow/ship.toml` | root:sparrow, 0640 | The shipper's sources. |
 | `/etc/sparrow/watches/` | root:sparrow, 0750 | The applied watch definitions. |
 | `/etc/sparrow/tcp.secret` | root, 0600 | The CHAP secret (see [Secrets](#secrets)). |
 | `/var/lib/sparrow` | root:sparrow, 0750 | The service's tree. |
@@ -168,9 +169,8 @@ by byte for `--keep-copy`.
 | `/var/lib/sparrow/store/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
 | `/var/lib/sparrow/intake/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
 | `/var/lib/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
-| `/var/lib/sparrow/ship` | sparrow-ship:sparrow, 2700 | The shipper's queue, staging, ledgers and lock. |
 | `/mnt/archive/sparrow-archive` | on the network share (NFSv4), 0700; create it once, owned by the daemon's user | The archive worker's per-store directories and the `STORE_ID` file. |
-| `/etc/systemd/system/sparrow*.{service,timer}` | root, 0644 | The units, from `systemd/`. |
+| `/etc/systemd/system/sparrow*.service` | root, 0644 | The units, from `systemd/`. |
 | `/etc/apparmor.d/sparrow` | root, 0644 | The profile, from `apparmor/`. |
 | `/etc/sysusers.d/sparrow.conf`, `/etc/tmpfiles.d/sparrow.conf` | root, 0644 | The user, group and layout, from `config/`. |
 
@@ -215,8 +215,8 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
 - The segment store `/var/lib/sparrow/store/segments` is the daemon's alone: it creates the
   directory 0700 inside the store. Reads of its records go through the socket.
 - Membership of `sparrow` is full local administration of Sparrow: the Unix
-  socket admits every operation. The shipper's user `sparrow-ship` and the administrator
-  (`config/sysusers-sparrow.conf`) are the members, for the CLI and administration. Do not add a
+  socket admits every operation. The administrator (`config/sysusers-sparrow.conf`) is the
+  member, for the CLI and administration. Do not add a
   producer to the group: producers belong on the ingest-only group socket
   ([Ingest socket](../docs/deployment.md#ingest-only-group-socket)).
 - `/var/lib/sparrow/intake` carries a default ACL with a named entry for the `sparrow`
@@ -229,12 +229,8 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
   the bit on. The daemon creates that directory and its lock (0600) with
   explicit modes, which the inherited ACL's mask follows, so its ownership
   checks still pass.
-- The shipper renames each queued item into a root, so its state lives on the
-  same filesystem, in `/var/lib/sparrow/ship`. That directory is setgid `sparrow`, so
-  every staged item belongs to the group, and the shipper sets each item to
-  0640, because a reflink copy takes the producer's own mode.
 - `systemd-tmpfiles` re-asserts the modes, owners and ACLs of `/var/lib/sparrow`, the
-  store, the intake parent and the shipper's state at
+  store and the intake parent at
   boot from `/etc/tmpfiles.d/sparrow.conf`. Each root keeps what `mkdir` and
   the inherited ACL gave it.
 
@@ -246,10 +242,8 @@ when Sparrow is idle nothing is taken from other work. It keeps `IOWeight=20` an
 `CPUQuota=100%`, so an ingest backlog cannot crowd out the host's other services; a user unit
 has `CPUQuota=300%` from the drop-in `systemd/user/sparrow.service.d/cpu.conf`, which the stopped
 window installs. To place it
-in a slice with its own weights, add `Slice=` in a drop-in; the unit sets none. The timer's
-service runs at the same nice and IO priority, but with OOM score adjustment -500: a helper is
-less protected than the service it serves, so a host OOM caused by a copy job kills the job. It
-is bounded too: the shipper at 512 MiB, 64 tasks and half a CPU.
+in a slice with its own weights, add `Slice=` in a drop-in; the unit sets none. The shipper's
+user unit is bounded at 512 MiB (`MemoryMax=`).
 
 ## From a scratch clone to a running service
 
@@ -259,8 +253,7 @@ Commands prefixed with `sudo` need root.
 ### 1. Host prerequisites
 
 - Linux with systemd 256 or newer, AppArmor enabled (`aa-enabled` prints
-  `Yes`) and cgroup v2. btrfs is preferred, because images and the
-  shipper's copies are reflinks.
+  `Yes`) and cgroup v2. btrfs is preferred, because images are reflinks.
 - Packages: `git` 2.54 or newer (for `make install-hooks`), `b3sum`, `tar`, `capnp` (Cap'n Proto compiler), `python3` 3.11 or
   newer, `util-linux` (`flock`, `setpriv`), `acl`, `apparmor`, a C/C++ compiler
   and `clang` (RocksDB and bindgen), and Rust 1.98.1 or newer through `rustup`
@@ -302,17 +295,17 @@ sudo deploy/install.sh --archive /mnt/archive/sparrow-archive
 the AppArmor local include `/etc/apparmor.d/local/sparrow`. It must be an absolute
 path inside the mounted share. An existing configuration must already name it.
 
-It creates the `sparrow` and `sparrow-ship` users and the `sparrow` group,
+It creates the `sparrow` user and group,
 lays out `/var/lib/sparrow` with its modes and ACLs, creates `/etc/sparrow` and
 installs the configuration templates where no file exists, then installs the
-units, loads the AppArmor profile, installs the helpers, images, lexicons and
-these documents, reloads systemd and enables the service and shipper timer. It
+units, loads the AppArmor profile, installs the images, lexicons and
+these documents, reloads systemd and enables the service. It
 starts nothing. A repeat install changes only what differs and prints what
 it changed. Stop the daemon through its drain before installing a changed
-AppArmor profile. Move an existing store or shipper layout to the example
+AppArmor profile. Move an existing store layout to the example
 paths before installing these units and profile. See [Moving a store](#moving-a-store).
 Add the administrator to the group (`sudo usermod -aG sparrow ADMIN`) and log in again so the
-membership applies. Grant `sparrow-ship` read access to each producer directory.
+membership applies.
 
 Every check that can refuse runs before the first change: the image pair and
 lexicon bundle in `./bin`, an installed image or bundle of the same name that
@@ -339,21 +332,19 @@ line to a configuration that predates it; `install.sh` names the missing key, an
 other `segment_store_path`, because the unit and profile grant no directory outside the store. The server file refuses the removed
 `backup_root` and `backup_keep` keys; Sparrow takes no online backup.
 
-### 5. Intake roots, watches and shipper sources
+### 5. Intake roots and watches
 
-For each producer directory the shipper copies from, choose a name, make its
-consume root, apply its watch and add its source:
+For each producer that hands over finished files, choose a name, make its
+consume root and apply its watch:
 
 ```bash
 mkdir /var/lib/sparrow/intake/NAME
 sudo install -m 0640 -g sparrow deploy/config/watch.toml.example /etc/sparrow/watches/NAME.toml
 sudoedit /etc/sparrow/watches/NAME.toml
-sudoedit /etc/sparrow/ship.toml
 ```
 
 Run the `mkdir` as an administrator (a member of `sparrow`), not as root, and
-without `-m`. Set `id`, `root`, `source` and `format` in the watch definition,
-and the matching `[[source]]` entry in `ship.toml`. Watches are applied once
+without `-m`. Set `id`, `root`, `source` and `format` in the watch definition. Watches are applied once
 the service runs (step 7).
 
 ### 6. Start
@@ -369,13 +360,12 @@ starts `sparrow.service` and waits until the daemon answers on its socket. It
 ends with a receipt: unit state, process, images, store identity, schema,
 pressure phase, durability and the number of watches.
 
-### 7. Apply watches, start the shipper timer, verify
+### 7. Apply watches, verify
 
 ```bash
 for watch in /etc/sparrow/watches/*.toml; do
     sparrow /var/lib/sparrow/store/rpc.sock watch put "$(basename "$watch" .toml)-$(date -u +%Y%m%dT%H%M%SZ)" 0 "$watch"
 done
-sudo systemctl start sparrow-ship.timer
 sudo deploy/check.sh
 ```
 
@@ -384,8 +374,8 @@ membership from step 3 applies; `sparrow` is on `PATH` through the
 `/usr/local/bin/sparrow` link that `install.sh` made. The first argument after
 `put` is a fresh request ID; keep it if the call must be retried. `check.sh` exits 0 when every check passes: the unit, images,
 socket and store modes, pressure, durability, store identity, each watch's
-root, the unit's security exposure, AppArmor confinement with no denials, the
-timer. Exit 2 means a check needed root.
+root, the unit's security exposure and AppArmor confinement with no denials.
+Exit 2 means a check needed root.
 
 ### 8. Remote agents
 
@@ -436,8 +426,8 @@ two lines first.
 A host can run the daemon as the user unit `sparrow.service` of one account (`systemctl --user`)
 instead of the system unit. Its layout is the account's: images in `~/.local/libexec/sparrow`, the
 CLI link `~/.local/bin/sparrow`, the configuration `~/.config/sparrow/server.toml` with
-`ship.toml` beside it, and the store at the configuration's `data_dir`. The shipper runs as the
-user timer `sparrow-ship.timer`. The installed paths of the files this repository supplies for
+`ship-files.toml` beside it, and the store at the configuration's `data_dir`. The shipper runs as
+the user timer `sparrow-ship-files.timer`. The installed paths of the files this repository supplies for
 such a host:
 
 | Source | Installed path | Installed by |
@@ -445,7 +435,6 @@ such a host:
 | `systemd/user/sparrow.service.d/limits.conf` | `~/.config/systemd/user/sparrow.service.d/limits.conf` | `user-unit-upgrade.sh`, in its stopped window |
 | `libexec/katamari-journal-spool` | `~/.local/libexec/sparrow/katamari-journal-spool` | the account, `install -D -m 0755` |
 | `systemd/user/katamari-journal-spool.service` | `~/.config/systemd/user/katamari-journal-spool.service` | the account, `install -D -m 0644` |
-| `libexec/sparrow-ship` | `~/.local/libexec/sparrow/sparrow-ship` | `make install-shipper` (`install-shipper.sh`), which refuses a dirty tree and a configuration the tracked loader rejects, and keeps the previous copy as `sparrow-ship.pre-REV` |
 | `bin/sparrow-ship-files-schemaN-REV` | `~/.local/libexec/sparrow/sparrow-ship-files` | `make install-ship-files` (`install-ship-files.sh`), which refuses a dirty tree, a missing candidate and a configuration the candidate's `--check` rejects; `window-start.sh` installs it in the window |
 | `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
 
@@ -467,7 +456,7 @@ store's floor.
 Switch images with `deploy/user-unit-upgrade.sh --from DAEMON_IMAGE --to DAEMON_IMAGE`, run as the
 account, after `make install-bin` and after the `--to` pair has been copied into
 `~/.local/libexec/sparrow` and given `cap_net_bind_service`. Every refusal comes before any
-change. It stops `sparrow-ship.timer` and waits for a running shipper, stops the unit, installs
+change. It stops `sparrow-ship-files.timer` and waits for a running shipper, stops the unit, installs
 the drop-in and checks `LimitNOFILESoft` after `daemon-reload`, switches the links, starts the
 unit, checks the store identity and schema, and starts the timer again. For an image that
 changes the store's format, `--keep-copy DIR` copies the closed store to DIR after the stop and
@@ -483,103 +472,46 @@ one file per ten minutes of entry time, with the fields `event`, `vault`, `vault
 `priority`, `realtime_usec`, `time`, `unit` and `message`. Its cursor is
 `~/.local/state/sparrow/katamari-journal-ns.cursor`. At each start the unit creates the spool
 directory (`ExecStartPre=mkdir -p`, the one directive the installed unit does not carry, since its
-directory exists) and removes nothing: this repository does not prune spool files. Retention is a
-separate decision that depends on the shipper's settle rule. The program needs `jq` and read
-access to that journal namespace. A shipper source in the account's `ship.toml` reads the
+directory exists) and removes nothing; the shipper deletes a file once the intake has acknowledged
+it ([Retention of spool files](#retention-of-spool-files)). The program needs `jq` and read access
+to that journal namespace. The `katamari.stored` source in the account's `ship-files.toml` reads the
 directory.
 
 Which spool serves `katamari.stored`: `katamari-journal-spool`, the program above. It has no quiet period. It appends
 an entry to the ten-minute file named by the entry's own timestamp, whenever the entry arrives, and it never closes a
 file. The shipper closes a file for shipping only by its settle rule, so `katamari.stored` requires
-`settle_seconds = 900` with `rule = "settled"`, as described in [Settling `katamari.stored`](#settling-katamaristored).
-Under a shorter settle, a file that still receives entries ships partial and ships again whole each time it grows.
+`settle_seconds = 900` with `rule = "settled"`, as described in [The `katamari.stored` source](#the-katamaristored-source).
+Under a shorter settle, a file that still receives entries ships before its last entries arrive.
 `sparrow-unit-spool` (closes a bucket after 600 seconds, writes `unit-spool-*.jsonl`) is a different program with
 different records. The two are not interchangeable, and no step in this document replaces `katamari-journal-spool`
 with it.
 `deploy/tests/katamari-journal-spool.sh` checks the program and its unit against a recorded fixture.
-`deploy/tests/spool-settle.sh` checks only `unit-spool` sources, so the settle check for `katamari.stored` is the
-procedure below.
+`deploy/tests/spool-settle.sh` checks only `unit-spool` sources; the settle of `katamari.stored` is stated below.
 
-### Settling `katamari.stored`
+### The `katamari.stored` source
 
-This procedure sets the settle time of the `katamari.stored` source to 900 seconds. It changes only that setting.
+The `[[source]]` block named `katamari.stored` in `~/.config/sparrow/ship-files.toml` reads
+`~/.local/state/sparrow/katamari-journal` with `rule = "settled"`, `settle_seconds = 900` and
+`delete_acknowledged = true`. A bucket ships about 900 seconds after its last write, plus one
+shipper run. To change the setting, edit a copy of the file, run
+`~/.local/libexec/sparrow/sparrow-ship-files --check COPY`, and rename the copy into place only
+when the check exits 0. The shipper reads the file at the start of each run, so the next timer
+activation uses it.
 
-- Change: `settle_seconds = 120` becomes `settle_seconds = 900` in the `[[source]]` block named `katamari.stored`. No
-  other line changes. The block's `name`, `dir`, `pattern` and `rule` stay as they are, so the shipper's ledger for the
-  source carries over.
-- Runs as: the account that runs the shipper. Live: yes, through the config file only. The shipper reads its
-  configuration on each run; no unit is stopped or restarted.
-- Ledger: `~/.local/state/sparrow/ship/katamari.stored.ledger`. Each line is keyed by the file's inode, size and
-  modification time, and the change alters no key.
-- Order:
-  0. Confirm the installed files are the ones this procedure was checked against. Run:
-     `sha256sum ~/.local/libexec/sparrow/sparrow-ship ~/.local/libexec/sparrow/katamari-journal-spool ~/.config/systemd/user/katamari-journal-spool.service`
-     Check: each digest equals the one below. These digests were read on 2026-11-29 from the installed files this
-     procedure was checked against:
-     - `~/.local/libexec/sparrow/sparrow-ship`: `4f89d0b7f24c1e28c1de1983fcba1bff96910a15776a4916820edaf4be460d17`
-     - `~/.local/libexec/sparrow/katamari-journal-spool`: `eb9803df59e5d3f4dc9f1b11fcbf28a547cc03bc3fa2afcc0f204590237bee0c`
-     - `~/.config/systemd/user/katamari-journal-spool.service`: `8784709ff2d941a9bd8194514fbb4c3186b521603d952eb68e0c3b0b146de55d`
-     A different digest on any file stops the procedure before step 1. Do not change an installed file to make the
-     check pass. This step does not compare the installed files with the repository: they are not the repository's
-     files at this revision.
-  1. Save the live configuration and the ledger:
-     `cp -p ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.pre-settle-katamari.stored` and
-     `cp -p ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`.
-     Check: `cmp` of each copy against its original prints nothing.
-  2. Write the candidate from the live file, changing only the `katamari.stored` block's `settle_seconds` line:
+#### Retention of spool files
 
-     `python3 -I -B -c 'import re,sys; src=open(sys.argv[1]).read(); parts=src.split("[[source]]"); idx=[i for i,b in enumerate(parts) if re.search(r"^name\s*=\s*\"katamari\.stored\"\s*$", b, re.M)]; assert len(idx)==1, "katamari.stored source not found exactly once"; b=parts[idx[0]]; assert len(re.findall(r"^settle_seconds\s*=\s*120[ \t]*$", b, re.M))==1, "settle_seconds = 120 not found exactly once in the source"; parts[idx[0]]=re.sub(r"^settle_seconds\s*=\s*120[ \t]*$", "settle_seconds = 900", b, flags=re.M); open(sys.argv[2],"w").write("[[source]]".join(parts))' ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate`
-
-     The script writes the candidate only after both assertions pass. A non-zero exit writes nothing; stop there.
-     Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.candidate` shows exactly one changed line,
-     `< settle_seconds = 120` and `> settle_seconds = 900`.
-  3. Validate with the installed shipper's loader:
-     `python3 -I -B -c 'import importlib.machinery,importlib.util,sys; l=importlib.machinery.SourceFileLoader("ship",sys.argv[1]); s=importlib.util.spec_from_loader("ship",l); m=importlib.util.module_from_spec(s); l.exec_module(m); m.load_config(sys.argv[2]); print("valid")' ~/.local/libexec/sparrow/sparrow-ship ~/.config/sparrow/ship.toml.candidate`
-     Check: it prints `valid`.
-  4. Rename the candidate into place: `mv -f ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml`.
-     Check: the loader of step 3, run on `ship.toml`, prints `valid`.
-- Ledger check, after the next shipper run that queues a file: the bytes of the ledger saved in step 1 are a prefix of
-  the live ledger. Check: `cmp -n "$(wc -c < ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle)" ~/.local/state/sparrow/ship/katamari.stored.ledger ~/.local/state/sparrow/ship/katamari.stored.ledger.pre-settle`
-  prints nothing. A mismatch means the ledger was rewritten; stop and keep the saved copies.
-- Undo: write the reverse candidate, which changes only the `katamari.stored` block's `settle_seconds` line back to 120:
-
-  `python3 -I -B -c 'import re,sys; src=open(sys.argv[1]).read(); parts=src.split("[[source]]"); idx=[i for i,b in enumerate(parts) if re.search(r"^name\s*=\s*\"katamari\.stored\"\s*$", b, re.M)]; assert len(idx)==1, "katamari.stored source not found exactly once"; b=parts[idx[0]]; assert len(re.findall(r"^settle_seconds\s*=\s*900[ \t]*$", b, re.M))==1, "settle_seconds = 900 not found exactly once in the source"; parts[idx[0]]=re.sub(r"^settle_seconds\s*=\s*900[ \t]*$", "settle_seconds = 120", b, flags=re.M); open(sys.argv[2],"w").write("[[source]]".join(parts))' ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.reverse`
-
-  Check: `diff ~/.config/sparrow/ship.toml ~/.config/sparrow/ship.toml.reverse` shows exactly one changed line,
-  `< settle_seconds = 900` and `> settle_seconds = 120`. Validate `ship.toml.reverse` with the loader of step 3, then
-  `mv -f ~/.config/sparrow/ship.toml.reverse ~/.config/sparrow/ship.toml`. The undo does not restore the saved ledger.
-  Ledger lines written since step 1 stay valid, because their keys identify the files they describe.
-- Stopped run: a run stopped after step 2 or 3 leaves `ship.toml.candidate`. The shipper reads only `ship.toml`, so the
-  live file is unchanged. Keep the candidate as evidence:
-  `mv -n ~/.config/sparrow/ship.toml.candidate ~/.config/sparrow/ship.toml.candidate.stopped-$(date -u +%Y%m%dT%H%M%SZ)`.
-  A run stopped after step 4 has the new setting live; its ledger check is the one below.
-- Failed ledger check: take these steps in order, and make no other change.
-  1. Keep the evidence: copy the live ledger, the saved ledger copy, the saved configuration copy and the check's output
-     into a new directory `~/.local/state/sparrow/ship/evidence-katamari-settle-$(date -u +%Y%m%dT%H%M%SZ)/` with `cp -p`,
-     and record `sha256sum` of each copy.
-  2. Report the failed check, its output and the evidence directory to the shipper's owner.
-  3. Restore the configuration from its saved copy, by the undo's candidate, loader and rename: write a candidate from
-     `ship.toml.pre-settle-katamari.stored`, validate it with the loader of step 3, and rename it into place.
-  4. Do not restore the ledger from its saved copy. The saved copy lacks the entries recorded after step 1, and restoring
-     it would queue again the files those entries describe. The shipper's owner decides the ledger restore from the evidence.
-- Leaves: the saved configuration copy and the saved ledger copy. Remove them only after a shipper run has passed with
-  the new setting in place.
-- Effect: a bucket ships about 900 seconds after its last write, plus one shipper run. The partial artifacts already
-  accepted into the store are not removed by this procedure.
-
-#### Retention of `katamari-journal` spool files
-
-No step in this procedure or in the installed unit removes a spool file. A file is removed only after the shipper has
-taken it and an archive copy has been verified, as the repository's deletion rule requires. Until a separate change adds a
-prune that depends on that verification, spool files are retained without a limit.
+The installed spool units remove nothing. The shipper deletes a file of a source with
+`delete_acknowledged = true` in two passes once the intake has acknowledged its last byte
+([Shippers](#shippers) states the window of that delete). A file whose bytes the intake has not
+acknowledged stays.
 
 `sudo deploy/uninstall.sh --account ACCOUNT` removes what `install.sh` installed (the system
 units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-reload` and gives
 `/var/lib/sparrow`, its store and its intake tree to ACCOUNT with mode 0700 and no ACLs, so
 that account's user unit can serve a store there. It refuses root as ACCOUNT, and it refuses while
-ACCOUNT's user units `katamari-journal-spool.service`, `sparrow-ship.timer` or `sparrow.service`
-are active. It keeps `/etc/sparrow`, the users and group, the images, helpers, lexicons and
-documents, and `/var/lib/sparrow/ship`. It starts and stops nothing: stop the units first.
+ACCOUNT's user units `katamari-journal-spool.service`, `sparrow-ship-files.timer` or
+`sparrow.service` are active. It keeps `/etc/sparrow`, the user and group, the images, lexicons and
+documents. It starts and stops nothing: stop the units first.
 
 The hand-back changes owners, modes and ACLs only. It deletes no data. Undoing it means giving the
 store and intake back to `sparrow:sparrow` (`chown -R`), then reapplying the intake's ACLs. This
@@ -592,10 +524,8 @@ repository does not document the ACL commands, so restoring them is a manual ste
 The installed example uses `/var/lib/sparrow`. Moving the store requires a
 maintenance window and coordinated changes to the daemon configuration, the
 systemd unit's `WorkingDirectory`, `RequiresMountsFor` and `ReadWritePaths`,
-and the AppArmor store rules. Also update the shipper's socket path if it reaps
-acknowledged files. If intake moves, update its watch roots and the shipper's
-configuration and writable paths. Keep the shipper queue and intake roots on
-the same filesystem for atomic renames.
+and the AppArmor store rules, and the shipper's `socket` in `ship-files.toml`. If
+intake moves, update its watch roots and the shipper's `reserved_roots`.
 
 1. Record the store identity, watch roots and pending claims. Stop the
    shipper timer, let the current shipper run finish and settle pending

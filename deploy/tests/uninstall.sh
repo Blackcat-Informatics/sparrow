@@ -23,14 +23,13 @@ stage() {
     rm -rf -- "$dest"
     mkdir -p "$dest/etc/systemd/system" "$dest/etc/apparmor.d" "$dest/etc/tmpfiles.d" "$dest/etc/sysusers.d" \
         "$dest/etc/sparrow" "$dest/usr/local/libexec/sparrow" "$dest/usr/local/bin"
-    for unit in "$deploy"/systemd/*.service "$deploy"/systemd/*.timer; do
+    for unit in "$deploy"/systemd/*.service; do
         cp -- "$unit" "$dest/etc/systemd/system/"
     done
     cp -- "$deploy/apparmor/sparrow" "$dest/etc/apparmor.d/sparrow"
     cp -- "$deploy/config/tmpfiles-sparrow.conf" "$dest/etc/tmpfiles.d/sparrow.conf"
     cp -- "$deploy/config/sysusers-sparrow.conf" "$dest/etc/sysusers.d/sparrow.conf"
     : > "$dest/etc/sparrow/server.toml"
-    : > "$dest/usr/local/libexec/sparrow/sparrow-ship"
     : > "$dest/usr/local/libexec/sparrow/sparrow-schema1-example"
     ln -s sparrow-schema1-example "$dest/usr/local/libexec/sparrow/sparrow"
     ln -s ../libexec/sparrow/sparrow "$dest/usr/local/bin/sparrow"
@@ -38,17 +37,17 @@ stage() {
 
 stage
 out=$(SPARROW_DESTDIR=$dest bash "$script" --account "$account" 2>&1) || { printf '%s\n' "$out" >&2; fail "staged uninstall exited non-zero"; }
-for unit in "$deploy"/systemd/*.service "$deploy"/systemd/*.timer; do
+for unit in "$deploy"/systemd/*.service; do
     [[ ! -e $dest/etc/systemd/system/${unit##*/} ]] || fail "unit ${unit##*/} was not removed"
 done
 [[ ! -e $dest/etc/apparmor.d/sparrow ]] || fail "the AppArmor profile was not removed"
 [[ ! -e $dest/etc/tmpfiles.d/sparrow.conf ]] || fail "the tmpfiles entry was not removed"
 [[ ! -L $dest/usr/local/bin/sparrow ]] || fail "the staged CLI link was not removed"
-for kept in etc/sysusers.d/sparrow.conf etc/sparrow/server.toml usr/local/libexec/sparrow/sparrow-ship \
+for kept in etc/sysusers.d/sparrow.conf etc/sparrow/server.toml \
     usr/local/libexec/sparrow/sparrow-schema1-example usr/local/libexec/sparrow/sparrow; do
     [[ -e $dest/$kept || -L $dest/$kept ]] || fail "$kept was removed; it is kept"
 done
-for step in "systemctl disable sparrow.service sparrow-ship.timer" "systemctl daemon-reload" \
+for step in "systemctl disable sparrow.service" "systemctl daemon-reload" \
     "chown $account:root /var/lib/sparrow" "chmod 0700 /var/lib/sparrow" \
     "chown -R $account:$account /var/lib/sparrow/store" "chown -R $account:$account /var/lib/sparrow/intake"; do
     grep -qF "staged, not run: $step" <<<"$out" || fail "the host step \"$step\" was not printed: $out"

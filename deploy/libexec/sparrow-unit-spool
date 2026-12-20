@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# Follow one unit's journal lines and spool them as JSON Lines in ten-minute files for sparrow-ship. The
-# default journal is read unless SPARROW_UNIT_SPOOL_NAMESPACE names a journal namespace.
+# Follow one unit's journal lines and spool them as JSON Lines in ten-minute files for
+# sparrow-ship-files. The default journal is read unless SPARROW_UNIT_SPOOL_NAMESPACE names a journal namespace.
 #
 # Usage: sparrow-unit-spool UNIT SPOOL_DIR CURSOR_FILE
 #
@@ -16,8 +16,8 @@
 # Each unit has:
 #   * its own cursor file, given by the caller and shared with no other forwarder;
 #   * its own file names, SPOOL_DIR/unit-spool-YYYYMMDDTHHMM.jsonl, so a bucket another forwarder wrote
-#     is never appended to (sparrow-ship keys a file by device, inode, size and mtime and ships a
-#     changed file again whole);
+#     is never appended to (sparrow-ship-files keeps one checkpoint per file, keyed by device and
+#     inode);
 #   * for every record, a "source" of "systemd-manager" for a manager line and "systemd-unit" for a line
 #     from the unit's own process, so a reader can tell the two apart.
 # The bucket name is a transport grouping, not the time of the entry; each record keeps its own time. A bucket

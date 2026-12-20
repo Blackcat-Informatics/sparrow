@@ -30,6 +30,8 @@ pub struct Pass {
     pub truncations: u64,
     /// Windows that held no complete record and were sent as one oversize piece.
     pub oversize_pieces: u64,
+    /// Finished files deleted because the intake acknowledged every byte of them.
+    pub files_deleted: u64,
 }
 
 /// Formats whose records are lines. Any other format is a document and ships whole, once its
@@ -52,6 +54,9 @@ pub fn run_pass(
 ) -> Result<Pass, Error> {
     let mut pass = Pass::default();
     for source in &config.sources {
+        if source.delete_acknowledged {
+            settle_asides(source, checkpoints, &mut pass)?;
+        }
         for (path, meta) in candidates(source)? {
             let name = file_name(&path);
             let manifest = path
@@ -66,6 +71,9 @@ pub fn run_pass(
                 continue;
             }
             ship_file(config, source, intake, checkpoints, &path, &meta, &mut pass)?;
+            if source.delete_acknowledged {
+                reap(source, &path, checkpoints, &mut pass)?;
+            }
         }
     }
     Ok(pass)
@@ -185,6 +193,111 @@ fn ship_file(
                 return Ok(());
             }
         }
+    }
+    Ok(())
+}
+
+/// The name a finished file is set aside under before its deletion. The dot prefix keeps it out
+/// of every source listing.
+const ASIDE_PREFIX: &str = ".reaping-";
+
+/// Set `path` aside when the intake has acknowledged every byte of it: its checkpoint names this
+/// file identity and its offset equals the file's size now. The file is renamed to a dotted name
+/// and its checkpoint moves with it, so the next pass can delete it only if nothing was appended
+/// in between ([`settle_asides`]). A file that has grown since its chunks were read keeps its
+/// unacknowledged bytes, and the next pass ships them.
+///
+/// A file with no checkpoint is empty or was never read, so nothing is unshipped: it is deleted
+/// at once.
+fn reap(
+    source: &Source,
+    path: &Path,
+    checkpoints: &mut Checkpoints,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    };
+    let name = file_name(path);
+    let cursor = match checkpoints.cursor(&source.name, &name) {
+        Some(cursor) if cursor.dev == meta.dev() && cursor.ino == meta.ino() => cursor,
+        Some(_) => return Ok(()),
+        None => {
+            if meta.len() == 0 {
+                fs::remove_file(path).map_err(io_error)?;
+                pass.files_deleted += 1;
+            }
+            return Ok(());
+        }
+    };
+    if cursor.offset != meta.len() {
+        return Ok(());
+    }
+    let aside = path.with_file_name(format!("{ASIDE_PREFIX}{name}"));
+    fs::rename(path, &aside).map_err(io_error)?;
+    checkpoints.remove(&source.name, &name);
+    checkpoints.set(&source.name, &format!("{ASIDE_PREFIX}{name}"), cursor);
+    checkpoints.save()
+}
+
+/// Settle the files set aside by [`reap`] on an earlier pass. One whose identity and size still
+/// match its checkpoint is deleted. One that grew is put back under its name, so its unshipped
+/// bytes are shipped from the checkpoint; if that name is taken again, it stays aside and a
+/// warning names it.
+fn settle_asides(
+    source: &Source,
+    checkpoints: &mut Checkpoints,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let entries = fs::read_dir(&source.dir).map_err(|error| Error::Io {
+        path: source.dir.clone(),
+        source: error,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| Error::Io {
+            path: source.dir.clone(),
+            source: error,
+        })?;
+        let aside_path = entry.path();
+        let aside = file_name(&aside_path);
+        let Some(name) = aside.strip_prefix(ASIDE_PREFIX) else {
+            continue;
+        };
+        let Some(cursor) = checkpoints.cursor(&source.name, &aside) else {
+            tracing::warn!(source = %source.name, file = %aside, "a set-aside file has no checkpoint; it is kept");
+            continue;
+        };
+        let io_error = |error| Error::Io {
+            path: aside_path.clone(),
+            source: error,
+        };
+        let meta = fs::symlink_metadata(&aside_path).map_err(io_error)?;
+        if cursor.dev != meta.dev() || cursor.ino != meta.ino() {
+            tracing::warn!(source = %source.name, file = %aside, "a set-aside file changed identity; it is kept");
+            continue;
+        }
+        if meta.len() == cursor.offset {
+            fs::remove_file(&aside_path).map_err(io_error)?;
+            checkpoints.remove(&source.name, &aside);
+            checkpoints.save()?;
+            pass.files_deleted += 1;
+            continue;
+        }
+        let restored = source.dir.join(name);
+        if fs::symlink_metadata(&restored).is_ok() {
+            tracing::warn!(source = %source.name, file = %name, "a set-aside file grew, and its name is taken; it is kept");
+            continue;
+        }
+        fs::rename(&aside_path, &restored).map_err(io_error)?;
+        checkpoints.remove(&source.name, &aside);
+        checkpoints.set(&source.name, name, cursor);
+        checkpoints.save()?;
     }
     Ok(())
 }
@@ -349,6 +462,87 @@ mod tests {
 
     /// INVARIANT: a settled file is read whole only after it has been quiet for its settle
     /// time, and its unterminated last record is shipped with it.
+    /// INVARIANT: a spool file is deleted only after the intake has acknowledged its last byte;
+    /// a refused last chunk keeps the file, and the next accepted pass deletes it.
+    #[test]
+    fn a_spool_file_is_deleted_only_once_the_intake_acknowledged_its_last_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("spool");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("unit-spool-1.jsonl");
+        std::fs::write(&file, b"{\"a\":1}\n{\"b\":2}\n").unwrap();
+        let config = Config::parse(&format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+             [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
+             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
+        ))
+        .unwrap();
+        let intake = Recorder::default();
+        *intake.refuse.borrow_mut() = Some(":0-16".into());
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let refused = pass(&config, &intake, &mut checkpoints, 100);
+        assert_eq!(
+            refused.chunks_refused, 1,
+            "the only chunk, bytes 0 to 16, is refused"
+        );
+        assert!(file.exists(), "no byte was acknowledged, so the file stays");
+        *intake.refuse.borrow_mut() = None;
+        let done = pass(&config, &intake, &mut checkpoints, 101);
+        assert_eq!(
+            done.files_deleted, 0,
+            "the acknowledged file is only set aside"
+        );
+        assert!(!file.exists() && source.join(".reaping-unit-spool-1.jsonl").exists());
+        let settled = pass(&config, &intake, &mut checkpoints, 102);
+        assert_eq!(settled.files_deleted, 1);
+        assert!(!source.join(".reaping-unit-spool-1.jsonl").exists());
+    }
+
+    #[test]
+    fn a_set_aside_file_that_grew_is_put_back_and_its_tail_ships() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("spool");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("unit-spool-1.jsonl");
+        std::fs::write(&file, b"{\"a\":1}\n").unwrap();
+        let config = Config::parse(&format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+             [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
+             format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
+        ))
+        .unwrap();
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        pass(&config, &intake, &mut checkpoints, 100);
+        let aside = source.join(".reaping-unit-spool-1.jsonl");
+        assert!(aside.exists(), "the acknowledged file is set aside");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&aside)
+            .unwrap()
+            .write_all(b"{\"b\":2}\n")
+            .unwrap();
+        let grown = pass(&config, &intake, &mut checkpoints, 101);
+        assert_eq!(grown.files_deleted, 0, "a grown file is not deleted");
+        assert!(
+            aside.exists(),
+            "the grown file is set aside again once its tail is acknowledged"
+        );
+        assert_eq!(
+            intake.offered.borrow().last().unwrap().1,
+            b"{\"b\":2}\n",
+            "the appended record is shipped"
+        );
+        let settled = pass(&config, &intake, &mut checkpoints, 102);
+        assert_eq!(
+            settled.files_deleted, 1,
+            "the second set-aside is deleted on the next pass"
+        );
+        assert!(!aside.exists());
+    }
+
     #[test]
     fn a_settled_document_waits_for_quiet_then_ships_whole() {
         let dir = tempfile::tempdir().unwrap();

@@ -30,7 +30,6 @@ directory.
 | --- | --- | --- |
 | Store (catalog, bytes, indexes, WAL, watch catalog, consume journals) | `/var/lib/sparrow/store` | Nothing; aged-out evidence is archived to GTS files on the network share before it is retired |
 | Files waiting in consume roots | `/var/lib/sparrow/intake/NAME` | Nothing |
-| Shipper queue, ledgers, lock | `/var/lib/sparrow/ship` | Nothing |
 | Configuration, watch definitions, CHAP secret | `/etc/sparrow` | Nothing; the watch definitions applied are also in the store's catalog |
 | Images and lexicons | `/usr/local/libexec/sparrow`, `/usr/local/share/sparrow` | The kept previous pair (`.previous`); everything else is rebuilt from the repository into `./bin` |
 | Units, profile, layout | `/etc/systemd/system`, `/etc/apparmor.d`, `/etc/{sysusers,tmpfiles}.d` | This directory (`install.sh`) |
@@ -336,8 +335,8 @@ After a store is replaced, a watch refused with `reconciliation required` becaus
 
 ## Exposure
 
-`systemd-analyze security` scores the units 1.6 (`sparrow.service`) and 0.4
-(`sparrow-ship.service`), each under the target of 2.0.
+`systemd-analyze security` scores `sparrow.service` 1.6, under the target of
+2.0.
 Each remaining item and why it stays:
 
 | Unit | Item | Why |
@@ -349,14 +348,9 @@ Each remaining item and why it stays:
 | `sparrow` | `PrivateNetwork=`, `RestrictAddressFamilies=~AF_(INET\|INET6)`, `IPAddressDeny=` | The public Cap'n Proto listener on 0.0.0.0:518 serves remote agents on any trusted network; CHAP guards it. |
 | `sparrow` | `AmbientCapabilities=`, `CAP_NET_BIND_SERVICE` | Binding port 518; the bounding set holds nothing else. |
 | `sparrow` | `RestrictSUIDSGID=` | systemd implements it with a seccomp rule that cannot inspect `openat2`'s mode, so it refuses `openat2` outright, and the daemon needs `openat2` to open files beneath a consume root without following symlinks. `NoNewPrivileges=yes` makes a setuid file inert, and the daemon creates every file with a fixed mode. |
-| `ship` | `ProtectHome=read-only` | It reads the producers' directories, which may be under `/home`. |
 
 Hardening settings that the units do not use, and why:
 `StateDirectory=`, `RuntimeDirectory=`, `CacheDirectory=` and `LogsDirectory=`
 on `sparrow.service`, because the store is `/var/lib/sparrow/store`, the
 daemon keeps no runtime or cache files and it logs to the journal; `WatchdogSec=`, because the
 daemon does not implement the systemd notification protocol (`Type=exec`).
-
-The timer's service is not confined by AppArmor: it is a Python
-program that runs `rsync`, `b3sum`, `sync` and the CLI, and its profile is
-follow-up work. Their systemd sandboxes confine their writes.

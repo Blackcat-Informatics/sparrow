@@ -26,7 +26,7 @@ export STUB_LOG=$work/calls
 down() {
     STUB_ANSWER=$1 STUB_STATUS=$2 PATH="$work/bin:$PATH" bash -c '
         source "$1/lib.sh"
-        answer=$(user_unit_answer alice sparrow-ship.timer)
+        answer=$(user_unit_answer alice sparrow-ship-files.timer)
         unit_answer_is_down "$answer"' _ "$here/.."
 }
 
@@ -40,7 +40,7 @@ if down unknown 1; then fail "an unrecognised answer must refuse"; fi
 # INVARIANT: the query addresses the account's own user manager, one unit per call.
 : > "$STUB_LOG"
 down inactive 3 >/dev/null || true
-grep -qx -- '--user --machine=alice@.host is-active sparrow-ship.timer' "$STUB_LOG" \
+grep -qx -- '--user --machine=alice@.host is-active sparrow-ship-files.timer' "$STUB_LOG" \
     || fail "the query form differs: $(cat -- "$STUB_LOG")"
 [[ $(wc -l < "$STUB_LOG") -eq 1 ]] || fail "expected one query, got $(wc -l < "$STUB_LOG")"
 printf 'uninstall-user-query: PASS\n'

@@ -4,7 +4,7 @@
 #
 # The katamari journal namespace forwarder of a user-unit host, installed as
 # ~/.local/libexec/sparrow/katamari-journal-spool (deploy/README.md, "User-unit hosts").
-# Follow one unit in the katamari journal namespace and spool it as JSON Lines in ten-minute files for sparrow-ship.
+# Follow one unit in the katamari journal namespace and spool it as JSON Lines in ten-minute files for sparrow-ship-files.
 # Usage: katamari-journal-spool UNIT SPOOL_DIR CURSOR_FILE
 # The bucket comes from the entry's own timestamp, so a backfill lands in the right files.
 set -euo pipefail

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The shipper's configuration, read from `ship.toml`.
+//! The shipper's configuration, read from `ship-files.toml`.
 
 use crate::Error;
 use serde::Deserialize;
@@ -38,6 +38,10 @@ pub struct Source {
     /// File names never read.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Delete each finished file once the intake has acknowledged every byte of it. The source
+    /// must not be `daily`, whose newest file is still appended to.
+    #[serde(default)]
+    pub delete_acknowledged: bool,
 }
 
 /// The shipper's configuration.
@@ -52,7 +56,8 @@ pub struct Config {
     pub max_chunk_bytes: usize,
     /// Largest chunk sent at once, in records, for line formats.
     pub max_chunk_lines: usize,
-    /// Directories another shipper owns. No source may lie under one, so no file ships twice.
+    /// The daemon's consume roots. No source may lie under one, so no record reaches the store
+    /// twice.
     #[serde(default)]
     pub reserved_roots: Vec<PathBuf>,
     /// The producer sources, in order.
@@ -100,7 +105,7 @@ impl Config {
                 .find(|root| source.dir.starts_with(root))
             {
                 return Err(Error::Config(format!(
-                    "source {}: directory {} lies under {}, which another shipper owns",
+                    "source {}: directory {} lies under {}, a reserved consume root",
                     source.name,
                     source.dir.display(),
                     root.display()
@@ -110,6 +115,12 @@ impl Config {
                 return Err(Error::Config(format!(
                     "source {}: a daily source is followed by offset, so its format {} must be a line format",
                     source.name, source.format
+                )));
+            }
+            if source.delete_acknowledged && source.rule == Rule::Daily {
+                return Err(Error::Config(format!(
+                    "source {}: delete_acknowledged needs a finished-file rule, not daily",
+                    source.name
                 )));
             }
             if self.sources[..index]
