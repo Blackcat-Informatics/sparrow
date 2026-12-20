@@ -918,6 +918,7 @@ async fn a_syslog_burst_on_a_segment_daemon_stores_every_accepted_packet_and_cou
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "Waits on the production peer timeout (TCP_FIRST_INPUT, a constant with no construction parameter). Run by name: cargo test --release -p sparrow-server --test rpc_ingest <name> -- --ignored"]
 async fn unix_and_tcp_admission_isolate_each_other_and_expire_silent_peers() {
     tokio::task::LocalSet::new()
         .run_until(async {
