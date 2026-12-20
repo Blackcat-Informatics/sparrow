@@ -2370,7 +2370,13 @@ impl Store {
             let mut batch = WriteBatch::default();
             batch.put(tail::KEY, encoded);
             writer.admit_import_batch(&batch)?;
-            writer.commit(batch)?;
+            // Buffered: the row reaches the WAL without a sync and becomes durable on the
+            // buffered flush interval. A crash between the segment sync and that flush leaves
+            // the records without their generation row; the loss is counted, not silent.
+            let pending = random_id("tail-checkpoint")?;
+            writer
+                .apply(batch, Some(&pending), None)
+                .map_err(Error::from)?;
         }
         if let Some(row) = prepared.unrecorded {
             self.unlocked.tail_evidence.published(

@@ -60,10 +60,16 @@ database snapshot and takes no writer lock for it. Tail checkpoints are describe
 Tail origins are the one exception to the no-database-write rule. The tail checkpoint is one
 shared database row that the tail reader and the replay check read, and the file forwarders
 carry most of the traffic, so a tail batch is appended to the segment store first and its
-checkpoint row is committed to the database after the append. A batch the checkpoint refuses,
-a replay among them, is refused with `CONFLICT` before anything is appended. A crash between
-the append and the commit leaves the checkpoint behind the segment, and the retry appends the
-records again.
+checkpoint row is written to the database after the append, buffered: the row is not synced by
+its request and becomes durable on the buffered flush interval. A batch the checkpoint refuses,
+a replay among them, is refused with `CONFLICT` before anything is appended.
+
+A crash before the buffered flush leaves the stored checkpoint at its last durable row, so the
+file is read again from that row. The records read since that row can be stored a second time:
+the duplicate is at most the records read since the last durable row. When no row of a file
+was ever durable, the whole file is read again from its start. No record is lost by this path,
+and the stored format does not change. The in-memory count of unrecorded tails does not survive
+a restart, so a restart does not report these duplicates.
 
 A scratch daemon answers `recordsSearch` by an exhaustive scan of its segment store, one
 segment at a time, with no index. A record's identity is `segment:<sequence>:<ordinal>`, the
