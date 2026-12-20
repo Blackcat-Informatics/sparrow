@@ -25911,3 +25911,344 @@ fn a_caller_identifier_reaches_its_attempts_through_exact_field_lookup() {
         "the literal also matches att-10"
     );
 }
+
+/// Import and publish one JSON document of `size` bytes with distinct chunks,
+/// optionally under a lowered raw-record ceiling.
+fn json_document(
+    dir: &std::path::Path,
+    ceiling: Option<u64>,
+    size: usize,
+) -> (Store, sparrow_core::Artifact, Vec<u8>) {
+    let chunk = sparrow_core::IMPORT_CHUNK_BYTES;
+    let mut settings = config();
+    settings.disk_budget = 512 * 1024 * 1024;
+    let store = Store::open(dir, settings).unwrap();
+    if let Some(ceiling) = ceiling {
+        store.split_raw_records_above(ceiling).unwrap();
+    }
+    let mut input = b"{\"message\":\"".to_vec();
+    let start = input.len();
+    input.resize(size - 3, b'x');
+    for (index, piece) in input[start..].chunks_mut(chunk).enumerate() {
+        let marker = purrdf_hash::hex::encode(&(index as u64).to_le_bytes());
+        piece[..marker.len()].copy_from_slice(marker.as_bytes());
+    }
+    input.extend_from_slice(b"\"}\n");
+    let manifest = stage_fixture(&store, "json-document", "json", &input);
+    for ordinal in 0..manifest.layout_records {
+        let prepared = (0..64).any(|_| {
+            store
+                .import_prepare_record(&manifest.id, ordinal, 0)
+                .unwrap()
+                .prepared_records
+                > ordinal
+        });
+        assert!(prepared, "raw record {ordinal} prepares in bounded steps");
+    }
+    let artifact = store.import_publish(&manifest.id, 0).unwrap();
+    (store, artifact, input)
+}
+
+/// Lay out one 50 MiB JSON document under the smallest raw-record ceiling, which
+/// splits it into three raw records, then publish it.
+fn split_document(dir: &std::path::Path) -> (Store, sparrow_core::Artifact, Vec<u8>) {
+    let ceiling = 32 * 1024 * 1024 + sparrow_core::IMPORT_CHUNK_BYTES as u64;
+    let (store, artifact, input) = json_document(dir, Some(ceiling), 50 * 1024 * 1024);
+    // What the store advertises is the split the layout below enforced (#280, OR-C).
+    assert_eq!(
+        store.properties().unwrap()["max_raw_record_bytes"],
+        ceiling.to_string()
+    );
+    let piece = ceiling - 16 * 1024 * 1024;
+    let bounds: Vec<_> = artifact
+        .record_ids
+        .iter()
+        .map(|id| store.record(id).unwrap())
+        .map(|record| (record.byte_start, record.byte_end))
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            (0, piece),
+            (piece, 2 * piece),
+            (2 * piece, input.len() as u64)
+        ]
+    );
+    (store, artifact, input)
+}
+
+#[test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
+fn rdf_record_view_charges_a_large_raw_record_row_by_its_measured_length() {
+    use purrdf_lex::json::record::ToJson;
+    let dir = tempfile::tempdir().unwrap();
+    // One 45 MiB document stays a single raw record of 721 chunks. Its catalog
+    // row exceeds the fixed bound the view once derived from a 16 MiB limit.
+    let (store, artifact, _) = json_document(dir.path(), None, 45 * 1024 * 1024);
+    let id = artifact.record_ids[0].clone();
+    let row = purrdf_lex::json::write_compact(&store.record(&id).unwrap().to_json()).len();
+    assert!(row > (16 * 1024 * 1024 / sparrow_core::IMPORT_CHUNK_BYTES + 1) * 128 + 8192);
+    let metadata = sparrow_core::RdfGraphLayers {
+        metadata: true,
+        diagnostic: false,
+        content: false,
+    };
+    store
+        .with_rdf_record_layers(&[id], metadata, 1, Default::default(), |_| ())
+        .unwrap();
+}
+
+#[test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
+fn split_raw_document_reads_back_exactly_and_both_expires_and_evicts() {
+    use sparrow_core::EvictionLimits;
+    // A pass budget below the whole document's 801 chunks, above each piece's.
+    let limits = EvictionLimits {
+        max_payload_refs: 600,
+        ..EvictionLimits::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (store, artifact, input) = split_document(dir.path());
+    let window = 1024 * 1024;
+    for offset in (0..input.len()).step_by(window) {
+        let length = window.min(input.len() - offset);
+        assert_eq!(
+            store.bytes(&artifact.id, offset as u64, length, 1).unwrap(),
+            input[offset..offset + length]
+        );
+    }
+    let refused = store
+        .import_begin(
+            "too-large",
+            "oversized",
+            "json",
+            sparrow_core::MAX_IMPORT_BYTES + 1,
+            &artifact.payload_id,
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "INVALID_ARGUMENT");
+    assert!(refused.message.contains("split the input"));
+    let mut expired = 0;
+    let drained = (0..64).any(|_| {
+        let report = store.expire_bounded(30 * DAY, limits).unwrap();
+        expired += report.records;
+        !report.continuation
+    });
+    assert!(drained && expired == 3, "{expired} records expired");
+    assert_eq!(
+        store.bytes(&artifact.id, 0, 1, 30 * DAY).unwrap_err().code,
+        "EVIDENCE_UNAVAILABLE"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, artifact, _) = split_document(dir.path());
+    let mut evicted = 0;
+    let drained = (0..64).any(|_| {
+        let report = store.evict_oldest(1, limits).unwrap();
+        evicted += report.records.len();
+        !report.continuation && report.pending_manifest_refs == 0
+    });
+    assert!(drained && evicted == 3, "{evicted} records evicted");
+    assert_eq!(
+        store.bytes(&artifact.id, 0, 1, 1).unwrap_err().code,
+        "EVIDENCE_UNAVAILABLE"
+    );
+}
+
+#[test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
+fn oversized_documents_keep_bytes_with_declared_projection_limits_or_nonapplicability() {
+    let input = oversized_jsonl_fixture();
+    for format in ["json", "markdown", "opaque"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), config()).unwrap();
+        let manifest = stage_fixture(&store, format, format, &input);
+        let mut expected = 0;
+        loop {
+            let progress = store
+                .import_prepare_record(&manifest.id, expected, 1)
+                .unwrap();
+            expected = progress.prepared_records;
+            if expected == progress.total_records {
+                break;
+            }
+        }
+        let artifact = store.import_publish(&manifest.id, 1).unwrap();
+        assert_eq!(artifact.record_ids.len(), 1);
+        let rdf = store.rdf_inspect(&artifact.record_ids[0], 1).unwrap();
+        assert_eq!(
+            rdf["state"].as_str(),
+            Some(if format == "opaque" {
+                "not_applicable"
+            } else {
+                "failed"
+            })
+        );
+        if format == "markdown" {
+            assert!(
+                rdf["diagnostic"]
+                    .as_str()
+                    .unwrap()
+                    .contains("materialization bound")
+            );
+        }
+        let scope = sparrow_core::QueryScope {
+            selection: sparrow_core::QuerySelection::Live,
+            source: Some("oversized".into()),
+            sources: None,
+            diagnostics: Default::default(),
+            require_complete_index: false,
+            received_from: 0,
+            received_before: 10,
+            limit: 10,
+            scan_budget: 100,
+        };
+        let text = store.text_query(&scope, "marker", 1).unwrap();
+        assert_eq!(
+            text["text_coverage"][if format == "opaque" {
+                "not_applicable"
+            } else {
+                "failed_or_incomplete"
+            }]
+            .as_str(),
+            Some("1")
+        );
+        for (index, bytes) in input.chunks(1024 * 1024).enumerate() {
+            assert_eq!(
+                store
+                    .bytes(
+                        &artifact.record_ids[0],
+                        (index * 1024 * 1024) as u64,
+                        bytes.len(),
+                        1
+                    )
+                    .unwrap(),
+                bytes
+            );
+        }
+        while store.import_reclaim(2 * DAY).unwrap() != 0 {}
+        store.expire(31 * DAY).unwrap();
+        assert_eq!(
+            store.status(31 * DAY).unwrap()["unique_payload_chunks"].as_str(),
+            Some("0")
+        );
+    }
+}
+
+#[test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
+fn source_time_registry_has_an_exact_admission_ceiling() {
+    use purrdf_lex::json::record::ToJson;
+    use sparrow_core::TimeRepresentation;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    for index in 0..1024 {
+        store
+            .define_time_profile(
+                &format!("source-{index}"),
+                "/t",
+                TimeRepresentation::UnixMillis,
+            )
+            .unwrap();
+    }
+    // #238: nothing ever removes a mapping row, so no slot frees and a retry could never
+    // succeed; the answer must not be a retryable code. The old answer was RESOURCE_LIMIT.
+    let refused = store
+        .define_time_profile("overflow", "/t", TimeRepresentation::UnixMillis)
+        .unwrap_err();
+    assert_eq!(refused.code, "INVALID_ARGUMENT");
+    assert_eq!(refused.to_json()["retryable"].as_bool(), Some(false));
+    assert!(store.time_profile("overflow").unwrap().is_none());
+    assert!(
+        store
+            .define_time_profile("source-0", "/t", TimeRepresentation::UnixMillis)
+            .is_ok()
+    );
+}
+
+/// INVARIANT (#227): the 1025th distinct source on the event route is taken, never refused.
+/// The old code answered a retryable RESOURCE_LIMIT, which made the client hold the batch and
+/// stall every batch behind it. The records carry unknown time (`no_profile`), the source's
+/// loss is counted by name, a retry of the same request returns the same artifact and counts
+/// nothing more, and a source that already has a mapping keeps it.
+#[test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
+fn event_batch_from_a_source_past_the_mapping_ceiling_is_taken_and_counted() {
+    use sparrow_core::{Durability, EventTime, LostStreamKind, ProducerBatch, TimeRepresentation};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    for index in 0..1024 {
+        store
+            .define_time_profile(
+                &format!("source-{index}"),
+                "/event_time",
+                TimeRepresentation::UnixMillis,
+            )
+            .unwrap();
+    }
+    let events = b"{\"event_time\":1000}\n{\"event_time\":1001}\n";
+    let batch = ProducerBatch {
+        instance: [9; 16],
+        sequences: vec![1, 2],
+    };
+    let ingest = |request: &str, source: &str| {
+        store.ingest_events(
+            request,
+            source,
+            events,
+            &batch,
+            None,
+            5,
+            Durability::Durable,
+        )
+    };
+    let taken = ingest("late", "overflow").unwrap();
+    assert_eq!(taken.record_ids.len(), 2);
+    for id in &taken.record_ids {
+        assert!(matches!(
+            store.record(id).unwrap().event_time,
+            EventTime::Unknown { ref reason, profile_id: None } if reason == "no_profile"
+        ));
+    }
+    assert!(store.time_profile("overflow").unwrap().is_none());
+    let loss = store.source_time_evidence_loss();
+    assert_eq!(loss.named.len(), 1);
+    let row = &loss.named[0];
+    assert_eq!(
+        (row.kind, row.source.as_str(), row.instance.as_str()),
+        (LostStreamKind::SourceTime, "overflow", "")
+    );
+    assert_eq!((row.batches, row.events), (1, 2));
+    assert_eq!(ingest("late", "overflow").unwrap().id, taken.id);
+    assert_eq!(store.source_time_evidence_loss().total_events, 2);
+    // #238: the first batch past the ceiling saw the registry full by walking its rows; the
+    // registry never shrinks, so later batches past it must not walk 1024 rows again under the
+    // writer lock. The old code walked once per batch.
+    let walks = store.registry_walks().unwrap();
+    ingest("later", "overflow-two").unwrap();
+    ingest("latest", "overflow-three").unwrap();
+    assert_eq!(store.registry_walks().unwrap(), walks);
+    assert_eq!(store.source_time_evidence_loss().total_events, 6);
+    let mapped_batch = ProducerBatch {
+        instance: [9; 16],
+        sequences: vec![3, 4],
+    };
+    let mapped = store
+        .ingest_events(
+            "mapped",
+            "source-0",
+            events,
+            &mapped_batch,
+            None,
+            6,
+            Durability::Durable,
+        )
+        .unwrap();
+    assert!(matches!(
+        store.record(&mapped.record_ids[0]).unwrap().event_time,
+        EventTime::Known { millis: 1000, .. }
+    ));
+    assert_eq!(store.source_time_evidence_loss().total_events, 6);
+    assert_eq!(store.stream_evidence_loss().total_events, 0);
+}

@@ -78,6 +78,7 @@ make fmt            # apply rustfmt
 make census         # local duplicate baseline
 make census-cross   # report policy findings against the pinned PurRDF source
 make build-runtime  # release build of the server and client binaries
+make test-long      # the tests excluded from make check for their run time
 ```
 
 `make check` is the whole gate. It runs the checks that need no build first: the
@@ -87,6 +88,8 @@ admitted. The gate then checks the build with release-profile Clippy over every
 target and each shipped crate with warnings denied, and runs the release test
 suite. `make all` runs the same gate. Release builds of RocksDB are slow the
 first time. Later runs reuse the target directory.
+
+Tests whose run time exceeds the gate budget carry `#[ignore]` and are excluded from `make check`. `make test-long` runs every one of them by exact name in release; run it when a change touches their behaviour.
 
 The gate builds and tests the release profile because the release profile is
 what ships. The debug-profile test suite is not a gate. A test that passes in

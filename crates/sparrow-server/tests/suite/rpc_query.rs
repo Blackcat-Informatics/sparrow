@@ -1836,6 +1836,7 @@ async fn json_pages_replay_cli_mcp_counts_and_occurrences_and_bind_operations() 
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
 async fn large_json_disk_pages_share_tcp_unix_cli_mcp_and_typed_limits() {
     use purrdf_lex::json::Object;
     tokio::task::LocalSet::new()
@@ -3761,6 +3762,7 @@ async fn shipper_reaps_an_over_bound_file_only_after_its_ordered_manifest_matche
 /// INVARIANT (#499): the shipped CLI retains the completed file, resumes after an
 /// interrupted publication without duplicating parts, and returns one reconstructible manifest.
 #[tokio::test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
 async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -3850,6 +3852,7 @@ async fn cli_ingest_resumes_ordered_parts_and_keeps_ordinary_receipts() {
 /// A direct CLI file set resumes a physically reclaimed, unaccepted part without
 /// publishing the certified prefix again or moving the original source.
 #[tokio::test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
 async fn cli_ingest_reoffers_a_reclaimed_part_and_preserves_its_certified_prefix() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -4029,6 +4032,7 @@ async fn the_cli_reports_the_current_availability_of_ordered_part_sets() {
 /// held for its format: its parts are stored opaque, so nothing parses a fragment, and the
 /// manifest keeps the original format.
 #[tokio::test]
+#[ignore = "excluded from make check for its run time; run it with make test-long"]
 async fn over_bound_non_line_consume_file_is_taken_as_opaque_parts() {
     tokio::task::LocalSet::new()
         .run_until(async {
