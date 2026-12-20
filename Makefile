@@ -113,9 +113,16 @@ census: tools-check census-tool-check
 census-cross: tools-check census-tool-check
 	@$(CENSUS_PINNED_CHECK)
 
+# The pinned check reads the workspace's sources, the helper ledger, the lock and the pin. It runs
+# only when one of those differs from CENSUS_BASE; otherwise it is skipped with one printed line.
+# A failing git comparison runs the check, so an unknown base never skips it.
+CENSUS_BASE ?= main
+CENSUS_INPUTS := crates Cargo.toml Cargo.lock helpers-ledger.ttl registry
 census-check: tools-check census-tool-check
 	$(CENSUS) self-test
-	@$(CENSUS_PINNED_CHECK)
+	@if git diff --quiet $(CENSUS_BASE) -- $(CENSUS_INPUTS) 2>/dev/null; then \
+		echo "census-check: pinned reference check skipped; no census input differs from $(CENSUS_BASE)"; \
+	else $(CENSUS_PINNED_CHECK); fi
 
 # Git 2.54's additive hooks preserve existing Stage and repository hooks.
 install-hooks:
