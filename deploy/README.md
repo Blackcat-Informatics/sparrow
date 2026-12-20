@@ -22,29 +22,43 @@ document.
 
 ## Window: first start on an empty segment store
 
-`deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]` starts the daemon
-on a new segment store and then enables the file shipper's timer. `deploy/window-revert.sh --rev
-REV` restores the state the start recorded. REV is the seven-character revision the start printed.
+The window starts the daemon alone, on a new segment store beside the existing one. It does not
+install or enable the file shipper, and it does not change `sparrow.service`.
+
+`deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]` requires:
+
+- `--store DIR`: an absent directory on the volume for the new store. The daemon's `data_dir` and
+  its private socket `DIR/rpc.sock` are both under it. The store holds its segments in `DIR/segments`.
+- `--archive DIR`: a directory on an NFS mount, written to the `[archive]` table.
+- `--rev REV`: the commit whose `bin/` candidates `make install-bin` built; the tree must be clean.
+- `--previous IMAGE`: optional. It names a daemon image to keep as the previous daemon instead of
+  the one installed under `~/.local/libexec/sparrow/sparrowd`.
+
+The generated `~/.config/sparrow/server.toml` is the live file with the new `socket_path`,
+`data_dir`, `segment_store_path` and `[archive] dir`, without its `[[consume]]` tables and without
+`rpc_tcp_address`, `ingest_socket_path` and `ingest_socket_gid`. A user-unit daemon cannot bind
+TCP 518 or the system-owned ingest directory, so the window serves the private socket only. The
+generated file passes the candidate's `sparrowd --check-config` before any change.
 
 Before its first change, the start records the pre-window state in
-`~/.local/libexec/sparrow/window-REV.state`: whether a daemon image was installed under
-`~/.local/libexec/sparrow/sparrowd`, and whether the shipper's units were installed. It keeps the
-configuration as `server.toml.before-REV` and any installed image as `sparrowd.before-REV`.
-`--previous` names a different image to keep instead.
+`~/.local/libexec/sparrow/window-REV.state`: whether a daemon image was installed, and the target of
+`~/.local/bin/sparrow`, or `absent`. It keeps the configuration as `server.toml.before-REV` and any
+installed image as `sparrowd.before-REV`. The start then waits up to 60 seconds for the socket
+(`SPARROW_WINDOW_SOCKET_WAIT` overrides it) and checks that `sparrow.service` is active.
 
-The way back reads that record and refuses to stop anything when it is missing:
+Any failure after the first change runs `deploy/window-revert.sh --rev REV`, so a daemon that exits at
+start is stopped and the recorded state is restored without a second command.
 
-- When a daemon image was installed, the revert stops the candidate, restores the configuration and
-  the image, and starts the previous daemon.
-- When no image was installed, the revert stops the candidate, restores the configuration, removes
-  the installed candidate names, the `sparrow` link and the shipper units the start added, and
-  leaves `sparrow.service` inactive.
+`deploy/window-revert.sh --rev REV` restores that state: the configuration, the daemon image when one
+was installed (and starts it), the sparrow link, and the failed state of `sparrow.service`. It
+removes the revision-qualified candidate names the start installed. The new store is kept.
 
-`deploy/tests/window-rehearsal.sh` runs both cases against stub images and a stub `systemctl`.
+On this host today no `sparrowd` is installed under `~/.local/libexec/sparrow/`, so the record says
+`daemon=absent`. The way back then leaves `sparrow.service` inactive and restores the sparrow link
+to its previous target.
 
-The start writes `~/.config/sparrow/server.toml` from the live file with the new store and archive,
-without its development consume watches, and checks it with the candidate's `--check-config` before
-any change. The shipper's configuration is checked with its `--check` the same way.
+`deploy/tests/window-rehearsal.sh` runs four cases against stub images and a stub `systemctl`: a
+daemon image installed or absent, each with a daemon that binds its socket and one that never does.
 
 ## Shard release
 
