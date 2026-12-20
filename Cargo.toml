@@ -59,5 +59,11 @@ undocumented_unsafe_blocks = "warn"
 
 # The integration-test package builds at opt-level 1 so each of its targets runs its tests
 # within the gate's per-test bound. The production crates keep the release profile.
+# The daemon builds the text analyzer from the lexicon artifacts before it opens the store, and a test
+# starts one daemon per test. Dependencies are optimized in dev and test builds, so that build and the
+# CBOR, hashing and collection code under it run at opt-level 2; workspace crates stay at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release.package.sparrow-rpc-tests]
 opt-level = 1

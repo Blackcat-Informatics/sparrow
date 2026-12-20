@@ -45,6 +45,8 @@ capnp-rpc.workspace = true
 futures.workspace = true
 log.workspace = true
 sparrow-test-support.workspace = true
+# The shipper's daemon intake drives the real import path in one test.
+sparrow-ship = { path = "../../sparrow-ship" }
 toml.workspace = true
 tracing-subscriber.workspace = true
 rustix = { workspace = true, features = ["process", "net"] }

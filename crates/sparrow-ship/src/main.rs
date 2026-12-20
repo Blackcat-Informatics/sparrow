@@ -48,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         oversize_pieces = pass.oversize_pieces,
         files_deleted = pass.files_deleted,
         sources_skipped = pass.sources_skipped,
+        budget_reached = pass.budget_reached,
         "shipping pass finished"
     );
     Ok(())

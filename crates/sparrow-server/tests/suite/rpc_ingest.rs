@@ -2481,3 +2481,35 @@ async fn daemon_pressure_worker_evicts_only_after_its_segment_is_written() {
         drop(daemon);
     }).await;
 }
+
+/// INVARIANT: a document the shipper offers through its daemon intake reaches the store whole,
+/// and the shipper advances only when the daemon acknowledges every byte. The document is
+/// large enough for the streamed import to take several reads.
+#[test]
+fn a_document_streams_through_the_daemon_import_as_one_acknowledged_artifact() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("store");
+    let socket = data.join("rpc.sock");
+    let config = write_server_config(dir.path(), &data, &socket);
+    let (_daemon, client) = local.block_on(&runtime, async {
+        let daemon = start(&config, &socket).await;
+        let client = sparrow_client::Client::connect_producer(&sparrow_client::Endpoint::Unix(
+            socket.clone(),
+        ))
+        .await
+        .unwrap();
+        (daemon, client)
+    });
+    let document = dir.path().join("report.json");
+    let body = format!("{{\"rows\":[{}]}}", vec!["7"; 150_000].join(","));
+    std::fs::write(&document, &body).unwrap();
+    let mut file = std::fs::File::open(&document).unwrap();
+    let intake = sparrow_ship::daemon::DaemonIntake::new(&client, &local, &runtime);
+    sparrow_ship::sink::Intake::ingest_file(&intake, "report-0-len", "report", "json", &mut file)
+        .unwrap();
+}

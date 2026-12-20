@@ -544,14 +544,24 @@ format and one finishing rule:
 - `settled`: written-once documents, finished once the file has been quiet for `settle_seconds`.
 
 Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
-`max_chunk_lines`, each ending on a record boundary; a partial last line of a followed file waits
-for its newline, and a finished file's unterminated last record ships with it. A pass ships each
-due file up to the size it had when the pass listed it: it reads a line-format file one
-`max_chunk_bytes` window at a time, so its memory stays bounded by one window, and no record is cut
-where a window ends. Document formats (`json` and the others) ship whole once the file is
-finished: the file streams from its first byte through the daemon's resumable import, so a
-document's size does not set the shipper's memory. A document that grows after it was shipped is
-shipped again whole as a new document, since its tail alone is not one. The shipper keeps one checkpoint per file in `state_dir`: the
+`max_chunk_lines`, each ending on a record boundary. A pass reads a line-format file one
+`max_chunk_bytes` window at a time, up to the size the file had when the pass listed it, so its memory
+stays bounded by one window. A partial last line of a followed file waits for its newline, and a
+finished file's unterminated last record ships with it. A record longer than `max_chunk_bytes` is cut at
+the window boundary and sent as an oversize piece, which the pass counts in `oversize_pieces`; set
+`max_chunk_bytes` above the longest record of each source. The shipped example sets 64 MiB.
+
+Document formats (`json` and the others) ship whole once the file is finished. The file streams from its
+first byte through the daemon's resumable import, so a document's size does not set the shipper's memory.
+The shipper advances past a document only when the daemon's receipt acknowledges the measured length of
+the file. A document that grows after it was shipped is shipped again whole as a new document, since its
+tail alone is not one.
+
+`max_pass_bytes` is required. A pass stops before the next window or document once it has shipped that
+many bytes, sets `budget_reached` in its log line, and leaves the rest to the next pass. A pass can exceed
+the budget by one window or one document.
+
+The shipper keeps one checkpoint per file in `state_dir`: the
 file's device, inode and the first byte the intake has not accepted. The checkpoint moves past a
 chunk only after the intake accepts it, so a refused chunk is offered again on the next pass under
 the same request identity. A file replaced under the same name is a new file and is read from its
