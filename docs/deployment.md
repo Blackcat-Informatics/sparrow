@@ -558,26 +558,36 @@ first byte; a file that shrinks under its checkpoint is counted as a truncation 
 
 On the pass where a finished file's checkpoint names its device and inode and its offset equals the
 file's size, the shipper renames the file to `.reaping-NAME` in the same directory and moves its
-checkpoint with it. On the next pass it deletes the set-aside file only if its device, inode and size
-still match that checkpoint, and removes the checkpoint with it; the pass counts the delete in
-`files_deleted`. If the set-aside file has grown, the shipper renames it back to `NAME`, so the
-appended bytes ship from the checkpoint and the file is set aside again once they are acknowledged.
-If `NAME` exists again by then, the set-aside file stays and a warning names it.
+checkpoint with it. An empty file needs no checkpoint and is set aside the same way. No file is
+deleted on the pass that first sets it aside. While a `.reaping-NAME` exists, a new `NAME` waits.
 
-The window that remains is a writer that holds the old inode open across both passes: an append to
-it after the second check reaches a file that is then deleted, and the line is lost. Nothing in the
-shipper counts that loss; `files_deleted` counts deletes, not appends. A writer that reopens its
-file by name after the rename creates a new file, which ships whole.
+At the start of each source on a later pass, the shipper settles every set-aside file:
 
-The delete follows the intake's receipt, and the segment route syncs on an interval, so a host
-crash inside that interval can lose the last interval of bytes already shipped. The daemon's count
-of records of unknown durability is the only account of that loss.
+- If its device, inode and size still match its checkpoint, it is deleted with its checkpoint, and
+  the pass counts the delete in `files_deleted`.
+- If it has grown, its bytes past the checkpoint ship under its source once it is finished by the
+  source's rule, and the checkpoint moves past each accepted chunk. It is deleted on a later pass by
+  the same two checks. This holds whether or not `NAME` exists again.
+- If it has no checkpoint, which a stop between the rename and the checkpoint's save leaves, it gets
+  its name back by a hard link that never replaces another file, ships from its checkpoint under
+  `NAME` (or from its first byte when it has none), and is set aside again. If another file holds
+  `NAME`, it stays and a warning names it on each pass.
+
+A source whose directory does not exist is skipped with a warning naming it, and counted in the
+pass's `sources_skipped`; the other sources still run.
+
+Two losses remain. A writer that holds the old inode open across both passes can append after the
+second check to a file that is then deleted; nothing counts that loss, since `files_deleted` counts
+deletes, not appends. A writer that reopens its file by name after the rename creates a new file,
+which ships whole. The delete follows the intake's receipt, and the segment store syncs on an
+interval, so a host crash inside that interval can lose the last interval of bytes already shipped;
+the daemon's count of records of unknown durability is the only account of that loss.
 
 `reserved_roots` lists the daemon's consume roots; the shipper refuses a source that lies under one,
 so no record reaches the store twice. `sparrow-ship-files --check CONFIG` validates a configuration
 and exits nonzero on any refusal, before anything ships. Each pass logs one `shipping pass finished`
-line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`, `oversize_pieces` and
-`files_deleted`.
+line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`, `oversize_pieces`,
+`files_deleted` and `sources_skipped`.
 
 The shipper runs as the user unit `sparrow-ship-files.service`, started by
 `sparrow-ship-files.timer` five minutes after boot and five minutes after each run.

@@ -124,9 +124,11 @@ never written in place.
 - Leaves: one source added, and the entry file.
 - Effect: a bucket ships `settle_seconds` (900) after its last write, plus one shipper run. Once the intake has
   acknowledged a file's last byte, the shipper sets the file aside and, on the next pass, deletes it with its checkpoint.
-  The pass's `files_deleted` field in `journalctl --user -u sparrow-ship-files.service` counts the deletes. The window
-  of that delete, and a host crash inside the sync interval, are stated in
-  [docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files); the journal keeps each line until it rotates.
+  The pass's `files_deleted` field in `journalctl --user -u sparrow-ship-files.service` counts the deletes, and
+  `sources_skipped` counts a source whose directory does not exist yet. A writer that holds a file open across both
+  passes can lose an append that nothing counts, and a host crash inside the segment store's sync interval can lose
+  bytes already shipped, counted only by the daemon's count of records of unknown durability; see
+  [docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files). The journal keeps each line until it rotates.
 - Undo: build a candidate from the live file with the entry removed. The entry must be found exactly once, or the
   candidate is not written:
 
