@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! The shipper's checkpoints: for each file, the identity it was read under and the byte
+//! offset up to which its records were accepted.
+
+use crate::Error;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Where the shipper stopped in one file. The file identity is its device and inode, so a
+/// rotated file under the same name starts again at its first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// The device the file was read on.
+    pub dev: u64,
+    /// The inode the file was read under.
+    pub ino: u64,
+    /// The first byte not yet accepted by intake.
+    pub offset: u64,
+}
+
+const FILE: &str = "checkpoints.toml";
+
+/// Every source's checkpoints, persisted in the state directory.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Checkpoints {
+    #[serde(skip)]
+    state_dir: PathBuf,
+    #[serde(default)]
+    sources: BTreeMap<String, BTreeMap<String, Cursor>>,
+}
+
+impl Checkpoints {
+    /// Load the checkpoints in `state_dir`, or start empty when there are none.
+    ///
+    /// # Errors
+    /// [`Error::Io`] when the file cannot be read; [`Error::Checkpoint`] when it does not
+    /// parse. A checkpoint that does not parse is never overwritten.
+    pub fn load(state_dir: &Path) -> Result<Self, Error> {
+        let path = state_dir.join(FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    state_dir: state_dir.to_path_buf(),
+                    ..Self::default()
+                });
+            }
+            Err(source) => return Err(Error::Io { path, source }),
+        };
+        let mut loaded: Self = toml::from_str(&text).map_err(|error| Error::Checkpoint {
+            path: path.clone(),
+            detail: error.to_string(),
+        })?;
+        loaded.state_dir = state_dir.to_path_buf();
+        Ok(loaded)
+    }
+
+    /// The checkpoint for `file` in `source`, if one exists.
+    #[must_use]
+    pub fn cursor(&self, source: &str, file: &str) -> Option<Cursor> {
+        self.sources.get(source)?.get(file).copied()
+    }
+
+    /// Record `cursor` for `file` in `source`. Not persisted until [`Checkpoints::save`].
+    pub fn set(&mut self, source: &str, file: &str, cursor: Cursor) {
+        self.sources
+            .entry(source.to_owned())
+            .or_default()
+            .insert(file.to_owned(), cursor);
+    }
+
+    /// Persist every checkpoint, replacing the file atomically.
+    ///
+    /// # Errors
+    /// [`Error::Io`] when the state directory or the file cannot be written.
+    pub fn save(&self) -> Result<(), Error> {
+        std::fs::create_dir_all(&self.state_dir).map_err(|source| Error::Io {
+            path: self.state_dir.clone(),
+            source,
+        })?;
+        let path = self.state_dir.join(FILE);
+        let temporary = self.state_dir.join(format!("{FILE}.tmp"));
+        let text = toml::to_string(self).map_err(|error| Error::Config(error.to_string()))?;
+        std::fs::write(&temporary, text).map_err(|source| Error::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+        std::fs::rename(&temporary, &path).map_err(|source| Error::Io { path, source })
+    }
+}

@@ -1331,6 +1331,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparrow-ship"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "sparrow-client",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "sparrow-test-support"
 version = "0.3.0"
 dependencies = [

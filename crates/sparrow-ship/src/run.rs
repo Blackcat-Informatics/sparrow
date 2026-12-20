@@ -1,0 +1,401 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! One pass over the configured sources: read each due file's complete records past its
+//! checkpoint, offer them to intake, and move the checkpoint past each accepted chunk.
+
+use crate::collector::{self, Collector};
+use crate::config::{Config, Source};
+use crate::cursor::{Checkpoints, Cursor};
+use crate::pattern;
+use crate::sink::Intake;
+use crate::{Error, split};
+use std::fs::{self, File, Metadata};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// What one pass did. Every field counts events the operator reads from the log, so a loss or
+/// a retry is visible rather than silent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Chunks intake accepted during this pass.
+    pub chunks_sent: u64,
+    /// Bytes of records intake accepted during this pass.
+    pub bytes_sent: u64,
+    /// Chunks intake refused. Each is offered again on a later pass.
+    pub chunks_refused: u64,
+    /// Files that shrank under their checkpoint and were read again from the start.
+    pub truncations: u64,
+    /// Windows that held no complete record and were sent as one oversize piece.
+    pub oversize_pieces: u64,
+}
+
+/// Formats whose records are lines. Any other format is a document and ships whole, once its
+/// file is finished.
+pub(crate) fn is_line_format(format: &str) -> bool {
+    matches!(format, "jsonl" | "log" | "text" | "syslog")
+}
+
+/// Run one pass over every source at Unix time `now` (seconds).
+///
+/// # Errors
+/// [`Error::Io`] when a source directory or a source file cannot be read, and the errors of
+/// [`Checkpoints::save`]. A chunk intake refuses is not an error: it is counted in the
+/// returned [`Pass`].
+pub fn run_pass(
+    config: &Config,
+    intake: &dyn Intake,
+    checkpoints: &mut Checkpoints,
+    now: u64,
+) -> Result<Pass, Error> {
+    let mut pass = Pass::default();
+    for source in &config.sources {
+        for (path, meta) in candidates(source)? {
+            let name = file_name(&path);
+            let manifest = path
+                .with_file_name(format!("{name}.manifest.json"))
+                .is_file();
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |age| age.as_secs());
+            if !collector::finished(source.rule, source.settle_seconds, modified, now, manifest) {
+                continue;
+            }
+            ship_file(config, source, intake, checkpoints, &path, &meta, &mut pass)?;
+        }
+    }
+    Ok(pass)
+}
+
+/// The regular, visible files of `source` that its pattern and exclusions admit, by name.
+fn candidates(source: &Source) -> Result<Vec<(PathBuf, Metadata)>, Error> {
+    let entries = fs::read_dir(&source.dir).map_err(|error| Error::Io {
+        path: source.dir.clone(),
+        source: error,
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| Error::Io {
+            path: source.dir.clone(),
+            source: error,
+        })?;
+        let path = entry.path();
+        let name = file_name(&path);
+        if name.starts_with('.')
+            || source.exclude.contains(&name)
+            || !pattern::matches(&source.pattern, &name)
+        {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|error| Error::Io {
+            path: path.clone(),
+            source: error,
+        })?;
+        if meta.is_file() {
+            files.push((path, meta));
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
+fn ship_file(
+    config: &Config,
+    source: &Source,
+    intake: &dyn Intake,
+    checkpoints: &mut Checkpoints,
+    path: &Path,
+    meta: &Metadata,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let name = file_name(path);
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+    let finished = collector::for_rule(source.rule) == Collector::FinishedFile;
+    let (start, truncated) = match checkpoints.cursor(&source.name, &name) {
+        Some(cursor) if cursor.dev == dev && cursor.ino == ino && cursor.offset <= size => {
+            (cursor.offset, false)
+        }
+        Some(cursor) if cursor.dev == dev && cursor.ino == ino => (0, true),
+        _ => (0, false),
+    };
+    if truncated {
+        pass.truncations += 1;
+    }
+    if start == size {
+        return Ok(());
+    }
+    let line_format = is_line_format(&source.format);
+    let limit = if line_format {
+        config.max_chunk_bytes
+    } else {
+        usize::try_from(size - start).unwrap_or(usize::MAX)
+    };
+    let window = read_window(path, start, limit)?;
+    let (chunks, consumed) = if line_format {
+        let (mut chunks, consumed) = split::lines(
+            &window,
+            config.max_chunk_bytes,
+            config.max_chunk_lines,
+            finished,
+        );
+        if chunks.is_empty() && window.len() == limit && !finished {
+            pass.oversize_pieces += 1;
+            chunks.push(0..window.len());
+            (chunks, window.len())
+        } else {
+            (chunks, consumed)
+        }
+    } else if finished {
+        (std::iter::once(0..window.len()).collect(), window.len())
+    } else {
+        return Ok(());
+    };
+    debug_assert!(consumed <= window.len());
+    for range in chunks {
+        let from = start + range.start as u64;
+        let to = start + range.end as u64;
+        let request_id = format!("{}:{dev}:{ino}:{from}-{to}", source.name);
+        match intake.ingest(
+            &request_id,
+            &source.name,
+            &source.format,
+            &window[range.clone()],
+        ) {
+            Ok(()) => {
+                pass.chunks_sent += 1;
+                pass.bytes_sent += range.len() as u64;
+                checkpoints.set(
+                    &source.name,
+                    &name,
+                    Cursor {
+                        dev,
+                        ino,
+                        offset: to,
+                    },
+                );
+                checkpoints.save()?;
+            }
+            Err(refusal) => {
+                pass.chunks_refused += 1;
+                tracing::warn!(source = %source.name, from, to, %refusal, "intake refused a chunk; it is offered again");
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Up to `limit` bytes of `path` from `start`.
+fn read_window(path: &Path, start: u64, limit: usize) -> Result<Vec<u8>, Error> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io_error)?;
+    file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+    let mut window = Vec::with_capacity(limit.min(1 << 20));
+    file.take(limit as u64)
+        .read_to_end(&mut window)
+        .map_err(io_error)?;
+    Ok(window)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pass, run_pass};
+    use crate::config::Config;
+    use crate::cursor::Checkpoints;
+    use crate::sink::{Intake, Refusal};
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::path::Path;
+
+    /// Records every chunk offered, and refuses the chunks whose request ends in `refuse`.
+    #[derive(Default)]
+    struct Recorder {
+        offered: RefCell<Vec<(String, Vec<u8>)>>,
+        refuse: RefCell<Option<String>>,
+    }
+
+    impl Intake for Recorder {
+        fn ingest(
+            &self,
+            request_id: &str,
+            _source: &str,
+            _format: &str,
+            bytes: &[u8],
+        ) -> Result<(), Refusal> {
+            if self
+                .refuse
+                .borrow()
+                .as_deref()
+                .is_some_and(|end| request_id.ends_with(end))
+            {
+                return Err(Refusal("store refused".into()));
+            }
+            self.offered
+                .borrow_mut()
+                .push((request_id.to_owned(), bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn config(dir: &Path, state: &Path, rule: &str, format: &str, settle: u64) -> Config {
+        Config::parse(&format!(
+            "state_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+             [[source]]\nname = \"app\"\ndir = {dir:?}\npattern = \"*\"\nrule = \"{rule}\"\n\
+             format = \"{format}\"\nsettle_seconds = {settle}\n"
+        ))
+        .unwrap()
+    }
+
+    fn pass(config: &Config, intake: &Recorder, checkpoints: &mut Checkpoints, now: u64) -> Pass {
+        run_pass(config, intake, checkpoints, now).unwrap()
+    }
+
+    /// INVARIANT: a followed file ships only its complete records, the partial tail waits for its
+    /// newline, and a later pass ships exactly the bytes after the last accepted record.
+    #[test]
+    fn a_followed_file_ships_complete_records_and_resumes_from_its_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("events.jsonl");
+        std::fs::write(&file, b"{\"a\":1}\n{\"b\":2}\n{\"c\"").unwrap();
+        let config = config(&source, &state, "daily", "jsonl", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let first = pass(&config, &intake, &mut checkpoints, 100);
+        assert_eq!(first.chunks_sent, 1);
+        assert_eq!(intake.offered.borrow()[0].1, b"{\"a\":1}\n{\"b\":2}\n");
+        assert_eq!(first.bytes_sent, 16);
+
+        let mut appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        appended.write_all(b":3}\n").unwrap();
+        drop(appended);
+        let reloaded = Checkpoints::load(&state).unwrap();
+        let mut checkpoints = reloaded;
+        pass(&config, &intake, &mut checkpoints, 101);
+        assert_eq!(intake.offered.borrow()[1].1, b"{\"c\":3}\n");
+    }
+
+    /// INVARIANT: a chunk the store refuses leaves the checkpoint where it was, so the same
+    /// bytes, under the same request identity, are offered again on the next pass.
+    #[test]
+    fn a_refused_chunk_is_offered_again_under_the_same_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("events.jsonl"), b"one\n").unwrap();
+        let config = config(&source, &state, "daily", "jsonl", 0);
+        let intake = Recorder::default();
+        *intake.refuse.borrow_mut() = Some(":0-4".into());
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let refused = pass(&config, &intake, &mut checkpoints, 1);
+        assert_eq!((refused.chunks_sent, refused.chunks_refused), (0, 1));
+        *intake.refuse.borrow_mut() = None;
+        let accepted = pass(&config, &intake, &mut checkpoints, 2);
+        assert_eq!(accepted.chunks_sent, 1);
+        assert!(intake.offered.borrow()[0].0.ends_with(":0-4"));
+    }
+
+    /// INVARIANT: a file replaced under the same name is a new file: it is read from its first
+    /// byte, and a shrink of the same file is counted as a truncation and read again.
+    #[test]
+    fn rotation_restarts_a_new_file_and_a_shrink_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("events.jsonl");
+        std::fs::write(&file, b"old-1\nold-2\n").unwrap();
+        let config = config(&source, &state, "daily", "jsonl", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        pass(&config, &intake, &mut checkpoints, 1);
+
+        let replacement = source.join("events.jsonl.new");
+        std::fs::write(&replacement, b"new-1\n").unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let rotated = pass(&config, &intake, &mut checkpoints, 2);
+        assert_eq!(rotated.truncations, 0);
+        assert_eq!(intake.offered.borrow().last().unwrap().1, b"new-1\n");
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        let shrunk = pass(&config, &intake, &mut checkpoints, 3);
+        assert_eq!(shrunk.truncations, 1);
+        assert_eq!(shrunk.chunks_sent, 0, "three bytes hold no complete record");
+    }
+
+    /// INVARIANT: a settled file is read whole only after it has been quiet for its settle
+    /// time, and its unterminated last record is shipped with it.
+    #[test]
+    fn a_settled_document_waits_for_quiet_then_ships_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("report.json");
+        std::fs::write(&file, b"{\"done\":true}").unwrap();
+        let modified = std::fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let config = config(&source, &state, "settled", "json", 600);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, modified + 599).chunks_sent,
+            0
+        );
+        let done = pass(&config, &intake, &mut checkpoints, modified + 600);
+        assert_eq!(done.chunks_sent, 1);
+        assert_eq!(intake.offered.borrow()[0].1, b"{\"done\":true}");
+    }
+
+    /// INVARIANT: a sealed file is not read until its manifest exists, however quiet it is.
+    #[test]
+    fn a_sealed_segment_waits_for_its_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("seg-1.jsonl");
+        std::fs::write(&file, b"{}\n").unwrap();
+        let config = config(&source, &state, "sealed", "jsonl", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 1_000_000).chunks_sent,
+            0
+        );
+        std::fs::write(source.join("seg-1.jsonl.manifest.json"), b"{}").unwrap();
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 1_000_000).chunks_sent,
+            1
+        );
+    }
+}
