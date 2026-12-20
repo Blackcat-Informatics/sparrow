@@ -543,6 +543,9 @@ format and one finishing rule:
 - `sealed`: rotated segments, finished once `NAME.manifest.json` exists and the file is quiet.
 - `settled`: written-once documents, finished once the file has been quiet for `settle_seconds`.
 
+`settle_seconds` is required for `sealed` and `settled` and is not read for `daily`. Checkpoints are kept in
+`state_dir`, which must lie outside every source directory; the shipper refuses a configuration that places it under one.
+
 Line formats (`jsonl`, `log`, `text`, `syslog`) are sent in chunks of at most `max_chunk_bytes` and
 `max_chunk_lines`, each ending on a record boundary. `max_chunk_bytes` is at most 16 MiB, the largest
 inline request a daemon accepts; a larger value is refused at startup. A pass reads a line-format file
