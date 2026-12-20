@@ -7,8 +7,10 @@
 # ACCOUNT is the account that runs the user units; socket is DATA_DIR/rpc.sock of its server.toml.
 socket = "/home/ACCOUNT/.local/state/sparrow/store/rpc.sock"
 state_dir = "/home/ACCOUNT/.local/state/sparrow/ship-files"
-max_chunk_bytes = 1048576      # line formats are split above 1 MiB ...
+max_chunk_bytes = 67108864     # line formats are read and split in windows of 64 MiB; a record longer than the
+                              # window is cut, so the window must exceed the longest record (see docs/deployment.md)
 max_chunk_lines = 32768        # ... or above 32,768 records; other formats ship whole
+max_pass_bytes = 1073741824    # a pass stops after about 1 GiB shipped; the next pass continues from the checkpoints
 # The daemon's consume roots. No source may lie under one, so no record reaches the store twice.
 reserved_roots = ["/home/ACCOUNT/.local/state/sparrow/intake"]
 

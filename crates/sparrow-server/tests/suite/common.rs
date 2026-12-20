@@ -1122,9 +1122,10 @@ pub(crate) async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdi
 /// whether a healthy run passes, however loaded the host is.
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(900);
 
-/// The longest wait for a daemon's `READY=1`. A test stays under ten seconds, so a daemon that
-/// has not reported ready within nine has failed the test rather than slowed it.
-pub(crate) const READY_GUARD: Duration = Duration::from_secs(9);
+/// The longest wait for a daemon's `READY=1`. A daemon reports ready in about nine seconds on a
+/// loaded host, so the bound is sixty: it ends a daemon that never starts and never decides a
+/// healthy start.
+pub(crate) const READY_GUARD: Duration = Duration::from_secs(60);
 
 /// Poll `delivery.stats()` until `condition` holds, and return those stats. A flush that times out
 /// reports only that its fence did not arrive; the producer records the cause on its own thread, so

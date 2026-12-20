@@ -56,6 +56,10 @@ pub struct Config {
     pub max_chunk_bytes: usize,
     /// Largest chunk sent at once, in records, for line formats.
     pub max_chunk_lines: usize,
+    /// Bytes a pass may ship before it stops. A pass stops before the next window or document
+    /// once it has shipped this many bytes, so it can exceed the budget by one window. The
+    /// next pass continues from the checkpoints.
+    pub max_pass_bytes: u64,
     /// The daemon's consume roots. No source may lie under one, so no record reaches the store
     /// twice.
     #[serde(default)]
@@ -97,6 +101,9 @@ impl Config {
         }
         if self.max_chunk_bytes == 0 || self.max_chunk_lines == 0 {
             return Err(Error::Config("chunk bounds must be at least one".into()));
+        }
+        if self.max_pass_bytes == 0 {
+            return Err(Error::Config("max_pass_bytes must be at least one".into()));
         }
         for (index, source) in self.sources.iter().enumerate() {
             if let Some(root) = self
@@ -150,7 +157,7 @@ mod tests {
     /// The shipped example is the configuration a window installs, so it must parse and validate.
     #[test]
     fn a_source_under_a_reserved_root_is_refused() {
-        let text = "socket = \"/s.sock\"\nstate_dir = \"/st\"\nmax_chunk_bytes = 1\nmax_chunk_lines = 1\nreserved_roots = [\"/var/intake\"]\n[[source]]\nname = \"a\"\ndir = \"/var/intake/a\"\npattern = \"*\"\nrule = \"settled\"\nformat = \"json\"\nsettle_seconds = 1\n";
+        let text = "socket = \"/s.sock\"\nstate_dir = \"/st\"\nmax_chunk_bytes = 1\nmax_chunk_lines = 1\nmax_pass_bytes = 1\nreserved_roots = [\"/var/intake\"]\n[[source]]\nname = \"a\"\ndir = \"/var/intake/a\"\npattern = \"*\"\nrule = \"settled\"\nformat = \"json\"\nsettle_seconds = 1\n";
         assert!(Config::parse(text).is_err());
     }
 

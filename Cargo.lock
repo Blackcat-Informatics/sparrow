@@ -1297,6 +1297,7 @@ dependencies = [
  "sparrow-client",
  "sparrow-core",
  "sparrow-server",
+ "sparrow-ship",
  "sparrow-test-support",
  "tempfile",
  "tokio",

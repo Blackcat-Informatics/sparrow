@@ -34,6 +34,14 @@ pub struct Pass {
     pub files_deleted: u64,
     /// Sources skipped because their directory does not exist. Each skip logs a warning.
     pub sources_skipped: u64,
+    /// The pass stopped at `max_pass_bytes` with work left. The next pass continues from the
+    /// checkpoints.
+    pub budget_reached: bool,
+}
+
+/// Whether the pass has shipped its byte budget.
+fn budget_spent(config: &Config, pass: &Pass) -> bool {
+    pass.bytes_sent >= config.max_pass_bytes
 }
 
 /// Formats whose records are lines. Any other format is a document and ships whole, once its
@@ -71,6 +79,10 @@ pub fn run_pass(
             settle_asides(config, source, intake, checkpoints, now, &mut pass)?;
         }
         for (path, meta) in candidates(source)? {
+            if budget_spent(config, &pass) {
+                pass.budget_reached = true;
+                return Ok(pass);
+            }
             if !finished(source, &file_name(&path), &meta, now) {
                 continue;
             }
@@ -152,6 +164,10 @@ fn ship_file(
     if start == size {
         return Ok(());
     }
+    if budget_spent(config, pass) {
+        pass.budget_reached = true;
+        return Ok(());
+    }
     if !is_line_format(&source.format) {
         if finished {
             ship_document(source, intake, checkpoints, path, &name, pass)?;
@@ -162,6 +178,10 @@ fn ship_file(
     // stays bounded by one window whatever the file's size.
     let mut start = start;
     while start < size {
+        if budget_spent(config, pass) {
+            pass.budget_reached = true;
+            return Ok(());
+        }
         let window = read_window(path, start, config.max_chunk_bytes)?;
         // Only a window that reaches the listed end may end on an unterminated record; an
         // earlier window ends inside a line that the next window continues.
@@ -476,7 +496,7 @@ mod tests {
 
     fn config(dir: &Path, state: &Path, rule: &str, format: &str, settle: u64) -> Config {
         Config::parse(&format!(
-            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\nmax_pass_bytes = 1073741824\n\
              [[source]]\nname = \"app\"\ndir = {dir:?}\npattern = \"*\"\nrule = \"{rule}\"\n\
              format = \"{format}\"\nsettle_seconds = {settle}\n"
         ))
@@ -486,7 +506,7 @@ mod tests {
     /// A settled `jsonl` spool source that deletes acknowledged files.
     fn spool_config(source: &Path, state: &Path) -> Config {
         Config::parse(&format!(
-            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\nmax_pass_bytes = 1073741824\n\
              [[source]]\nname = \"spool\"\ndir = {source:?}\npattern = \"*.jsonl\"\nrule = \"settled\"\n\
              format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n"
         ))
@@ -563,6 +583,49 @@ mod tests {
             pass(&config, &intake, &mut checkpoints, 4_000_000_000).chunks_sent,
             0
         );
+    }
+
+    /// INVARIANT: a pass stops at its byte budget with work left, and the next pass ships the
+    /// rest from the checkpoints, so no byte is lost or sent twice.
+    #[test]
+    fn a_pass_stops_at_its_byte_budget_and_the_next_pass_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let mut contents = Vec::new();
+        for index in 0..30 {
+            contents.extend_from_slice(format!("{{\"n\":{index:088}}}\n").as_bytes());
+        }
+        std::fs::write(source.join("events.jsonl"), &contents).unwrap();
+        let budgeted = Config::parse(&format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\nmax_pass_bytes = 1500\n\
+             [[source]]\nname = \"app\"\ndir = {source:?}\npattern = \"*\"\nrule = \"daily\"\nformat = \"jsonl\"\nsettle_seconds = 0\n"
+        ))
+        .unwrap();
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let first = pass(&budgeted, &intake, &mut checkpoints, 100);
+        assert!(first.budget_reached);
+        let shipped: Vec<u8> = intake
+            .offered
+            .borrow()
+            .iter()
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect();
+        assert!(!shipped.is_empty() && shipped.len() < contents.len());
+        assert_eq!(shipped, contents[..shipped.len()]);
+
+        let unbounded = config(&source, &state, "daily", "jsonl", 0);
+        let second = pass(&unbounded, &intake, &mut checkpoints, 100);
+        assert!(!second.budget_reached);
+        let all: Vec<u8> = intake
+            .offered
+            .borrow()
+            .iter()
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect();
+        assert_eq!(all, contents);
     }
 
     /// INVARIANT: a chunk the store refuses leaves the checkpoint where it was, so the same
@@ -776,7 +839,7 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("events.jsonl"), b"one\n").unwrap();
         let config = Config::parse(&format!(
-            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\n\
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 100\nmax_pass_bytes = 1073741824\n\
              [[source]]\nname = \"gone\"\ndir = {missing:?}\npattern = \"*\"\nrule = \"settled\"\n\
              format = \"jsonl\"\nsettle_seconds = 0\ndelete_acknowledged = true\n\
              [[source]]\nname = \"app\"\ndir = {source:?}\npattern = \"*\"\nrule = \"daily\"\n\
