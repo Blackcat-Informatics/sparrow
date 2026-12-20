@@ -2486,7 +2486,6 @@ async fn daemon_pressure_worker_evicts_only_after_its_segment_is_written() {
 /// and the shipper advances only when the daemon acknowledges every byte. The document is
 /// large enough for the streamed import to take several reads.
 #[test]
-#[ignore = "runs longer than the ten-second default; run it with make test-long"]
 fn a_document_streams_through_the_daemon_import_as_one_acknowledged_artifact() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

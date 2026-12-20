@@ -59,16 +59,10 @@ undocumented_unsafe_blocks = "warn"
 
 # The integration-test package builds at opt-level 1 so each of its targets runs its tests
 # within the gate's per-test bound. The production crates keep the release profile.
-# The text analyzer is built from the lexicon artifacts before every daemon start. At the test
-# profile's opt-level 0 that build takes about twelve seconds per daemon, so the three purrdf crates
-# that build and parse it are optimized in dev and test builds. Nothing else is optimized.
-[profile.dev.package.purrdf-core]
-opt-level = 2
-
-[profile.dev.package.purrdf-lex]
-opt-level = 2
-
-[profile.dev.package.purrdf-text]
+# The daemon builds the text analyzer from the lexicon artifacts before it opens the store, and a test
+# starts one daemon per test. Dependencies are optimized in dev and test builds, so that build and the
+# CBOR, hashing and collection code under it run at opt-level 2; workspace crates stay at opt-level 0.
+[profile.dev.package."*"]
 opt-level = 2
 
 [profile.release.package.sparrow-rpc-tests]
