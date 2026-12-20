@@ -8,7 +8,7 @@ use crate::collector::{self, Collector};
 use crate::config::{Config, Source};
 use crate::cursor::{Checkpoints, Cursor};
 use crate::pattern;
-use crate::sink::Intake;
+use crate::sink::{Intake, Refusal};
 use crate::{Error, split};
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
@@ -152,65 +152,120 @@ fn ship_file(
     if start == size {
         return Ok(());
     }
-    let line_format = is_line_format(&source.format);
-    let limit = if line_format {
-        config.max_chunk_bytes
-    } else {
-        usize::try_from(size - start).unwrap_or(usize::MAX)
-    };
-    let window = read_window(path, start, limit)?;
-    let (chunks, consumed) = if line_format {
-        let (mut chunks, consumed) = split::lines(
+    if !is_line_format(&source.format) {
+        if finished {
+            ship_document(source, intake, checkpoints, path, &name, pass)?;
+        }
+        return Ok(());
+    }
+    // Read one window at a time until the size listed for this pass is shipped, so memory
+    // stays bounded by one window whatever the file's size.
+    let mut start = start;
+    while start < size {
+        let window = read_window(path, start, config.max_chunk_bytes)?;
+        // Only a window that reaches the listed end may end on an unterminated record; an
+        // earlier window ends inside a line that the next window continues.
+        let final_piece = finished && start + window.len() as u64 >= size;
+        let (mut chunks, mut consumed) = split::lines(
             &window,
             config.max_chunk_bytes,
             config.max_chunk_lines,
-            finished,
+            final_piece,
         );
-        if chunks.is_empty() && window.len() == limit && !finished {
+        if chunks.is_empty() && window.len() == config.max_chunk_bytes && !final_piece {
             pass.oversize_pieces += 1;
             chunks.push(0..window.len());
-            (chunks, window.len())
-        } else {
-            (chunks, consumed)
+            consumed = window.len();
         }
-    } else if finished {
-        (std::iter::once(0..window.len()).collect(), window.len())
-    } else {
-        return Ok(());
-    };
-    debug_assert!(consumed <= window.len());
-    for range in chunks {
-        let from = start + range.start as u64;
-        let to = start + range.end as u64;
-        let request_id = format!("{}:{dev}:{ino}:{from}-{to}", source.name);
-        match intake.ingest(
-            &request_id,
-            &source.name,
-            &source.format,
-            &window[range.clone()],
-        ) {
-            Ok(()) => {
-                pass.chunks_sent += 1;
-                pass.bytes_sent += range.len() as u64;
-                checkpoints.set(
-                    &source.name,
+        debug_assert!(consumed <= window.len());
+        for range in chunks {
+            let (from, to) = (start + range.start as u64, start + range.end as u64);
+            let request_id = format!("{}:{dev}:{ino}:{from}-{to}", source.name);
+            match intake.ingest(&request_id, &source.name, &source.format, &window[range]) {
+                Ok(()) => accepted(
+                    source,
+                    checkpoints,
                     &name,
                     Cursor {
                         dev,
                         ino,
                         offset: to,
                     },
-                );
-                checkpoints.save()?;
-            }
-            Err(refusal) => {
-                pass.chunks_refused += 1;
-                tracing::warn!(source = %source.name, from, to, %refusal, "intake refused a chunk; it is offered again");
-                return Ok(());
+                    to - from,
+                    pass,
+                )?,
+                Err(refusal) => {
+                    refused(source, from, to, &refusal, pass);
+                    return Ok(());
+                }
             }
         }
+        if consumed == 0 {
+            break;
+        }
+        start += consumed as u64;
     }
     Ok(())
+}
+
+/// Offer a finished document whole, from its first byte, through the intake's file path, so
+/// its size never sets the shipper's memory. A document that grew after it was shipped is
+/// offered again whole under a new request identity, since its tail alone is not a document.
+fn ship_document(
+    source: &Source,
+    intake: &dyn Intake,
+    checkpoints: &mut Checkpoints,
+    path: &Path,
+    name: &str,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let request_id = format!("{}:{dev}:{ino}:0-{len}", source.name);
+    match intake.ingest_file(&request_id, &source.name, &source.format, &mut file) {
+        Ok(()) => accepted(
+            source,
+            checkpoints,
+            name,
+            Cursor {
+                dev,
+                ino,
+                offset: len,
+            },
+            len,
+            pass,
+        ),
+        Err(refusal) => {
+            refused(source, 0, len, &refusal, pass);
+            Ok(())
+        }
+    }
+}
+
+/// Count an accepted chunk of `bytes` bytes and save the file's checkpoint at `cursor`.
+fn accepted(
+    source: &Source,
+    checkpoints: &mut Checkpoints,
+    name: &str,
+    cursor: Cursor,
+    bytes: u64,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    pass.chunks_sent += 1;
+    pass.bytes_sent += bytes;
+    checkpoints.set(&source.name, name, cursor);
+    checkpoints.save()
+}
+
+/// Count a refused chunk; it is offered again on a later pass under the same request.
+fn refused(source: &Source, from: u64, to: u64, refusal: &Refusal, pass: &mut Pass) {
+    pass.chunks_refused += 1;
+    tracing::warn!(source = %source.name, from, to, %refusal, "intake refused a chunk; it is offered again");
 }
 
 /// The name a finished file is set aside under before its deletion. The dot prefix keeps it out
@@ -404,6 +459,19 @@ mod tests {
                 .push((request_id.to_owned(), bytes.to_vec()));
             Ok(())
         }
+
+        /// A document is recorded as the whole file it read, like one chunk.
+        fn ingest_file(
+            &self,
+            request_id: &str,
+            source: &str,
+            format: &str,
+            file: &mut std::fs::File,
+        ) -> Result<(), Refusal> {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(file, &mut bytes).unwrap();
+            self.ingest(request_id, source, format, &bytes)
+        }
     }
 
     fn config(dir: &Path, state: &Path, rule: &str, format: &str, settle: u64) -> Config {
@@ -457,6 +525,44 @@ mod tests {
         let mut checkpoints = reloaded;
         pass(&config, &intake, &mut checkpoints, 101);
         assert_eq!(intake.offered.borrow()[1].1, b"{\"c\":3}\n");
+    }
+
+    /// INVARIANT: one pass ships a finished file larger than one window whole, and every chunk
+    /// but the last ends on a newline, so no record is cut where a window ends.
+    #[test]
+    fn a_finished_file_larger_than_one_window_ships_whole_in_one_pass_on_record_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let mut contents = Vec::new();
+        for index in 0..30 {
+            contents.extend_from_slice(format!("{{\"n\":{index:091}}}\n").as_bytes());
+        }
+        contents.extend_from_slice(b"{\"tail\":1}");
+        std::fs::write(source.join("spool.jsonl"), &contents).unwrap();
+        let config = config(&source, &state, "settled", "jsonl", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let shipped = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
+        let offered = intake.offered.borrow();
+        assert!(offered.len() > 1);
+        let joined: Vec<u8> = offered
+            .iter()
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect();
+        assert_eq!(joined, contents);
+        assert!(
+            offered[..offered.len() - 1]
+                .iter()
+                .all(|(_, chunk)| chunk.ends_with(b"\n"))
+        );
+        assert_eq!(shipped.bytes_sent, contents.len() as u64);
+        drop(offered);
+        assert_eq!(
+            pass(&config, &intake, &mut checkpoints, 4_000_000_000).chunks_sent,
+            0
+        );
     }
 
     /// INVARIANT: a chunk the store refuses leaves the checkpoint where it was, so the same
