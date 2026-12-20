@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 .DEFAULT_GOAL := check
-.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-shipper install-ship-files
+.PHONY: test-long all check check-compile precommit hook-check tools-check fmt fmt-check lint test check-shipped census census-cross census-check census-tool-check install-census install-hooks build-runtime install-bin install-ship-files
 
 all: check
 
@@ -76,10 +76,9 @@ test-long:
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact over_bound_non_line_consume_file_is_taken_as_opaque_parts; \
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_reoffers_a_reclaimed_part_and_preserves_its_certified_prefix
 
-# Shell and Python tests of the deploy scripts. Each runs in staging mode or without host state.
+# Shell tests of the deploy scripts. Each runs in staging mode or without host state.
 deploy-test:
 	@for t in deploy/tests/*.sh; do bash "$$t" || { echo "error: $$t failed"; exit 1; }; done
-	@for t in deploy/tests/*.py; do python3 -I "$$t" || { echo "error: $$t failed"; exit 1; }; done
 
 # The workspace gates unify features, so sparrow-core's test-support feature is on in them and
 # hides warnings a shipped build hits. Check each shipped crate on its own, one cargo invocation
@@ -121,11 +120,6 @@ install-hooks:
 	git config --local hook.sparrow-verify.command 'make precommit'
 	git config --local hook.sparrow-verify.parallel false
 	git config --local hook.sparrow-verify.enabled true
-
-# Installs the shipper for the account's user timer; refuses a dirty tree and an
-# installed configuration that the tracked loader rejects (deploy/install-shipper.sh).
-install-shipper:
-	deploy/install-shipper.sh
 
 # Installs the file and journal shipper from the ./bin candidate for HEAD; refuses a dirty tree,
 # a missing candidate and a configuration the candidate's --check rejects (deploy/install-ship-files.sh).

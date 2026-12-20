@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The `sparrow-ship` binary: runs one shipping pass over the configured sources.
+//! The `sparrow-ship-files` binary: runs one shipping pass over the configured sources.
 
 use sparrow_client::{Client, Console, Endpoint};
 use sparrow_ship::config::Config;
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         first.map(PathBuf::from)
     }
-    .unwrap_or_else(|| PathBuf::from("/etc/sparrow/ship.toml"));
+    .unwrap_or_else(|| PathBuf::from("/etc/sparrow/ship-files.toml"));
     let config = Config::read(&path)?;
     if check_only {
         tracing::info!(path = %path.display(), sources = config.sources.len(), "configuration is valid");
@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         chunks_refused = pass.chunks_refused,
         truncations = pass.truncations,
         oversize_pieces = pass.oversize_pieces,
+        files_deleted = pass.files_deleted,
         "shipping pass finished"
     );
     Ok(())

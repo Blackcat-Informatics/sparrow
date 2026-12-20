@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The shipper's configuration, read from `ship.toml`.
+//! The shipper's configuration, read from `ship-files.toml`.
 
 use crate::Error;
 use serde::Deserialize;
@@ -56,7 +56,8 @@ pub struct Config {
     pub max_chunk_bytes: usize,
     /// Largest chunk sent at once, in records, for line formats.
     pub max_chunk_lines: usize,
-    /// Directories another shipper owns. No source may lie under one, so no file ships twice.
+    /// The daemon's consume roots. No source may lie under one, so no record reaches the store
+    /// twice.
     #[serde(default)]
     pub reserved_roots: Vec<PathBuf>,
     /// The producer sources, in order.

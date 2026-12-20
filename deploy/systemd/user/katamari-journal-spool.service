@@ -9,7 +9,7 @@
 # directory already exists; apart from this line, the directives match the installed unit.
 
 [Unit]
-Description=Spool the katamari-stored journal as JSON Lines for sparrow-ship
+Description=Spool the katamari-stored journal as JSON Lines for sparrow-ship-files
 
 [Service]
 ExecStartPre=/usr/bin/mkdir -p -m 0700 %S/sparrow/katamari-journal

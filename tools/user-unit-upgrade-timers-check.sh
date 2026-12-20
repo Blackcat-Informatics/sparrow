@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Recorded check for deploy/user-unit-upgrade.sh: a successful switch installs the descriptor-limit
-# drop-in, whose LimitNOFILE the stub user manager reports back, and starts sparrow-ship.timer again;
-# on its early-abort path the script starts again only the timer that was active before it stopped
+# drop-in, whose LimitNOFILE the stub user manager reports back, and starts sparrow-ship-files.timer
+# again; on its early-abort path the script starts again only the timer that was active before it stopped
 # it, changing nothing else; --keep-copy copies the closed store between the stop and the link
 # switch; --hold-after-copy pauses there, and proceed switches, abort or a hangup with dead output
 # restarts the old image and restores the timer, and the option is refused without --keep-copy.
@@ -70,7 +70,7 @@ STUB
     cat >"$w/stubs/systemctl" <<'SYSTEMCTL'
 #!/bin/bash
 # State files: STATE/NAME.active exists when NAME is active. STUB_SHIP_BUSY=1 keeps
-# sparrow-ship.service "activating" so the script's wait for the shipper fails.
+# sparrow-ship-files.service "activating" so the script's wait for the shipper fails.
 [[ $1 == --user ]] && shift
 echo "$*" >>"$STATE/calls"
 case $1 in
@@ -81,7 +81,7 @@ case $1 in
     show)
         case $3 in
             ActiveState)
-                if [[ $5 == sparrow-ship.service && ${STUB_SHIP_BUSY:-0} == 1 ]]; then echo activating
+                if [[ $5 == sparrow-ship-files.service && ${STUB_SHIP_BUSY:-0} == 1 ]]; then echo activating
                 elif [[ -e $STATE/$5.active ]]; then echo active; else echo inactive; fi ;;
             # What the installed drop-ins set, as the user manager would after daemon-reload; the
             # manager's own soft limit without one.
@@ -124,13 +124,13 @@ run() {
 }
 starts() { grep -E '^start ' "$1/state/calls" || true; }
 
-# 1. A successful switch starts sparrow-ship.timer again.
+# 1. A successful switch starts sparrow-ship-files.timer again.
 w=$(world success)
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w"
 ((rc == 0)) || { echo "$out" >&2; fail "success path exited $rc"; }
-grep -qx 'start sparrow-ship.timer' <<<"$(starts "$w")" || fail "success path did not start sparrow-ship.timer"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "success path left the shipper timer stopped"
+grep -qx 'start sparrow-ship-files.timer' <<<"$(starts "$w")" || fail "success path did not start sparrow-ship-files.timer"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "success path left the shipper timer stopped"
 cmp -s -- "$here/../deploy/systemd/user/sparrow.service.d/limits.conf" \
     "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" \
     || fail "success path did not install the tracked limits.conf drop-in"
@@ -141,7 +141,7 @@ echo "ok   success: drop-in installed, starts $(starts "$w" | tr '\n' ';')"
 #     config backup it wrote is kept beside the config.
 w=$(world no-daemon-left)
 printf '#!/bin/sh\nexit 1\n' >"$w/stubs/ps"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w"
 ((rc == 0)) || { echo "$out" >&2; fail "a switch with no sparrowd left after the stop exited $rc"; }
 grep -q 'daemon stopped' <<<"$out" || { echo "$out" >&2; fail "the switch did not reach 'daemon stopped'"; }
@@ -154,7 +154,7 @@ echo "ok   no sparrowd left after the stop: switched, config backup written"
 #     run says so and exits non-zero. The target is never started. STUB_SOFT_LIMIT makes the
 #     descriptor-limit check fail after the stop.
 w=$(world rollback-after-stop)
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w" STUB_SOFT_LIMIT=1024
 ((rc != 0)) || fail "a failure after the stop exited 0"
 grep -q 'rollback: restoring sparrowd-schema68-aaa' <<<"$out" || { echo "$out" >&2; fail "the rollback did not announce itself"; }
@@ -164,13 +164,13 @@ grep -q 'start sparrow.service (sparrowd-schema71-bbb)' <<<"$out" && fail "the t
 [[ $(readlink "$w/home/.local/bin/sparrow") == "$w/home/.local/libexec/sparrow/sparrow-schema68-aaa" ]] \
     || fail "the rollback left the CLI link on the target"
 [[ -e $w/state/sparrow.service.active ]] || fail "the rollback did not start the old unit"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "the rollback did not restore the shipper timer"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "the rollback did not restore the shipper timer"
 echo "ok   failure after the stop: rolled back to the old image, timer restored, target not started"
 
 # 1b. A test instance's environment (user scope with the default unit name, which lib.sh refuses)
 #     does not stop the switch: the script addresses the user unit itself and clears both.
 w=$(world test-instance-env)
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w" SPARROW_SCOPE=user SPARROW_UNIT=sparrow.service
 ((rc == 0)) || { echo "$out" >&2; fail "a test instance's SPARROW_SCOPE and SPARROW_UNIT stopped the switch ($rc)"; }
 echo "ok   test-instance environment: cleared, switched"
@@ -182,7 +182,7 @@ w=$(world earlier-dropin)
 mkdir -p "$w/home/.config/systemd/user/sparrow.service.d"
 printf '[Service]\nLimitNOFILE=65536\n# an earlier copy\n' > "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
 earlier=$(sha256sum -- "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" | cut -d' ' -f1)
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w" SPARROW_TEST_LIMITS_EARLIER_SHA256="$earlier"
 ((rc == 0)) || { echo "$out" >&2; fail "the earlier drop-in stopped the switch ($rc)"; }
 cmp -s -- "$here/../deploy/systemd/user/sparrow.service.d/limits.conf" \
@@ -195,11 +195,11 @@ echo "ok   earlier drop-in by digest: accepted, replaced, switched"
 w=$(world foreign-dropin)
 mkdir -p "$w/home/.config/systemd/user/sparrow.service.d"
 printf '[Service]\nLimitNOFILE=4096\n' > "$w/home/.config/systemd/user/sparrow.service.d/limits.conf"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w" SPARROW_TEST_LIMITS_EARLIER_SHA256="$earlier"
 ((rc != 0)) || fail "a foreign drop-in was accepted"
 grep -q 'foreign drop-in' <<<"$out" || { echo "$out" >&2; fail "a foreign drop-in was refused without naming it"; }
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "a refused foreign drop-in stopped the shipper timer"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "a refused foreign drop-in stopped the shipper timer"
 grep -q 'LimitNOFILE=4096' "$w/home/.config/systemd/user/sparrow.service.d/limits.conf" \
     || fail "a refused foreign drop-in was changed"
 echo "ok   foreign drop-in: refused before any change"
@@ -207,10 +207,10 @@ echo "ok   foreign drop-in: refused before any change"
 # 2. Abort with the shipper timer active before: it comes back, nothing else changed (no
 #    sparrow.service stop).
 w=$(world abort-active)
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w" STUB_SHIP_BUSY=1
 ((rc != 0)) || fail "abort path exited 0"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "abort path did not restore the timer that was active"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "abort path did not restore the timer that was active"
 ! grep -q 'stop sparrow.service' "$w/state/calls" || fail "abort path stopped sparrow.service"
 echo "ok   abort, timer active before: starts $(starts "$w" | tr '\n' ';')"
 
@@ -218,14 +218,14 @@ echo "ok   abort, timer active before: starts $(starts "$w" | tr '\n' ';')"
 w=$(world abort-stopped)
 run "$w" STUB_SHIP_BUSY=1
 ((rc != 0)) || fail "abort path exited 0"
-[[ ! -e $w/state/sparrow-ship.timer.active ]] || fail "abort path started a timer that was not active before"
-! grep -q 'sparrow-ship.timer' <<<"$(starts "$w")" || fail "abort path started sparrow-ship.timer: $(starts "$w")"
+[[ ! -e $w/state/sparrow-ship-files.timer.active ]] || fail "abort path started a timer that was not active before"
+! grep -q 'sparrow-ship-files.timer' <<<"$(starts "$w")" || fail "abort path started sparrow-ship-files.timer: $(starts "$w")"
 echo "ok   abort, timer stopped before: starts none"
 
 # 4. A configuration that still names a removed backup key is refused before anything is touched.
 w=$(world stale-config)
 printf 'backup_root = "/nowhere"\nbackup_keep = 3\n' >>"$w/home/.config/sparrow/server.toml"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 run "$w"
 ((rc != 0)) || fail "stale-config path exited 0"
 grep -q 'backup_root or backup_keep' <<<"$out" || fail "stale-config refusal did not name the keys: $out"
@@ -240,7 +240,7 @@ echo "ok   stale backup keys: refused before any change"
 w=$(world keep-copy)
 chattr +C -- "$w/store"
 head -c 100000 /dev/zero >"$w/store/000001.sst"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 extra=(--keep-copy "$w/store.before")
 run "$w"
 ((rc == 0)) || { echo "$out" >&2; fail "keep-copy path exited $rc"; }
@@ -255,7 +255,7 @@ echo "ok   keep-copy: copied between the stop and the link switch"
 # 6. A --keep-copy name that exists is refused before anything is touched.
 w=$(world keep-copy-exists)
 mkdir -- "$w/store.before"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 extra=(--keep-copy "$w/store.before")
 run "$w"
 ((rc != 0)) || fail "keep-copy-exists path exited 0"
@@ -269,7 +269,7 @@ echo "ok   keep-copy name exists: refused before any change"
 w=$(world hold-proceed)
 chattr +C -- "$w/store"
 mkfifo -- "$w/answer"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 extra=(--keep-copy "$w/store.before" --hold-after-copy --hold-answer "$w/answer")
 echo proceed >"$w/answer" &
 writer=$!
@@ -281,7 +281,7 @@ held=$(grep -n 'HOLD:' <<<"$out" | head -1 | cut -d: -f1)
 switched=$(grep -n 'switch links' <<<"$out" | cut -d: -f1)
 ((copied < held && held < switched)) || fail "the hold did not fall between the copy and the link switch: $out"
 [[ $(readlink "$w/home/.local/libexec/sparrow/sparrowd") == sparrowd-schema71-bbb ]] || fail "hold-proceed path did not switch the link"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "hold-proceed path left the shipper timer stopped"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "hold-proceed path left the shipper timer stopped"
 echo "ok   hold + proceed: held between the copy and the link switch, then switched"
 
 # 8. "abort" at the hold starts the old image again on the unchanged store, switches nothing, restores
@@ -289,7 +289,7 @@ echo "ok   hold + proceed: held between the copy and the link switch, then switc
 w=$(world hold-abort)
 chattr +C -- "$w/store"
 mkfifo -- "$w/answer"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 extra=(--keep-copy "$w/store.before" --hold-after-copy --hold-answer "$w/answer")
 echo abort >"$w/answer" &
 writer=$!
@@ -301,7 +301,7 @@ kill "$writer" 2>/dev/null || true
 ! grep -q 'switch links' <<<"$out" || fail "hold-abort path switched links"
 [[ ! -e $w/home/.config/systemd/user/sparrow.service.d/limits.conf ]] || fail "hold-abort path installed the drop-in"
 [[ -e $w/state/sparrow.service.active ]] || fail "hold-abort path left sparrow.service stopped"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "hold-abort path did not restore the timer"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "hold-abort path did not restore the timer"
 [[ $(grep -En '^(stop|start) sparrow\.service' "$w/state/calls" | cut -d: -f2 | tr '\n' ';') == 'stop sparrow.service;start sparrow.service;' ]] \
     || fail "hold-abort path did not stop then start sparrow.service once"
 [[ -d $w/store.before ]] || fail "hold-abort path lost the kept copy"
@@ -309,7 +309,7 @@ echo "ok   hold + abort: old image started again, nothing switched, exit $rc"
 
 # 9. --hold-after-copy without --keep-copy is refused before anything is touched.
 w=$(world hold-no-copy)
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 extra=(--hold-after-copy)
 run "$w"
 ((rc != 0)) || fail "hold-no-copy path exited 0"
@@ -324,7 +324,7 @@ echo "ok   hold without keep-copy: refused before any change"
 w=$(world hold-hangup)
 chattr +C -- "$w/store"
 mkfifo -- "$w/answer" "$w/output"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 set +e
 # The reader leaves once the hold has begun, so the script's later writes hit a closed pipe.
 { while IFS= read -r line; do [[ $line == *HOLD:* ]] && break; done; } <"$w/output" &
@@ -341,7 +341,7 @@ exec 4>&-
 set -e
 ((rc != 0)) || fail "hold-hangup path exited 0"
 [[ -e $w/state/sparrow.service.active ]] || fail "hold-hangup path left sparrow.service stopped"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "hold-hangup path did not restore the timer"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "hold-hangup path did not restore the timer"
 [[ $(readlink "$w/home/.local/libexec/sparrow/sparrowd") == sparrowd-schema68-aaa ]] || fail "hold-hangup path moved the daemon link"
 grep -q 'hold aborted (SIGHUP)' "$w/store.before.abort.log" || fail "hold-hangup path wrote no durable abort message"
 grep -q 'hold aborted (SIGHUP)' "$w/state/logger" || fail "hold-hangup path wrote no journal message"
@@ -365,7 +365,7 @@ echo "ok   hold answer without a trailing newline: accepted"
 w=$(world hold-hangup-in-abort)
 chattr +C -- "$w/store"
 mkfifo -- "$w/answer"
-touch "$w/state/sparrow-ship.timer.active"
+touch "$w/state/sparrow-ship-files.timer.active"
 extra=(--keep-copy "$w/store.before" --hold-after-copy --hold-answer "$w/answer")
 echo abort >"$w/answer" &
 writer=$!
@@ -374,7 +374,7 @@ kill "$writer" 2>/dev/null || true
 extra=()
 ((rc != 0)) || fail "hangup-in-abort path exited 0"
 [[ -e $w/state/sparrow.service.active ]] || fail "hangup-in-abort path left sparrow.service stopped"
-[[ -e $w/state/sparrow-ship.timer.active ]] || fail "hangup-in-abort path did not restore the timer"
+[[ -e $w/state/sparrow-ship-files.timer.active ]] || fail "hangup-in-abort path did not restore the timer"
 grep -q 'hold aborted (answered abort)' "$w/store.before.abort.log" || fail "hangup-in-abort path wrote no abort record"
 echo "ok   hangup during the abort: restore completed and recorded"
 

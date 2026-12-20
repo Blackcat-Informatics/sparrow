@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# Spools the journal lines of one system unit for sparrow-ship. The instance is the unit's name without
+# Spools the journal lines of one system unit for sparrow-ship-files. The instance is the unit's name without
 # ".service": sparrow-spool@UNIT.service spools UNIT.service. The instance is used verbatim (%i); the
 # unescaping specifier (%I) would turn the hyphens of a unit name into slashes.
 #

@@ -97,8 +97,8 @@ service and the [archive format](docs/archive-format.md) for retention setup.
 
 Use Rust 1.98.1 or newer with rustfmt and Clippy for verification. The gate
 uses Git 2.54 or newer and the same sibling PurRDF checkout as the quickstart.
-`b3sum` is not a gate prerequisite: the shipper (`deploy/libexec/sparrow-ship`)
-and CI (`.github/workflows/ci-lane.yaml`) use it. Install the helper census and
+`b3sum` is not a gate prerequisite: CI (`.github/workflows/ci-lane.yaml`) uses
+it. Install the helper census and
 commit hook before running the gate.
 
 ```bash

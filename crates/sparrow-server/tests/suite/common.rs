@@ -464,17 +464,6 @@ pub(crate) fn rpc_failure<T: capnp::traits::Owned + 'static>(
     }
 }
 
-/// Run the packaged shipper once over `config`; it must only read the producer files.
-pub(crate) fn ship(config: &Path) -> std::process::Output {
-    Command::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../deploy/libexec/sparrow-ship"
-    ))
-    .arg(config)
-    .admitted_output()
-    .unwrap()
-}
-
 impl Drop for Daemon {
     fn drop(&mut self) {
         sparrow_test_support::crash::kill_and_reap(&mut self.0)

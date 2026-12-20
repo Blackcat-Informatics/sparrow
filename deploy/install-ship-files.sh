@@ -5,9 +5,7 @@
 # Installs the Rust log shipper for the account that runs it. The candidate is the image that
 # `make install-bin` keeps in ./bin for HEAD, so the installed bytes are the ones the revision names.
 # Refuses a dirty tree and a missing candidate, then dry-reads the installed configuration with the
-# candidate's own `--check` before any file is replaced. The Python shipper and its units are not
-# touched: they stay installed for the unit-spool and katamari helpers. The configuration names
-# the Python intake roots in reserved_roots, so the candidate refuses a source they own.
+# candidate's own `--check` before any file is replaced.
 set -eu
 
 root=$(git rev-parse --show-toplevel)

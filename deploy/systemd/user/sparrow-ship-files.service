@@ -3,7 +3,7 @@
 #
 # The file and journal shipper: reads the sources in ~/.config/sparrow/ship-files.toml and delivers
 # each complete record to the daemon's producer socket. It runs once per timer activation.
-# Installed by deploy/install-shipper.sh; started only by deploy/window-start.sh after its check.
+# Installed by deploy/install-ship-files.sh; started only by deploy/window-start.sh after its check.
 
 [Unit]
 Description=Ship file and journal sources to the Sparrow daemon

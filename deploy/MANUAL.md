@@ -108,14 +108,6 @@ sudo systemctl start sparrow.service
   `/run/sparrow-manual/tcp.secret`, and the profile grants
   `/run/sparrow-manual/*` read.
 
-## The helpers by hand
-
-```bash
-sudo -u sparrow-ship sh -c 'umask 0077; exec /usr/local/libexec/sparrow/sparrow-ship /etc/sparrow/ship.toml'
-```
-
-The shipper needs only the daemon to be consuming.
-
 ## The recovery probe
 
 The kept image `bin/sparrow-recovery-schemaN-REV` reads a copy of a store

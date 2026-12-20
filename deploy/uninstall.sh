@@ -9,8 +9,8 @@
 # /var/lib/sparrow/intake to the account named by --account, mode 0700 and without ACLs.
 #
 # It leaves in place, and says so: /etc/sparrow (configuration and the secret's copy), the sparrow
-# and sparrow-ship users, the sparrow group and their sysusers entry, the installed images, helpers,
-# lexicons and documents, /var/lib/sparrow/ship. It never starts or stops a unit: stop them first.
+# user, the sparrow group and their sysusers entry, the installed images, lexicons and documents. It
+# never starts or stops a unit: stop them first.
 #
 # Run as root. With SPARROW_DESTDIR=DIR it removes the staged files under DIR instead and prints
 # each step that would change the running host (systemd, AppArmor, ownership, ACLs).
@@ -56,7 +56,7 @@ if [[ $account == root ]] || [[ $(id -u -- "$account" 2>/dev/null || echo none) 
     problems+=("account $account is root; give /var/lib/sparrow to the account that runs the user unit")
 fi
 units=()
-for unit in "$DEPLOY_DIR"/systemd/*.service "$DEPLOY_DIR"/systemd/*.timer; do
+for unit in "$DEPLOY_DIR"/systemd/*.service; do
     units+=("${unit##*/}")
 done
 profile_loaded=0
@@ -67,14 +67,14 @@ else
         state=$(systemctl is-active "$unit" || true)
         case $state in
             active | activating | deactivating | reloading | refreshing)
-                problems+=("$unit is $state; stop it first (deploy/stop.sh for sparrow.service, systemctl stop for the timers and their services)") ;;
+                problems+=("$unit is $state; stop it first (deploy/stop.sh for sparrow.service, systemctl stop for the others)") ;;
         esac
     done
     # The account's own user units hold the store and intake as well; a unit that is up would
     # keep using them after the hand-back.
     # Only an explicit inactive or failed answer passes; an empty answer means the manager was not
     # reached, and that refuses too.
-    for unit in katamari-journal-spool.service sparrow-ship.timer sparrow.service; do
+    for unit in katamari-journal-spool.service sparrow-ship-files.timer sparrow.service; do
         answer=$(user_unit_answer "$account" "$unit")
         unit_answer_is_down "$answer" \
             || problems+=("cannot confirm that $account's user unit $unit is stopped (answer: '${answer:-none}'); stop it and make the account's user manager reachable")
@@ -101,7 +101,7 @@ remove() {
 
 # 1. Disable the units that are installed, then remove every unit file.
 enabled=()
-for unit in sparrow.service sparrow-ship.timer; do
+for unit in sparrow.service; do
     if [[ -e $DEST/etc/systemd/system/$unit ]]; then enabled+=("$unit"); fi
 done
 ((${#enabled[@]} == 0)) || host systemctl disable "${enabled[@]}"
@@ -153,6 +153,5 @@ else
 fi
 
 report_changes
-note "kept: /etc/sparrow, the sparrow and sparrow-ship users and the sparrow group \
-(/etc/sysusers.d/sparrow.conf), the images, helpers, lexicons and documents under $PREFIX, \
-/var/lib/sparrow/ship"
+note "kept: /etc/sparrow, the sparrow user and the sparrow group \
+(/etc/sysusers.d/sparrow.conf), the images, lexicons and documents under $PREFIX"

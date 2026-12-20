@@ -54,7 +54,7 @@ links change or TO starts, so a rehearsal of the lift can run on a second copy u
 unit while the daemon is down. The script prints the kept copy, the seconds since the daemon
 stopped and the instructions, then waits, with no timeout (the daemon is down for the whole
 hold; each prompt repeats the elapsed time). Answer "proceed" to switch the links and start TO as
-usual, or "abort" to start the FROM image again on the unchanged store, start sparrow-ship.timer
+usual, or "abort" to start the FROM image again on the unchanged store, start sparrow-ship-files.timer
 if it was active, and exit non-zero. End of input, Ctrl-C, SIGTERM and SIGHUP abort the same way,
 and so does an answer pipe that is closed empty or removed. The restore does not depend on any
 output: it comes first, and the outcome is written to DIR.abort.log beside the kept copy, to the
@@ -71,11 +71,11 @@ carries cap_net_bind_service (getcap: a human with root runs setcap, this script
 server.toml sets the ingest keys and names neither backup_root nor backup_keep (both keys
 were removed; delete those two lines first, which the --from image also accepts); the unit's drop-in directory
 holds no .conf but an identical limits.conf (deploy/systemd/user/sparrow.service.d); and the
-running daemon reports the --from schema. Then it stops sparrow-ship.timer and waits for the
+running daemon reports the --from schema. Then it stops sparrow-ship-files.timer and waits for the
 shipper, stops the unit, installs limits.conf (LimitNOFILE=65536, the store refuses to open below
 2048) with daemon-reload and checks the unit's LimitNOFILESoft, switches the links, starts the
 unit, waits up to 600 s for the first status answer, checks the store identity and the --to
-schema, prints the migrations, watches and ingest socket, and starts sparrow-ship.timer again. It
+schema, prints the migrations, watches and ingest socket, and starts sparrow-ship-files.timer again. It
 exits 0 without waiting for the online backfill, which continues in the running daemon; watch it
 with "sparrow SOCKET status" (migrations) and journalctl --user -u sparrow.service. If the
 shipper is still running when the timer has been stopped, the run starts the timer again if it
@@ -83,11 +83,11 @@ was active before and changes nothing else.
 
 Environment (defaults are the user-unit layout):
   SPARROW_PREFIX   images in PREFIX/libexec/sparrow, CLI link PREFIX/bin/sparrow   ~/.local
-  SPARROW_CONFIG   the daemon's server.toml, with ship.toml beside it; the store
+  SPARROW_CONFIG   the daemon's server.toml, with ship-files.toml beside it; the store
                    (data_dir) and sockets are read from it       ~/.config/sparrow/server.toml
   SPARROW_USER_UNIT  the user unit switched and its drop-in directory           sparrow.service
   SPARROW_SHIP_TIMER the user timer that ships the spool, stopped for the switch; empty runs no
-                   shipper and says so; a rehearsal names a scratch timer           sparrow-ship.timer
+                   shipper and says so; a rehearsal names a scratch timer     sparrow-ship-files.timer
   SPARROW_BIN      the kept images the --to pair must match      <repository>/bin
 
 Recovery depends on where it failed; the FAILED line names the unit and timer states.
@@ -96,7 +96,7 @@ Recovery depends on where it failed; the FAILED line names the unit and timer st
   journalctl --user -u sparrow.service.
 - Before "stop timers": nothing stopped and the links name FROM. Fix the cause and rerun.
 - From "stop timers" up to "switch links": the links still name FROM and the store is untouched.
-  Start sparrow.service (if stopped) and sparrow-ship.timer. An installed limits.conf may stay:
+  Start sparrow.service (if stopped) and sparrow-ship-files.timer. An installed limits.conf may stay:
   either image needs it. A failed --keep-copy leaves DIR.partial: inspect it, remove that one
   path, and rerun.
 - At "switch links", before "start sparrow.service": check both links with readlink; one may
@@ -105,7 +105,7 @@ Recovery depends on where it failed; the FAILED line names the unit and timer st
 - After "start sparrow.service": unless the FAILED line shows the unit inactive or failed, the
   daemon runs TO with the timer stopped, and TO may have accepted ingest and watch work. Go
   forward first: wait for "sparrow SOCKET status" to answer (a slow open passes 600 s without
-  failing), confirm its store_id and the TO schema, then start sparrow-ship.timer.
+  failing), confirm its store_id and the TO schema, then start sparrow-ship-files.timer.
   Roll back by pointing the links at FROM only if TO did not change the store's format (the FROM
   image refuses a store TO upgraded: the store fence). After a format change there is no undo:
   fix forward on TO.
@@ -162,9 +162,9 @@ UNIT=${SPARROW_USER_UNIT:-sparrow.service}
     exit 1
 }
 # The user timer that ships the daemon's spool, and its service. The default is the host's
-# sparrow-ship.timer. A rehearsal names a scratch timer of the same shape, or sets the variable
+# sparrow-ship-files.timer. A rehearsal names a scratch timer of the same shape, or sets the variable
 # empty: then the run stops and starts no shipper and says so ("no shipper in this run").
-SHIP_TIMER=${SPARROW_SHIP_TIMER-sparrow-ship.timer}
+SHIP_TIMER=${SPARROW_SHIP_TIMER-sparrow-ship-files.timer}
 if [[ -n $SHIP_TIMER ]]; then
     [[ $SHIP_TIMER =~ ^[A-Za-z0-9@._-]+\.timer$ ]] || {
         echo "user-unit-upgrade: SPARROW_SHIP_TIMER must name a .timer unit, not $SHIP_TIMER" >&2
@@ -272,7 +272,7 @@ if [[ -n $KEEP_COPY ]]; then
     copy_plan=$(check_store_copy "$STORE" "$KEEP_COPY") || exit 1
     log "store copy planned at $KEEP_COPY: ${copy_plan%% *} copy of $STORE, ${copy_plan##* } bytes"
 fi
-# Start sparrow-ship.timer again if it was active before this script stopped it.
+# Start sparrow-ship-files.timer again if it was active before this script stopped it.
 restore_ship_timer() {
     ((ship_timer_was_active == 0)) || "${USER_SYSTEMCTL[@]}" start "$SHIP_TIMER"
 }
