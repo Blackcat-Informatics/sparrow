@@ -1623,7 +1623,9 @@ async fn producer_delivery_recovers_a_lost_durable_reply_with_the_same_batch() {
                 sparrow_client::DeliveryConfig::new(&proxy_socket, "delivery-lost-reply")
                     .with_quarantine_dir(dir.path().join("quarantine"));
             config.batch_events = 1;
-            config.rpc_timeout = Duration::from_millis(150);
+            // The relay drops the first durable reply, so this timeout is only the wait before the
+            // retry. A short wait lets the retry's own reply exceed it under load and adds a call.
+            config.rpc_timeout = Duration::from_secs(1);
             // Production refuses sub-second intervals; this recovery test needs fast retries.
             let config = config.with_test_timing(
                 Duration::from_secs(2),
@@ -1797,7 +1799,7 @@ async fn disk_free_delivery_reports_gaps_and_rebinds_only_to_the_observed_store(
             .with_test_timing(Duration::from_secs(2), Duration::from_millis(10), Duration::from_millis(30));
         config.batch_events = 1;
         config.max_queued_events = 1;
-        config.rpc_timeout = Duration::from_millis(500);
+        config.rpc_timeout = Duration::from_secs(1);
         let handle = Delivery::start_async(config).await.unwrap();
         let timeout = Duration::from_secs(5);
         queued(&handle, "first observed sequence").await;
@@ -2013,7 +2015,7 @@ async fn producer_delivery_refuses_store_replacement_and_retains_unknown_pending
                 sparrow_client::DeliveryConfig::new(&proxy_socket, "store-bound-delivery")
                     .with_quarantine_dir(dir.path().join("quarantine"));
             config.batch_events = 1;
-            config.rpc_timeout = Duration::from_millis(150);
+            config.rpc_timeout = Duration::from_secs(1);
             // Production refuses sub-second intervals; this test needs fast retries.
             let config = config.with_test_timing(
                 Duration::from_secs(2),
