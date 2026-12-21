@@ -2647,7 +2647,7 @@ fn a_scan_does_not_visit_records_appended_while_it_runs() {
 
 mod receipt_lookup {
     use super::*;
-    use crate::segment::{ReceiptAttempt, ReceiptKey, receipts::Identity};
+    use crate::segment::{ArchiveScope, ReceiptAttempt, ReceiptKey, receipts::Identity};
 
     const INSTANCE: [u8; 16] = [7; 16];
 
@@ -2693,6 +2693,151 @@ mod receipt_lookup {
             .collect()
     }
 
+    /// INVARIANT: a batch whose segment is retired locally is found through its archived sidecar,
+    /// and the match states that it carries no records, since the archive holds none here.
+    #[test]
+    fn an_archived_identity_is_found_without_its_records() {
+        let fixture = Fixture::new(config());
+        let sequence = two_requests(&fixture);
+        let Fixture { dir, store, .. } = fixture;
+        store.shutdown().expect("the store shuts down");
+        let archive_root = tempfile::tempdir().expect("a directory");
+        let archive = archive_root.path().join("archive");
+        fs::create_dir(&archive).expect("the archive directory");
+        let name = sequence.receipts_name();
+        fs::copy(dir.path().join(&name), archive.join(&name)).expect("the sidecar is archived");
+        fs::remove_file(dir.path().join(&name)).expect("the local sidecar is retired");
+        fs::remove_file(dir.path().join(sequence.file_name()))
+            .expect("the local segment is retired");
+        let store =
+            SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
+        let found = store
+            .find_receipts(
+                &ReceiptKey::Request("request-1".to_owned()),
+                None,
+                ArchiveScope::Directory(&archive),
+            )
+            .expect("the lookup runs");
+        assert!(found.archive_read, "{found:?}");
+        assert_eq!(found.matches.len(), 1, "{found:?}");
+        assert_eq!(found.matches[0].entry.request_id, "request-1");
+        assert!(
+            found.matches[0].records.is_none(),
+            "an archived match carries no records"
+        );
+        store.shutdown().expect("the store shuts down");
+    }
+
+    /// INVARIANT: each identity lookup returns exactly the records an exhaustive scan of the store
+    /// finds in the batch's ordinal range, and a request nobody sent matches nothing and is complete.
+    #[test]
+    fn every_identity_lookup_agrees_with_an_exhaustive_scan() {
+        let fixture = Fixture::new(config());
+        let requests: [(&[&str], &str); 3] = [
+            (&["alpha", "beta"], "request-a"),
+            (&["gamma"], "request-b"),
+            (&["alpha", "delta"], "request-c"),
+        ];
+        for (lines, id) in requests {
+            fixture
+                .store
+                .appender()
+                .append(vec![identified(lines, id, None)])
+                .expect("the request is accepted");
+        }
+        let scanned = fixture
+            .store
+            .records_received_between(0, u64::MAX)
+            .expect("the scan runs");
+        for id in ["request-a", "request-b", "request-c"] {
+            let found = fixture
+                .store
+                .find_receipts(
+                    &ReceiptKey::Request(id.to_owned()),
+                    None,
+                    ArchiveScope::NotConfigured,
+                )
+                .expect("the lookup runs");
+            assert_eq!(found.matches.len(), 1, "{id}");
+            let batch = &found.matches[0].entry;
+            let expected: Vec<Vec<u8>> = scanned
+                .iter()
+                .filter(|record| {
+                    record.sequence == batch.sequence && batch.ordinals.contains(&record.ordinal)
+                })
+                .map(|record| record.bytes.clone())
+                .collect();
+            assert!(!expected.is_empty(), "{id}");
+            assert_eq!(texts(&found.matches[0]), expected, "{id}");
+        }
+        let unknown = fixture
+            .store
+            .find_receipts(
+                &ReceiptKey::Request("never-sent".to_owned()),
+                None,
+                ArchiveScope::NotConfigured,
+            )
+            .expect("the lookup runs");
+        assert!(unknown.matches.is_empty());
+        assert!(unknown.is_complete(), "{unknown:?}");
+    }
+
+    /// INVARIANT: a miss while the configured archive is unreadable is incomplete and names the
+    /// reason, so it is never reported as absent; a batch found in the local segments still returns.
+    #[test]
+    fn a_miss_with_an_unreadable_archive_is_incomplete_and_names_the_reason() {
+        let fixture = Fixture::new(config());
+        two_requests(&fixture);
+        let unreadable = ArchiveScope::Unreadable("the archive is not mounted");
+        let miss = fixture
+            .store
+            .find_receipts(
+                &ReceiptKey::Request("nobody-sent-this".to_owned()),
+                None,
+                unreadable,
+            )
+            .expect("the lookup runs");
+        assert!(miss.matches.is_empty());
+        assert!(!miss.is_complete(), "{miss:?}");
+        assert!(
+            miss.unread_parts().contains("the archive is not mounted"),
+            "{}",
+            miss.unread_parts()
+        );
+        let hit = fixture
+            .store
+            .find_receipts(
+                &ReceiptKey::Request("request-1".to_owned()),
+                None,
+                unreadable,
+            )
+            .expect("the lookup runs");
+        assert_eq!(hit.matches.len(), 1, "{hit:?}");
+        assert!(
+            !hit.is_complete(),
+            "a found match still states the unread archive"
+        );
+    }
+
+    /// INVARIANT: an archive directory that does not exist yet holds no retired segment, so a
+    /// miss over the fully read local segments is complete.
+    #[test]
+    fn an_archive_directory_not_yet_created_holds_no_retired_segment() {
+        let fixture = Fixture::new(config());
+        two_requests(&fixture);
+        let missing = fixture.dir.path().join("archive-not-yet-created");
+        let miss = fixture
+            .store
+            .find_receipts(
+                &ReceiptKey::Request("nobody-sent-this".to_owned()),
+                None,
+                ArchiveScope::Directory(&missing),
+            )
+            .expect("the lookup runs");
+        assert!(miss.matches.is_empty());
+        assert!(miss.is_complete(), "{miss:?}");
+    }
+
     #[test]
     fn each_identity_finds_its_batch_and_only_its_batch() {
         let fixture = Fixture::new(config());
@@ -2708,7 +2853,7 @@ mod receipt_lookup {
         ] {
             let found = fixture
                 .store
-                .find_receipts(&key, None, None)
+                .find_receipts(&key, None, ArchiveScope::NotConfigured)
                 .expect("the lookup runs");
             assert_eq!(found.matches.len(), 1, "{key:?}");
             assert_eq!(
@@ -2726,7 +2871,7 @@ mod receipt_lookup {
                     sequence: 13,
                 },
                 None,
-                None,
+                ArchiveScope::NotConfigured,
             )
             .expect("the lookup runs");
         assert!(outside.matches.is_empty());
@@ -2735,7 +2880,7 @@ mod receipt_lookup {
             .find_receipts(
                 &ReceiptKey::Request("request-1".to_owned()),
                 Some(T0 + 1_000_000..T0 + 2_000_000),
-                None,
+                ArchiveScope::NotConfigured,
             )
             .expect("the lookup runs");
         assert!(
@@ -2752,7 +2897,11 @@ mod receipt_lookup {
             .expect("the sidecar is removed");
         let found = fixture
             .store
-            .find_receipts(&ReceiptKey::Request("request-1".to_owned()), None, None)
+            .find_receipts(
+                &ReceiptKey::Request("request-1".to_owned()),
+                None,
+                ArchiveScope::NotConfigured,
+            )
             .expect("the lookup runs");
         assert!(found.matches.is_empty());
         assert_eq!(found.without_receipts, [sequence]);
@@ -2776,13 +2925,21 @@ mod receipt_lookup {
             .expect("the sidecar is cut");
         let first = fixture
             .store
-            .find_receipts(&ReceiptKey::Request("request-1".to_owned()), None, None)
+            .find_receipts(
+                &ReceiptKey::Request("request-1".to_owned()),
+                None,
+                ArchiveScope::NotConfigured,
+            )
             .expect("the lookup runs");
         assert_eq!(first.matches.len(), 1);
         assert_eq!(first.torn, [sequence]);
         let second = fixture
             .store
-            .find_receipts(&ReceiptKey::Request("request-2".to_owned()), None, None)
+            .find_receipts(
+                &ReceiptKey::Request("request-2".to_owned()),
+                None,
+                ArchiveScope::NotConfigured,
+            )
             .expect("the lookup runs");
         assert!(second.matches.is_empty());
         assert!(!second.is_complete());
