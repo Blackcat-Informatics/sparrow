@@ -298,13 +298,8 @@ impl Checkpoint {
         self.raise((progress.received_bytes, stage, 0, 0));
     }
 
-    #[cfg(test)]
-    pub(crate) fn raise_for_tests(&mut self, progress: (u64, u8, u64, u64)) {
-        self.raise(progress);
-    }
-
     /// Raise the durable progress mark; the one place it moves.
-    fn raise(&mut self, progress: (u64, u8, u64, u64)) {
+    pub(crate) fn raise(&mut self, progress: (u64, u8, u64, u64)) {
         self.progress = self.progress.max(progress);
         if let Some((sink, parts_done)) = &self.sink {
             sink.raise(*parts_done, self.progress);

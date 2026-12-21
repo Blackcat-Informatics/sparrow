@@ -338,10 +338,6 @@ impl<S: Selector, B: PageBody> Reads<S, B> {
         self.mirror();
     }
 
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.snapshots.is_empty()
-    }
     pub(super) fn capacity(&self) -> usize {
         self.snapshots.values().map(|snapshot| snapshot.bytes).sum()
     }
@@ -498,6 +494,5 @@ mod tests {
             .unwrap();
         assert_eq!(error.code, "CANCELLED");
         assert_eq!(reads.capacity(), 0);
-        assert!(reads.is_empty());
     }
 }

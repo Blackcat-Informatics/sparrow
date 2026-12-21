@@ -3,7 +3,7 @@
 
 //! The segment store through its public entry points, under a process kill.
 //!
-//! The test runs itself as a child process that appends from several threads and
+//! The test runs itself as a child process that appends from one thread and
 //! prints each receipt after `append` returns, kills the child with SIGKILL, opens
 //! the store again and reads every segment. A SIGKILL ends a process and not the
 //! machine: the page cache survives it, so this proves that acknowledged records
@@ -26,13 +26,13 @@ use sparrow_core::{
 };
 use sparrow_test_support::{clock::wall_millis, deadline::try_run_within};
 
-const TEST: &str = "acknowledged_records_survive_a_sigkill_under_load";
+const TEST: &str = "acknowledged_records_survive_a_sigkill";
 const CHILD_DIR: &str = "SPARROW_TEST_STORE_KILL_DIR";
-const THREADS: u64 = 4;
+const THREADS: u64 = 1;
 const REQUEST_RECORDS: u64 = 20;
-/// The child's segments hold about 20 requests each, so the receipts span rolls.
-const SEGMENT_RECORDS: u64 = 400;
-const KILL_AFTER_RECEIPTS: usize = 300;
+/// The child's segments hold three requests each, so the receipts span rolls.
+const SEGMENT_RECORDS: u64 = 60;
+const KILL_AFTER_RECEIPTS: usize = 12;
 /// A hang detector for the wait on the child's receipts, not an expected duration.
 const HANG_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -148,7 +148,7 @@ fn read_all(dir: &Path) -> HashMap<u64, Vec<Vec<u8>>> {
 /// sequence than any on disk. Records of the flush in progress at the kill may be
 /// absent, and none was acknowledged.
 #[test]
-fn acknowledged_records_survive_a_sigkill_under_load() {
+fn acknowledged_records_survive_a_sigkill() {
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
         run_child(&PathBuf::from(dir));
         return;

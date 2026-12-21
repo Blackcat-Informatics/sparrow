@@ -369,6 +369,61 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
         .await;
 }
 
+/// INVARIANT: on a segment-store daemon whose configured archive directory is not mounted, a
+/// payload lookup that matches nothing refuses with `LOOKUP_INCOMPLETE` and does not answer
+/// absent, because the archived segments in its scope were not read. Protects: an unmounted
+/// archive never reads as an empty page.
+///
+/// The archive directory is a child of a directory with mode 000, so the mount check cannot read
+/// its metadata and refuses it. Nothing is created or written: the test only changes the mode of
+/// its own temporary directory, and a guard restores that mode before the directory is removed.
+///
+/// The test needs an ordinary user: root can traverse a mode 000 directory, so it panics under
+/// root rather than passing or skipping.
+#[tokio::test(flavor = "current_thread")]
+async fn payload_lookup_refuses_an_unmounted_archive_instead_of_answering_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let locked = dir.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::create_dir(locked.join("archive")).unwrap();
+            // Declared after `dir`, so it drops first and restores the mode before removal.
+            let _restore = RestoreMode(locked.clone());
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let archive = locked.join("archive");
+            assert!(
+                std::fs::metadata(&archive).is_err(),
+                "this test needs an ordinary user: root can read a mode 000 directory"
+            );
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!("archive = {{ dir = {archive:?} }}\n"));
+            std::fs::write(&config, text).unwrap();
+            let _daemon = start(&config, &socket).await;
+            let store = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let refusal = cli_failure(
+                socket.to_str().unwrap(),
+                &["payload", &store, "--request-id", "nobody-sent-this"],
+            );
+            assert!(refusal.contains("LOOKUP_INCOMPLETE"), "{refusal}");
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture() {
     use purrdf_lex::json::{self, Object};
