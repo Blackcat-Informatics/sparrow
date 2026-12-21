@@ -24,10 +24,10 @@ pub use sparrow_core::DEFAULT_IMPORT_JOURNALS;
 /// Native analyzer resolver used by the shared storage fixture macro.
 pub use sparrow_core::resolve_text_analyzer;
 
-/// Baseline native analyzer artifacts for workspace storage fixtures. `build.rs` resolves
-/// them once per build through `tools/purrdf-lexicons.sh` (from the canonical checkout root's
-/// `bin/lexicons-<revision>`) and exports the directory as `SPARROW_TEXT_LEXICON_DIR`, so no
-/// test process runs the resolver. They are never read from a PurRDF working tree.
+/// Baseline native analyzer artifacts for workspace storage fixtures. They are bundled in
+/// `lexicons/` at the pinned PurRDF revision, with a BLAKE3 manifest that `build.rs` verifies.
+/// `build.rs` exports the artifact directory as `SPARROW_TEXT_LEXICON_DIR`, so the build needs
+/// no sibling repository and no network access.
 pub fn text_lexicon_dir() -> &'static std::path::Path {
     std::path::Path::new(env!("SPARROW_TEXT_LEXICON_DIR"))
 }
