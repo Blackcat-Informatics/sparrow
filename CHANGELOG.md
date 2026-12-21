@@ -7,6 +7,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## 0.6.0 - unreleased
 
+### Added
+
+- A segment store keeps a receipt sidecar per segment that records, for each batch, its
+  request identifier, the digest of its bytes and the producer attempt where the producer
+  stream supplied one. `payloadLookup` on a segment store finds a batch by payload id,
+  request identifier or attempt, in an optional receipt-time window, and returns its
+  records. The query and page gain fields after the last existing ordinal; schema 77 is
+  unchanged. The CLI `payload` takes `--request-id`, `--attempt`, `--from-ms` and
+  `--to-ms`, and the MCP `payload_lookup` tool takes the same fields.
+
 ### Changed
 
 - `sparrow-client` declares `SCHEMA_VERSION` 77. `RecordsResults.archiveCoverage` reports

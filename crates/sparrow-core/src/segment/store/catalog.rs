@@ -413,6 +413,18 @@ impl Catalog {
                 format!("could not delete {}: {error}", path.display()),
             )
         })?;
+        // The receipt sidecar shares the segment's life, but it is advisory: a sidecar that
+        // cannot be removed is reported and does not stop the segment's retirement.
+        let sidecar = self.dir.join(sequence.receipts_name());
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %sidecar.display(),
+                %error,
+                "a receipt sidecar could not be removed with its segment"
+            ),
+        }
         self.remove_entry(sequence);
         self.dirty = true;
         Ok(())

@@ -13,6 +13,7 @@ mod catalog;
 mod directory;
 mod flush;
 mod identity;
+mod lookup;
 mod neighbors;
 mod queue;
 mod seal;
@@ -23,6 +24,7 @@ mod tail;
 #[cfg(test)]
 mod tests;
 
+use super::receipts;
 use std::{
     fmt,
     fs::File,
@@ -33,6 +35,7 @@ use std::{
     time::Duration,
 };
 
+pub use self::lookup::{Lookup, ReceiptKey, ReceiptMatch};
 pub use self::neighbors::{Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood};
 pub use self::stats::{RollCounts, StoreStats};
 pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};
@@ -182,6 +185,7 @@ pub struct StoreBatch {
     bytes: Vec<u8>,
     ends: Vec<usize>,
     source_times_ns: Vec<i64>,
+    identity: Option<receipts::Identity>,
 }
 
 impl StoreBatch {
@@ -200,7 +204,20 @@ impl StoreBatch {
             bytes,
             ends,
             source_times_ns: Vec::new(),
+            identity: None,
         }
+    }
+
+    /// The identity this batch was accepted under, recorded in the segment's receipt sidecar.
+    /// A batch without this call has no identity, and its sidecar entry is not written.
+    #[must_use]
+    pub(crate) fn with_identity(mut self, identity: receipts::Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    fn identity(&self) -> Option<&receipts::Identity> {
+        self.identity.as_ref()
     }
 
     /// The source time of each record: UTC nanoseconds since the Unix epoch, or

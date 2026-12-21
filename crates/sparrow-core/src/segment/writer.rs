@@ -262,14 +262,6 @@ impl SegmentWriter {
         self.group_pages_max = pages;
     }
 
-    /// Set the page byte bound, to measure pages of another size. The stored format
-    /// bounds a page at `PAGE_BYTES_MAX`; a page written at another bound is not the
-    /// format's page.
-    #[cfg(test)]
-    pub(super) fn set_page_bytes_max(&mut self, bytes: usize) {
-        self.page_bytes_max = bytes;
-    }
-
     /// The sequence of the segment.
     #[must_use]
     pub const fn sequence(&self) -> SegmentSequence {

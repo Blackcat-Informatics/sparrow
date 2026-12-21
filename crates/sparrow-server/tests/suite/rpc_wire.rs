@@ -310,6 +310,65 @@ async fn payload_lookup_finds_every_artifact_of_a_digest_through_cli_and_mcp() {
         .await;
 }
 
+/// INVARIANT: on a daemon whose intake appends to its segment store, the payload command finds
+/// the accepted request by its request identifier and by the digest of its bytes, returns its
+/// records exactly as accepted, and answers a request nobody sent as absent only because every
+/// segment in scope had its receipts read.
+#[tokio::test(flavor = "current_thread")]
+async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let _daemon = start(&config, &socket).await;
+            let store = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let payload = dir.path().join("held.log");
+            std::fs::write(&payload, b"held once\nheld twice\n").unwrap();
+            cli(
+                &socket,
+                &[
+                    "ingest",
+                    "segment-lookup-one",
+                    "lookup-source",
+                    "log",
+                    payload.to_str().unwrap(),
+                ],
+            );
+            let by_request = cli(
+                &socket,
+                &["payload", &store, "--request-id", "segment-lookup-one"],
+            );
+            let matches = by_request["segment_matches"].as_array().unwrap();
+            assert_eq!(matches.len(), 1, "{by_request:?}");
+            assert_eq!(
+                matches[0]["records"],
+                purrdf_lex::json::Value::array(["held once\n", "held twice\n"]),
+            );
+            let digest = format!(
+                "blake3:{}",
+                purrdf_hash::hex::encode(
+                    purrdf_hash::blake3::hash(b"held once\nheld twice\n").as_bytes()
+                )
+            );
+            assert_eq!(matches[0]["payload_id"].as_str(), Some(digest.as_str()));
+            let by_digest = cli(&socket, &["payload", &store, &digest]);
+            assert_eq!(by_digest["segment_matches"].as_array().unwrap().len(), 1);
+            let absent = cli(
+                &socket,
+                &["payload", &store, "--request-id", "nobody-sent-this"],
+            );
+            assert!(absent["segment_matches"].as_array().unwrap().is_empty());
+            assert_eq!(absent["receipts_read"].as_str(), Some("1"), "{absent:?}");
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture() {
     use purrdf_lex::json::{self, Object};

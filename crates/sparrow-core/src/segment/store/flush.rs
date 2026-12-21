@@ -5,6 +5,8 @@
 //! segment and answers each request.
 
 use std::{
+    fs::File,
+    io::Write,
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, mpsc::Sender},
@@ -24,7 +26,7 @@ use crate::{
     Error, SpaceFloor,
     segment::{
         Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
-        SegmentWriter, layout::RECEIVED_AT_MS_MAX,
+        SegmentWriter, layout::RECEIVED_AT_MS_MAX, receipts,
     },
 };
 
@@ -51,6 +53,9 @@ pub(super) type CloseResult = Result<SegmentClosed, Box<SegmentCloseFailure>>;
 /// The open segment.
 struct Open {
     writer: SegmentWriter,
+    /// The segment's receipt sidecar, or `None` when it could not be created. The sidecar is
+    /// advisory: its absence never fails a flush.
+    sidecar: Option<File>,
     /// The receipt time of the segment's first flush; the age of the segment runs
     /// from it. `None` while the segment holds no record.
     first_received_ms: Option<u64>,
@@ -76,16 +81,22 @@ fn unusable(error: SegmentError) -> Error {
     Error::new("STORAGE_PRESSURE", Error::from(error).message)
 }
 
-/// Answers every queued request when the writer thread ends, however it ends, so
-/// no appender waits for ever.
-struct StopGuard(Arc<Queue>);
+/// Answers every queued request when the writer thread ends abnormally, so no appender waits
+/// for ever. A writer that drains after a shutdown request has already stopped admission and
+/// leaves the guard with nothing to answer.
+struct StopGuard {
+    queue: Arc<Queue>,
+    drained: bool,
+}
 
 impl Drop for StopGuard {
     fn drop(&mut self) {
-        self.0.fail_pending(&Error::new(
-            "STORAGE_FAILURE",
-            "the segment store's writer thread stopped",
-        ));
+        if !self.drained {
+            self.queue.fail_pending(&Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's writer thread stopped",
+            ));
+        }
     }
 }
 
@@ -165,7 +176,10 @@ impl Core {
     /// Run until admission has stopped and the queue is drained, then close the
     /// open segment and stop the sync thread.
     pub(super) fn run(mut self) -> Option<CloseResult> {
-        let _guard = StopGuard(Arc::clone(&self.queue));
+        let mut guard = StopGuard {
+            queue: Arc::clone(&self.queue),
+            drained: false,
+        };
         loop {
             let wake = self.queue.wait(self.age_wait());
             let drained = wake.closing && wake.requests.is_empty();
@@ -174,6 +188,7 @@ impl Core {
                 break;
             }
         }
+        guard.drained = true;
         let closed = self
             .open
             .take()
@@ -353,6 +368,7 @@ impl Core {
         let appended = outcome.is_ok();
         match outcome {
             Ok(placed) => {
+                self.record_receipts(&requests, &placed, now);
                 self.publish(&requests, &placed, now);
                 let mut ranges = placed.ranges.into_iter();
                 for request in requests {
@@ -374,6 +390,44 @@ impl Core {
         // The roll follows the answers: its sync does not delay an acknowledgement.
         if appended {
             self.roll_if_full();
+        }
+    }
+
+    /// Write the sidecar entries of the flush just appended: one per batch that carries an
+    /// identity, in the flush's order. The sidecar is advisory: a failure is logged and the
+    /// flush is still answered.
+    fn record_receipts(&mut self, requests: &[Request], placed: &Placed, now: u64) {
+        let Some(file) = self.open.as_mut().and_then(|open| open.sidecar.as_mut()) else {
+            return;
+        };
+        let mut ranges = placed.ranges.iter();
+        let mut bytes = Vec::new();
+        for batch in requests.iter().flat_map(|request| &request.batches) {
+            let Some(range) = ranges.next() else {
+                break;
+            };
+            let Some(identity) = batch.identity() else {
+                continue;
+            };
+            let entry = receipts::Entry {
+                sequence: placed.sequence,
+                received_at_ms: now,
+                ordinals: range.clone(),
+                request_id: identity.request_id.clone(),
+                attempt: identity.attempt.clone(),
+                digest: identity.digest,
+            };
+            match receipts::encode(&entry) {
+                Ok(encoded) => bytes.extend(encoded),
+                Err(reason) => {
+                    tracing::warn!(sequence = %placed.sequence, reason, "a batch's receipt was not recorded");
+                }
+            }
+        }
+        if !bytes.is_empty()
+            && let Err(error) = file.write_all(&bytes)
+        {
+            tracing::warn!(sequence = %placed.sequence, %error, "a segment's receipt sidecar could not be written");
         }
     }
 
@@ -568,9 +622,28 @@ impl Core {
                 "the segment store's sync thread stopped",
             ));
         }
+        let sidecar = match open_sidecar(&self.dir, sequence) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                tracing::warn!(sequence = %sequence, %error, "a segment's receipt sidecar could not be created");
+                None
+            }
+        };
         Ok(Open {
             writer,
+            sidecar,
             first_received_ms: None,
         })
     }
+}
+
+/// Create the sidecar of `sequence` in `dir` and write its header. The file is new: an existing
+/// sidecar of the same sequence is an error, never reused.
+fn open_sidecar(dir: &Path, sequence: SegmentSequence) -> std::io::Result<File> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(sequence.receipts_name()))?;
+    std::io::Write::write_all(&mut file, &receipts::header())?;
+    Ok(file)
 }

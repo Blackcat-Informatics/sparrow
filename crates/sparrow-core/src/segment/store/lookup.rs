@@ -1,0 +1,225 @@
+// SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+// SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+//! Finding the records of one accepted request by its identity: the digest of its bytes,
+//! its request identifier, or the producer attempt that sent it. The identity lives in each
+//! segment's receipt sidecar, so a lookup walks sidecars; no index is kept.
+
+use super::{SegmentStore, directory};
+use crate::{
+    Error,
+    segment::{Ordinal, SegmentSequence, receipts},
+};
+use purrdf_hash::hex;
+use std::{fs, ops::Range, path::Path};
+
+/// The identity a lookup searches for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiptKey {
+    /// The BLAKE3 digest of the request's record bytes.
+    Digest([u8; 32]),
+    /// The request identifier.
+    Request(String),
+    /// A producer attempt: the producer instance and a sequence the attempt carried.
+    Attempt {
+        /// The producer instance.
+        instance: [u8; 16],
+        /// A sequence inside the attempt's first and last.
+        sequence: u64,
+    },
+}
+
+impl ReceiptKey {
+    /// The digest key of a payload identifier: `blake3:` and 64 lower-case hexadecimal digits.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` for any other text.
+    pub fn from_payload_id(id: &str) -> Result<Self, Error> {
+        id.strip_prefix("blake3:")
+            .and_then(hex::decode_32_canonical)
+            .map(Self::Digest)
+            .ok_or_else(|| {
+                Error::new(
+                    "INVALID_ARGUMENT",
+                    "a payload id is `blake3:` and 64 lower-case hexadecimal digits",
+                )
+            })
+    }
+}
+
+/// One accepted batch that matched, with its records when its segment is held locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptMatch {
+    /// The batch's recorded identity and where its records sit.
+    pub entry: receipts::Entry,
+    /// The batch's records, in ordinal order. `None` when only the archive copy of the
+    /// segment's sidecar was found: the records are not read from the archive here.
+    pub records: Option<Vec<(Ordinal, Vec<u8>)>>,
+}
+
+/// The answer of a lookup and what it read to give it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lookup {
+    /// The batches that matched, in segment and ordinal order.
+    pub matches: Vec<ReceiptMatch>,
+    /// Sidecar entries examined.
+    pub receipts_read: u64,
+    /// Sidecars opened and read, local and archived.
+    pub sidecars_read: u64,
+    /// Local segments in scope whose sidecar is missing, unreadable or of another version:
+    /// their identities are not recorded, so "no match" says nothing about them.
+    pub without_receipts: Vec<SegmentSequence>,
+    /// Segments whose sidecar ends in a torn entry; the entries before it were read.
+    pub torn: Vec<SegmentSequence>,
+    /// Whether an archive directory was given and listed. Segments retired locally are
+    /// visible only through it.
+    pub archive_read: bool,
+}
+
+impl Lookup {
+    /// Whether every segment in scope was read in full, so that an empty `matches` means the
+    /// identity was not accepted in the window. An archive that was not read leaves retired
+    /// segments unread, so it is not complete.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.archive_read && self.without_receipts.is_empty() && self.torn.is_empty()
+    }
+}
+
+fn matches(key: &ReceiptKey, entry: &receipts::Entry) -> bool {
+    match key {
+        ReceiptKey::Digest(digest) => &entry.digest == digest,
+        ReceiptKey::Request(id) => &entry.request_id == id,
+        ReceiptKey::Attempt { instance, sequence } => entry
+            .attempt
+            .as_ref()
+            .is_some_and(|a| &a.instance == instance && (a.first..=a.last).contains(sequence)),
+    }
+}
+
+impl SegmentStore {
+    /// Find the accepted batches carrying `key`, among those received in `window`
+    /// (`from_ms..to_ms`, Unix milliseconds), or among all of them when `window` is `None`.
+    ///
+    /// Local segments whose receipt range lies outside the window are not opened. Sidecars in
+    /// `archive` whose segment is no longer local are read as well; their matches carry no
+    /// records. The result states which segments could not be read, so that an empty answer
+    /// is never mistaken for an absent request: see [`Lookup::is_complete`].
+    ///
+    /// # Errors
+    /// `STORAGE_FAILURE` when the directory or the archive directory cannot be listed, and
+    /// when a matching segment's records cannot be read.
+    pub fn find_receipts(
+        &self,
+        key: &ReceiptKey,
+        window: Option<Range<u64>>,
+        archive: Option<&Path>,
+    ) -> Result<Lookup, Error> {
+        let mut lookup = Lookup::default();
+        let local = directory::segment_sequences(&self.dir)?;
+        let ranges = self
+            .ranges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for sequence in &local {
+            if let (Some(window), Some(range)) = (&window, ranges.get(sequence)) {
+                // A closed segment with no record, or one received wholly outside the window.
+                let outside = range
+                    .is_none_or(|(least, greatest)| greatest < window.start || least >= window.end);
+                if outside {
+                    continue;
+                }
+            }
+            let path = self.dir.join(sequence.receipts_name());
+            Self::read_sidecar(&mut lookup, *sequence, &path, key, window.as_ref(), true);
+        }
+        if let Some(root) = archive {
+            let names = fs::read_dir(root).map_err(|error| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("archive directory {}: {error}", root.display()),
+                )
+            })?;
+            let mut retired = Vec::new();
+            for item in names {
+                let item = item.map_err(|error| {
+                    Error::new(
+                        "STORAGE_FAILURE",
+                        format!("archive directory {}: {error}", root.display()),
+                    )
+                })?;
+                let name = item.file_name();
+                let Some(digits) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(SegmentSequence::RECEIPTS_EXTENSION))
+                    .filter(|d| d.len() == 20 && d.bytes().all(|b| b.is_ascii_digit()))
+                else {
+                    continue;
+                };
+                let Ok(value) = digits.parse::<u64>() else {
+                    continue;
+                };
+                let sequence = SegmentSequence::new(value);
+                if !local.contains(&sequence) {
+                    retired.push((sequence, item.path()));
+                }
+            }
+            retired.sort();
+            for (sequence, path) in retired {
+                Self::read_sidecar(&mut lookup, sequence, &path, key, window.as_ref(), false);
+            }
+            lookup.archive_read = true;
+        }
+        lookup
+            .matches
+            .sort_by_key(|m| (m.entry.sequence, m.entry.ordinals.start));
+        for found in &mut lookup.matches {
+            if found.records.is_none() && self.dir.join(found.entry.sequence.file_name()).exists() {
+                let (first, end) = (
+                    found.entry.ordinals.start.get(),
+                    found.entry.ordinals.end.get(),
+                );
+                found.records = Some(self.records_between(found.entry.sequence, first, end)?);
+            }
+        }
+        Ok(lookup)
+    }
+
+    /// Read one sidecar into `lookup`. A local sidecar that cannot be read is recorded as
+    /// missing; an archived one that cannot be read is skipped, since the segment is not here.
+    fn read_sidecar(
+        lookup: &mut Lookup,
+        sequence: SegmentSequence,
+        path: &Path,
+        key: &ReceiptKey,
+        window: Option<&Range<u64>>,
+        local: bool,
+    ) {
+        let Some(read) = fs::read(path)
+            .ok()
+            .and_then(|bytes| receipts::decode(&bytes))
+        else {
+            if local {
+                lookup.without_receipts.push(sequence);
+            }
+            return;
+        };
+        lookup.sidecars_read += 1;
+        if read.torn {
+            lookup.torn.push(sequence);
+        }
+        for entry in read.entries {
+            lookup.receipts_read += 1;
+            if window.is_some_and(|w| !w.contains(&entry.received_at_ms)) {
+                continue;
+            }
+            if matches(key, &entry) {
+                lookup.matches.push(ReceiptMatch {
+                    entry,
+                    records: None,
+                });
+            }
+        }
+    }
+}

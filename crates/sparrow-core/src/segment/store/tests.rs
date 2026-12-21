@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -83,6 +83,8 @@ struct Plan {
     attempts: Mutex<Vec<SegmentSequence>>,
     /// The sink of every segment made, in creation order.
     made: Mutex<Vec<Arc<Faults>>>,
+    /// Whether a create panics, which ends the writer thread.
+    panic_creates: AtomicBool,
 }
 
 impl Plan {
@@ -112,6 +114,9 @@ fn faulty_create(plan: &Arc<Plan>) -> Create {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(sequence);
+        if plan.panic_creates.load(Ordering::SeqCst) {
+            panic!("the writer thread panics in a test");
+        }
         let create = |source: io::Error| SegmentError::Create {
             path: dir.join(sequence.file_name()),
             source: Arc::new(source),
@@ -694,9 +699,12 @@ fn a_highest_segment_with_a_torn_or_zero_tail_is_truncated_to_its_whole_pages() 
         assert!(whole.starts_with(&segment), "{cut:?}");
         let names = entries(dir.path());
         assert!(
-            names
-                .iter()
-                .all(|name| name.ends_with(".gts") || name == "lock" || name == "state"),
+            names.iter().all(|name| {
+                name.ends_with(".gts")
+                    || name.ends_with(".receipts")
+                    || name == "lock"
+                    || name == "state"
+            }),
             "{names:?}"
         );
     }
@@ -1004,7 +1012,8 @@ fn a_literal_spanning_two_records_is_not_matched() {
 }
 
 /// INVARIANT: a request that is queued when the writer thread stops receives an
-/// error instead of waiting for ever, and admission is closed afterwards.
+/// error instead of waiting for ever, and admission is closed afterwards with that same
+/// failure.
 #[test]
 fn a_request_queued_when_the_writer_stops_receives_an_error() {
     let queue = Queue::new(&config());
@@ -1022,7 +1031,7 @@ fn a_request_queued_when_the_writer_stops_receives_an_error() {
     let late = queue
         .admit(Request::new(request(&["b"]), reply))
         .expect_err("admission is closed");
-    assert_eq!(late.code, "SHUTTING_DOWN");
+    assert_eq!(late.code, "STORAGE_FAILURE");
 }
 
 /// INVARIANT: a refused batch fails only its own request; requests queued around it
@@ -2634,4 +2643,164 @@ fn a_scan_does_not_visit_records_appended_while_it_runs() {
     assert!(result.is_ok(), "the scan failed: {result:?}");
     assert_eq!(visited, [b"a\n".to_vec(), b"b\n".to_vec()]);
     store.shutdown().expect("the store shuts down");
+}
+
+mod receipt_lookup {
+    use super::*;
+    use crate::segment::{ReceiptAttempt, ReceiptKey, receipts::Identity};
+
+    const INSTANCE: [u8; 16] = [7; 16];
+
+    fn identified(lines: &[&str], request_id: &str, attempt: Option<(u64, u64)>) -> StoreBatch {
+        let batch = batch(lines);
+        let digest = *purrdf_hash::blake3::hash(lines.join("\n").as_bytes()).as_bytes();
+        batch.with_identity(Identity {
+            request_id: request_id.to_owned(),
+            attempt: attempt.map(|(first, last)| ReceiptAttempt {
+                instance: INSTANCE,
+                first,
+                last,
+            }),
+            digest,
+        })
+    }
+
+    fn two_requests(fixture: &Fixture) -> SegmentSequence {
+        let first = fixture
+            .store
+            .appender()
+            .append(vec![identified(
+                &["alpha", "beta"],
+                "request-1",
+                Some((10, 12)),
+            )])
+            .expect("the first request is accepted");
+        fixture
+            .store
+            .appender()
+            .append(vec![identified(&["gamma"], "request-2", None)])
+            .expect("the second request is accepted");
+        seq(&first)
+    }
+
+    fn texts(found: &super::super::ReceiptMatch) -> Vec<Vec<u8>> {
+        found
+            .records
+            .as_ref()
+            .expect("the records are local")
+            .iter()
+            .map(|(_, bytes)| bytes.clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_identity_finds_its_batch_and_only_its_batch() {
+        let fixture = Fixture::new(config());
+        two_requests(&fixture);
+        let digest = *purrdf_hash::blake3::hash(b"alpha\nbeta").as_bytes();
+        for key in [
+            ReceiptKey::Request("request-1".to_owned()),
+            ReceiptKey::Digest(digest),
+            ReceiptKey::Attempt {
+                instance: INSTANCE,
+                sequence: 11,
+            },
+        ] {
+            let found = fixture
+                .store
+                .find_receipts(&key, None, None)
+                .expect("the lookup runs");
+            assert_eq!(found.matches.len(), 1, "{key:?}");
+            assert_eq!(
+                texts(&found.matches[0]),
+                [b"alpha\n".to_vec(), b"beta\n".to_vec()],
+                "{key:?}"
+            );
+            assert_eq!(found.receipts_read, 2);
+        }
+        let outside = fixture
+            .store
+            .find_receipts(
+                &ReceiptKey::Attempt {
+                    instance: INSTANCE,
+                    sequence: 13,
+                },
+                None,
+                None,
+            )
+            .expect("the lookup runs");
+        assert!(outside.matches.is_empty());
+        let late = fixture
+            .store
+            .find_receipts(
+                &ReceiptKey::Request("request-1".to_owned()),
+                Some(T0 + 1_000_000..T0 + 2_000_000),
+                None,
+            )
+            .expect("the lookup runs");
+        assert!(
+            late.matches.is_empty(),
+            "a window after receipt excludes the batch"
+        );
+    }
+
+    #[test]
+    fn a_segment_without_a_sidecar_is_named_and_stays_readable() {
+        let fixture = Fixture::new(config());
+        let sequence = two_requests(&fixture);
+        fs::remove_file(fixture.dir.path().join(sequence.receipts_name()))
+            .expect("the sidecar is removed");
+        let found = fixture
+            .store
+            .find_receipts(&ReceiptKey::Request("request-1".to_owned()), None, None)
+            .expect("the lookup runs");
+        assert!(found.matches.is_empty());
+        assert_eq!(found.without_receipts, [sequence]);
+        assert!(
+            !found.is_complete(),
+            "an unread segment is not an absent request"
+        );
+        assert_eq!(fixture.stored(sequence), ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn a_torn_sidecar_keeps_the_entries_before_the_tear() {
+        let fixture = Fixture::new(config());
+        let sequence = two_requests(&fixture);
+        let path = fixture.dir.path().join(sequence.receipts_name());
+        let length = fs::metadata(&path).expect("the sidecar exists").len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(length - 3))
+            .expect("the sidecar is cut");
+        let first = fixture
+            .store
+            .find_receipts(&ReceiptKey::Request("request-1".to_owned()), None, None)
+            .expect("the lookup runs");
+        assert_eq!(first.matches.len(), 1);
+        assert_eq!(first.torn, [sequence]);
+        let second = fixture
+            .store
+            .find_receipts(&ReceiptKey::Request("request-2".to_owned()), None, None)
+            .expect("the lookup runs");
+        assert!(second.matches.is_empty());
+        assert!(!second.is_complete());
+    }
+}
+
+/// INVARIANT: when the writer thread panics, appends that arrive afterwards fail with the
+/// writer's failure. `SHUTTING_DOWN` names a shutdown that was requested, and none was.
+#[test]
+fn an_append_after_the_writer_thread_panics_reports_the_failure_not_a_shutdown() {
+    let fixture = Fixture::new(config());
+    fixture.plan.panic_creates.store(true, Ordering::SeqCst);
+    assert!(
+        fixture.append(&["first"]).is_err(),
+        "the panicking request fails"
+    );
+    let later = fixture
+        .append(&["second"])
+        .expect_err("an append after the writer panicked fails");
+    assert_eq!(later.code, "STORAGE_FAILURE", "{later:?}");
 }

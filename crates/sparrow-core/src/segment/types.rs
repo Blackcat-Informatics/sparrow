@@ -38,6 +38,15 @@ impl SegmentSequence {
     pub fn file_name(self) -> String {
         format!("{self}.gts")
     }
+
+    /// The extension of a segment's receipt sidecar, which shares the segment's life.
+    pub(crate) const RECEIPTS_EXTENSION: &'static str = ".receipts";
+
+    /// The name of the segment's receipt sidecar, `<sequence>.receipts`.
+    #[must_use]
+    pub(crate) fn receipts_name(self) -> String {
+        format!("{self}{}", Self::RECEIPTS_EXTENSION)
+    }
 }
 
 impl fmt::Display for SegmentSequence {

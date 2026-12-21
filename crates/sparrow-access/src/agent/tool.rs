@@ -176,7 +176,15 @@ impl Operation {
                 })),
                 "payload_lookup" => Self::Query(Command::Payload(super::payload::Input {
                     store: fields.required("store_id")?,
-                    payload_id: fields.required("payload_id")?,
+                    payload_id: fields.optional("payload_id")?.unwrap_or_default(),
+                    request_id: fields.optional("request_id")?,
+                    attempt: fields.optional("attempt")?,
+                    from_ms: fields
+                        .optional_with("from_ms", super::decimal_u64)?
+                        .unwrap_or(0),
+                    to_ms: fields
+                        .optional_with("to_ms", super::decimal_u64)?
+                        .unwrap_or(0),
                     cursor: fields.optional("cursor")?,
                     page_size: fields
                         .raw("page_size")?

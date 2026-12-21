@@ -115,6 +115,8 @@ pub struct Rpc {
     pause: crate::floor_pause::FloorPause,
     /// The archive worker's published state (#365); `notConfigured` without a worker.
     archive: crate::archive::ArchiveStatus,
+    /// The archive directory that holds the segment archive, when one is configured.
+    segment_archive_dir: Option<std::path::PathBuf>,
     /// The live tail follows, shared by every connection and reported by `status`.
     tail: crate::live_tail::FollowStats,
 }
@@ -269,6 +271,7 @@ impl Rpc {
             syslog: crate::syslog_listener::SyslogRegistry::default(),
             pause: crate::floor_pause::FloorPause::new(store.space_floor()),
             archive: crate::archive::ArchiveStatus::new(),
+            segment_archive_dir: None,
             store,
             admission: crate::admission::Admission::new(requests),
             connections: None,
@@ -295,6 +298,138 @@ impl Rpc {
     #[must_use]
     pub fn floor_pause(&self) -> &crate::floor_pause::FloorPause {
         &self.pause
+    }
+
+    /// Name the archive directory a segment-store lookup reads archived receipts from, under
+    /// `segments/<store id>`.
+    #[must_use]
+    pub fn with_segment_archive_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.segment_archive_dir = Some(dir);
+        self
+    }
+
+    /// Answer a payload lookup on an instance with a segment store, from the receipt sidecars.
+    async fn segment_lookup(
+        &self,
+        query: &wire::payload_lookup_query::Reader<'_>,
+        store_id: &str,
+        payload_id: &str,
+        page_size: usize,
+        mut results: wire::sparrow::PayloadLookupResults,
+    ) -> capnp::Result<()> {
+        let parsed =
+            || -> Result<(sparrow_core::ReceiptKey, Option<std::ops::Range<u64>>), Error> {
+                let request_id =
+                    optional(query.get_request_id().map_err(invalid)?).map_err(invalid)?;
+                let instance = query.get_attempt_instance().map_err(invalid)?;
+                let chosen = usize::from(!payload_id.is_empty())
+                    + usize::from(request_id.is_some())
+                    + usize::from(!instance.is_empty());
+                if chosen != 1 {
+                    return Err(Error::new(
+                        "INVALID_ARGUMENT",
+                        "a segment lookup takes exactly one of a payload id, a request id and an attempt",
+                    ));
+                }
+                let key = if let Some(request_id) = request_id {
+                    sparrow_core::ReceiptKey::Request(request_id)
+                } else if !instance.is_empty() {
+                    let instance: [u8; 16] = instance.try_into().map_err(|_| {
+                        Error::new("INVALID_ARGUMENT", "an attempt instance is 16 bytes")
+                    })?;
+                    sparrow_core::ReceiptKey::Attempt {
+                        instance,
+                        sequence: query.get_attempt_sequence(),
+                    }
+                } else {
+                    sparrow_core::ReceiptKey::from_payload_id(payload_id)?
+                };
+                let window = match query.get_window_to_ms() {
+                    0 => None,
+                    to => Some(query.get_window_from_ms()..to),
+                };
+                Ok((key, window))
+            };
+        let (key, window) = match parsed() {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                failure(results.get().init_result(), &error);
+                return Ok(());
+            }
+        };
+        let archive = self.segment_archive_dir.as_ref().and_then(|dir| {
+            match crate::archive::check_mount(dir) {
+                Ok(()) => Some(dir.join("segments").join(store_id)),
+                Err(cause) => {
+                    tracing::warn!(%cause, "a segment lookup did not read the archive: it is not mounted");
+                    None
+                }
+            }
+        });
+        let limit = page_size.clamp(1, 32);
+        let found = self
+            .lookup(move |store, _| {
+                let segments = store.segment_store().ok_or_else(|| {
+                    Error::new(
+                        "INVALID_ARGUMENT",
+                        "no segment store is open on this instance",
+                    )
+                })?;
+                segments.find_receipts(&key, window, archive.as_deref())
+            })
+            .await;
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                failure(results.get().init_result(), &error);
+                return Ok(());
+            }
+        };
+        let mut out = results.get().init_result().init_ok();
+        out.set_store_id(store_id);
+        out.set_payload_id(payload_id);
+        out.set_complete(found.is_complete());
+        out.reborrow().init_artifact_ids(0);
+        out.reborrow().init_segment_receipts(0);
+        out.reborrow().init_next().set_absent(());
+        out.set_receipts_read(found.receipts_read);
+        out.set_archive_read(found.archive_read);
+        out.set_matches_omitted(found.matches.len().saturating_sub(limit) as u64);
+        let mut without = out
+            .reborrow()
+            .init_without_receipts(found.without_receipts.len() as u32);
+        for (index, sequence) in found.without_receipts.iter().enumerate() {
+            without.set(index as u32, sequence.get());
+        }
+        let mut torn = out.reborrow().init_torn(found.torn.len() as u32);
+        for (index, sequence) in found.torn.iter().enumerate() {
+            torn.set(index as u32, sequence.get());
+        }
+        let shown = found.matches.len().min(limit);
+        let mut matches = out.reborrow().init_segment_matches(shown as u32);
+        for (index, found) in found.matches.iter().take(limit).enumerate() {
+            let mut item = matches.reborrow().get(index as u32);
+            let entry = &found.entry;
+            item.set_sequence(entry.sequence.get());
+            item.set_received_at_ms(entry.received_at_ms);
+            item.set_first_ordinal(entry.ordinals.start.get());
+            item.set_end_ordinal(entry.ordinals.end.get());
+            item.set_request_id(&entry.request_id);
+            item.set_payload_id(entry.payload_id());
+            if let Some(attempt) = &entry.attempt {
+                item.set_attempt_instance(&attempt.instance);
+                item.set_attempt_first(attempt.first);
+                item.set_attempt_last(attempt.last);
+            }
+            item.set_records_local(found.records.is_some());
+            if let Some(records) = &found.records {
+                let mut list = item.init_records(records.len() as u32);
+                for (position, (_, bytes)) in records.iter().enumerate() {
+                    list.set(position as u32, bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Report the archive worker's published state in `status`.
@@ -2709,17 +2844,10 @@ impl wire::sparrow::Server for Rpc {
                 return Ok(());
             }
         };
-        // The payload index is written only by the database intake path. A store with a segment
-        // store admits records there, so a lookup would miss them without saying so; it refuses.
         if self.store.segment_store().is_some() {
-            failure(
-                results.get().init_result(),
-                &Error::new(
-                    "UNSUPPORTED",
-                    "payload lookup does not cover records admitted to the segment store; it has no payload index there",
-                ),
-            );
-            return Ok(());
+            return self
+                .segment_lookup(&query, &store_id, &payload_id, page_size, results)
+                .await;
         }
         let echoed = (store_id, payload_id.clone());
         match self

@@ -333,12 +333,16 @@ pub(crate) fn definitions_for(allowed: impl Fn(&str) -> bool) -> Value {
             properties = properties
                 .with("store_id", string())
                 .with("payload_id", string())
+                .with("request_id", string())
+                .with("attempt", string())
+                .with("from_ms", string())
+                .with("to_ms", string())
                 .with("page_size", integer(1000))
                 .with(
                     "cursor",
                     Object::new().with("type", Value::array(["string", "null"])),
                 );
-            required.extend(["store_id", "payload_id"]);
+            required.extend(["store_id"]);
         }
         if *name == "result_next" {
             properties = properties

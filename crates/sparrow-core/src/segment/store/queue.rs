@@ -72,6 +72,8 @@ struct State {
     /// Tickets whose appender gave up waiting before its turn; serving skips them.
     abandoned: BTreeSet<u64>,
     control: VecDeque<Control>,
+    /// Why admission stopped when the writer thread ended abnormally; `None` for a shutdown.
+    failure: Option<Error>,
 }
 
 /// The bounds of the queue and of one flush.
@@ -105,6 +107,7 @@ impl Queue {
         Self {
             state: Mutex::new(State {
                 admitting: true,
+                failure: None,
                 pending: VecDeque::new(),
                 pending_bytes: 0,
                 next_ticket: 0,
@@ -157,7 +160,7 @@ impl Queue {
         loop {
             if !state.admitting {
                 Self::give_up(&mut state, ticket);
-                return Err(shutting_down());
+                return Err(state.failure.clone().unwrap_or_else(shutting_down));
             }
             if state.serving == ticket && self.fits(&state, &request) {
                 break;
@@ -289,10 +292,13 @@ impl Queue {
         self.space.notify_all();
     }
 
-    /// Stop admission and answer every queued request with `error`.
+    /// Stop admission after the writer thread ended abnormally, and answer every queued request
+    /// with `error`. Later appends fail with `error` too, not with `SHUTTING_DOWN`, which
+    /// names a shutdown that was requested.
     pub(super) fn fail_pending(&self, error: &Error) {
         let mut state = self.lock();
         state.admitting = false;
+        state.failure = Some(error.clone());
         let failed: Vec<Request> = state.pending.drain(..).collect();
         state.pending_bytes = 0;
         drop(state);

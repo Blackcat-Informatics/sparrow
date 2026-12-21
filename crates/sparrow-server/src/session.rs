@@ -213,6 +213,9 @@ impl Session {
         .with_connections(connections.clone())
         .with_watches(self.watches.clone())
         .with_syslog(syslog);
+        if let Some(archive) = config.archive.as_ref() {
+            rpc = rpc.with_segment_archive_dir(archive.dir.clone());
+        }
         if let Some((_, socket)) = sockets.ingest {
             rpc = rpc.with_ingest_socket(socket.clone());
         }

@@ -128,13 +128,47 @@ retention (section 4). It enforces no disk budget: the catalogue reports the byt
   `state.tmp` and renames it over `state`; `open` removes a `state.tmp` a crash left.
   `open` refuses a directory that holds any other entry, naming the entry, before it
   creates anything in it. A directory, or a file whose name is not exactly
-  `<20 digits>.gts` and is not `lock`, `state` or `state.tmp`, is another entry.
+  `<20 digits>.gts` or `<20 digits>.receipts` and is not `lock`, `state` or `state.tmp`, is
+  another entry.
 - `open` creates the lock file if it is missing and takes an exclusive, non-blocking
   lock on it. A second store on the same directory is refused with an error naming
   the directory. The store holds the lock until shutdown, which closes the segment
   and then releases the lock explicitly.
 - `open` creates no segment file. The first flush creates the first segment, so a
   store that receives no record leaves only the lock file.
+
+### 2.1 Receipt sidecar
+
+Each segment may have a receipt sidecar `<sequence>.receipts` that records the identity of
+each batch the segment holds. The segment's records are unchanged by it: they carry no
+request identifier, digest or producer attempt, and no index is kept.
+
+- **Layout.** The header is the 8 bytes `SPRRCPT1` and a `u32` little-endian version, now 1.
+  An entry follows for each batch, appended in flush order: a `u32` little-endian body
+  length, the body, and a check of 8 bytes, the first 8 bytes of the BLAKE3 hash of the body.
+  The body holds, little-endian, the segment sequence, the receipt time in Unix
+  milliseconds, the first and end ordinals of the batch (`u64` each), an attempt flag
+  (`u8`; when 1, the 16-byte producer instance and the first and last producer sequence of
+  the batch as `u64`), the request identifier (`u16` length and UTF-8 bytes), and the
+  32-byte BLAKE3 digest of the batch's record bytes. A request identifier over 65535 bytes
+  is not recorded.
+- **Attempt.** Only the producer-stream intake path supplies an attempt. Every other path
+  records none, and a lookup by attempt never matches it.
+- **Advisory.** The segment is complete without its sidecar. A flush writes the entries of a
+  request before the receipt is returned and issues no sync for them. A sidecar that cannot
+  be created or written is reported in a warning and the request is still accepted. A
+  missing sidecar, a header that is absent or of another version, and a torn final entry
+  leave the segment readable. A reader keeps the entries before a torn or failing entry.
+- **Life.** The sidecar is archived next to its segment, by the same partial, sync, rename
+  and read-back steps, and its failure does not stop the segment's archive record. Retention
+  removes the sidecar with its segment.
+- **Lookup.** `find_receipts` finds the batches whose digest, request identifier or attempt
+  matches, among those received in an optional window. Closed segments whose receipt range
+  lies outside the window are not opened. Sidecars in the archive whose segment is no longer
+  local are read when the archive directory is given; their matches carry no records. The
+  answer counts the entries read and names the segments whose sidecar is missing or
+  torn. It reports an identity as absent only when every segment in scope was read in full
+  and the archive was listed; an answer that is not complete says which part was not read.
 
 ## 3. Sequence allocation
 
