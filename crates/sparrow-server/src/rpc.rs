@@ -369,6 +369,10 @@ impl Rpc {
         };
         let archive = match self.segment_archive_dir.as_ref() {
             None => ArchiveAccess::NotConfigured,
+            // A configured archive directory that does not exist yet holds no archived segment.
+            Some(dir) if matches!(dir.try_exists(), Ok(false)) => {
+                ArchiveAccess::Directory(dir.join("segments").join(store_id))
+            }
             Some(dir) => match crate::archive::check_mount(dir) {
                 Ok(()) => ArchiveAccess::Directory(dir.join("segments").join(store_id)),
                 Err(cause) => {
