@@ -81,16 +81,22 @@ fn unusable(error: SegmentError) -> Error {
     Error::new("STORAGE_PRESSURE", Error::from(error).message)
 }
 
-/// Answers every queued request when the writer thread ends, however it ends, so
-/// no appender waits for ever.
-struct StopGuard(Arc<Queue>);
+/// Answers every queued request when the writer thread ends abnormally, so no appender waits
+/// for ever. A writer that drains after a shutdown request has already stopped admission and
+/// leaves the guard with nothing to answer.
+struct StopGuard {
+    queue: Arc<Queue>,
+    drained: bool,
+}
 
 impl Drop for StopGuard {
     fn drop(&mut self) {
-        self.0.fail_pending(&Error::new(
-            "STORAGE_FAILURE",
-            "the segment store's writer thread stopped",
-        ));
+        if !self.drained {
+            self.queue.fail_pending(&Error::new(
+                "STORAGE_FAILURE",
+                "the segment store's writer thread stopped",
+            ));
+        }
     }
 }
 
@@ -170,7 +176,10 @@ impl Core {
     /// Run until admission has stopped and the queue is drained, then close the
     /// open segment and stop the sync thread.
     pub(super) fn run(mut self) -> Option<CloseResult> {
-        let _guard = StopGuard(Arc::clone(&self.queue));
+        let mut guard = StopGuard {
+            queue: Arc::clone(&self.queue),
+            drained: false,
+        };
         loop {
             let wake = self.queue.wait(self.age_wait());
             let drained = wake.closing && wake.requests.is_empty();
@@ -179,6 +188,7 @@ impl Core {
                 break;
             }
         }
+        guard.drained = true;
         let closed = self
             .open
             .take()

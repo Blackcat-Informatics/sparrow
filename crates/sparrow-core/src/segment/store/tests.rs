@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -83,6 +83,8 @@ struct Plan {
     attempts: Mutex<Vec<SegmentSequence>>,
     /// The sink of every segment made, in creation order.
     made: Mutex<Vec<Arc<Faults>>>,
+    /// Whether a create panics, which ends the writer thread.
+    panic_creates: AtomicBool,
 }
 
 impl Plan {
@@ -112,6 +114,9 @@ fn faulty_create(plan: &Arc<Plan>) -> Create {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(sequence);
+        if plan.panic_creates.load(Ordering::SeqCst) {
+            panic!("the writer thread panics in a test");
+        }
         let create = |source: io::Error| SegmentError::Create {
             path: dir.join(sequence.file_name()),
             source: Arc::new(source),
@@ -694,9 +699,12 @@ fn a_highest_segment_with_a_torn_or_zero_tail_is_truncated_to_its_whole_pages() 
         assert!(whole.starts_with(&segment), "{cut:?}");
         let names = entries(dir.path());
         assert!(
-            names
-                .iter()
-                .all(|name| name.ends_with(".gts") || name == "lock" || name == "state"),
+            names.iter().all(|name| {
+                name.ends_with(".gts")
+                    || name.ends_with(".receipts")
+                    || name == "lock"
+                    || name == "state"
+            }),
             "{names:?}"
         );
     }
@@ -1004,7 +1012,8 @@ fn a_literal_spanning_two_records_is_not_matched() {
 }
 
 /// INVARIANT: a request that is queued when the writer thread stops receives an
-/// error instead of waiting for ever, and admission is closed afterwards.
+/// error instead of waiting for ever, and admission is closed afterwards with that same
+/// failure.
 #[test]
 fn a_request_queued_when_the_writer_stops_receives_an_error() {
     let queue = Queue::new(&config());
@@ -1022,7 +1031,7 @@ fn a_request_queued_when_the_writer_stops_receives_an_error() {
     let late = queue
         .admit(Request::new(request(&["b"]), reply))
         .expect_err("admission is closed");
-    assert_eq!(late.code, "SHUTTING_DOWN");
+    assert_eq!(late.code, "STORAGE_FAILURE");
 }
 
 /// INVARIANT: a refused batch fails only its own request; requests queued around it
@@ -2778,4 +2787,20 @@ mod receipt_lookup {
         assert!(second.matches.is_empty());
         assert!(!second.is_complete());
     }
+}
+
+/// INVARIANT: when the writer thread panics, appends that arrive afterwards fail with the
+/// writer's failure. `SHUTTING_DOWN` names a shutdown that was requested, and none was.
+#[test]
+fn an_append_after_the_writer_thread_panics_reports_the_failure_not_a_shutdown() {
+    let fixture = Fixture::new(config());
+    fixture.plan.panic_creates.store(true, Ordering::SeqCst);
+    assert!(
+        fixture.append(&["first"]).is_err(),
+        "the panicking request fails"
+    );
+    let later = fixture
+        .append(&["second"])
+        .expect_err("an append after the writer panicked fails");
+    assert_eq!(later.code, "STORAGE_FAILURE", "{later:?}");
 }
