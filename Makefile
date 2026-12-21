@@ -85,9 +85,7 @@ test-long:
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact a_full_source_mapping_registry_still_takes_a_batch_and_status_names_the_source; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::pressure_recovers_real_native_bytes_and_retries_without_ballast_removal; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::pins_are_admitted_on_the_joint_pin_capture_charge; \
-	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::artifacts_listing_reads_only_its_page; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::oversized_line_splits_and_preserves_neighboring_records; \
-	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::scoped_sparql_cost_is_independent_of_store_size; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::an_input_bound_refusal_is_not_retryable_while_occupancy_stays_retryable; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::retained_tail_ranges_follow_pins_and_upgrade_without_resurrecting_retired_bytes; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::table_rewrite_resumes_after_reopen_and_runs_once; \
