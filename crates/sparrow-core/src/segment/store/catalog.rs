@@ -327,16 +327,34 @@ impl Catalog {
         &mut self,
         now_ms: u64,
         retention_ms: u64,
+        byte_budget: u64,
     ) -> Result<Vec<SegmentSequence>, Error> {
         let highest = self.entries.keys().next_back().copied();
-        let candidates: Vec<SegmentSequence> = self
+        let eligible = |sequence: &SegmentSequence, entry: &Entry| {
+            Some(*sequence) != highest && !entry.pinned && self.archived_at_length(*sequence, entry)
+        };
+        let mut candidates: Vec<SegmentSequence> = self
             .entries
             .iter()
-            .filter(|(sequence, _)| Some(**sequence) != highest)
-            .filter(|(_, entry)| expired(entry, now_ms, retention_ms) && !entry.pinned)
-            .filter(|(sequence, entry)| self.archived_at_length(**sequence, entry))
+            .filter(|(sequence, entry)| eligible(sequence, entry))
+            .filter(|(_, entry)| expired(entry, now_ms, retention_ms))
             .map(|(sequence, _)| *sequence)
             .collect();
+        // Size pass: while the closed segments hold more than the byte budget, the oldest
+        // archived segments go too, expired or not. An unarchived segment is never a candidate.
+        let mut held = self.bytes();
+        for sequence in &candidates {
+            held = held.saturating_sub(self.entries.get(sequence).map_or(0, |entry| entry.bytes));
+        }
+        for (sequence, entry) in &self.entries {
+            if held <= byte_budget {
+                break;
+            }
+            if !candidates.contains(sequence) && eligible(sequence, entry) {
+                candidates.push(*sequence);
+                held = held.saturating_sub(entry.bytes);
+            }
+        }
         let mut deleted = Vec::with_capacity(candidates.len());
         let mut outcome = Ok(());
         for sequence in candidates {

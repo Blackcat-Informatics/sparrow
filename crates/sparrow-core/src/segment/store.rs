@@ -340,6 +340,7 @@ pub struct SegmentStore {
     ranges: catalog::Ranges,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
+    byte_budget: u64,
     tail: Arc<Tail>,
 }
 
@@ -472,6 +473,7 @@ impl SegmentStore {
             ranges,
             clock,
             retention_ms,
+            byte_budget: config.byte_budget,
             tail,
         })
     }
@@ -526,7 +528,8 @@ impl SegmentStore {
     /// The deletions made before the failure stay made.
     pub fn retain(&self) -> Result<Vec<SegmentSequence>, Error> {
         let now = self.clock.now_ms();
-        self.lock_catalog().retain(now, self.retention_ms)
+        self.lock_catalog()
+            .retain(now, self.retention_ms, self.byte_budget)
     }
 
     /// The sum of the file lengths of the closed segments. It is a measure of disk

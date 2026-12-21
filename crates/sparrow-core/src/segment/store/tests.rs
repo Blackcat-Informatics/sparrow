@@ -1298,6 +1298,63 @@ fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
     assert_eq!(fixture.store.catalog_bytes(), file_len(dir, newer));
 }
 
+/// INVARIANT: over the byte budget, retention deletes the oldest archived, unpinned segments
+/// whatever their age, and never an unarchived one. The store is held to its budget by size, the
+/// local limit of the shard policy, and no unarchived segment is lost to make room.
+#[test]
+fn retention_over_the_byte_budget_deletes_the_oldest_archived_segment_and_keeps_an_unarchived_one()
+{
+    let mut config = retention_config();
+    config.byte_budget = u64::MAX;
+    let fixture = Fixture::new(config);
+    let oldest = seq(&fixture.append(&["a"]).expect("appended"));
+    let unarchived = seq(&fixture.append(&["b"]).expect("appended"));
+    let highest = seq(&fixture.append(&["c"]).expect("appended"));
+    let dir = fixture.dir.path();
+    let oldest_bytes = file_len(dir, oldest);
+    let unarchived_bytes = file_len(dir, unarchived);
+    let highest_bytes = file_len(dir, highest);
+    wait_for_catalog(
+        &fixture.store,
+        oldest_bytes + unarchived_bytes + highest_bytes,
+    );
+    fixture
+        .store
+        .record_archive_copy(
+            oldest,
+            ArchiveCopy {
+                bytes: oldest_bytes,
+                digest: "sha256-test".to_owned(),
+            },
+        )
+        .expect("marked");
+
+    // Not expired: only the size pass can delete anything. Over budget by the oldest alone.
+    fixture.clock.set(T0 + 1);
+    let budget = unarchived_bytes + highest_bytes;
+    let Fixture {
+        dir: tmp,
+        clock,
+        plan,
+        store,
+    } = fixture;
+    drop(store);
+    let mut store_config = retention_config();
+    store_config.byte_budget = budget;
+    let store = SegmentStore::open_with(
+        tmp.path(),
+        store_config,
+        clock.clone(),
+        faulty_create(&plan),
+    )
+    .expect("the store reopens under the budget");
+    assert_eq!(store.retain().expect("retains"), vec![oldest]);
+    assert!(!tmp.path().join(oldest.file_name()).exists());
+    assert!(tmp.path().join(unarchived.file_name()).exists());
+    assert!(tmp.path().join(highest.file_name()).exists());
+    assert_eq!(store.catalog_bytes(), unarchived_bytes + highest_bytes);
+}
+
 /// INVARIANT: a segment directory keeps the store identity and role it was first given. The
 /// same identity is accepted again; another store or role is refused with `STORE_MISMATCH`
 /// and the file is left as it was.
@@ -2073,6 +2130,57 @@ fn an_archive_pass_copies_a_closed_segment_and_retires_it_once_expired() {
         .expect("the pass runs");
     assert_eq!(expired.retired, vec![older]);
     assert!(!dir.join(older.file_name()).exists());
+}
+
+/// INVARIANT: an archive pass whose root is not a directory, as an unmounted share is not,
+/// writes nothing and records nothing: every segment stays local and unarchived.
+#[test]
+fn an_archive_pass_on_a_missing_root_writes_nothing_and_keeps_every_segment() {
+    let fixture = Fixture::new(retention_config());
+    let (older, newer) = two_closed_segments(&fixture);
+    let dir = fixture.dir.path();
+    let unmounted = dir.join("not-mounted-archive");
+    let error = fixture
+        .store
+        .archive_pass(&unmounted)
+        .expect_err("a missing root refuses the pass");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(!unmounted.exists(), "the pass creates nothing at the root");
+    assert!(dir.join(older.file_name()).exists());
+    assert!(dir.join(newer.file_name()).exists());
+    let archive = tempfile::tempdir().expect("archive dir");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs once the root exists");
+    assert_eq!(pass.copied, 2, "nothing was recorded by the refused pass");
+}
+
+/// INVARIANT: a `.partial` left by an interrupted copy is overwritten; the segment is copied whole,
+/// read back, recorded, and no partial file remains.
+#[test]
+fn an_interrupted_archive_copy_is_overwritten_and_the_segment_is_copied_whole() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let dir = fixture.dir.path();
+    let archive = tempfile::tempdir().expect("archive dir");
+    let partial = archive
+        .path()
+        .join(format!("{}.partial", older.file_name()));
+    fs::write(&partial, b"truncated by an interrupted copy").expect("the leftover partial");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert!(pass.failures.is_empty(), "{:?}", pass.failures);
+    assert_eq!(
+        fs::read(archive.path().join(older.file_name())).expect("the copy"),
+        fs::read(dir.join(older.file_name())).expect("the segment"),
+    );
+    assert!(
+        !partial.exists(),
+        "the partial file is gone after the rename"
+    );
 }
 
 /// INVARIANT: an archive file that already holds a segment's bytes, left by a crash between
