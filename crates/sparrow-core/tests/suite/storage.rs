@@ -26289,18 +26289,16 @@ fn event_batch_from_a_source_past_the_mapping_ceiling_is_taken_and_counted() {
     assert_eq!(store.stream_evidence_loss().total_events, 0);
 }
 
-/// Copy a directory tree, file by file.
+/// Copy a directory tree with `cp -a`, which preserves every file the store wrote.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
+    let status = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(from.join("."))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cp -a failed copying the store");
 }
 
 /// Every RocksDB write-ahead log under `root`, by path relative to `root`, with its length.
