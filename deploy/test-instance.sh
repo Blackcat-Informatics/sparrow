@@ -211,7 +211,9 @@ CONFIG
 data_dir = "$DATA/store"
 socket_path = "$DATA/store/rpc.sock"
 EXPECT
-        SPARROW_LAYOUT_EXPECT=$expect SPARROW_DESTDIR=$ROOT "$DEPLOY_DIR/install.sh" --no-enable
+        # The instance has no producer account of its own; its senders reach the ingest socket through
+        # the group set in SPARROW_TEST_INGEST_GROUP, so no account is granted here.
+        SPARROW_LAYOUT_EXPECT=$expect SPARROW_DESTDIR=$ROOT "$DEPLOY_DIR/install.sh" --no-enable --producer-account none
         chmod 0700 -- "$ROOT"
         install -d -m 0700 -- "$UNIT_DIR"
         sed -E \
