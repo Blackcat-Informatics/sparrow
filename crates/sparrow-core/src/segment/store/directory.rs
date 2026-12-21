@@ -67,7 +67,7 @@ pub(super) fn segment_sequences(dir: &Path) -> Result<Vec<SegmentSequence>, Erro
         let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
         match sequence_of(&name) {
             Some(sequence) if is_file => sequences.push(sequence),
-            _ if is_file && is_store_file(&name) => {}
+            _ if is_file && (is_store_file(&name) || is_sidecar(&name)) => {}
             _ => {
                 return Err(Error::new(
                     "STORAGE_FAILURE",
@@ -82,6 +82,15 @@ pub(super) fn segment_sequences(dir: &Path) -> Result<Vec<SegmentSequence>, Erro
     }
     sequences.sort_unstable();
     Ok(sequences)
+}
+
+/// Whether `name` is a receipt sidecar: exactly 20 decimal digits and `.receipts`.
+fn is_sidecar(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_suffix(SegmentSequence::RECEIPTS_EXTENSION))
+        .is_some_and(|digits| {
+            digits.len() == SEQUENCE_DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Whether `name` is one of the store's own files that carry no segment: the lock

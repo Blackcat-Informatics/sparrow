@@ -92,6 +92,7 @@ fn archive_one(root: &Path, source: &Path, sequence: SegmentSequence) -> Result<
     match fs::read(&target) {
         Ok(existing) if existing == bytes => {
             remove_if_present(&partial)?;
+            archive_receipts(root, source, sequence);
             return Ok(Placed::Adopted(copy));
         }
         Ok(_) => return Ok(Placed::Conflict),
@@ -109,7 +110,45 @@ fn archive_one(root: &Path, source: &Path, sequence: SegmentSequence) -> Result<
             format!("archive copy {} did not verify", target.display()),
         ));
     }
+    archive_receipts(root, source, sequence);
     Ok(Placed::Copied(copy))
+}
+
+/// Copy the receipt sidecar of `sequence` next to its archived segment, with the same
+/// partial, sync, rename and read-back steps. The sidecar is advisory: a missing sidecar is
+/// nothing to copy, and a failed copy is reported and leaves the segment's archive record
+/// unaffected. A sidecar already archived with the same bytes is left as it is.
+fn archive_receipts(root: &Path, source: &Path, sequence: SegmentSequence) {
+    let name = sequence.receipts_name();
+    let from = source.with_file_name(&name);
+    let result = (|| -> Result<(), Error> {
+        let bytes = match fs::read(&from) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io_error(&from, &error)),
+        };
+        let target = root.join(&name);
+        if fs::read(&target).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
+        }
+        let partial = root.join(format!("{name}.partial"));
+        write_synced(&partial, &bytes)?;
+        fs::rename(&partial, &target).map_err(|error| io_error(&target, &error))?;
+        sync_dir(root)?;
+        let read_back = fs::read(&target).map_err(|error| io_error(&target, &error))?;
+        if read_back == bytes {
+            Ok(())
+        } else {
+            remove_if_present(&target)?;
+            Err(Error::new(
+                "STORAGE_FAILURE",
+                format!("archive copy {} did not verify", target.display()),
+            ))
+        }
+    })();
+    if let Err(error) = result {
+        tracing::warn!(%sequence, %error, "a receipt sidecar was not archived");
+    }
 }
 
 /// The digest recorded for an archive copy: the algorithm, a colon, and the hex digest.

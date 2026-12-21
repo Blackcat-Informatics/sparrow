@@ -92,7 +92,11 @@ test-long:
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::rdf_scope_charges_admitted_catalog_bodies_and_keeps_large_occurrence_counts; \
 	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::cancelling_background_work_after_the_final_flush_loses_no_acknowledged_record; \
 	cargo test --locked --release -p sparrow-server --lib -- --ignored --exact maintenance::tests::an_import_slot_is_freed_by_a_wake_and_not_by_the_interval; \
-	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact remote_agent_adapters_share_all_query_and_mutation_paths_and_report_connection_failure
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact remote_agent_adapters_share_all_query_and_mutation_paths_and_report_connection_failure; \
+	cargo test --locked --release -p sparrow-archive --test archive -- --ignored --exact extract_writes_an_artifact_above_the_former_ingest_limit_byte_for_byte; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::retired_claims_pass_the_old_cap_free_journal_slots_and_stop_only_at_the_bound; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_ingest -- --ignored --exact unix_and_tcp_admission_isolate_each_other_and_expire_silent_peers; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact a_consume_file_above_the_metadata_record_ceiling_publishes_ordered_parts
 
 # Shell tests of the deploy scripts. Each runs in staging mode or without host state.
 deploy-test:

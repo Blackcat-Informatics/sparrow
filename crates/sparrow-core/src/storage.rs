@@ -2294,13 +2294,17 @@ impl Store {
     /// the segment store's queue stays full, and the segment store's other errors.
     fn ingest_segment(
         &self,
-        source: &str,
-        format: &str,
-        bytes: &[u8],
+        request: SegmentRequest<'_>,
         origin: ingest::Origin<'_>,
         intake: Option<intake::Intake>,
         now: u64,
     ) -> Result<Artifact, Error> {
+        let SegmentRequest {
+            request_id,
+            source,
+            format,
+            bytes,
+        } = request;
         if bytes.len() > SEGMENT_INLINE_BYTES {
             return Err(batch_bound(
                 origin,
@@ -2327,7 +2331,12 @@ impl Store {
             tail::prepare(&writer, source, format, input, ends.len(), now)?;
         }
         let records = ends.len();
-        let receipt = self.append_records(source, format, bytes, ends)?;
+        let identity = crate::segment::receipts::Identity {
+            request_id: request_id.to_owned(),
+            attempt: attempt_of(&origin),
+            digest: *blake3::hash(bytes).as_bytes(),
+        };
+        let receipt = self.append_records(source, format, bytes, ends, identity)?;
         if let Some(input) = tail {
             self.commit_tail_checkpoint(source, format, input, records, bytes.len(), now)?;
         }
@@ -2399,6 +2408,7 @@ impl Store {
         format: &str,
         bytes: &[u8],
         ends: Vec<usize>,
+        identity: crate::segment::receipts::Identity,
     ) -> Result<Option<crate::segment::AppendReceipt>, Error> {
         let Some(segments) = &self.segments else {
             return Ok(None);
@@ -2412,7 +2422,8 @@ impl Store {
         let source = crate::segment::SegmentSource::new(source)?;
         let times = self.segment_source_times(source.as_str(), format, bytes, &ends)?;
         let batch = crate::segment::StoreBatch::new(source, format, bytes.to_vec(), ends)
-            .with_source_times(times);
+            .with_source_times(times)
+            .with_identity(identity);
         Ok(Some(segments.appender().append(vec![batch])?))
     }
 
@@ -2742,7 +2753,13 @@ impl Store {
                     "tail checkpoint requires durable publication",
                 ));
             }
-            return self.ingest_segment(source, format, bytes, origin, intake, now);
+            let request = SegmentRequest {
+                request_id,
+                source,
+                format,
+                bytes,
+            };
+            return self.ingest_segment(request, origin, intake, now);
         }
         let writer = self.lock()?;
         if bytes.len() > INLINE_ARTIFACT_BYTES {
@@ -3967,4 +3984,26 @@ mod catalog_admission_tests {
         );
         assert_eq!(remaining, 64 * 1024);
     }
+}
+
+/// The fields of one request a segment-store append takes: its identifier, its source and
+/// format, and its record bytes.
+struct SegmentRequest<'a> {
+    request_id: &'a str,
+    source: &'a str,
+    format: &'a str,
+    bytes: &'a [u8],
+}
+
+/// The producer attempt a batch came from, when the producer-stream path supplied it: the
+/// producer instance and the first and last sequence of the batch. Plain ingest has none.
+fn attempt_of(origin: &ingest::Origin<'_>) -> Option<crate::segment::receipts::Attempt> {
+    let (ingest::Origin::Producer(producer) | ingest::Origin::Event(producer, _)) = origin else {
+        return None;
+    };
+    Some(crate::segment::receipts::Attempt {
+        instance: producer.instance,
+        first: *producer.sequences.first()?,
+        last: *producer.sequences.last()?,
+    })
 }

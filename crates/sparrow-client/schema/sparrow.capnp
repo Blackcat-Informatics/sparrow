@@ -1011,12 +1011,34 @@ struct IngestPartState {
 struct PayloadLookupQuery {
   storeId @0 :Text; schemaVersion @1 :UInt32; payloadId @2 :Text;
   cursor @3 :OptionalText; pageSize @4 :UInt32 = 200;
+  # Schema 77 additive: on an instance with a segment store, find the accepted batches by the
+  # identity recorded in each segment's receipt sidecar. Exactly one of payloadId (non-empty),
+  # requestId and attemptInstance (16 bytes) selects the batches. windowToMs 0 means no window;
+  # otherwise only batches received in windowFromMs..windowToMs are searched.
+  requestId @5 :OptionalText; attemptInstance @6 :Data; attemptSequence @7 :UInt64;
+  windowFromMs @8 :UInt64; windowToMs @9 :UInt64;
+}
+# One accepted batch found through the segment receipts, with its records when its segment is
+# held locally (records is empty and recordsLocal false when only the archive copy of the
+# sidecar was found).
+struct SegmentMatch {
+  sequence @0 :UInt64; receivedAtMs @1 :UInt64; firstOrdinal @2 :UInt64; endOrdinal @3 :UInt64;
+  requestId @4 :Text; payloadId @5 :Text;
+  attemptInstance @6 :Data; attemptFirst @7 :UInt64; attemptLast @8 :UInt64;
+  recordsLocal @9 :Bool; records @10 :List(Data);
 }
 struct PayloadLookupPage {
   storeId @0 :Text; payloadId @1 :Text; artifactIds @2 :List(Text);
   next @3 :OptionalText; complete @4 :Bool;
   # Schema 76 additive: the segment location of each artifact in artifactIds, by index.
   segmentReceipts @5 :List(OptionalSegmentReceipt);
+  # Schema 77 additive: the answer of a segment-store lookup. `receiptsRead` counts the sidecar
+  # entries examined. A request is absent only when `complete` is true: segments whose sidecar is
+  # missing or unreadable are listed in withoutReceipts, torn sidecars in torn, and archiveRead
+  # says whether the archive was listed. matchesOmitted counts matches beyond the page size.
+  segmentMatches @6 :List(SegmentMatch); receiptsRead @7 :UInt64;
+  withoutReceipts @8 :List(UInt64); torn @9 :List(UInt64);
+  archiveRead @10 :Bool; matchesOmitted @11 :UInt64;
 }
 
 # Complete logical raw-payload account; physical files and indexes are excluded.

@@ -255,6 +255,13 @@ it holds and asks.
   artifacts, possibly under several sources, and the lookup returns every one,
   so the caller counts rows. One artifact read gives each hit's source. See
   [Payload id index](#payload-id-index-store-format).
+  On an instance with a segment store the same command finds a batch in the segment
+  store's receipt sidecars instead: by payload id, `--request-id`, or `--attempt
+  INSTANCE:SEQUENCE` (CLI; MCP `request_id`, `attempt`), in an optional window
+  (`--from-ms`, `--to-ms`). It returns the batch's records exactly as accepted, with the
+  segment, ordinals and receipt time, and states the receipts it read, the segments with no
+  receipts or a torn sidecar, and whether the archive was read; see
+  [Receipt sidecar](segment-store.md#21-receipt-sidecar).
 - **Fate.** The payload id gives an item's fate in two steps, in this order. The live
   store answers first: it holds the item while it keeps the bytes, and an exact empty
   page once expiry has released them. An empty live page is not a verdict on an item

@@ -14,6 +14,7 @@ mod envelope;
 mod error;
 mod layout;
 mod reader;
+pub(crate) mod receipts;
 mod recover;
 mod sink;
 mod store;
@@ -33,11 +34,13 @@ pub use error::{
     CutBack, EndsFault, FramingFault, PageFault, RowFault, SegmentDamage, SegmentError, SyncReport,
 };
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
+pub use receipts::{Attempt as ReceiptAttempt, Entry as ReceiptEntry};
 pub use recover::{RecoverError, SegmentRecovery, recover_pages};
 pub use store::{
-    AppendReceipt, Clock, Delivery, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide,
-    Neighborhood, RollCounts, SUBSCRIBER_HELD_BYTES, SegmentStore, StoreAppender, StoreBatch,
-    StoreConfig, StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush, TailRecord,
+    AppendReceipt, Clock, Delivery, Lookup, Neighbor, NeighborBounds, NeighborFrontier,
+    NeighborSide, Neighborhood, ReceiptKey, ReceiptMatch, RollCounts, SUBSCRIBER_HELD_BYTES,
+    SegmentStore, StoreAppender, StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription,
+    SystemClock, TailFlush, TailRecord,
 };
 pub use types::{
     NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource,
