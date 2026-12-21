@@ -2733,42 +2733,54 @@ mod receipt_lookup {
     #[test]
     fn every_identity_lookup_agrees_with_an_exhaustive_scan() {
         let fixture = Fixture::new(config());
-        let requests: [(&[&str], &str); 3] = [
-            (&["alpha", "beta"], "request-a"),
-            (&["gamma"], "request-b"),
-            (&["alpha", "delta"], "request-c"),
+        type Request = (&'static [&'static str], &'static str, Option<(u64, u64)>);
+        let requests: [Request; 4] = [
+            (&["alpha", "beta"], "request-a", None),
+            (&["gamma"], "request-b", None),
+            (&["alpha", "delta"], "request-c", None),
+            (&["epsilon"], "request-d", Some((21, 22))),
         ];
-        for (lines, id) in requests {
+        for (lines, id, attempt) in requests {
             fixture
                 .store
                 .appender()
-                .append(vec![identified(lines, id, None)])
+                .append(vec![identified(lines, id, attempt)])
                 .expect("the request is accepted");
         }
         let scanned = fixture
             .store
             .records_received_between(0, u64::MAX)
             .expect("the scan runs");
-        for id in ["request-a", "request-b", "request-c"] {
-            let found = fixture
-                .store
-                .find_receipts(
-                    &ReceiptKey::Request(id.to_owned()),
-                    None,
-                    ArchiveScope::NotConfigured,
-                )
-                .expect("the lookup runs");
-            assert_eq!(found.matches.len(), 1, "{id}");
-            let batch = &found.matches[0].entry;
-            let expected: Vec<Vec<u8>> = scanned
-                .iter()
-                .filter(|record| {
-                    record.sequence == batch.sequence && batch.ordinals.contains(&record.ordinal)
-                })
-                .map(|record| record.bytes.clone())
-                .collect();
-            assert!(!expected.is_empty(), "{id}");
-            assert_eq!(texts(&found.matches[0]), expected, "{id}");
+        for (lines, id, attempt) in requests {
+            let digest = *purrdf_hash::blake3::hash(lines.join("\n").as_bytes()).as_bytes();
+            let mut keys = vec![
+                ReceiptKey::Request(id.to_owned()),
+                ReceiptKey::Digest(digest),
+            ];
+            if let Some((first, _)) = attempt {
+                keys.push(ReceiptKey::Attempt {
+                    instance: INSTANCE,
+                    sequence: first,
+                });
+            }
+            for key in keys {
+                let found = fixture
+                    .store
+                    .find_receipts(&key, None, ArchiveScope::NotConfigured)
+                    .expect("the lookup runs");
+                assert_eq!(found.matches.len(), 1, "{key:?}");
+                let batch = &found.matches[0].entry;
+                let expected: Vec<Vec<u8>> = scanned
+                    .iter()
+                    .filter(|record| {
+                        record.sequence == batch.sequence
+                            && batch.ordinals.contains(&record.ordinal)
+                    })
+                    .map(|record| record.bytes.clone())
+                    .collect();
+                assert!(!expected.is_empty(), "{key:?}");
+                assert_eq!(texts(&found.matches[0]), expected, "{key:?}");
+            }
         }
         let unknown = fixture
             .store
