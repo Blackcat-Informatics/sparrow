@@ -2132,6 +2132,57 @@ fn an_archive_pass_copies_a_closed_segment_and_retires_it_once_expired() {
     assert!(!dir.join(older.file_name()).exists());
 }
 
+/// INVARIANT: an archive pass whose root is not a directory, as an unmounted share is not,
+/// writes nothing and records nothing: every segment stays local and unarchived.
+#[test]
+fn an_archive_pass_on_a_missing_root_writes_nothing_and_keeps_every_segment() {
+    let fixture = Fixture::new(retention_config());
+    let (older, newer) = two_closed_segments(&fixture);
+    let dir = fixture.dir.path();
+    let unmounted = dir.join("not-mounted-archive");
+    let error = fixture
+        .store
+        .archive_pass(&unmounted)
+        .expect_err("a missing root refuses the pass");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(!unmounted.exists(), "the pass creates nothing at the root");
+    assert!(dir.join(older.file_name()).exists());
+    assert!(dir.join(newer.file_name()).exists());
+    let archive = tempfile::tempdir().expect("archive dir");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs once the root exists");
+    assert_eq!(pass.copied, 2, "nothing was recorded by the refused pass");
+}
+
+/// INVARIANT: a `.partial` left by an interrupted copy is overwritten; the segment is copied whole,
+/// read back, recorded, and no partial file remains.
+#[test]
+fn an_interrupted_archive_copy_is_overwritten_and_the_segment_is_copied_whole() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let dir = fixture.dir.path();
+    let archive = tempfile::tempdir().expect("archive dir");
+    let partial = archive
+        .path()
+        .join(format!("{}.partial", older.file_name()));
+    fs::write(&partial, b"truncated by an interrupted copy").expect("the leftover partial");
+    let pass = fixture
+        .store
+        .archive_pass(archive.path())
+        .expect("the pass runs");
+    assert!(pass.failures.is_empty(), "{:?}", pass.failures);
+    assert_eq!(
+        fs::read(archive.path().join(older.file_name())).expect("the copy"),
+        fs::read(dir.join(older.file_name())).expect("the segment"),
+    );
+    assert!(
+        !partial.exists(),
+        "the partial file is gone after the rename"
+    );
+}
+
 /// INVARIANT: an archive file that already holds a segment's bytes, left by a crash between
 /// the placement and the record, is adopted and not copied again.
 #[test]
