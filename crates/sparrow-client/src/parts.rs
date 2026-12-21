@@ -1433,7 +1433,7 @@ mod tests {
             (100, 2, 0, 5),
             (100, 2, 1, 0),
         ] {
-            checkpoint.raise_for_tests(step);
+            checkpoint.raise(step);
             let mark = sink.mark();
             assert!(mark > previous, "{step:?}");
             assert_eq!(mark.parts_done, 2);

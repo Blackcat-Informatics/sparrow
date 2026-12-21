@@ -369,6 +369,38 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
         .await;
 }
 
+/// INVARIANT: on a segment-store daemon whose configured archive directory is not mounted, a
+/// payload lookup that matches nothing refuses with `LOOKUP_INCOMPLETE` and does not answer
+/// absent, because the archived segments in its scope were not read. Protects: an unmounted
+/// archive never reads as an empty page.
+#[tokio::test(flavor = "current_thread")]
+async fn payload_lookup_refuses_an_unmounted_archive_instead_of_answering_absent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let archive = dir.path().join("archive");
+            std::fs::create_dir(&archive).unwrap();
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!("archive = {{ dir = {archive:?} }}\n"));
+            std::fs::write(&config, text).unwrap();
+            let _daemon = start(&config, &socket).await;
+            let store = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let refusal = cli_failure(
+                socket.to_str().unwrap(),
+                &["payload", &store, "--request-id", "nobody-sent-this"],
+            );
+            assert!(refusal.contains("LOOKUP_INCOMPLETE"), "{refusal}");
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn log_timestamp_profiles_share_tcp_cli_unix_mcp_and_chronological_capture() {
     use purrdf_lex::json::{self, Object};
