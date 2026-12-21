@@ -323,20 +323,13 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
             let socket = data.join("rpc.sock");
             let (config, _segments) =
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            // The configured archive root is present; startup creates the store's scope in it.
+            std::fs::create_dir_all(dir.path().join("archive-destination")).unwrap();
             let _daemon = start(&config, &socket).await;
             let store = cli(&socket, &["status"])["store_id"]
                 .as_str()
                 .unwrap()
                 .to_owned();
-            // The archive is configured and present, and nothing is archived yet: its scope is
-            // read and holds no segment, so an absent answer is complete.
-            std::fs::create_dir_all(
-                dir.path()
-                    .join("archive-destination")
-                    .join("segments")
-                    .join(&store),
-            )
-            .unwrap();
             let payload = dir.path().join("held.log");
             std::fs::write(&payload, b"held once\nheld twice\n").unwrap();
             cli(
