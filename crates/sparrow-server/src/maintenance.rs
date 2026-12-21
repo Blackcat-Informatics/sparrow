@@ -1853,6 +1853,7 @@ mod tests {
     /// wake-started pass means the interval did the work, so removing the worker's wake arm,
     /// the waker's install, the callback, or the resume edge's notification fails it.
     #[tokio::test]
+    #[ignore = "runs longer than ten seconds; run by make test-long"]
     async fn an_import_slot_is_freed_by_a_wake_and_not_by_the_interval() {
         for case in ["cancel", "publish", "resume", "large"] {
             let dir = tempfile::tempdir().unwrap();

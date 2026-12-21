@@ -62,6 +62,11 @@ lint:
 test:
 	cargo test --locked --release --workspace
 
+# The gate's test run with each test's duration printed on its result line. Requires a nightly
+# toolchain as the default (libtest's -Z unstable-options --report-time).
+test-timed:
+	cargo test --locked --release --workspace -- -Zunstable-options --report-time
+
 # Tests excluded from make check for their run time. Each runs by its exact name, once per
 # change to its behaviour; make test-long runs them all.
 test-long:
@@ -77,7 +82,19 @@ test-long:
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_query -- --ignored --exact cli_ingest_reoffers_a_reclaimed_part_and_preserves_its_certified_prefix ; \
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_producer -- --ignored --exact direct_promises_and_mcp_notifications_cancel_captures_without_closing_the_session; \
 	cargo test --locked --release -p sparrow-rpc-tests --test rpc_producer -- --ignored --exact typed_upload_resumes_chunks_and_native_preparation_after_daemon_crashes; \
-	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact a_full_source_mapping_registry_still_takes_a_batch_and_status_names_the_source
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact a_full_source_mapping_registry_still_takes_a_batch_and_status_names_the_source; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::pressure_recovers_real_native_bytes_and_retries_without_ballast_removal; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::pins_are_admitted_on_the_joint_pin_capture_charge; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::artifacts_listing_reads_only_its_page; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::oversized_line_splits_and_preserves_neighboring_records; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::scoped_sparql_cost_is_independent_of_store_size; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::an_input_bound_refusal_is_not_retryable_while_occupancy_stays_retryable; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::retained_tail_ranges_follow_pins_and_upgrade_without_resurrecting_retired_bytes; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::table_rewrite_resumes_after_reopen_and_runs_once; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::rdf_scope_charges_admitted_catalog_bodies_and_keeps_large_occurrence_counts; \
+	cargo test --locked --release -p sparrow-core --test suite -- --ignored --exact storage::cancelling_background_work_after_the_final_flush_loses_no_acknowledged_record; \
+	cargo test --locked --release -p sparrow-server --lib -- --ignored --exact maintenance::tests::an_import_slot_is_freed_by_a_wake_and_not_by_the_interval; \
+	cargo test --locked --release -p sparrow-rpc-tests --test rpc_wire -- --ignored --exact remote_agent_adapters_share_all_query_and_mutation_paths_and_report_connection_failure
 
 # Shell tests of the deploy scripts. Each runs in staging mode or without host state.
 deploy-test:
