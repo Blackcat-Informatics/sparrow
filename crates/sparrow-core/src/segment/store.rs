@@ -606,8 +606,23 @@ impl SegmentStore {
         first: u64,
         end: u64,
     ) -> Result<Vec<(Ordinal, Vec<u8>)>, Error> {
-        let path = self.dir.join(sequence.file_name());
-        let bytes = std::fs::read(&path).map_err(|source| {
+        Self::read_records_at(&self.dir.join(sequence.file_name()), sequence, first, end)
+    }
+
+    /// The records of the segment file at `path` (named `sequence`) whose ordinals lie in
+    /// `first..end`, in ordinal order. The file may be a local segment or its archived copy,
+    /// which is a byte-identical copy under the same name.
+    ///
+    /// # Errors
+    /// Fails with `NOT_FOUND` when `path` does not exist, and with `STORAGE_FAILURE` when it
+    /// cannot be read or does not parse as a segment.
+    pub(crate) fn read_records_at(
+        path: &Path,
+        sequence: SegmentSequence,
+        first: u64,
+        end: u64,
+    ) -> Result<Vec<(Ordinal, Vec<u8>)>, Error> {
+        let bytes = std::fs::read(path).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 Error::new("NOT_FOUND", format!("no segment {sequence} in this store"))
             } else {

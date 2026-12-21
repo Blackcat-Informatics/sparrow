@@ -52,8 +52,8 @@ impl ReceiptKey {
 pub struct ReceiptMatch {
     /// The batch's recorded identity and where its records sit.
     pub entry: receipts::Entry,
-    /// The batch's records, in ordinal order. `None` when only the archive copy of the
-    /// segment's sidecar was found: the records are not read from the archive here.
+    /// The batch's records, in ordinal order, read from the local segment or else from its
+    /// archived copy. `None` only when the segment is neither local nor in the archive scope.
     pub records: Option<Vec<(Ordinal, Vec<u8>)>>,
 }
 
@@ -77,13 +77,13 @@ pub struct Lookup {
     pub receipts_read: u64,
     /// Sidecars opened and read, local and archived.
     pub sidecars_read: u64,
-    /// Local segments in scope whose sidecar is missing, unreadable or of another version:
+    /// Segments in scope, local or archived, whose sidecar is missing, unreadable or of another version:
     /// their identities are not recorded, so "no match" says nothing about them.
     pub without_receipts: Vec<SegmentSequence>,
     /// Segments whose sidecar ends in a torn entry; the entries before it were read.
     pub torn: Vec<SegmentSequence>,
-    /// Whether the archived scope was read: true when no archive is configured, when the
-    /// archive directory was listed, or when it holds no sidecars yet. Segments retired locally
+    /// Whether the archived scope was read: true when no archive is configured or the archive
+    /// directory was listed. A missing archive directory is not read. Segments retired locally
     /// are visible only through the archive.
     pub archive_read: bool,
     /// Why the archive could not be read, when it is configured and unreadable.
@@ -146,8 +146,8 @@ impl SegmentStore {
     /// (`from_ms..to_ms`, Unix milliseconds), or among all of them when `window` is `None`.
     ///
     /// Local segments whose receipt range lies outside the window are not opened. Sidecars in
-    /// `archive` whose segment is no longer local are read as well; their matches carry no
-    /// records. The result states which segments could not be read, so that an empty answer
+    /// `archive` whose segment is no longer local are read as well, and their matches' records
+    /// come from the archived copy of the segment. The result states which segments could not be read, so that an empty answer
     /// is never mistaken for an absent request: see [`Lookup::is_complete`].
     ///
     /// # Errors
@@ -176,7 +176,7 @@ impl SegmentStore {
                 }
             }
             let path = self.dir.join(sequence.receipts_name());
-            Self::read_sidecar(&mut lookup, *sequence, &path, key, window.as_ref(), true);
+            Self::read_sidecar(&mut lookup, *sequence, &path, key, window.as_ref());
         }
         match archive {
             ArchiveScope::NotConfigured => lookup.archive_read = true,
@@ -192,13 +192,23 @@ impl SegmentStore {
             .matches
             .sort_by_key(|m| (m.entry.sequence, m.entry.ordinals.start));
         for found in &mut lookup.matches {
-            if found.records.is_none() && self.dir.join(found.entry.sequence.file_name()).exists() {
-                let (first, end) = (
-                    found.entry.ordinals.start.get(),
-                    found.entry.ordinals.end.get(),
-                );
-                found.records = Some(self.records_between(found.entry.sequence, first, end)?);
-            }
+            let (sequence, first, end) = (
+                found.entry.sequence,
+                found.entry.ordinals.start.get(),
+                found.entry.ordinals.end.get(),
+            );
+            found.records = if self.dir.join(sequence.file_name()).exists() {
+                Some(self.records_between(sequence, first, end)?)
+            } else if let ArchiveScope::Directory(root) = archive {
+                Some(Self::read_records_at(
+                    &root.join(sequence.file_name()),
+                    sequence,
+                    first,
+                    end,
+                )?)
+            } else {
+                None
+            };
         }
         Ok(lookup)
     }
@@ -215,7 +225,8 @@ impl SegmentStore {
         let names = match fs::read_dir(root) {
             Ok(names) => names,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                lookup.archive_read = true;
+                lookup.archive_read = false;
+                lookup.archive_note = Some(format!("{} does not exist", root.display()));
                 return Ok(());
             }
             Err(error) => {
@@ -251,29 +262,26 @@ impl SegmentStore {
         }
         retired.sort();
         for (sequence, path) in retired {
-            Self::read_sidecar(lookup, sequence, &path, key, window, false);
+            Self::read_sidecar(lookup, sequence, &path, key, window);
         }
         lookup.archive_read = true;
         Ok(())
     }
 
-    /// Read one sidecar into `lookup`. A local sidecar that cannot be read is recorded as
-    /// missing; an archived one that cannot be read is skipped, since the segment is not here.
+    /// Read one sidecar into `lookup`. A sidecar that cannot be read, local or archived, is
+    /// recorded as unread, so an empty answer over that segment is never reported as complete.
     fn read_sidecar(
         lookup: &mut Lookup,
         sequence: SegmentSequence,
         path: &Path,
         key: &ReceiptKey,
         window: Option<&Range<u64>>,
-        local: bool,
     ) {
         let Some(read) = fs::read(path)
             .ok()
             .and_then(|bytes| receipts::decode(&bytes))
         else {
-            if local {
-                lookup.without_receipts.push(sequence);
-            }
+            lookup.without_receipts.push(sequence);
             return;
         };
         lookup.sidecars_read += 1;

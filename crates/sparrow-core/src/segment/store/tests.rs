@@ -2694,9 +2694,47 @@ mod receipt_lookup {
     }
 
     /// INVARIANT: a batch whose segment is retired locally is found through its archived sidecar,
-    /// and the match states that it carries no records, since the archive holds none here.
+    /// and its records are read from the archived copy of the segment, equal to the local ones.
     #[test]
-    fn an_archived_identity_is_found_without_its_records() {
+    fn an_archived_identity_is_found_with_its_records_from_the_archive() {
+        let fixture = Fixture::new(config());
+        let sequence = two_requests(&fixture);
+        let Fixture { dir, store, .. } = fixture;
+        let key = ReceiptKey::Request("request-1".to_owned());
+        let local = store
+            .find_receipts(&key, None, ArchiveScope::NotConfigured)
+            .expect("the local lookup runs");
+        store.shutdown().expect("the store shuts down");
+        let archive_root = tempfile::tempdir().expect("a directory");
+        let archive = archive_root.path().join("archive");
+        fs::create_dir(&archive).expect("the archive directory");
+        let name = sequence.receipts_name();
+        fs::copy(dir.path().join(&name), archive.join(&name)).expect("the sidecar is archived");
+        fs::copy(
+            dir.path().join(sequence.file_name()),
+            archive.join(sequence.file_name()),
+        )
+        .expect("the segment is archived");
+        fs::remove_file(dir.path().join(&name)).expect("the local sidecar is retired");
+        fs::remove_file(dir.path().join(sequence.file_name()))
+            .expect("the local segment is retired");
+        let store =
+            SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
+        let found = store
+            .find_receipts(&key, None, ArchiveScope::Directory(&archive))
+            .expect("the lookup runs");
+        assert!(found.archive_read, "{found:?}");
+        assert!(found.is_complete(), "{found:?}");
+        assert_eq!(found.matches.len(), 1, "{found:?}");
+        assert_eq!(found.matches[0].entry.request_id, "request-1");
+        assert_eq!(found.matches[0].records, local.matches[0].records);
+        store.shutdown().expect("the store shuts down");
+    }
+
+    /// INVARIANT: an archived sidecar that cannot be decoded leaves its retired segment unread,
+    /// so the lookup is not complete and names that segment.
+    #[test]
+    fn an_unreadable_archived_sidecar_is_not_complete() {
         let fixture = Fixture::new(config());
         let sequence = two_requests(&fixture);
         let Fixture { dir, store, .. } = fixture;
@@ -2705,26 +2743,18 @@ mod receipt_lookup {
         let archive = archive_root.path().join("archive");
         fs::create_dir(&archive).expect("the archive directory");
         let name = sequence.receipts_name();
-        fs::copy(dir.path().join(&name), archive.join(&name)).expect("the sidecar is archived");
+        fs::write(archive.join(&name), b"not a sidecar").expect("a corrupt archived sidecar");
         fs::remove_file(dir.path().join(&name)).expect("the local sidecar is retired");
         fs::remove_file(dir.path().join(sequence.file_name()))
             .expect("the local segment is retired");
         let store =
             SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
-        let found = store
-            .find_receipts(
-                &ReceiptKey::Request("request-1".to_owned()),
-                None,
-                ArchiveScope::Directory(&archive),
-            )
+        let key = ReceiptKey::Request("request-1".to_owned());
+        let corrupt = store
+            .find_receipts(&key, None, ArchiveScope::Directory(&archive))
             .expect("the lookup runs");
-        assert!(found.archive_read, "{found:?}");
-        assert_eq!(found.matches.len(), 1, "{found:?}");
-        assert_eq!(found.matches[0].entry.request_id, "request-1");
-        assert!(
-            found.matches[0].records.is_none(),
-            "an archived match carries no records"
-        );
+        assert!(!corrupt.is_complete(), "{corrupt:?}");
+        assert_eq!(corrupt.without_receipts, vec![sequence], "{corrupt:?}");
         store.shutdown().expect("the store shuts down");
     }
 
@@ -2834,7 +2864,7 @@ mod receipt_lookup {
     /// INVARIANT: an archive directory that does not exist yet holds no retired segment, so a
     /// miss over the fully read local segments is complete.
     #[test]
-    fn an_archive_directory_not_yet_created_holds_no_retired_segment() {
+    fn a_missing_archive_directory_is_not_read_and_names_the_reason() {
         let fixture = Fixture::new(config());
         two_requests(&fixture);
         let missing = fixture.dir.path().join("archive-not-yet-created");
@@ -2847,7 +2877,9 @@ mod receipt_lookup {
             )
             .expect("the lookup runs");
         assert!(miss.matches.is_empty());
-        assert!(miss.is_complete(), "{miss:?}");
+        assert!(!miss.archive_read, "{miss:?}");
+        assert!(!miss.is_complete(), "{miss:?}");
+        assert!(miss.unread_parts().contains("does not exist"), "{miss:?}");
     }
 
     #[test]
