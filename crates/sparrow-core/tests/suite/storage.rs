@@ -26288,3 +26288,150 @@ fn event_batch_from_a_source_past_the_mapping_ceiling_is_taken_and_counted() {
     assert_eq!(store.source_time_evidence_loss().total_events, 6);
     assert_eq!(store.stream_evidence_loss().total_events, 0);
 }
+
+/// Copy a directory tree with `cp -a`, which preserves every file the store wrote.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    let status = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(from.join("."))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cp -a failed copying the store");
+}
+
+/// Every RocksDB write-ahead log under `root`, by path relative to `root`, with its length.
+fn wal_lengths(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+    fn walk(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, u64>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|ext| ext == "log") {
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                out.insert(relative, entry.metadata().unwrap().len());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Copy a store as a crash leaves it: each write-ahead log keeps only the bytes its last
+/// synchronized flush covered, and a log created after that flush is gone.
+fn crash_copy(
+    store_dir: &std::path::Path,
+    durable: &std::collections::BTreeMap<std::path::PathBuf, u64>,
+) -> tempfile::TempDir {
+    let crashed = tempfile::tempdir().unwrap();
+    copy_tree(store_dir, crashed.path());
+    for (relative, len) in durable {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(crashed.path().join(relative))
+            .unwrap()
+            .set_len(*len)
+            .unwrap();
+    }
+    for relative in wal_lengths(crashed.path()).keys() {
+        if !durable.contains_key(relative) {
+            std::fs::remove_file(crashed.path().join(relative)).unwrap();
+        }
+    }
+    crashed
+}
+
+/// Protects: a crash that loses the buffered tail row re-reads the file from the last durable
+/// row, so only the records read since that row are stored again; the first line is not repeated.
+#[test]
+fn a_crash_before_the_buffered_flush_rereads_the_file_from_its_last_durable_row() {
+    use sparrow_core::TailStart;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    let start = TailStart {
+        request_id: "crash-durable".into(),
+        watch: "crash".into(),
+        watch_revision: 1,
+        directories: CONSUMPTION_DIRECTORIES,
+        path: b"crash.jsonl".to_vec(),
+        source: "crash-source".into(),
+        format: "jsonl".into(),
+        device: 7,
+        inode: 43,
+    };
+    let generation = store.tail_start(&start, 1).unwrap();
+    store
+        .tail_append(&generation.id, 0, b"{\"n\":1}\n", false, 2)
+        .unwrap();
+    store.flush_buffered().unwrap();
+    let durable = wal_lengths(dir.path());
+    // The second line is stored and its row is buffered; the crash comes before the flush.
+    store
+        .tail_append(&generation.id, 8, b"{\"n\":2}\n", false, 3)
+        .unwrap();
+    drop(store);
+
+    let crashed = crash_copy(dir.path(), &durable);
+    let store = Store::open(crashed.path(), config()).unwrap();
+    let reopened = store.tail_start(&start, 4).unwrap();
+    assert_eq!(
+        reopened.offset, 8,
+        "the durable row names the first line's end"
+    );
+    let reread = store
+        .tail_append(&reopened.id, 8, b"{\"n\":2}\n", false, 5)
+        .unwrap()
+        .artifact
+        .unwrap();
+    assert_eq!(
+        reread.record_ids.len(),
+        1,
+        "only the unflushed line is stored again"
+    );
+    assert_eq!(
+        store.bytes(&reread.record_ids[0], 0, 8, 6).unwrap(),
+        b"{\"n\":2}\n"
+    );
+}
+
+/// Protects: when no row of a file was ever durable, a crash re-reads the whole file from its
+/// start. The duplicate is then bounded by the file, not by a checkpoint.
+#[test]
+fn a_crash_with_no_durable_row_rereads_the_whole_file_from_its_start() {
+    use sparrow_core::TailStart;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), config()).unwrap();
+    let start = TailStart {
+        request_id: "crash-none".into(),
+        watch: "crash".into(),
+        watch_revision: 1,
+        directories: CONSUMPTION_DIRECTORIES,
+        path: b"fresh.jsonl".to_vec(),
+        source: "crash-source".into(),
+        format: "jsonl".into(),
+        device: 7,
+        inode: 44,
+    };
+    let generation = store.tail_start(&start, 1).unwrap();
+    store.flush_buffered().unwrap();
+    let durable = wal_lengths(dir.path());
+    store
+        .tail_append(&generation.id, 0, b"{\"n\":1}\n", false, 2)
+        .unwrap();
+    drop(store);
+
+    let crashed = crash_copy(dir.path(), &durable);
+    let store = Store::open(crashed.path(), config()).unwrap();
+    let reopened = store.tail_start(&start, 3).unwrap();
+    assert_eq!(
+        reopened.offset, 0,
+        "no row was durable, so the file is read from its start"
+    );
+}
