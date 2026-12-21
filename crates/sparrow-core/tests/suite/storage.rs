@@ -2340,6 +2340,7 @@ fn complete_file_reads_refuse_missing_and_foreign_range_members_without_returnin
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn retained_tail_ranges_follow_pins_and_upgrade_without_resurrecting_retired_bytes() {
     use purrdf_lex::json::record::ToJson;
     use sparrow_core::{ConsumptionGeneration, TailFinishIntent, TailStart};
@@ -5361,6 +5362,7 @@ fn catalog_frontiers_resume_a_complete_prefix_without_skipping_admission_failure
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn pressure_recovers_real_native_bytes_and_retries_without_ballast_removal() {
     sparrow_test_support::deadline::run_within(
         "pressure_recovers_real_native_bytes_and_retries_without_ballast_removal",
@@ -9987,6 +9989,7 @@ fn record_only_ownership_stays_charged_after_transient_parse_refunds() {
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn pins_are_admitted_on_the_joint_pin_capture_charge() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
@@ -10037,6 +10040,7 @@ fn a_full_pin_catalog_refuses_new_members_until_release() {
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn oversized_line_splits_and_preserves_neighboring_records() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), large_config()).unwrap();
@@ -12844,6 +12848,7 @@ fn artifacts_listing_refuses_broken_source_index_rows() {
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn artifacts_listing_reads_only_its_page() {
     use sparrow_core::{ArtifactRead, ArtifactSelector};
     let dir = tempfile::tempdir().unwrap();
@@ -17001,6 +17006,7 @@ fn producer_batch_over_the_whole_data_budget_is_refused_non_retryable() {
 /// records, before any record is prepared. Transient occupancy (all 16 import journals taken)
 /// stays retryable. The code is `RESOURCE_LIMIT` in both cases.
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn an_input_bound_refusal_is_not_retryable_while_occupancy_stays_retryable() {
     use sparrow_core::IMPORT_CHUNK_BYTES;
     let dir = tempfile::tempdir().unwrap();
@@ -20168,6 +20174,7 @@ fn recordless_rdf_admits_the_complete_batch_before_publishing_and_retries_cleanl
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn rdf_scope_charges_admitted_catalog_bodies_and_keeps_large_occurrence_counts() {
     use purrdf::{SparqlRequest, TermValue, sparql::QueryGovernors};
     use sparrow_core::{QueryCancellation, RdfGraphLayers, RdfReadLimits, SparqlRead};
@@ -21465,6 +21472,7 @@ fn rewrite_windows(path: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn table_rewrite_resumes_after_reopen_and_runs_once() {
     // INVARIANT: the rewrite records its start durably, resumes from it after an
     // interrupt, rewrites every older table file of its families at every level,
@@ -21814,6 +21822,7 @@ fn scoped_sparql_answers_match_the_store_wide_plan() {
 /// INVARIANT: a one-record selection reads only its own graphs' rows, so its request count
 /// is the same in a store of one record and in one of twenty thousand more.
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn scoped_sparql_cost_is_independent_of_store_size() {
     use sparrow_core::{QuerySelection, RdfGraphLayers};
     let dir = tempfile::tempdir().unwrap();
@@ -24676,6 +24685,7 @@ fn the_offline_stamp_refuses_a_directory_that_is_not_a_store() {
 /// The daemon's teardown flushes, cancels RocksDB background work and drops the store: every
 /// acknowledged durable record must be present on the next open and the format unchanged (#394).
 #[test]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 fn cancelling_background_work_after_the_final_flush_loses_no_acknowledged_record() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();

@@ -1696,6 +1696,7 @@ async fn tcp_logging_worker_retains_pending_identity_across_outage_and_daemon_re
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "runs longer than ten seconds; run by make test-long"]
 async fn remote_agent_adapters_share_all_query_and_mutation_paths_and_report_connection_failure() {
     tokio::task::LocalSet::new()
         .run_until(async {
