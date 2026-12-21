@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab326576a94a254edc2f0a14b56d28b2bb8cb940f9cf3aedae8ca7234>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/fed3bc8373b98fa6ae61a864206a5d6d4e9d82723f15c6954e8d9351c8a33815>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/1> .
@@ -1117,17 +1117,17 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::admission::Admission::drain" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::main" .
-<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::session::Session::finish" .
-<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::shutdown::cleanup" .
-<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::shutdown::record_failure" .
+<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::session::Session::finish" .
+<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::shutdown::cleanup" .
+<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::shutdown::record_failure" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(teardown_daemon_elsewhere|discard_shutdown_failure)$" .
-<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_server::bin_crate::sparrowd::shutdown::finish" .
+<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_server::daemon::shutdown::finish" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#jobId> "complete-daemon-teardown" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: daemon teardown." .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#summary> "The teardown owner joins archive, intake and maintenance workers before draining and closing ordinary and diagnostic admission. Terminal teardown fences a usable store and cleans only owned endpoints, retaining primary and cleanup failures. Session replacement hands the stopped store to its tracked close. Main retains one interrupt subscription." .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/admission.rs" .
+<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/shutdown.rs" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/rpc.rs" .
-<#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/shutdown.rs" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_consume.rs" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_ingest.rs" .
 <#job/complete-daemon-teardown> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_producer.rs" .
@@ -1408,21 +1408,21 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/daemon-listener-accept> <https://blackcatinformatics.ca/raf/report/1#jobId> "daemon-listener-accept" .
 <#job/daemon-listener-accept> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: daemon teardown." .
 <#job/daemon-listener-accept> <https://blackcatinformatics.ca/raf/report/1#summary> "Active RPC serving and store recovery use the same Unix and public TCP acceptance paths, with independent backoff. During recovery each accepted stream is disconnected so a client can retry." .
+<#job/daemon-listener-accept> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/session/tests.rs" .
 <#job/daemon-listener-accept> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/serving.rs" .
-<#job/daemon-listener-accept> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/session/tests.rs" .
 <#job/daemon-store-session> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::recovery::missing_occurrences" .
-<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::recovery::reopen" .
-<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::session::Session::run_local" .
-<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::session::Session::serve" .
 <#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::config::ServerConfig::reopen_store" .
+<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::recovery::missing_occurrences" .
+<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::recovery::reopen" .
+<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::session::Session::run_local" .
+<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::session::Session::serve" .
 <#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::rpc::Rpc::cancel_queries" .
-<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_server::bin_crate::sparrowd::session::Session::prepare" .
+<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_server::daemon::session::Session::prepare" .
 <#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#jobId> "daemon-store-session" .
 <#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: daemon teardown and buffered durability." .
 <#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#summary> "Rebuild every store-bound worker and capability through one session startup. Keep the process listeners and archive filesystem slot across replacement. Replay the same persistent store and check every buffered occurrence identity retained by the old session." .
-<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/session/tests.rs" .
+<#job/daemon-store-session> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/session/tests.rs" .
 <#job/data-write-capacity-admission> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/data-write-capacity-admission> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/data-write-capacity-admission> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::catalog_upgrade::admit_data_page" .
@@ -1998,19 +1998,19 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/ingestion-status-agent-test-parity> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_wire.rs" .
 <#job/joined-daemon-maintenance> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::maintenance::Job::execute" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::maintenance::Worker::shutdown" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::maintenance::Worker::start" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::maintenance::deferred_page" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::maintenance::run_duties" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::session::Session::serve" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::shutdown::finish" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::maintenance::Job::execute" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::maintenance::Worker::shutdown" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::maintenance::Worker::start" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::maintenance::deferred_page" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::maintenance::run_duties" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::session::Session::serve" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::shutdown::finish" .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(run_retention_worker_elsewhere|flush_daemon_wal_elsewhere)$" .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_server::bin_crate::sparrowd::maintenance::run" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_server::daemon::maintenance::run" .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#jobId> "joined-daemon-maintenance" .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: daemon maintenance scheduling." .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#summary> "One joined serial worker schedules bounded expiry continuations, pressure, buffered synchronization and table rewrite steps fairly. Stop joins the active native duty and migration deferral before RPC drain. A durability latch that outlives its paced proof window requests a replacement session." .
-<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/maintenance.rs" .
+<#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/maintenance.rs" .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_consume.rs" .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_ingest.rs" .
 <#job/joined-daemon-maintenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_producer.rs" .
@@ -2487,7 +2487,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/observed-writer-state> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: store counters (store format); docs/architecture.md section 7." .
 <#job/observed-writer-state> <https://blackcatinformatics.ca/raf/report/1#summary> "Durability, pressure and table rewrite state stay writer-local and may be held across commits; a mutable borrow publishes a small Observe::View copy when it ends, and status reads only that copy, so status never waits for a pressure pass, rewrite step or commit. Read-lease handle counts come from each registry's ledger, mirrored on every registry change and locked only to copy rows, so status never waits for a registry a listing holds while it waits for the writer." .
 <#job/observed-writer-state> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
-<#job/observed-writer-state> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/maintenance.rs" .
+<#job/observed-writer-state> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/maintenance.rs" .
 <#job/occurrence-rdf-envelope> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/occurrence-rdf-envelope> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/occurrence-rdf-envelope> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::rdf_index::artifact_metadata" .
@@ -2539,7 +2539,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::recompression::Writer::recompress" .
 <#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::recompression::Writer::rewrite_gate" .
 <#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::recompression::Writer::rewrite_window" .
-<#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::bin_crate::sparrowd::maintenance::Job::execute" .
+<#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::daemon::maintenance::Job::execute" .
 <#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(compact_whole_store|rewrite_tables_elsewhere|recompress_slice)$" .
 <#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::recompression::Store::recompress_step" .
 <#job/one-time-table-rewrite> <https://blackcatinformatics.ca/raf/report/1#jobId> "one-time-table-rewrite" .
@@ -3750,7 +3750,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#summary> "One WriteBatch observer, called in Writer::apply for every catalog write, adds the exact per-source counter, artifact retained-count and per-source artifact index row changes for the batch's artifact, artifact-retirement and record changes; negative or missing counters refuse with STORAGE_FAILURE naming the source, never clamped. One online migration, fenced and seeded at open behind the source summary writer families and paged by the maintenance worker, seeds the rows from existing artifact and record entries; until it completes, readers add a Completion that runs the migration's own counting passes to the end over a snapshot without the writer lock through the one Rows sink, once per sources capture and once per bounded window of owed rows a live artifact listing reaches, charging what it holds to the page admission, so listings answer as after it. Source keys use the one BLAKE3 source-key hash shared with the source context, source time and diagnostic indexes; it and the source context observer fold batches through the one durability::observe_batch." .
 <#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/src/storage/writer_format.rs" .
 <#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
-<#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/maintenance.rs" .
+<#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/maintenance.rs" .
 <#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_consume.rs" .
 <#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_ingest.rs" .
 <#job/source-summary-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_producer.rs" .
@@ -3879,7 +3879,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/store-counters> <https://blackcatinformatics.ca/raf/report/1#summary> "One WriteBatch observer, called in Writer::apply after the per-source counters for every write, keeps the store-counter rows (records, retained records, artifacts, graph declarations, record graphs, payload chunks, JSON projections and each migration's done count) exact in the same batch: key existence and eviction changes within each row's bound, plus the keys a checkpoint move passes, read before the batch. Underflow or a missing row refuses with STORAGE_FAILURE, never clamped. status, unique_payload_chunks and the migration report read the rows from one snapshot without the writer lock; while the first online migration seeds them they report the rows as pending, exact through its watermark, and nothing recounts at run time (the recount is a test-support audit). Batches fold through the one durability::observe_batch, which refuses a batch holding a range delete." .
 <#job/store-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/src/storage/writer_format.rs" .
 <#job/store-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
-<#job/store-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/maintenance.rs" .
+<#job/store-counters> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/maintenance.rs" .
 <#job/store-durability-fence> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/store-durability-fence> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/store-durability-fence> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(flush_foreign_session_again|flush_artifact_sequence_again)$" .
@@ -3974,7 +3974,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/store-writer-durability-recovery> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: server WAL acceptance and synchronization." .
 <#job/store-writer-durability-recovery> <https://blackcatinformatics.ca/raf/report/1#summary> "One native proof flushes every column family and synchronizes the WAL. The maintenance worker paces proofs for a known latch. A poisoned writer reloads its catalog state before synchronization or proof and clears poison after success." .
 <#job/store-writer-durability-recovery> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
-<#job/store-writer-durability-recovery> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/maintenance.rs" .
+<#job/store-writer-durability-recovery> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/maintenance.rs" .
 <#job/stored-catalog-structural-admission> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/stored-catalog-structural-admission> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/stored-catalog-structural-admission> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::Writer::get_limited" .
@@ -4686,7 +4686,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#jobId> "typed-server-connection" .
 <#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: session replacement. docs/interfaces.md: shared typed connection and lost-reply qualification." .
 <#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#summary> "Construct the bounded generated server connection for Unix and public TCP listeners and lost-reply relay fixtures. Start protocol teardown before dropping the driver to release pending calls and capabilities." .
-<#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/session/tests.rs" .
+<#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/session/tests.rs" .
 <#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_consume.rs" .
 <#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_ingest.rs" .
 <#job/typed-server-connection> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_producer.rs" .
@@ -4859,7 +4859,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/3d0ae3bab32657
 <#job/writer-priority-over-migration-pages> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: online store migrations; docs/architecture.md section 7." .
 <#job/writer-priority-over-migration-pages> <https://blackcatinformatics.ca/raf/report/1#summary> "Every ordinary writer registers in the one writer queue while it waits for the catalog writer lock; before a migration page the maintenance worker waits on that queue's condition variable until no writer waits, bounded by the longer of 100 ms and the previous page's hold, in a blocking task it polls with its other duties so only the page waits. No polling of the queue and no second scheduler." .
 <#job/writer-priority-over-migration-pages> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
-<#job/writer-priority-over-migration-pages> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/maintenance.rs" .
+<#job/writer-priority-over-migration-pages> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/daemon/maintenance.rs" .
 <#pattern/store-free-space-statvfs> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Pattern> .
 <#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#includePath> "crates/sparrow-core/src" .
 <#pattern/store-free-space-statvfs> <https://blackcatinformatics.ca/raf/report/1#includePath> "crates/sparrow-server/src" .
