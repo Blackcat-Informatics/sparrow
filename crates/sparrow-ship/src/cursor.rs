@@ -98,6 +98,18 @@ impl Checkpoints {
             .push(line);
     }
 
+    /// Remove `line` from the records held in `file` of `source`, once intake has accepted its
+    /// bytes. Not persisted until [`Checkpoints::save`].
+    pub fn release(&mut self, source: &str, file: &str, line: &HeldLine) {
+        if let Some(held) = self
+            .held
+            .get_mut(source)
+            .and_then(|files| files.get_mut(file))
+        {
+            held.retain(|candidate| candidate != line);
+        }
+    }
+
     /// The records held in `file` of `source`, in file order. Empty when none is held.
     #[must_use]
     pub fn held(&self, source: &str, file: &str) -> &[HeldLine] {

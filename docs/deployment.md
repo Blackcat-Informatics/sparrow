@@ -556,11 +556,14 @@ memory stays bounded by one window. A partial last line of a followed file waits
 finished file's unterminated last record ships with it. A record longer than `max_chunk_bytes` is never
 cut and never sent: the pass records its file, offset and length in the checkpoints, moves past it, and
 counts it in `lines_held`. The file keeps the bytes, and it is not set aside or deleted while any record
-in it is held. The shipped example sets 64 MiB.
+in it is held. On each later pass a held record whose length now fits `max_chunk_bytes` is offered once, as
+one request of its exact bytes under its original identity; it leaves the held list only when intake accepts
+it, and the pass counts it in `held_released`. A refused one stays held. The shipped example sets 64 MiB.
 
 Document formats (`json` and the others) ship whole, as one inline request, once the file is finished. A
 document at most `max_chunk_bytes` long is read into one request and acknowledged by the daemon's receipt; a
-document above it is never sent. It is held in place, counted in `documents_held`, and its file is kept.
+document above it is never sent. It is held in place, counted in `documents_held`, and its file is kept. Once
+`max_chunk_bytes` reaches its length, the held document is released by the rule for held records.
 A document that grows after it was shipped is shipped again whole as a new document, since its tail alone is
 not one.
 

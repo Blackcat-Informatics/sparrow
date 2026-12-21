@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         truncations = pass.truncations,
         lines_held = pass.lines_held,
         documents_held = pass.documents_held,
+        held_released = pass.held_released,
         files_deleted = pass.files_deleted,
         sources_skipped = pass.sources_skipped,
         budget_reached = pass.budget_reached,
