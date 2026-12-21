@@ -57,6 +57,17 @@ pub struct ReceiptMatch {
     pub records: Option<Vec<(Ordinal, Vec<u8>)>>,
 }
 
+/// Where a lookup reads archived sidecars from.
+#[derive(Clone, Copy, Debug)]
+pub enum ArchiveScope<'a> {
+    /// No archive is configured, so there is no archived scope to read.
+    NotConfigured,
+    /// The store's archive directory, listed for sidecars of retired segments.
+    Directory(&'a Path),
+    /// An archive is configured but cannot be read; the reason is named in the answer.
+    Unreadable(&'a str),
+}
+
 /// The answer of a lookup and what it read to give it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lookup {
@@ -71,9 +82,12 @@ pub struct Lookup {
     pub without_receipts: Vec<SegmentSequence>,
     /// Segments whose sidecar ends in a torn entry; the entries before it were read.
     pub torn: Vec<SegmentSequence>,
-    /// Whether an archive directory was given and listed. Segments retired locally are
-    /// visible only through it.
+    /// Whether the archived scope was read: true when no archive is configured, when the
+    /// archive directory was listed, or when it holds no sidecars yet. Segments retired locally
+    /// are visible only through the archive.
     pub archive_read: bool,
+    /// Why the archive could not be read, when it is configured and unreadable.
+    pub archive_note: Option<String>,
 }
 
 impl Lookup {
@@ -83,6 +97,36 @@ impl Lookup {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.archive_read && self.without_receipts.is_empty() && self.torn.is_empty()
+    }
+
+    /// The parts of the scope that were not read, in words a caller can show: the segments whose
+    /// sidecar is missing or torn, and whether the archive was not read. Empty when `is_complete`.
+    #[must_use]
+    pub fn unread_parts(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.without_receipts.is_empty() {
+            let names: Vec<String> = self
+                .without_receipts
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            parts.push(format!(
+                "segments without a readable receipt sidecar: {}",
+                names.join(", ")
+            ));
+        }
+        if !self.torn.is_empty() {
+            let names: Vec<String> = self.torn.iter().map(ToString::to_string).collect();
+            parts.push(format!(
+                "segments with a torn receipt sidecar: {}",
+                names.join(", ")
+            ));
+        }
+        if !self.archive_read {
+            let note = self.archive_note.as_deref().unwrap_or("not listed");
+            parts.push(format!("the archive was not read: {note}"));
+        }
+        parts.join("; ")
     }
 }
 
@@ -113,7 +157,7 @@ impl SegmentStore {
         &self,
         key: &ReceiptKey,
         window: Option<Range<u64>>,
-        archive: Option<&Path>,
+        archive: ArchiveScope<'_>,
     ) -> Result<Lookup, Error> {
         let mut lookup = Lookup::default();
         let local = directory::segment_sequences(&self.dir)?;
@@ -134,42 +178,15 @@ impl SegmentStore {
             let path = self.dir.join(sequence.receipts_name());
             Self::read_sidecar(&mut lookup, *sequence, &path, key, window.as_ref(), true);
         }
-        if let Some(root) = archive {
-            let names = fs::read_dir(root).map_err(|error| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    format!("archive directory {}: {error}", root.display()),
-                )
-            })?;
-            let mut retired = Vec::new();
-            for item in names {
-                let item = item.map_err(|error| {
-                    Error::new(
-                        "STORAGE_FAILURE",
-                        format!("archive directory {}: {error}", root.display()),
-                    )
-                })?;
-                let name = item.file_name();
-                let Some(digits) = name
-                    .to_str()
-                    .and_then(|name| name.strip_suffix(SegmentSequence::RECEIPTS_EXTENSION))
-                    .filter(|d| d.len() == 20 && d.bytes().all(|b| b.is_ascii_digit()))
-                else {
-                    continue;
-                };
-                let Ok(value) = digits.parse::<u64>() else {
-                    continue;
-                };
-                let sequence = SegmentSequence::new(value);
-                if !local.contains(&sequence) {
-                    retired.push((sequence, item.path()));
-                }
+        match archive {
+            ArchiveScope::NotConfigured => lookup.archive_read = true,
+            ArchiveScope::Unreadable(cause) => {
+                lookup.archive_read = false;
+                lookup.archive_note = Some(cause.to_owned());
             }
-            retired.sort();
-            for (sequence, path) in retired {
-                Self::read_sidecar(&mut lookup, sequence, &path, key, window.as_ref(), false);
+            ArchiveScope::Directory(root) => {
+                Self::read_archive(&mut lookup, root, &local, key, window.as_ref())?;
             }
-            lookup.archive_read = true;
         }
         lookup
             .matches
@@ -184,6 +201,60 @@ impl SegmentStore {
             }
         }
         Ok(lookup)
+    }
+
+    /// List the archive directory and read the sidecars of segments that are not local. A
+    /// directory that does not exist yet holds no archived segment, so it is read as empty.
+    fn read_archive(
+        lookup: &mut Lookup,
+        root: &Path,
+        local: &[SegmentSequence],
+        key: &ReceiptKey,
+        window: Option<&Range<u64>>,
+    ) -> Result<(), Error> {
+        let names = match fs::read_dir(root) {
+            Ok(names) => names,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                lookup.archive_read = true;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(Error::new(
+                    "STORAGE_FAILURE",
+                    format!("archive directory {}: {error}", root.display()),
+                ));
+            }
+        };
+        let mut retired = Vec::new();
+        for item in names {
+            let item = item.map_err(|error| {
+                Error::new(
+                    "STORAGE_FAILURE",
+                    format!("archive directory {}: {error}", root.display()),
+                )
+            })?;
+            let name = item.file_name();
+            let Some(digits) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(SegmentSequence::RECEIPTS_EXTENSION))
+                .filter(|d| d.len() == 20 && d.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            let Ok(value) = digits.parse::<u64>() else {
+                continue;
+            };
+            let sequence = SegmentSequence::new(value);
+            if !local.contains(&sequence) {
+                retired.push((sequence, item.path()));
+            }
+        }
+        retired.sort();
+        for (sequence, path) in retired {
+            Self::read_sidecar(lookup, sequence, &path, key, window, false);
+        }
+        lookup.archive_read = true;
+        Ok(())
     }
 
     /// Read one sidecar into `lookup`. A local sidecar that cannot be read is recorded as

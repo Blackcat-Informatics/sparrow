@@ -22,15 +22,15 @@ pub use query::{
     RECORD_QUERY_TEXT_BYTES, RecordQuery,
 };
 pub use segment::{
-    AppendReceipt, ArchivePass, Clock, CompactError, CompactionBudget, CutBack, Delivery,
-    EndsFault, FramingFault, Lookup, NO_SOURCE_TIME_NS, Neighbor, NeighborBounds, NeighborFrontier,
-    NeighborSide, Neighborhood, Ordinal, PageFault, ReceiptAttempt, ReceiptEntry, ReceiptKey,
-    ReceiptMatch, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES, SegmentBatch,
-    SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState, SegmentError,
-    SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentRecovery, SegmentSequence,
-    SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender, StoreBatch,
-    StoreConfig, StoreShutdown, StoreStats, Subscription, SyncReport, SystemClock, TailFlush,
-    TailRecord, compact as compact_segment_bytes, read as read_segment,
+    AppendReceipt, ArchivePass, ArchiveScope, Clock, CompactError, CompactionBudget, CutBack,
+    Delivery, EndsFault, FramingFault, Lookup, NO_SOURCE_TIME_NS, Neighbor, NeighborBounds,
+    NeighborFrontier, NeighborSide, Neighborhood, Ordinal, PageFault, ReceiptAttempt, ReceiptEntry,
+    ReceiptKey, ReceiptMatch, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES,
+    SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState,
+    SegmentError, SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentRecovery,
+    SegmentSequence, SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender,
+    StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SyncReport, SystemClock,
+    TailFlush, TailRecord, compact as compact_segment_bytes, read as read_segment,
     recover_pages as recover_segment_pages,
 };
 pub use storage::archive::{

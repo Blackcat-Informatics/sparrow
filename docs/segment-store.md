@@ -167,8 +167,14 @@ request identifier, digest or producer attempt, and no index is kept.
   lies outside the window are not opened. Sidecars in the archive whose segment is no longer
   local are read when the archive directory is given; their matches carry no records. The
   answer counts the entries read and names the segments whose sidecar is missing or
-  torn. It reports an identity as absent only when every segment in scope was read in full
-  and the archive was listed; an answer that is not complete says which part was not read.
+  torn. A match returns with `complete` stating whether every part of the scope was read.
+  A lookup that matches nothing while any part of its scope was unread refuses with
+  `LOOKUP_INCOMPLETE`, naming the unread segments and whether the archive was read. The
+  archive is part of the scope only when one is configured: with none configured, a miss
+  over fully read local segments is a complete empty page; with one configured but not
+  mounted, its archive is unread and a miss refuses. An identity is reported as absent only
+  when the lookup is complete. Segments written before
+  the receipt sidecars existed have no sidecar, so a lookup into them refuses.
 
 ## 3. Sequence allocation
 

@@ -86,6 +86,16 @@ pub fn now() -> Result<u64, Error> {
     sparrow_client::unix_millis_now().map_err(invalid)
 }
 
+/// How a segment lookup reaches the archive, decided before the lookup runs on the store.
+enum ArchiveAccess {
+    /// No archive directory is configured on this instance.
+    NotConfigured,
+    /// The archive directory of the store, which is mounted.
+    Directory(std::path::PathBuf),
+    /// The archive is configured but not mounted; the reason is the mount check's.
+    Unreadable(String),
+}
+
 /// Shared storage owner exposed through the generated RPC capability.
 #[derive(Clone)]
 pub struct Rpc {
@@ -357,15 +367,20 @@ impl Rpc {
                 return Ok(());
             }
         };
-        let archive = self.segment_archive_dir.as_ref().and_then(|dir| {
-            match crate::archive::check_mount(dir) {
-                Ok(()) => Some(dir.join("segments").join(store_id)),
+        let archive = match self.segment_archive_dir.as_ref() {
+            None => ArchiveAccess::NotConfigured,
+            // A configured archive directory that does not exist yet holds no archived segment.
+            Some(dir) if matches!(dir.try_exists(), Ok(false)) => {
+                ArchiveAccess::Directory(dir.join("segments").join(store_id))
+            }
+            Some(dir) => match crate::archive::check_mount(dir) {
+                Ok(()) => ArchiveAccess::Directory(dir.join("segments").join(store_id)),
                 Err(cause) => {
                     tracing::warn!(%cause, "a segment lookup did not read the archive: it is not mounted");
-                    None
+                    ArchiveAccess::Unreadable(cause)
                 }
-            }
-        });
+            },
+        };
         let limit = page_size.clamp(1, 32);
         let found = self
             .lookup(move |store, _| {
@@ -375,7 +390,14 @@ impl Rpc {
                         "no segment store is open on this instance",
                     )
                 })?;
-                segments.find_receipts(&key, window, archive.as_deref())
+                let scope = match &archive {
+                    ArchiveAccess::NotConfigured => sparrow_core::ArchiveScope::NotConfigured,
+                    ArchiveAccess::Directory(path) => sparrow_core::ArchiveScope::Directory(path),
+                    ArchiveAccess::Unreadable(cause) => {
+                        sparrow_core::ArchiveScope::Unreadable(cause)
+                    }
+                };
+                segments.find_receipts(&key, window, scope)
             })
             .await;
         let found = match found {
@@ -385,6 +407,19 @@ impl Rpc {
                 return Ok(());
             }
         };
+        // A miss is an answer only when every part of the scope was read. Otherwise it refuses
+        // and names what was not read; a found match returns with `complete` stating the gap.
+        if found.matches.is_empty() && !found.is_complete() {
+            let refusal = Error::new(
+                "LOOKUP_INCOMPLETE",
+                format!(
+                    "no accepted batch matched, and the lookup could not read every part of its scope: {}",
+                    found.unread_parts()
+                ),
+            );
+            failure(results.get().init_result(), &refusal);
+            return Ok(());
+        }
         let mut out = results.get().init_result().init_ok();
         out.set_store_id(store_id);
         out.set_payload_id(payload_id);

@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-pub use self::lookup::{Lookup, ReceiptKey, ReceiptMatch};
+pub use self::lookup::{ArchiveScope, Lookup, ReceiptKey, ReceiptMatch};
 pub use self::neighbors::{Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood};
 pub use self::stats::{RollCounts, StoreStats};
 pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};

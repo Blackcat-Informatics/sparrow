@@ -37,10 +37,10 @@ pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentR
 pub use receipts::{Attempt as ReceiptAttempt, Entry as ReceiptEntry};
 pub use recover::{RecoverError, SegmentRecovery, recover_pages};
 pub use store::{
-    AppendReceipt, Clock, Delivery, Lookup, Neighbor, NeighborBounds, NeighborFrontier,
-    NeighborSide, Neighborhood, ReceiptKey, ReceiptMatch, RollCounts, SUBSCRIBER_HELD_BYTES,
-    SegmentStore, StoreAppender, StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription,
-    SystemClock, TailFlush, TailRecord,
+    AppendReceipt, ArchiveScope, Clock, Delivery, Lookup, Neighbor, NeighborBounds,
+    NeighborFrontier, NeighborSide, Neighborhood, ReceiptKey, ReceiptMatch, RollCounts,
+    SUBSCRIBER_HELD_BYTES, SegmentStore, StoreAppender, StoreBatch, StoreConfig, StoreShutdown,
+    StoreStats, Subscription, SystemClock, TailFlush, TailRecord,
 };
 pub use types::{
     NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource,
