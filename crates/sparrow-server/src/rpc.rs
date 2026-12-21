@@ -81,6 +81,34 @@ fn encode_durability(
     );
 }
 
+/// Create the archive scope of `store_id` under the configured archive root, when the root
+/// exists. A fresh deployment then reads its scope as present and empty, so an absent answer
+/// is complete. An absent root is left alone, and the lookup reports the archive as not
+/// mounted.
+///
+/// # Errors
+/// `STORAGE_FAILURE` when the root cannot be inspected or the scope directory cannot be created.
+pub(crate) fn ensure_archive_scope(root: &std::path::Path, store_id: &str) -> Result<(), Error> {
+    let present = match root.try_exists() {
+        Ok(present) => present,
+        Err(cause) => {
+            // Startup continues: a lookup over this root reports it as not read, with the cause.
+            tracing::warn!(%cause, root = %root.display(), "the archive root cannot be inspected");
+            false
+        }
+    };
+    if !present {
+        return Ok(());
+    }
+    let scope = root.join("segments").join(store_id);
+    std::fs::create_dir_all(&scope).map_err(|error| {
+        Error::new(
+            "STORAGE_FAILURE",
+            format!("archive scope {}: {error}", scope.display()),
+        )
+    })
+}
+
 /// Read the server's millisecond acceptance clock.
 pub fn now() -> Result<u64, Error> {
     sparrow_client::unix_millis_now().map_err(invalid)
@@ -369,7 +397,8 @@ impl Rpc {
         };
         let archive = match self.segment_archive_dir.as_ref() {
             None => ArchiveAccess::NotConfigured,
-            // A configured archive directory that does not exist yet holds no archived segment.
+            // A configured archive directory that does not exist yet is passed on unread: the
+            // lookup reports the scope incomplete, and a miss refuses.
             Some(dir) if matches!(dir.try_exists(), Ok(false)) => {
                 ArchiveAccess::Directory(dir.join("segments").join(store_id))
             }

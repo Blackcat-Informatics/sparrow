@@ -323,6 +323,8 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
             let socket = data.join("rpc.sock");
             let (config, _segments) =
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            // The configured archive root is present; startup creates the store's scope in it.
+            std::fs::create_dir_all(dir.path().join("archive-destination")).unwrap();
             let _daemon = start(&config, &socket).await;
             let store = cli(&socket, &["status"])["store_id"]
                 .as_str()
