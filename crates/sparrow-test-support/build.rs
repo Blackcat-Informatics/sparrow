@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! Resolves the baseline native text analyzer bundle at build time and exports its directory
-//! as `SPARROW_TEXT_LEXICON_DIR`, so no test process runs the resolver. A refusal from the
-//! resolver scripts fails the build with their message.
+//! Verifies the bundled PurRDF text lexicons against their BLAKE3 manifest and exports the
+//! artifact directory as `SPARROW_TEXT_LEXICON_DIR`. The bundle is read from this crate, so the
+//! build needs no sibling repository and no network access. A file whose digest differs from
+//! the manifest fails the build and names the file.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 fn main() {
     if let Err(message) = run() {
@@ -19,23 +19,32 @@ fn run() -> Result<(), String> {
     let manifest = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set by Cargo")?,
     );
-    let checkout = manifest.join("../..");
-    let canonical_script = checkout.join("tools/canonical-checkout.sh");
-    let lexicon_script = checkout.join("tools/purrdf-lexicons.sh");
-    for path in [
-        canonical_script.as_path(),
-        lexicon_script.as_path(),
-        checkout.join("Cargo.lock").as_path(),
-    ] {
-        println!("cargo:rerun-if-changed={}", path.display());
+    let lexicons = manifest.join("lexicons");
+    let sums = lexicons.join("BLAKE3SUMS");
+    println!("cargo:rerun-if-changed={}", sums.display());
+    let text = std::fs::read_to_string(&sums).map_err(|error| {
+        format!(
+            "cannot read the lexicon manifest {}: {error}",
+            sums.display()
+        )
+    })?;
+    let mut listed = 0usize;
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let (expected, name) = line
+            .split_once("  ")
+            .ok_or_else(|| format!("malformed line in the lexicon manifest: {line:?}"))?;
+        verify(&lexicons, expected, name)?;
+        listed += 1;
     }
-
-    let root = capture(&canonical_script, [checkout.as_path()])?;
-    let root = PathBuf::from(root);
-    let lexicons = capture(
-        &lexicon_script,
-        [root.as_path(), root.join("bin").as_path()],
-    )?;
+    if listed == 0 {
+        return Err(format!(
+            "the lexicon manifest {} lists no files",
+            sums.display()
+        ));
+    }
     let artifacts = Path::new(&lexicons).join("artifacts");
     println!(
         "cargo:rustc-env=SPARROW_TEXT_LEXICON_DIR={}",
@@ -44,26 +53,27 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs a checkout script with Git's repository-location variables removed and returns its
-/// trimmed standard output. A failure carries the script's standard error.
-fn capture<'a>(script: &Path, args: impl IntoIterator<Item = &'a Path>) -> Result<String, String> {
-    let output = Command::new(script)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", script.display()))?;
-    if !output.status.success() {
+/// Reads one bundled file and compares its BLAKE3 digest with the manifest's. Names outside the
+/// bundle directory are refused, so a manifest cannot point the build at another file.
+fn verify(lexicons: &Path, expected: &str, name: &str) -> Result<(), String> {
+    let relative = Path::new(name);
+    let plain = relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !plain {
         return Err(format!(
-            "{} failed: {}",
-            script.display(),
-            String::from_utf8_lossy(&output.stderr).trim_end()
+            "the lexicon manifest names a path outside the bundle: {name}"
         ));
     }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|error| format!("{} printed non-UTF-8 output: {error}", script.display()))?;
-    Ok(text.trim_end_matches('\n').to_owned())
+    let path = lexicons.join(relative);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("cannot read bundled lexicon {name}: {error}"))?;
+    let actual = purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&bytes).as_bytes());
+    if actual != expected {
+        return Err(format!(
+            "bundled lexicon {name} does not match its BLAKE3 digest in the manifest"
+        ));
+    }
+    Ok(())
 }

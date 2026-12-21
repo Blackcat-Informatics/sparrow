@@ -17,6 +17,9 @@ rocksdb.workspace = true
 purrdf-lex.workspace = true
 purrdf.workspace = true
 
+[build-dependencies]
+purrdf-hash.workspace = true
+
 [dev-dependencies]
 rustix.workspace = true
 tempfile = "3"
