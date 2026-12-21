@@ -51,3 +51,5 @@ mod rdf_wire;
 mod rpc;
 pub mod serving;
 pub use rpc::{Rpc, now};
+mod daemon;
+pub use daemon::{Mode, run, serving_started};

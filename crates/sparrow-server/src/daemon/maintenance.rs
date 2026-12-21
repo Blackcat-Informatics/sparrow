@@ -3,7 +3,7 @@
 
 //! One joined, serial maintenance owner; RPC retains its own request budget.
 
-use crate::pressure_duty;
+use super::pressure_duty;
 use sparrow_core::{
     EXPIRY_CEILING_MS, Error, EvictionLimits, ExpiryReport, Migration, MigrationPage,
     PressureStatus, RECOMPRESSION_SETTLE_SECONDS, Store,
@@ -61,7 +61,7 @@ impl Worker {
     pub(super) fn start(
         store: Store,
         flush: Duration,
-        held: sparrow_server::pressure_wake::PressureWake,
+        held: crate::pressure_wake::PressureWake,
     ) -> Self {
         Self::start_paced(store, flush, held, Pace::DAEMON)
     }
@@ -70,7 +70,7 @@ impl Worker {
     pub(super) fn start_paced(
         store: Store,
         flush: Duration,
-        held: sparrow_server::pressure_wake::PressureWake,
+        held: crate::pressure_wake::PressureWake,
         pace: Pace,
     ) -> Self {
         let (stop, stopped) = watch::channel(false);
@@ -154,12 +154,12 @@ impl Job {
         match self {
             Self::Flush => store.flush_buffered().map(|_| done),
             Self::Pressure => store
-                .pressure_maintain(sparrow_server::now()?, EvictionLimits::default())
+                .pressure_maintain(crate::now()?, EvictionLimits::default())
                 .map(|status| Outcome::Pressured(Box::new(status))),
             // Published journals hold one of 16 import slots until reclaimed.
-            Self::Reclaim => store.import_reclaim(sparrow_server::now()?).map(|_| done),
+            Self::Reclaim => store.import_reclaim(crate::now()?).map(|_| done),
             Self::Expiry => {
-                let now = sparrow_server::now()?;
+                let now = crate::now()?;
                 let limits = EvictionLimits::default();
                 if paused {
                     store.expire_below_floor(now, limits)
@@ -168,11 +168,9 @@ impl Job {
                 }
                 .map(|report| Outcome::Expired(report, now))
             }
-            Self::Leases => store
-                .purge_read_leases(sparrow_server::now()?)
-                .map(|()| done),
+            Self::Leases => store.purge_read_leases(crate::now()?).map(|()| done),
             Self::Recompress => store
-                .recompress_step(sparrow_server::now()?, RECOMPRESSION_SETTLE_SECONDS)
+                .recompress_step(crate::now()?, RECOMPRESSION_SETTLE_SECONDS)
                 .map(|_| done),
             Self::Migrate { defer } => {
                 // The page's time includes the wait for writers this job runs inline; a wait
@@ -328,14 +326,14 @@ fn expiry_delay(report: &ExpiryReport, now: u64) -> Duration {
 fn pressure_failed(
     store: &Store,
     duty: &mut pressure_duty::Duty,
-    held: &sparrow_server::pressure_wake::PressureWake,
+    held: &crate::pressure_wake::PressureWake,
     error: &Error,
 ) -> Duration {
     held.wake();
     // A status that cannot be read is journaled and counted by the duty.
     let status = store.pressure_status().map_err(|error| error.to_string());
     let verdict = duty.failed(
-        sparrow_server::now().unwrap_or_default(),
+        crate::now().unwrap_or_default(),
         &error.to_string(),
         status.as_ref().map_err(String::as_str),
     );
@@ -356,11 +354,11 @@ fn pressure_failed(
 fn observe_floor(
     store: &Store,
     job: Job,
-    held: &sparrow_server::pressure_wake::PressureWake,
+    held: &crate::pressure_wake::PressureWake,
 ) -> Result<bool, String> {
     let paused = store
         .space_floor()
-        .observe(sparrow_server::now().map_err(|error| format!("clock failed: {error}"))?)
+        .observe(crate::now().map_err(|error| format!("clock failed: {error}"))?)
         .map_err(|error| format!("free-space check failed: {error}"))?
         .is_some();
     if matches!(job, Job::Reclaim) {
@@ -769,7 +767,7 @@ async fn run(
     store: &Store,
     stopped: watch::Receiver<bool>,
     flush_interval: Duration,
-    held: sparrow_server::pressure_wake::PressureWake,
+    held: crate::pressure_wake::PressureWake,
     pace: Pace,
 ) -> Result<End, String> {
     let mut deferral = None;
@@ -783,7 +781,7 @@ async fn run_duties(
     store: &Store,
     mut stopped: watch::Receiver<bool>,
     flush_interval: Duration,
-    held: sparrow_server::pressure_wake::PressureWake,
+    held: crate::pressure_wake::PressureWake,
     pace: Pace,
     deferral: &mut Option<tokio::task::JoinHandle<std::time::Duration>>,
 ) -> Result<End, String> {
@@ -1165,15 +1163,13 @@ mod tests {
 
     /// The daemon's store configuration, except that evidence may retire without an archive:
     /// these tests exercise retention itself, and the daemon's own store holds it.
-    fn open_retiring(
-        config: &sparrow_server::ServerConfig,
-    ) -> Result<Store, Box<dyn std::error::Error>> {
+    fn open_retiring(config: &crate::ServerConfig) -> Result<Store, Box<dyn std::error::Error>> {
         open_retiring_with(config, sparrow_core::OpenOptions::default())
     }
 
     /// [`open_retiring`] with the construction choices in `options`.
     fn open_retiring_with(
-        config: &sparrow_server::ServerConfig,
+        config: &crate::ServerConfig,
         options: sparrow_core::OpenOptions,
     ) -> Result<Store, Box<dyn std::error::Error>> {
         Ok(Store::open_with(
@@ -1287,7 +1283,7 @@ mod tests {
         let raised = text.replace("min_free_bytes = 1048576", "min_free_bytes = 33554432");
         assert_ne!(raised, text);
         std::fs::write(&path, raised).unwrap();
-        open_retiring_with(&sparrow_server::ServerConfig::read(&path).unwrap(), options).unwrap()
+        open_retiring_with(&crate::ServerConfig::read(&path).unwrap(), options).unwrap()
     }
 
     /// Free space above the 8 MiB reserve and below the 32 MiB floor.
@@ -1302,7 +1298,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
         let store = floor_store_with(dir.path(), free.options());
-        let now = sparrow_server::now().unwrap();
+        let now = crate::now().unwrap();
         let old = now - 31 * 86_400_000;
         let artifact = store
             .ingest("aged-below-floor", "source", "log", b"old\n", old)
@@ -1316,10 +1312,7 @@ mod tests {
         })
         .await;
         assert!(
-            floor
-                .observe(sparrow_server::now().unwrap())
-                .unwrap()
-                .is_some(),
+            floor.observe(crate::now().unwrap()).unwrap().is_some(),
             "the floor must still be crossed"
         );
         assert!(
@@ -1374,12 +1367,7 @@ mod tests {
         assert!(charge > 0, "a leased page must charge the footprint");
         let floor = store.space_floor();
         free.set(BETWEEN_RESERVE_AND_FLOOR);
-        assert!(
-            floor
-                .observe(sparrow_server::now().unwrap())
-                .unwrap()
-                .is_some()
-        );
+        assert!(floor.observe(crate::now().unwrap()).unwrap().is_some());
         let worker = Worker::start(store.clone(), Duration::from_millis(1), Default::default());
         until("the expired lease to be purged below the floor", || {
             footprint() < before + charge / 2
@@ -1394,9 +1382,9 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let config = sparrow_server::ServerConfig::read(&path).unwrap();
+        let config = crate::ServerConfig::read(&path).unwrap();
         let store = open_retiring(&config).unwrap();
-        let now = sparrow_server::now().unwrap();
+        let now = crate::now().unwrap();
         let old = now - 31 * 86_400_000;
         let input = (0..1024)
             .map(|i| format!("expired record {i}\n"))
@@ -1427,7 +1415,7 @@ mod tests {
         // Thirty-two default passes would take over thirty seconds under the
         // former once-per-second driver. This allows ample host scheduling slack.
         until("the backlog to drain", || {
-            store.status(sparrow_server::now().unwrap()).unwrap()["unique_payload_chunks"].as_str()
+            store.status(crate::now().unwrap()).unwrap()["unique_payload_chunks"].as_str()
                 == Some("2")
                 && store.durability_status().unwrap().pending_writes == 0
         })
@@ -1552,11 +1540,11 @@ mod tests {
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
         let wal = sparrow_test_support::wal::ScriptedWal::new();
-        let store = sparrow_server::ServerConfig::read(&path)
+        let store = crate::ServerConfig::read(&path)
             .unwrap()
             .open_store_with(wal.options())
             .unwrap();
-        let now = sparrow_server::now().unwrap();
+        let now = crate::now().unwrap();
         let buffered = store
             .ingest_with_durability(
                 "buffered",
@@ -1607,7 +1595,7 @@ mod tests {
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
         let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
         let wal = sparrow_test_support::wal::ScriptedWal::new();
-        let store = sparrow_server::ServerConfig::read(&path)
+        let store = crate::ServerConfig::read(&path)
             .unwrap()
             .open_store_with(free.options().wal_sync(wal.clone()))
             .unwrap();
@@ -1618,7 +1606,7 @@ mod tests {
                 "opaque",
                 b"buffered",
                 None,
-                sparrow_server::now().unwrap(),
+                crate::now().unwrap(),
                 sparrow_core::Durability::Buffered,
             )
             .unwrap();
@@ -1809,11 +1797,11 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = sparrow_server::ServerConfig::read(&path)
+        let store = crate::ServerConfig::read(&path)
             .unwrap()
             .open_store()
             .unwrap();
-        let now = sparrow_server::now().unwrap();
+        let now = crate::now().unwrap();
         store
             .ingest_with_durability(
                 "buffered",
@@ -1864,11 +1852,9 @@ mod tests {
                 &data.join("rpc.sock"),
             );
             let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
-            let store = open_retiring_with(
-                &sparrow_server::ServerConfig::read(&path).unwrap(),
-                free.options(),
-            )
-            .unwrap();
+            let store =
+                open_retiring_with(&crate::ServerConfig::read(&path).unwrap(), free.options())
+                    .unwrap();
             let freed = Arc::new(Notify::new());
             store.set_import_slot_waker(Some(Arc::new({
                 let freed = Arc::clone(&freed);
@@ -1884,7 +1870,7 @@ mod tests {
                 "blake3:{}",
                 purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
             );
-            let now = sparrow_server::now().unwrap();
+            let now = crate::now().unwrap();
             let staged = store
                 .import_begin(case, "source", "log", input.len() as u64, &digest, now)
                 .unwrap();
@@ -1973,8 +1959,8 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
-        let now = sparrow_server::now().unwrap();
+        let store = open_retiring(&crate::ServerConfig::read(&path).unwrap()).unwrap();
+        let now = crate::now().unwrap();
         let old = now - 31 * 86_400_000;
         let artifact = store
             .ingest("held-until-release", "source", "log", b"held\n", old)
@@ -2009,9 +1995,9 @@ mod tests {
     ) -> Store {
         let data = dir.join("store");
         let path = sparrow_test_support::write_server_config(dir, &data, &data.join("rpc.sock"));
-        let config = sparrow_server::ServerConfig::read(&path).unwrap();
+        let config = crate::ServerConfig::read(&path).unwrap();
         let store = open_retiring_with(&config, options.clone()).unwrap();
-        let now = sparrow_server::now().unwrap();
+        let now = crate::now().unwrap();
         let input = (0..300).map(|i| format!("line {i}\n")).collect::<String>();
         store
             .ingest("migrate", "source", "log", input.as_bytes(), now)
@@ -2063,7 +2049,7 @@ mod tests {
                         governors: &governors,
                         limits: sparrow_core::RdfReadLimits::default(),
                     },
-                    sparrow_server::now().unwrap(),
+                    crate::now().unwrap(),
                     &sparrow_core::QueryCancellation::default(),
                 )
                 .unwrap();
@@ -2102,8 +2088,8 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
-        let mut workers = crate::shutdown::Workers {
+        let store = open_retiring(&crate::ServerConfig::read(&path).unwrap()).unwrap();
+        let mut workers = crate::daemon::shutdown::Workers {
             maintenance: Some(Worker::start(
                 store,
                 Duration::from_millis(1),
@@ -2115,7 +2101,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(1),
-                crate::session::worker_health(&mut workers),
+                crate::daemon::session::worker_health(&mut workers),
             )
             .await
             .is_err()
@@ -2129,7 +2115,7 @@ mod tests {
             .send_replace(true);
         let ended = tokio::time::timeout(
             Duration::from_secs(10),
-            crate::session::worker_health(&mut workers),
+            crate::daemon::session::worker_health(&mut workers),
         )
         .await
         .unwrap();
@@ -2153,12 +2139,9 @@ mod tests {
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
         let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
-        let store = open_retiring_with(
-            &sparrow_server::ServerConfig::read(&path).unwrap(),
-            free.options(),
-        )
-        .unwrap();
-        let now = sparrow_server::now().unwrap();
+        let store =
+            open_retiring_with(&crate::ServerConfig::read(&path).unwrap(), free.options()).unwrap();
+        let now = crate::now().unwrap();
         let old = now - 31 * 86_400_000;
         let artifact = store
             .ingest("expired-below-floor", "source", "log", b"old\n", old)
@@ -2179,12 +2162,7 @@ mod tests {
         );
         free.set(1 << 40);
         // This thread plays the main loop: it consumes the edge before the worker can.
-        assert!(
-            floor
-                .observe(sparrow_server::now().unwrap())
-                .unwrap()
-                .is_none()
-        );
+        assert!(floor.observe(crate::now().unwrap()).unwrap().is_none());
         until("expiry to run after the floor resumed", || {
             store.artifact(&artifact.id).is_err()
         })
@@ -2202,12 +2180,7 @@ mod tests {
         let store = store_with_pending_migrations(dir.path(), free.options());
         let floor = store.space_floor();
         free.set(0);
-        assert!(
-            floor
-                .observe(sparrow_server::now().unwrap())
-                .unwrap()
-                .is_some()
-        );
+        assert!(floor.observe(crate::now().unwrap()).unwrap().is_some());
         let worker = Worker::start(store.clone(), Duration::from_millis(1), Default::default());
         // The first migration tick runs at once and is skipped below the floor.
         until("the first migrate pass to be skipped", || {
@@ -2220,12 +2193,7 @@ mod tests {
         );
         let wakes = skips::migrate_wakes();
         free.set(1 << 40);
-        assert!(
-            floor
-                .observe(sparrow_server::now().unwrap())
-                .unwrap()
-                .is_none()
-        );
+        assert!(floor.observe(crate::now().unwrap()).unwrap().is_none());
         until("the migrations to complete after the resume", || {
             store
                 .migrations()
@@ -2254,13 +2222,10 @@ mod tests {
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
         let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
-        let store = open_retiring_with(
-            &sparrow_server::ServerConfig::read(&path).unwrap(),
-            free.options(),
-        )
-        .unwrap();
+        let store =
+            open_retiring_with(&crate::ServerConfig::read(&path).unwrap(), free.options()).unwrap();
         free.set(0);
-        let held = sparrow_server::pressure_wake::PressureWake::default();
+        let held = crate::pressure_wake::PressureWake::default();
         assert!(observe_floor(&store, Job::Reclaim, &held).unwrap());
         assert_eq!(held.sent(), 0, "nothing is held");
         let waiter = held.subscribe();
@@ -2287,13 +2252,10 @@ mod tests {
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
         let free = sparrow_test_support::free_space::ScriptedFree::new(1 << 40);
-        let store = open_retiring_with(
-            &sparrow_server::ServerConfig::read(&path).unwrap(),
-            free.options(),
-        )
-        .unwrap();
+        let store =
+            open_retiring_with(&crate::ServerConfig::read(&path).unwrap(), free.options()).unwrap();
         free.set(0);
-        let held = sparrow_server::pressure_wake::PressureWake::default();
+        let held = crate::pressure_wake::PressureWake::default();
         let waiter = held.subscribe();
         let frame = waiter.hold();
         // The reclaim interval's first tick is ready at once, so no time needs to pass.
@@ -2316,8 +2278,8 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let store = open_retiring(&sparrow_server::ServerConfig::read(&path).unwrap()).unwrap();
-        let held = sparrow_server::pressure_wake::PressureWake::default();
+        let store = open_retiring(&crate::ServerConfig::read(&path).unwrap()).unwrap();
+        let held = crate::pressure_wake::PressureWake::default();
         let delay = pressure_failed(
             &store,
             &mut pressure_duty::Duty::default(),
@@ -2334,7 +2296,7 @@ mod tests {
         let data = dir.path().join("store");
         let path =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let config = sparrow_server::ServerConfig::read(&path).unwrap();
+        let config = crate::ServerConfig::read(&path).unwrap();
         let store = open_retiring(&config).unwrap();
         store
             .ingest_with_durability(
@@ -2343,7 +2305,7 @@ mod tests {
                 "opaque",
                 b"buffered",
                 None,
-                sparrow_server::now().unwrap(),
+                crate::now().unwrap(),
                 sparrow_core::Durability::Buffered,
             )
             .unwrap();

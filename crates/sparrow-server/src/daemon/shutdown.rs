@@ -4,16 +4,16 @@
 //! Complete owned teardown, preserving the primary failure and every cleanup failure.
 
 use super::maintenance::{End, Worker};
-use sparrow_server::admission::Admission;
-use sparrow_server::local_endpoint::LocalEndpoint;
+use crate::admission::Admission;
+use crate::local_endpoint::LocalEndpoint;
 
 #[derive(Default)]
 pub(super) struct Workers {
-    pub consumer: Option<sparrow_server::watches::ConsumeWorker>,
-    pub syslog: Option<sparrow_server::syslog_listener::SyslogWorker>,
+    pub consumer: Option<crate::watches::ConsumeWorker>,
+    pub syslog: Option<crate::syslog_listener::SyslogWorker>,
     pub maintenance: Option<Worker>,
-    pub archive: Option<sparrow_server::archive::Worker>,
-    pub segment_archive: Option<sparrow_server::segment_archive::Worker>,
+    pub archive: Option<crate::archive::Worker>,
+    pub segment_archive: Option<crate::segment_archive::Worker>,
 }
 
 pub(super) async fn finish(
@@ -28,7 +28,7 @@ pub(super) async fn finish(
     let refused = initial
         .as_ref()
         .err()
-        .is_some_and(|error| sparrow_server::start_wait::is_permanent(error.as_ref()));
+        .is_some_and(|error| crate::start_wait::is_permanent(error.as_ref()));
     let end = match initial {
         Ok(end) => end,
         Err(error) => {
@@ -114,7 +114,7 @@ pub(super) fn cleanup(
     let refused = initial
         .as_ref()
         .err()
-        .is_some_and(|error| sparrow_server::start_wait::is_permanent(error.as_ref()));
+        .is_some_and(|error| crate::start_wait::is_permanent(error.as_ref()));
     if let Err(error) = initial {
         errors.insert(0, error.to_string());
     }
@@ -137,7 +137,7 @@ fn finish_result<T>(
     } else {
         let error: Box<dyn std::error::Error> = errors.join("; ").into();
         Err(if refused {
-            sparrow_server::start_wait::permanent(error)
+            crate::start_wait::permanent(error)
         } else {
             error
         })
@@ -191,7 +191,7 @@ mod tests {
         let data = dir.path().join("store");
         let config =
             sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
-        let config = sparrow_server::ServerConfig::read(&config).unwrap();
+        let config = crate::ServerConfig::read(&config).unwrap();
         let store = config.open_store().unwrap();
         let identity = store.store_id().unwrap();
         let operations = Arc::new(tokio::sync::Semaphore::new(2));

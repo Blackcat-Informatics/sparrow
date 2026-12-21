@@ -49,7 +49,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use tokio::{signal::unix::Signal, time::Instant};
+use tokio::time::Instant;
 
 /// How often a free-space shortfall is measured: one `statvfs`, the cadence the serving loop
 /// observes the same floor at.
@@ -261,7 +261,7 @@ pub enum Wait<T> {
 /// The first failure `hold` does not classify as passing, and the last failure of a hold
 /// that outlasts its [`Hold::limit`].
 pub async fn until<T, E: std::fmt::Display>(
-    interrupt: &mut Signal,
+    interrupt: &mut (impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Unpin),
     what: &str,
     mut attempt: impl AsyncFnMut() -> Result<T, E>,
     hold: impl Fn(&E) -> Option<Hold>,
@@ -318,8 +318,9 @@ pub async fn until<T, E: std::fmt::Display>(
         // The last check lands on the limit, not past it.
         let pause = limit.map_or(interval, |limit| interval.min(limit - waited));
         tokio::select! {
-            // `None` is a runtime already shutting down, which ends the wait the same way.
-            _ = interrupt.recv() => return Ok(Wait::Interrupted),
+            // An error from the shutdown future is a subscription failure, which ends the wait the
+            // same way as a shutdown.
+            _ = &mut *interrupt => return Ok(Wait::Interrupted),
             () = tokio::time::sleep(pause) => {}
         }
     }
@@ -641,7 +642,7 @@ impl std::fmt::Display for Refusal {
 /// # Errors
 /// A deterministic refusal of the open, or a failure to size the replay.
 pub async fn open_store(
-    interrupt: &mut Signal,
+    interrupt: &mut (impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Unpin),
     config: &mut ServerConfig,
     config_path: &Path,
 ) -> Result<Wait<sparrow_core::Store>, Box<dyn Error>> {
@@ -703,11 +704,10 @@ pub async fn open_store(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::signal::unix::{SignalKind, signal};
 
-    /// A signal no test raises, so a parallel test's interrupt cannot reach these waits.
-    fn idle() -> Signal {
-        signal(SignalKind::user_defined2()).unwrap()
+    /// A shutdown future that never completes, so a wait ends only on its own condition.
+    fn idle() -> std::future::Pending<Result<(), Box<dyn std::error::Error>>> {
+        std::future::pending()
     }
 
     fn pressure() -> sparrow_core::Error {
@@ -1066,19 +1066,18 @@ mod tests {
     /// Protects: an interrupt ends a wait whose condition never clears.
     #[tokio::test(start_paused = true)]
     async fn an_interrupt_ends_a_wait_that_never_clears() {
-        let mut interrupt = signal(SignalKind::user_defined1()).unwrap();
-        let raise = async {
+        let shutdown = async {
             tokio::time::sleep(Duration::from_secs(90)).await;
-            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::USR1)
-                .unwrap();
+            Ok::<(), Box<dyn std::error::Error>>(())
         };
-        let waiting = until(
+        let mut interrupt = std::pin::pin!(shutdown);
+        let outcome = until(
             &mut interrupt,
             "open the store",
             async || Err::<(), _>(pressure()),
             |error| open_hold(error),
-        );
-        let (outcome, ()) = tokio::join!(waiting, raise);
+        )
+        .await;
         assert!(matches!(outcome.unwrap(), Wait::Interrupted));
     }
 }

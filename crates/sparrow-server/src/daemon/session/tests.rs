@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 use super::*;
-use crate::recovery;
+use crate::daemon::recovery;
 use sparrow_client::{Client, DurabilityWatermark, Error as ClientError};
 use std::{
     cell::Cell,
@@ -33,7 +33,7 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
             "source",
             "log",
             evidence,
-            sparrow_server::now().unwrap(),
+            crate::now().unwrap(),
         )
         .unwrap();
     while store.migrate_step().unwrap().is_some() {}
@@ -51,8 +51,7 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
     let gid = fs::metadata(&ingest_dir).unwrap().gid();
     let ingest_path = ingest_dir.join("rpc.sock");
     let ingest = LocalEndpoint::bind_ingest(&ingest_path, gid).await.unwrap();
-    let producer_socket =
-        sparrow_server::ingest_socket::IngestSocket::new(ingest_path.clone(), gid, 8);
+    let producer_socket = crate::ingest_socket::IngestSocket::new(ingest_path.clone(), gid, 8);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let secret = dir.path().join("tcp.secret");
@@ -85,7 +84,7 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
             "log",
             evidence,
             None,
-            sparrow_server::now().unwrap(),
+            crate::now().unwrap(),
             sparrow_core::Durability::Buffered,
         )
         .unwrap();
