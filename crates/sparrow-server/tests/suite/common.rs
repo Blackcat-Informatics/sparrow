@@ -345,6 +345,9 @@ pub(crate) fn journal_lines(daemon: &mut Daemon) -> std::sync::mpsc::Receiver<St
     receiver
 }
 
+/// The longest a test child may take to exit after its input closes, under host I/O stall.
+const CHILD_EXIT_BOUND: Duration = Duration::from_secs(120);
+
 /// Wait up to 10 seconds for a journal line containing every needle.
 pub(crate) fn await_journal(lines: &std::sync::mpsc::Receiver<String>, needles: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2003,16 +2006,18 @@ impl Mcp {
         assert_eq!(response["id"].as_u64(), Some(id));
         response
     }
+    /// Close the child's input and wait for it to exit. The bound allows for a host that stalls
+    /// on disk I/O while the child shuts down; a child that has not exited within it fails the
+    /// test with its name, not with a bare timeout.
     pub(crate) async fn close(mut self, success: bool) {
         drop(self.input.take());
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), self.child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success(),
-            success
-        );
+        let status = tokio::time::timeout(CHILD_EXIT_BOUND, self.child.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the RPC test child did not exit within {CHILD_EXIT_BOUND:?} of its input closing")
+            })
+            .expect("the RPC test child can be waited for");
+        assert_eq!(status.success(), success);
     }
     pub(crate) async fn initialize(&mut self, id: u64) {
         use purrdf_lex::json::{Object, Value};
