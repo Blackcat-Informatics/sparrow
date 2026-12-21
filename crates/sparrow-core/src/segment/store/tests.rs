@@ -1298,6 +1298,63 @@ fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
     assert_eq!(fixture.store.catalog_bytes(), file_len(dir, newer));
 }
 
+/// INVARIANT: over the byte budget, retention deletes the oldest archived, unpinned segments
+/// whatever their age, and never an unarchived one. The store is held to its budget by size, the
+/// local limit of the shard policy, and no unarchived segment is lost to make room.
+#[test]
+fn retention_over_the_byte_budget_deletes_the_oldest_archived_segment_and_keeps_an_unarchived_one()
+{
+    let mut config = retention_config();
+    config.byte_budget = u64::MAX;
+    let fixture = Fixture::new(config);
+    let oldest = seq(&fixture.append(&["a"]).expect("appended"));
+    let unarchived = seq(&fixture.append(&["b"]).expect("appended"));
+    let highest = seq(&fixture.append(&["c"]).expect("appended"));
+    let dir = fixture.dir.path();
+    let oldest_bytes = file_len(dir, oldest);
+    let unarchived_bytes = file_len(dir, unarchived);
+    let highest_bytes = file_len(dir, highest);
+    wait_for_catalog(
+        &fixture.store,
+        oldest_bytes + unarchived_bytes + highest_bytes,
+    );
+    fixture
+        .store
+        .record_archive_copy(
+            oldest,
+            ArchiveCopy {
+                bytes: oldest_bytes,
+                digest: "sha256-test".to_owned(),
+            },
+        )
+        .expect("marked");
+
+    // Not expired: only the size pass can delete anything. Over budget by the oldest alone.
+    fixture.clock.set(T0 + 1);
+    let budget = unarchived_bytes + highest_bytes;
+    let Fixture {
+        dir: tmp,
+        clock,
+        plan,
+        store,
+    } = fixture;
+    drop(store);
+    let mut store_config = retention_config();
+    store_config.byte_budget = budget;
+    let store = SegmentStore::open_with(
+        tmp.path(),
+        store_config,
+        clock.clone(),
+        faulty_create(&plan),
+    )
+    .expect("the store reopens under the budget");
+    assert_eq!(store.retain().expect("retains"), vec![oldest]);
+    assert!(!tmp.path().join(oldest.file_name()).exists());
+    assert!(tmp.path().join(unarchived.file_name()).exists());
+    assert!(tmp.path().join(highest.file_name()).exists());
+    assert_eq!(store.catalog_bytes(), unarchived_bytes + highest_bytes);
+}
+
 /// INVARIANT: a segment directory keeps the store identity and role it was first given. The
 /// same identity is accepted again; another store or role is refused with `STORE_MISMATCH`
 /// and the file is left as it was.

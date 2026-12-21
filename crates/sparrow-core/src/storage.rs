@@ -2371,8 +2371,9 @@ impl Store {
             batch.put(tail::KEY, encoded);
             writer.admit_import_batch(&batch)?;
             // Buffered: the row reaches the WAL without a sync and becomes durable on the
-            // buffered flush interval. A crash between the segment sync and that flush leaves
-            // the records without their generation row; the loss is counted, not silent.
+            // buffered flush interval. A crash before that flush leaves the stored checkpoint at
+            // its last durable row, so the file is read again from there and some records are
+            // stored a second time. A restart does not report that duplicate.
             let pending = random_id("tail-checkpoint")?;
             writer
                 .apply(batch, Some(&pending), None)
