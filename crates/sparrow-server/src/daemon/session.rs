@@ -8,8 +8,7 @@ use super::{
     maintenance::{self, End},
     shutdown::{self, Workers},
 };
-use sparrow_core::Store;
-use sparrow_server::{
+use crate::{
     Rpc, ServerConfig,
     admission::{Admission, Ceiling},
     archive,
@@ -20,8 +19,9 @@ use sparrow_server::{
     syslog_listener::{self, SyslogRegistry, SyslogWorker},
     watches::{ConsumeWorker, PrivateIntake, WatchRegistry},
 };
+use sparrow_core::Store;
 use std::{error::Error, sync::Arc, time::Duration};
-use tokio::{signal::unix::Signal, sync::Semaphore, task::LocalSet};
+use tokio::{sync::Semaphore, task::LocalSet};
 
 #[derive(Clone)]
 pub(super) struct Process {
@@ -51,9 +51,9 @@ impl Session {
     fn prepare_blocking(
         store: Store,
         process: &Process,
-    ) -> Result<Self, sparrow_server::consumption::Error> {
+    ) -> Result<Self, crate::consumption::Error> {
         let config = &process.config;
-        sparrow_server::staging_refusal::install(&store)?;
+        crate::staging_refusal::install(&store)?;
         let operations = Arc::new(Semaphore::new(config.max_concurrent_requests));
         let admission = Admission::new(operations.clone());
         // A reclamation commit wakes begin-import callers waiting for journal capacity.
@@ -92,7 +92,7 @@ impl Session {
         store: Store,
         process: &Process,
         sockets: &Sockets<'_>,
-        signal: &mut Signal,
+        signal: &mut (impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Unpin),
     ) -> Result<Option<Self>, Box<dyn Error>> {
         sockets
             .reject_while(
@@ -102,7 +102,7 @@ impl Session {
                     tokio::select! {
                         biased;
                         result = &mut preparing => result.map(Some),
-                        stop = interrupted(signal) => {
+                        stop = &mut *signal => {
                             super::recovery::status(
                                 "stopping after consumer initialization",
                                 "waiting for the owned storage session to settle",
@@ -137,7 +137,7 @@ impl Session {
         config: &Arc<ServerConfig>,
         registry: &SyslogRegistry,
         wake: &PressureWake,
-        signal: &mut Signal,
+        signal: &mut (impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Unpin),
     ) -> Result<Wait<Option<SyslogWorker>>, Box<dyn Error>> {
         let spill = config.syslog_spill_dir();
         let mut checked = tokio::task::spawn_blocking({
@@ -149,7 +149,7 @@ impl Session {
         // A replacement already has bound listeners and can stop after this owned check.
         tokio::select! {
             result = &mut checked => result?.map_err(start_wait::bind_failure)?,
-            stop = interrupted(signal), if SERVING.load(std::sync::atomic::Ordering::Relaxed) => {
+            stop = &mut *signal, if SERVING.load(std::sync::atomic::Ordering::Relaxed) => {
                 super::recovery::status("stopping after syslog spill inspection", &spill.display().to_string());
                 checked.await?.map_err(start_wait::bind_failure)?;
                 stop?;
@@ -185,7 +185,7 @@ impl Session {
         &mut self,
         process: &Process,
         sockets: &Sockets<'_>,
-        signal: &mut Signal,
+        signal: &mut (impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Unpin),
     ) -> Result<End, Box<dyn Error>> {
         let config = &process.config;
         let wake = PressureWake::default();
@@ -290,7 +290,7 @@ impl Session {
                 Ok(store_id) => store_id,
                 Err(error) => return self.finish(Err(error.into()), &[]).await,
             };
-            let worker = sparrow_server::segment_archive::Worker::start(
+            let worker = crate::segment_archive::Worker::start(
                 Arc::clone(segments),
                 archive.dir.clone(),
                 store_id,
@@ -306,7 +306,7 @@ impl Session {
             sockets,
             rpc,
             &connections,
-            interrupted(signal),
+            &mut *signal,
             super::recovery::status,
         )
         .await
@@ -336,14 +336,6 @@ impl Session {
         drop(local);
         outcome
     }
-}
-
-pub(super) async fn interrupted(signal: &mut Signal) -> Result<(), Box<dyn Error>> {
-    signal
-        .recv()
-        .await
-        .map(|_| ())
-        .ok_or_else(|| "daemon interrupt subscription terminated unexpectedly".into())
 }
 
 fn journal(line: &str) {

@@ -573,7 +573,7 @@ impl ImportOperation<'_> {
         if store.segment_store().is_some() {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
-                "an instance with a segment store takes inline ingest requests only; send the artifact in one request of at most 16 MiB",
+                "an instance with a segment store takes inline ingest requests only; send the artifact in one request of at most 64 MiB",
             ));
         }
         let mut manifest: ImportManifest = writer.get(id)?;
