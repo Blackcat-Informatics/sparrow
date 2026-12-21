@@ -163,6 +163,13 @@ case $ACTION in
         # The daemon requires this directory to be a real directory owned by its account, with the
         # sender group and mode exactly 2750 (docs/deployment.md, "Ingest-only group socket").
         install -d -m 0700 -- "$INGEST"
+        # The store is created empty here, as production's staging does, so its no-copy-on-write
+        # attribute is set before the daemon writes; a restart refuses a store without it (lib.sh).
+        install -d -m 0700 -- "$DATA/store"
+        if on_btrfs "$DATA/store"; then
+            chattr +C -- "$DATA/store" || die "cannot set the no-copy-on-write attribute on $DATA/store"
+            no_copy_on_write "$DATA/store" || die "$DATA/store does not carry the no-copy-on-write attribute"
+        fi
         chgrp -- "$gid" "$INGEST" "$SCRATCH" || die "cannot give $SCRATCH to group $group; the invoking user must belong to it"
         chmod 2750 -- "$INGEST"
         # A sender must traverse SCRATCH to reach the socket: the group gets search only, so it can
