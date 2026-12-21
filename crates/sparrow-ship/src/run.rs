@@ -33,6 +33,9 @@ pub struct Pass {
     pub lines_held: u64,
     /// Documents larger than the chunk bound, held in place like a record above it.
     pub documents_held: u64,
+    /// Held records and documents that now fit the chunk bound and that intake accepted in
+    /// this pass. Each leaves the held list when accepted.
+    pub held_released: u64,
     /// Finished files deleted because the intake acknowledged every byte of them.
     pub files_deleted: u64,
     /// Sources skipped because their directory does not exist. Each skip logs a warning.
@@ -171,6 +174,7 @@ fn ship_file(
     if truncated {
         pass.truncations += 1;
     }
+    release_held(config, source, intake, checkpoints, path, meta, pass)?;
     if start == size {
         return Ok(());
     }
@@ -247,6 +251,60 @@ fn ship_file(
             break;
         }
         start += consumed as u64;
+    }
+    Ok(())
+}
+
+/// Offer each held record or document that now fits the chunk bound as one request of its exact
+/// bytes, under the identity the original would have had. A record leaves the held list only
+/// once intake accepts it; a refused one stays held and is offered again on a later pass.
+fn release_held(
+    config: &Config,
+    source: &Source,
+    intake: &dyn Intake,
+    checkpoints: &mut Checkpoints,
+    path: &Path,
+    meta: &Metadata,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let name = file_name(path);
+    let (dev, ino) = (meta.dev(), meta.ino());
+    let held: Vec<HeldLine> = checkpoints.held(&source.name, &name).to_vec();
+    for line in held {
+        if line.dev != dev || line.ino != ino || line.length > config.max_chunk_bytes as u64 {
+            continue;
+        }
+        if budget_spent(config, pass) {
+            pass.budget_reached = true;
+            return Ok(());
+        }
+        let bytes = read_window(path, line.offset, line.length as usize)?;
+        if bytes.len() as u64 != line.length {
+            // The file shrank under the held record; the next pass reads it again.
+            continue;
+        }
+        let (from, to) = (line.offset, line.offset + line.length);
+        let request_id = format!("{}:{dev}:{ino}:{from}-{to}", source.name);
+        match intake.ingest(&request_id, &source.name, &source.format, &bytes) {
+            Ok(()) => {
+                checkpoints.release(&source.name, &name, &line);
+                checkpoints.save()?;
+                pass.held_released += 1;
+                pass.chunks_sent += 1;
+                pass.bytes_sent += line.length;
+                tracing::info!(
+                    source = %source.name,
+                    file = %name,
+                    offset = from,
+                    length = line.length,
+                    "a held record fits the chunk bound now; intake accepted it and it left the held list"
+                );
+            }
+            Err(refusal) => {
+                refused(source, from, to, &refusal, pass);
+                return Ok(());
+            }
+        }
     }
     Ok(())
 }
@@ -1056,6 +1114,43 @@ mod tests {
         );
         let second = pass(&config, &intake, &mut checkpoints, 4_000_000_000);
         assert_eq!((second.chunks_sent, second.lines_held), (0, 0));
+    }
+
+    /// INVARIANT: a record held because it was longer than the chunk bound is offered once, whole,
+    /// under its original request identity, when the bound rises to fit it. An accepted record
+    /// leaves the held list, and a later pass offers nothing again.
+    #[test]
+    fn a_held_record_ships_once_when_the_chunk_bound_rises_to_fit_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        let mut long = vec![b'x'; 3000];
+        long.push(b'\n');
+        let contents = [b"a\n".as_slice(), &long, b"b\n"].concat();
+        std::fs::write(source.join("spool.jsonl"), &contents).unwrap();
+        let small = config(&source, &state, "settled", "jsonl", 0);
+        let intake = Recorder::default();
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let first = pass(&small, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!(first.lines_held, 1);
+        assert_eq!(checkpoints.held("app", "spool.jsonl").len(), 1);
+
+        let mut large = config(&source, &state, "settled", "jsonl", 0);
+        large.max_chunk_bytes = 4096;
+        let second = pass(&large, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!(second.held_released, 1);
+        assert!(checkpoints.held("app", "spool.jsonl").is_empty());
+        let offered = intake.offered.borrow();
+        let released = offered
+            .iter()
+            .filter(|(id, chunk)| *chunk == long && id.ends_with(&format!(":2-{}", 2 + long.len())))
+            .count();
+        assert_eq!(released, 1, "the held record is offered exactly once");
+        drop(offered);
+
+        let third = pass(&large, &intake, &mut checkpoints, 4_000_000_000);
+        assert_eq!((third.chunks_sent, third.held_released), (0, 0));
     }
 
     /// INVARIANT: a set-aside or spool file with a held record is never deleted, even when every
