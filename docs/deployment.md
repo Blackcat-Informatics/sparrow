@@ -23,6 +23,20 @@ Use the [archive failure policy](archive-format.md#shard-retention).
 The examples below configure the database release only. Do not use its
 upgrade, recovery or file-consumption procedures for the reset.
 
+### Installed account and unit
+
+The installed daemon is the system unit `sparrow.service`, running as the
+`sparrow` account (uid 943) under the AppArmor profile in
+`deploy/apparmor/sparrow`. The ingest directory `/run/sparrow-ingest` is created by
+`/etc/tmpfiles.d/sparrow-ingest.conf` with owner `sparrow` and group `sparrow-ingest`,
+so the daemon's uid owns it as the [ingest socket](#ingest-only-group-socket) requires.
+The account keeps runtime writes out of a home directory, as the
+[shard deployment](#shard-deployment) rule requires.
+
+A user unit (`~/.config/systemd/user/sparrow.service`) is a development daemon only.
+It cannot own the system ingest directory and does not bind the ingest socket. It is
+retired when the installed system unit takes over.
+
 ---
 
 ## Current binary reference
