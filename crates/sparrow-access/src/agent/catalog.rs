@@ -8,6 +8,8 @@ use purrdf_lex::json::{Object, Value};
 
 pub(super) fn receipt(value: wire::catalog_read_receipt::Reader<'_>) -> Result<Object> {
     let next = optional_value(value.get_next_cursor()?)?;
+    // A build page is not a result: its zero total and empty rows count nothing yet.
+    let built = !value.has_build();
     let object = match build(value)? {
         Some(build) => Object::new().with("build", build),
         None => Object::new(),
@@ -21,12 +23,18 @@ pub(super) fn receipt(value: wire::catalog_read_receipt::Reader<'_>) -> Result<O
         .with("page_start", value.get_page_start().to_string())
         .with("has_more", next != Value::Null)
         .with("next_cursor", next)
-        .with("execution_status", "complete")
-        .with("answer_certainty", "exact")
+        .with(
+            "execution_status",
+            if built { "complete" } else { "partial" },
+        )
+        .with(
+            "answer_certainty",
+            if built { "exact" } else { "incomplete" },
+        )
         .with(
             "coverage",
             Object::new()
-                .with("catalog_complete", true)
+                .with("catalog_complete", built)
                 .with("scanned", value.get_scanned().to_string()),
         )
         .with(
@@ -95,4 +103,39 @@ pub(super) fn option(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// INVARIANT: a page of an unfinished listing build never reads as an exact empty catalog,
+    /// and a delivered page reads as exact.
+    #[test]
+    fn an_unfinished_build_page_is_partial_and_incomplete() {
+        for (building, status, certainty) in [
+            (true, "partial", "incomplete"),
+            (false, "complete", "exact"),
+        ] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut page = message.init_root::<wire::catalog_read_receipt::Builder<'_>>();
+            page.reborrow().init_next_cursor().set_absent(());
+            page.reborrow().init_as_of();
+            page.reborrow().init_lease_expires_at();
+            if building {
+                page.init_build();
+            }
+            let reader = message
+                .get_root_as_reader::<wire::catalog_read_receipt::Reader<'_>>()
+                .unwrap();
+            let rendered = receipt(reader).unwrap();
+            let field = |name: &str| rendered.get(name).unwrap().clone();
+            assert_eq!(field("execution_status").as_str(), Some(status));
+            assert_eq!(field("answer_certainty").as_str(), Some(certainty));
+            assert_eq!(
+                field("coverage")["catalog_complete"].as_bool(),
+                Some(!building)
+            );
+        }
+    }
 }

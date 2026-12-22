@@ -60,6 +60,10 @@ pub(super) async fn finish(
     // Intake workers may need their owned RPC transport to finish an admitted import.
     // Once joined, drain and close both native budgets before the final WAL fence.
     let drained = admission.drain().await;
+    // A listing build holds its own handle on the store, which would keep the segment store
+    // from closing its open segment when the last handle here drops. The drain comes first, so
+    // no admitted request can start another build.
+    store.end_listing_builds();
     let mut proved = false;
     if drained.is_ok() && !stopped_handle {
         let flushed = store.flush();

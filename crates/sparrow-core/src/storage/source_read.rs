@@ -89,7 +89,8 @@ pub struct SourceSummary {
     pub complete_artifacts: usize,
     /// Artifacts whose entry is retired while at least one of their records is retained.
     pub fragment_parents: usize,
-    /// Exact number of record entries present and not evicted.
+    /// Exact number of records retained: database entries present and not evicted, and the
+    /// records of the segment store where one is open.
     pub retained_records: usize,
     /// Logical payload bytes of complete artifacts and readable retained fragments.
     pub retained_payload_bytes: u64,
@@ -308,13 +309,13 @@ impl Store {
         let pending = super::source_summary::progress(|key| {
             self.unlocked.db.get(key.as_bytes()).map_err(Error::from)
         })? != super::source_summary::Progress::Complete;
-        if !pending {
+        if !pending && self.segments.is_none() {
             let snapshot =
                 self.source_capture(query, now, (configured, intakes), cancellation, None)?;
             return self.publish_sources(snapshot, now, cancellation);
         }
-        // The source-summary migration is unfinished: the capture reads what it owes, which
-        // costs the unmigrated part of the store, so it runs as a build (#158).
+        // The capture reads what an unfinished source-summary migration owes, or every segment
+        // of a segment store. Either can outlast a caller's deadline, so it runs as a build.
         let (id, waiter, wait) = {
             let store = self.clone();
             let (query, configured, intakes) =
@@ -466,6 +467,18 @@ impl Store {
         let expires_at = now
             .checked_add(LEASE_MS)
             .ok_or_else(|| Error::new("INVALID_ARGUMENT", "source read deadline overflow"))?;
+        // Segment records have no database row, so their counts come from the segments. The
+        // scan costs the size of the store: it runs before the snapshot is taken, which it
+        // would otherwise hold open, and outside the entry budget, as the owed pass does.
+        let segment_counts = match &self.segments {
+            Some(segments) => {
+                segments.count_sources(query.selector.source.as_deref(), MAX_ITEMS, || {
+                    cancellation.checkpoint()?;
+                    worker.map_or(Ok(()), listing_build::Worker::checkpoint)
+                })?
+            }
+            None => BTreeMap::new(),
+        };
         // The registries are single bounded rows; read them, and take the snapshot every
         // other row is read from, at one instant under the writer lock. The lock is then
         // released, so a listing never holds back ingestion while it reads. A build the
@@ -619,6 +632,16 @@ impl Store {
                     }
                 }
             }
+        }
+        for (source, held) in segment_counts {
+            let row = admit_source(&mut rows, &source, &mut capacity)?;
+            row.retained_records = usize::try_from(held.records)
+                .ok()
+                .and_then(|records| row.retained_records.checked_add(records))
+                .ok_or_else(|| {
+                    Error::new("STORAGE_FAILURE", "per-source count exceeds address space")
+                })?;
+            row.retained_payload_bytes += held.bytes;
         }
         if configured.len() > 8 {
             return Err(Error::new(
@@ -839,5 +862,72 @@ impl Store {
         };
         drop(view);
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use std::{sync::Arc, time::Duration};
+
+    fn listing(cursor: Option<String>) -> SourceRead {
+        SourceRead {
+            selector: SourceSelector { source: None },
+            cursor,
+            page_size: 10,
+            scan_budget: 1000,
+        }
+    }
+
+    /// INVARIANT: a listing whose segment count is unfinished answers with a build and no
+    /// rows, its cursor delivers the counts once the count ends, and ending the builds
+    /// releases every handle they hold, so the segment store can close.
+    #[test]
+    fn an_unfinished_segment_count_answers_with_a_build_and_releases_the_store_when_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let segments = tempfile::tempdir().unwrap();
+        let mut store =
+            Store::open(dir.path(), sparrow_test_support::storage_config!(Config)).unwrap();
+        store
+            .open_segment_store(segments.path(), Default::default())
+            .unwrap();
+        store.ingest("one", "app", "log", b"a\nb\n", 1).unwrap();
+        store
+            .source_builds()
+            .unwrap()
+            .set_wait(Duration::from_millis(1));
+        let held = Arc::clone(store.segment_store().unwrap());
+
+        let reading = held.hold_counts();
+        let first = store.source_read(&listing(None), 1, &[]).unwrap();
+        assert!(first.build.is_some());
+        assert!(first.body.sources.is_empty());
+        drop(reading);
+        store
+            .source_builds()
+            .unwrap()
+            .set_wait(Duration::from_secs(30));
+        let page = store
+            .source_read(&listing(first.next_cursor), 1, &[])
+            .unwrap();
+        assert!(page.build.is_none());
+        assert_eq!(page.body.sources[0].source_id, "app");
+        assert_eq!(page.body.sources[0].retained_records, 2);
+
+        store
+            .source_builds()
+            .unwrap()
+            .set_wait(Duration::from_millis(1));
+        let reading = held.hold_counts();
+        let abandoned = store.source_read(&listing(None), 1, &[]).unwrap();
+        assert!(abandoned.build.is_some());
+        store.end_listing_builds();
+        drop(reading);
+        assert_eq!(
+            Arc::strong_count(&held),
+            2,
+            "the store's handle and this one"
+        );
     }
 }

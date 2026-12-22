@@ -529,11 +529,16 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     let catalog = Arc::new(Mutex::new(
         Catalog::load(dir.path(), &[]).expect("an empty catalogue loads"),
     ));
+    let counts = catalog
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .counts();
     let wiring = Wiring {
         queue,
         sync,
         stats: Arc::clone(&stats),
         catalog: Arc::clone(&catalog),
+        counts,
         tail: Arc::new(super::tail::Tail::default()),
     };
     let mut core = Core::new(
@@ -1521,7 +1526,8 @@ fn the_catalogue_survives_a_restart_with_its_marks_and_receipt_range() {
 }
 
 /// INVARIANT: the open segment has no catalogue entry, so retention never deletes it
-/// and an archive mark or pin of its sequence is refused.
+/// and an archive mark or pin of its sequence is refused. The record count covers it and the
+/// closed segments of an earlier run, and drops a segment that retention deletes.
 #[test]
 fn retention_never_deletes_or_marks_the_open_segment() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1538,6 +1544,8 @@ fn retention_never_deletes_or_marks_the_open_segment() {
     let store =
         SegmentStore::open(dir.path(), config, TestClock::at(T0 + 60_000)).expect("reopens");
     let open = seq(&store.appender().append(request(&["c"])).expect("appended"));
+    // Two closed segments recorded before the restart, and the open one.
+    assert_eq!(store.record_count(), 3);
     let copy = ArchiveCopy {
         bytes: file_len(dir.path(), older),
         digest: "sha256-test".to_owned(),
@@ -1546,6 +1554,7 @@ fn retention_never_deletes_or_marks_the_open_segment() {
         .record_archive_copy(older, copy.clone())
         .expect("marked");
     assert_eq!(store.retain().expect("retains"), vec![older]);
+    assert_eq!(store.record_count(), 2, "a deleted segment is not counted");
     assert!(dir.path().join(newer.file_name()).exists());
     assert!(dir.path().join(open.file_name()).exists());
     let error = store
@@ -2053,7 +2062,9 @@ fn a_highest_segment_of_unknown_durability_recovers_its_tail_at_open() {
     let segment = fs::read(&path).expect("the segment");
     assert!(zeroed.starts_with(&segment));
     assert!(segment.len() < recorded.len());
+    let kept = read(&segment, failed).expect("the recovered segment");
     let reopened = SegmentStore::open(&dir, config(), TestClock::at(T0)).expect("reopens again");
+    assert_eq!(reopened.record_count(), kept.records());
     assert_eq!(
         reopened.catalog_bytes(),
         u64::try_from(segment.len()).expect("a length")

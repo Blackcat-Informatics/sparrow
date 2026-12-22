@@ -2169,13 +2169,22 @@ impl Store {
         Ok(store)
     }
 
+    /// Cancel the listing builds and wait until their threads have released their handles on
+    /// this store. A build that reads segments ends after the segment it is reading. Call once
+    /// admission is closed: until then a new listing can start another build. A store whose
+    /// segment store must close at its own drop needs this first, because each build holds a
+    /// handle of its own.
+    pub fn end_listing_builds(&self) {
+        catalog_lease::lock_whole(&self.unlocked.source_builds).cancel_and_wait();
+        catalog_lease::lock_whole(&self.unlocked.artifact_builds).cancel_and_wait();
+    }
+
     /// Close a drained session and return the buffered occurrence identities to check after
     /// replay. Call after dropping all external store clones and ending admitted work.
     /// Blocks until detached listing builds and forced compaction release their native handles.
     #[must_use]
     pub fn close_for_reopen(self) -> Vec<String> {
-        catalog_lease::lock_whole(&self.unlocked.source_builds).cancel_and_wait();
-        catalog_lease::lock_whole(&self.unlocked.artifact_builds).cancel_and_wait();
+        self.end_listing_builds();
         self.unlocked.forced.wait_finished();
         self.pending_durability_occurrences()
     }
@@ -3807,7 +3816,9 @@ impl Store {
     /// in progress does not delay it, and it recovers an unlatched poisoned writer. `counts` is
     /// `pending` while the store counters seed;
     /// `live_records`, `unique_payload_chunks` and `unique_json_projections` are then exact
-    /// only through the seeding watermark, not totals. Its cost does not grow with the store.
+    /// only through the seeding watermark, not totals. `live_records` includes the records of
+    /// the segment store, which its published counts give. Its cost does not grow with the
+    /// records held.
     pub fn status(&self, now: u64) -> Result<Value, Error> {
         self.status_report(now).map(|(status, _)| status)
     }
@@ -3921,7 +3932,12 @@ impl Store {
         .with("physical_bytes", physical_bytes.to_string())
         .with(
             "live_records",
-            counters[&store_counters::Counter::RetainedRecords].to_string(),
+            (counters[&store_counters::Counter::RetainedRecords]
+                + self
+                    .segments
+                    .as_ref()
+                    .map_or(0, |segments| segments.record_count()))
+            .to_string(),
         )
         .with(
             "unique_payload_chunks",
@@ -3930,9 +3946,7 @@ impl Store {
         .with("active_pins", active_pins.to_string())
         .with(
             "counts",
-            // A segment store keeps its records outside the database counters, so these counts
-            // are never totals there.
-            if positions.seeded() && self.segments.is_none() {
+            if positions.seeded() {
                 "exact"
             } else {
                 "pending"

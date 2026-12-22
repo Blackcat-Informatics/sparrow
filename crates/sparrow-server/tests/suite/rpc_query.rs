@@ -2857,8 +2857,8 @@ async fn a_scratch_daemon_returns_the_segment_receipt_of_an_inline_ingest() {
 /// Value: `recordsSearch` on a daemon with a segment store answers from a scan of that store
 /// and `recordsSearch` on a daemon without one answers from the database. Protects: a literal
 /// selects the segment records that hold it, each with a segment identity, the text section
-/// names the byte-literal match, a result over the limit is reported as limited and
-/// incomplete with an unknown count, and the database route keeps its record identities.
+/// names the byte-literal match, a full page with more matches is complete and exact, with a
+/// next cursor and unknown counts, and the database route keeps its record identities.
 #[tokio::test(flavor = "current_thread")]
 async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store_is_open() {
     tokio::task::LocalSet::new()
@@ -2867,7 +2867,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                 client: &wire::sparrow::Client,
                 literal: &str,
                 limit: u32,
-                cursor: Option<&str>,
+                (received_from, cursor): (u64, Option<&str>),
             ) -> capnp::capability::Response<wire::sparrow::records_search_results::Owned>
             {
                 let mut request = client.records_search_request();
@@ -2879,6 +2879,10 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                 let mut scope = query.init_scope();
                 scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
                 scope.set_limit(limit);
+                scope
+                    .reborrow()
+                    .init_received_from()
+                    .set_unix_millis(received_from);
                 scope.init_received_before().set_unix_millis(u64::MAX);
                 request.send().promise.await.unwrap()
             }
@@ -2915,7 +2919,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                 let response = request.send().promise.await.unwrap();
                 rpc_ok(response.get().unwrap().get_result().unwrap());
 
-                let answer = search(&client, "needle-1", 100, None).await;
+                let answer = search(&client, "needle-1", 100, (0, None)).await;
                 let results = rpc_ok(answer.get().unwrap().get_result().unwrap());
                 let rows = results.get_rows().unwrap();
                 assert_eq!(rows.len(), 2);
@@ -2959,16 +2963,30 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         results.get_receipt().unwrap().get_certainty().unwrap(),
                         wire::Certainty::Incomplete
                     ));
-                    let cut = search(&client, "needle-1", 1, None).await;
+                    let cut = search(&client, "needle-1", 1, (1000, None)).await;
                     let cut = rpc_ok(cut.get().unwrap().get_result().unwrap());
                     assert_eq!(cut.get_rows().unwrap().len(), 1);
+                    // The page is full and another record matches. The scope starts at the
+                    // floor, so nothing but the cut could make the answer incomplete: the
+                    // page is complete and exact, and the counts past it are unknown.
+                    let receipt = cut.get_receipt().unwrap();
                     assert!(matches!(
-                        cut.get_receipt().unwrap().get_execution().unwrap(),
-                        wire::Execution::Limited
+                        receipt.get_execution().unwrap(),
+                        wire::Execution::Complete
                     ));
                     assert!(matches!(
-                        cut.get_receipt().unwrap().get_certainty().unwrap(),
-                        wire::Certainty::Incomplete
+                        receipt.get_certainty().unwrap(),
+                        wire::Certainty::Exact
+                    ));
+                    assert!(matches!(
+                        receipt
+                            .get_coverage()
+                            .unwrap()
+                            .get_eligible_records()
+                            .unwrap()
+                            .which()
+                            .unwrap(),
+                        wire::count::Unknown(())
                     ));
                     assert!(matches!(
                         cut.get_qualified_records().unwrap().which().unwrap(),
@@ -2983,7 +3001,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         }
                         _ => panic!("a cut answer carries a cursor"),
                     };
-                    let resumed = search(&client, "needle-1", 1, Some(&next)).await;
+                    let resumed = search(&client, "needle-1", 1, (1000, Some(&next))).await;
                     let resumed = rpc_ok(resumed.get().unwrap().get_result().unwrap());
                     let second = resumed.get_rows().unwrap();
                     assert_eq!(second.len(), 1);

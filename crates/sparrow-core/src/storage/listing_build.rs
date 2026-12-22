@@ -395,6 +395,12 @@ impl<C, T: Send + 'static> Builds<C, T> {
     pub(super) fn wait(&self) -> Duration {
         self.wait
     }
+
+    /// Set how long one call waits, so that a test reaches an unfinished build at once.
+    #[cfg(test)]
+    pub(super) fn set_wait(&mut self, wait: Duration) {
+        self.wait = wait;
+    }
 }
 
 /// Whether a cursor names a build of `kind` rather than a published capture.

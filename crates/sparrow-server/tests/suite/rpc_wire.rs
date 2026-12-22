@@ -378,10 +378,10 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
         .await;
 }
 
-/// INVARIANT: on a segment-store daemon that holds records, the source listing refuses and
-/// status reports its counts as pending. Neither answers an exact zero for records that exist.
+/// INVARIANT: records accepted through the segment route, which leave no database row, are
+/// counted by the source listing and by status, for each source and in total.
 #[tokio::test(flavor = "current_thread")]
-async fn a_segment_store_never_answers_an_exact_zero_for_records_it_holds() {
+async fn a_segment_store_counts_the_records_it_holds() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let dir = tempfile::tempdir().unwrap();
@@ -391,16 +391,46 @@ async fn a_segment_store_never_answers_an_exact_zero_for_records_it_holds() {
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
             let _daemon = start(&config, &socket).await;
             let payload = dir.path().join("held.log");
-            std::fs::write(&payload, b"held once\n").unwrap();
-            cli(
-                &socket,
-                &["ingest", "one", "app", "log", payload.to_str().unwrap()],
-            );
+            for (request, source, text) in [
+                ("one", "app", "held once\nheld twice\n"),
+                ("two", "web", "other\n"),
+                ("three", "app", "again\n"),
+            ] {
+                std::fs::write(&payload, text).unwrap();
+                cli(
+                    &socket,
+                    &["ingest", request, source, "log", payload.to_str().unwrap()],
+                );
+            }
             let status = cli(&socket, &["status"]);
-            assert_eq!(status["counts"].as_str(), Some("pending"), "{status:?}");
+            assert_eq!(status["live_records"].as_str(), Some("4"), "{status:?}");
+            assert_eq!(status["counts"].as_str(), Some("exact"), "{status:?}");
             let store = status["store_id"].as_str().unwrap();
-            let refusal = cli_failure(socket.to_str().unwrap(), &["sources", store]);
-            assert!(refusal.contains("UNSUPPORTED"), "{refusal}");
+            let counts = |page: &purrdf_lex::json::Value| {
+                page["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        ["source_id", "retained_records", "retained_payload_bytes"]
+                            .map(|field| row[field].as_str().unwrap().to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let app = ["app", "3", "27"].map(str::to_owned);
+            let web = ["web", "1", "6"].map(str::to_owned);
+            let all = cli(&socket, &["sources", store]);
+            assert_eq!(counts(&all), [app.clone(), web.clone()], "{all:?}");
+            let first = cli(&socket, &["sources", store, "--page-size", "1"]);
+            assert_eq!(counts(&first), [app], "{first:?}");
+            let cursor = first["next_cursor"].as_str().unwrap();
+            let next = cli(
+                &socket,
+                &["sources", store, "--page-size", "1", "--cursor", cursor],
+            );
+            assert_eq!(counts(&next), std::slice::from_ref(&web), "{next:?}");
+            let one = cli(&socket, &["sources", store, "--source", "web"]);
+            assert_eq!(counts(&one), [web], "{one:?}");
         })
         .await;
 }

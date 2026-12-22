@@ -141,8 +141,8 @@ never written in place.
 
 ### 5. Verify arrival on the store (live read, its own order)
 
-The check counts the source's records that arrived during one shipper run. The per-source listing, `sources`, refuses
-with `UNSUPPORTED` on a store that keeps its records in segment files, as the production store does. The store read is a
+The check counts the source's records that arrived during one shipper run. The per-source listing, `sources`, gives
+totals over the whole store, not the arrivals of one run. The store read is a
 live read of the production daemon, so it has its own order. Run it once, after a shipper run that sends this source's
 first settled bucket.
 
