@@ -361,21 +361,20 @@ fn run(
     }
 }
 
+/// The one stderr line `install_auto` writes on a host without the ingest socket's directory.
+/// Discovery runs once, so the process stays local-only for its whole life.
+fn absent_socket_notice() -> String {
+    format!(
+        "sparrow-client: no directory for the ingest socket {}, so Sparrow is not installed here; events stay local for this process",
+        crate::producer_config::LOCAL_INGEST_SOCKET
+    )
+}
+
 /// Start delivery for one process. A source whose spool another process holds first takes over an
 /// unheld `<spool>.<pid>` left by an exited process, so the number of such directories is bounded
 /// by concurrent starts rather than by starts over time. Only when none is free does it create its
 /// own spool, named by its process id, so no record is lost. Any other start failure returns
 /// `None` after one warning, and the process runs local-only.
-/// The one stderr line `install_auto` writes when no ingest socket exists at start. Discovery
-/// runs once, so the process stays local-only for its whole life and a producer started before
-/// its daemon must be started again to deliver.
-fn absent_socket_notice() -> String {
-    format!(
-        "sparrow-client: no ingest socket at {}; events stay local for this process; start the producer after the daemon to deliver",
-        crate::producer_config::LOCAL_INGEST_SOCKET
-    )
-}
-
 async fn start_or_local(config: crate::DeliveryConfig) -> Option<Delivery> {
     let cause = match Delivery::start_async(config.clone()).await {
         Ok(delivery) => {

@@ -430,28 +430,18 @@ impl Delivery {
         }
     }
 
-    /// Bind an unsealed prefix to an explicitly named store. An unresolved seal stays on
-    /// its original store until an exact receipt establishes its outcome.
+    /// Bind disk-free delivery to the replacement store it observed.
+    ///
+    /// # Errors
+    /// The delivery is not disk-free, or `store` is not the store it observed. A spool needs no
+    /// call: it moves to the store its socket reaches.
     pub async fn rebind(&self, store: &str) -> Result<(), Error> {
         if self.shared.config.disk_free() {
             return self.shared.rebind_memory(store);
         }
-        let spool = self
-            .shared
-            .spool
-            .clone()
-            .ok_or(Error::InvalidArgument("delivery has no spool"))?;
-        let store = store.to_owned();
-        tokio::task::spawn_blocking(move || {
-            spool
-                .lock()
-                .map_err(|_| Error::Protocol("spool lock poisoned"))?
-                .rebind(&store)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-        self.retry_held();
-        Ok(())
+        Err(Error::InvalidArgument(
+            "only disk-free delivery is rebound by a call; a spool follows the store its socket reaches",
+        ))
     }
 }
 
@@ -639,6 +629,34 @@ fn intake(shared: &Shared) -> Result<(), Error> {
     }
 }
 
+/// Move a producer's spool from a replaced store to `connected`, the store that answered. A
+/// configured expectation was checked when the connection opened. A sealed batch is sealed again
+/// for `connected`, so its events are in both stores if the replaced one accepted them.
+fn follow_store(shared: &Shared, connected: &str) -> Result<(), Error> {
+    let mut log = disk(shared)?;
+    let replaced = log.head.store.clone();
+    if !log.follows_socket || replaced.is_empty() || replaced == connected {
+        return Ok(());
+    }
+    let uncertain_batch = log.stats.sealed_batch;
+    log.release_to(connected)?;
+    state(shared)?.spool = Some(log.stats.clone());
+    drop(log);
+    // The subscriber may offer this event to this same producer, which takes the state lock.
+    tracing::warn!(
+        spool = shared
+            .config
+            .mode
+            .spool()
+            .map(|spool| tracing::field::display(spool.dir.display())),
+        replaced,
+        connected,
+        uncertain_batch,
+        "producer spool moved to the store that replaced its own; an uncertain batch is sent again"
+    );
+    Ok(())
+}
+
 pub(super) async fn deliver(shared: &Shared) -> Result<(), Error> {
     let mut connection: Option<Client> = None;
     let mut certified: Option<(crate::spool::Prepared, ArtifactReceipt)> = None;
@@ -733,6 +751,7 @@ pub(super) async fn deliver(shared: &Shared) -> Result<(), Error> {
                 .as_ref()
                 .ok_or(Error::Protocol("spool connection missing"))?;
             let info = client.discovery();
+            follow_store(shared, &info.store_id)?;
             let limits = info
                 .event_limits()
                 .bounded(shared.config.batch_events, shared.config.batch_bytes);

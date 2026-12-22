@@ -27,6 +27,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - `sparrow-journal` skips an entry it cannot read or map, counts it as `unreadable` and logs its
   cursor and the reason once. Such an entry no longer ends the process, which met it again at
   each restart. A break in the export framing still ends it.
+- `sparrow-client`: a producer that starts while the ingest socket is absent keeps its events in
+  its spool and delivers them when the socket appears. The directory `/run/sparrow-ingest`
+  selects this; on a host without it the producer stays local and writes no spool.
+- `sparrow-client`: a producer's spool moves to the store that answers its socket when that store
+  replaced its own. A batch of uncertain delivery is sent again there. Set `expected_store`
+  to refuse another store. `Delivery::rebind` applies to disk-free delivery only.
 - `sparrow-client` declares `SCHEMA_VERSION` 77. `RecordsResults.archiveCoverage` reports
   the origin of a segment-route answer, the daemon's retention floor and the receipt interval
   before the floor that no search covered. Version 0.5.0 declares 76; a client on 0.5.0 is

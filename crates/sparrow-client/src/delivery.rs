@@ -2017,17 +2017,13 @@ impl Shared {
         if error.is_free_space_floor() {
             state.floor_refusals = state.floor_refusals.saturating_add(1);
         }
-        // A retry that meets the same refusal continues the hold. Another cause, such as a
-        // refusal by the store the spool was rebound to, is a new hold with its own remedy.
+        // A retry that meets the same refusal continues the hold. Another cause is a new hold
+        // with its own remedy.
         let begins_hold = manual
             && state
                 .held
                 .as_ref()
                 .is_none_or(|held| held.to_string() != error.to_string());
-        let sealed = state
-            .spool
-            .as_ref()
-            .is_some_and(|spool| spool.sealed_batch.is_some());
         let error = Arc::new(error);
         state.held = manual.then(|| error.clone());
         state.transient = Some(error.clone());
@@ -2038,7 +2034,7 @@ impl Shared {
             tracing::error!(
                 %error,
                 spool = spool.map(tracing::field::display),
-                remedy = hold_remedy(&error, sealed),
+                remedy = hold_remedy(&error),
                 "producer held: the pending batch waits for an operator"
             );
         }
@@ -2048,13 +2044,10 @@ impl Shared {
 }
 
 /// What an operator does about a held batch. Each step leaves the spooled events on disk.
-fn hold_remedy(error: &Error, sealed: bool) -> &'static str {
+fn hold_remedy(error: &Error) -> &'static str {
     match error {
-        Error::Domain { code, .. } if code == STORE_MISMATCH && sealed => {
-            "restore the store the spool is bound to; or stop the producer, rename the spool directory and start it again, which leaves the held events undelivered in the renamed directory"
-        }
         Error::Domain { code, .. } if code == STORE_MISMATCH => {
-            "rebind the spool to the store now behind the socket, a call inside the producer; or stop the producer, rename the spool directory and start it again, which leaves the held events undelivered in the renamed directory"
+            "drain the spool to the store now behind the socket: name that store with spool-drain --store"
         }
         _ => "correct the cause of the refusal, then retry the held batch",
     }
@@ -3561,7 +3554,7 @@ mod tests {
         let bound = "store:00000000000000000000000000000001";
         let connected = "store:00000000000000000000000000000002";
         let mut log = crate::spool::Log::open(&config, "test", [9; 16]).unwrap();
-        log.rebind(bound).unwrap();
+        log.release_to(bound).unwrap();
         let mut refuse = || {
             log.prepare(connected, 30, crate::events::BatchLimits::NATIVE)
                 .err()
@@ -3585,18 +3578,17 @@ mod tests {
             shared.retry(first, true).unwrap();
             shared.retry(second, true).unwrap();
             shared
-                .retry(Error::InvalidArgument("refused after the rebind"), true)
+                .retry(Error::InvalidArgument("refused by the store"), true)
                 .unwrap();
         });
         let seen = seen.lock().unwrap();
         let [(text, free), (after, _)] = seen.as_slice() else {
             panic!("one event for each cause: {seen:?}");
         };
-        assert!(after.contains("refused after the rebind"), "{after}");
-        assert!(!after.contains("rebind the spool"), "{after}");
-        assert!(!hold_remedy(&refuse(), true).contains("rebind"));
+        assert!(after.contains("refused by the store"), "{after}");
+        assert!(!after.contains("spool-drain"), "{after}");
         let spool = config.dir.display().to_string();
-        for part in ["ERROR", bound, connected, &spool, "rebind the spool"] {
+        for part in ["ERROR", bound, connected, &spool, "spool-drain --store"] {
             assert!(text.contains(part), "{part} is missing from {text}");
         }
         assert!(free, "the hold was logged under the state lock");

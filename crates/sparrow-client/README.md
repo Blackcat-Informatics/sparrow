@@ -95,9 +95,12 @@ level with `log::set_max_level(log::LevelFilter::Info)`. Leave tracing's
 At startup the console checks `SPARROW_CLIENT_CONFIG`, then
 `$XDG_CONFIG_HOME/sparrow/client.toml` (default `~/.config/sparrow/client.toml`),
 then the local ingest socket at `/run/sparrow-ingest/ingest.sock`.
-With no config file or socket, it displays events locally and creates no spool.
+With no config file, the directory `/run/sparrow-ingest` enables the default
+spooled producer. While the socket is absent the spool holds the events, and they
+are delivered once the daemon binds it. Without the directory, the console displays
+events locally and creates no spool.
 An explicitly selected file must exist and be valid. An empty configuration
-file enables the default spooled producer even when the socket is absent.
+file enables the default spooled producer even without the directory.
 To set the destination in Rust, pass `DeliveryConfig::configured(endpoint, source)`
 to `Delivery::start_async`, then pass the handle to `Console::install(Some(handle))`.
 
