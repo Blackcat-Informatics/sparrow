@@ -2,73 +2,45 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# First start of the daemon on an empty segment store. Runs only when a window is ordered. Usage:
-#   deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]
+# First start of the installed system daemon on an empty segment store. Runs only when a window is
+# ordered. Usage:
+#   deploy/window-start.sh --rev REV --store DIR --archive DIR [--rehearse]
 # REV is the commit whose ./bin images (make install-bin) are installed; the tree must be clean.
-# The start records the pre-window state, which the way back restores: the daemon image that was
-# installed or none, and the target of the sparrow link or none. --previous optionally names the
-# image to keep as the previous daemon. Every check runs before the first change. Any failure after
-# the first change runs deploy/window-revert.sh, so the recorded state is restored without a second
-# command. SPARROW_WINDOW_SOCKET_WAIT (seconds, default 60) bounds the wait for the daemon's socket.
-# The file shipper is not installed by this script.
+# --rehearse runs every check, prints each as PASS or FAIL, and changes nothing.
+# A live start runs the same checks first. Then it stops the development user unit, installs the
+# configuration and the store directory, and runs deploy/start.sh, which installs the images and
+# starts sparrow.service. Each privileged step runs under sudo in this script. A failure after the
+# first change runs deploy/window-revert.sh, which restores the recorded state and restarts the
+# development user unit when it was running, so no failed step leaves both daemons down.
 set -eu
 
 . "$(dirname -- "$0")/window-common.sh"
 
-rev= store= archive= previous=
+rev= store= archive= rehearse=0
+usage() { echo "usage: $0 --rev REV --store DIR --archive DIR [--rehearse]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
 	case $1 in
 		--rev) rev=$2; shift 2 ;;
 		--store) store=$2; shift 2 ;;
 		--archive) archive=$2; shift 2 ;;
-		--previous) previous=$2; shift 2 ;;
-		*) echo "usage: $0 --rev REV --store DIR --archive DIR [--previous IMAGE]" >&2; exit 2 ;;
+		--rehearse) rehearse=1; shift ;;
+		*) usage ;;
 	esac
 done
-[ -n "$rev" ] && [ -n "$store" ] && [ -n "$archive" ] ||
-	{ echo "usage: $0 --rev REV --store DIR --archive DIR [--previous IMAGE]" >&2; exit 2; }
+[ -n "$rev" ] && [ -n "$store" ] && [ -n "$archive" ] || usage
 
 root=$(window_root)
-window_require_clean "$root"
 full=$(git -C "$root" rev-parse --short=7 "$rev")
 schema=$(window_schema "$root")
 bin=${SPARROW_WINDOW_BIN:-$root/bin}
 daemon=$bin/sparrowd-schema$schema-$full
 cli=$bin/sparrow-schema$schema-$full
-libexec=$HOME/.local/libexec/sparrow
-link=$HOME/.local/bin/sparrow
-socket_wait=${SPARROW_WINDOW_SOCKET_WAIT:-60}
-for image in "$daemon" "$cli"; do
-	[ -x "$image" ] || { echo "error: $image is missing; run make install-bin at $rev" >&2; exit 1; }
-done
-[ -z "$previous" ] || [ -x "$previous" ] || { echo "error: --previous $previous is not an executable image" >&2; exit 1; }
-[ -f "$HOME/.config/sparrow/server.toml" ] || { echo "error: the live configuration is missing" >&2; exit 1; }
-case $socket_wait in ''|*[!0-9]*) echo "error: SPARROW_WINDOW_SOCKET_WAIT must be a whole number of seconds" >&2; exit 2 ;; esac
-
-# Preconditions: sparrow.service is not running, the store is new, the archive is on NFS, and the
-# link can be restored, which needs it to be a symbolic link or absent.
-state=$($SYSTEMCTL --user is-active sparrow.service 2>/dev/null || true)
-[ "$state" = inactive ] || [ "$state" = failed ] || { echo "error: sparrow.service is $state; stop it first" >&2; exit 1; }
-[ ! -e "$store" ] || { echo "error: $store exists; a new store needs an absent directory" >&2; exit 1; }
-# The daemon's socket sits directly in the store. Linux refuses a Unix socket path of 108 bytes or
-# more, the terminating NUL included, so the path is checked before anything changes.
+libexec=$SPARROW_PREFIX/libexec/sparrow
+cli_link=$SPARROW_PREFIX/bin/sparrow
+state_dir=$HOME/.local/state/sparrow-window
+record=$state_dir/window-$full.state
+backup=$state_dir/server.toml.before-$full
 socket_path=$store/rpc.sock
-socket_bytes=$(printf '%s' "$socket_path" | wc -c)
-[ "$socket_bytes" -le 107 ] || {
-	echo "error: the socket $socket_path is $socket_bytes bytes; Linux allows 107, so give --store a shorter path" >&2
-	exit 1
-}
-$FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$' || { echo "error: $archive is not on an NFS mount" >&2; exit 1; }
-if [ -L "$link" ]; then
-	link_before=$(readlink "$link")
-elif [ -e "$link" ]; then
-	echo "error: $link is not a symbolic link; the way back could not restore it" >&2; exit 1
-else
-	link_before=absent
-fi
-
-# Generate the daemon configuration in a scratch file and check it with the candidate, before any
-# change.
 work=$(mktemp -d)
 started=0
 on_exit() {
@@ -82,47 +54,110 @@ on_exit() {
 	exit "$status"
 }
 trap on_exit EXIT
-# The lexicons the release names: exactly one bundle in the release images, read from its installed
-# location under /usr/local/share/sparrow, which deploy/install.sh populates.
-bundles=$(find "$bin" -mindepth 1 -maxdepth 1 -type d -name 'lexicons-*')
-[ "$(printf '%s\n' "$bundles" | grep -c .)" = 1 ] || { echo "error: $bin must hold exactly one lexicons-* bundle" >&2; exit 1; }
-lexicons=$SPARROW_WINDOW_SHARE/$(basename -- "$bundles")/artifacts
-[ -d "$lexicons" ] || { echo "error: $lexicons is not installed; run deploy/install.sh for $full first" >&2; exit 1; }
-window_generate_server "$work/server.toml" "$store" "$archive" "$lexicons"
-"$daemon" --check-config "$work/server.toml"
 
-# Record the pre-window state and keep the backups before the first change.
-mkdir -p "$libexec" "$HOME/.local/bin" "$HOME/.config/sparrow"
-if [ -n "$previous" ]; then
-	cp -p "$previous" "$libexec/sparrowd.before-$full"
-	daemon_before=present
-elif [ -f "$libexec/sparrowd" ]; then
-	cp -p "$libexec/sparrowd" "$libexec/sparrowd.before-$full"
-	daemon_before=present
-else
-	daemon_before=absent
+# The release lexicon bundle: exactly one in the release images, installed by deploy/install.sh.
+bundles=$(find "$bin" -mindepth 1 -maxdepth 1 -type d -name 'lexicons-*' 2>/dev/null || true)
+bundle_count=$(printf '%s' "$bundles" | grep -c . || true)
+lexicons=
+[ "$bundle_count" = 1 ] && lexicons=$SPARROW_PREFIX/share/sparrow/$(basename -- "$bundles")/artifacts
+
+failed=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1: $2"; failed=1; }
+# check NAME REASON COMMAND...: PASS when the command succeeds, otherwise FAIL with REASON.
+check() {
+	name=$1 reason=$2
+	shift 2
+	if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name" "$reason"; fi
+}
+# step NAME COMMAND...: a live step. A failure ends the start, and the exit runs the revert.
+step() {
+	name=$1
+	shift
+	if "$@"; then pass "$name"; else fail "$name" "the step failed"; exit 1; fi
+}
+
+clean_tree() { [ "${SPARROW_WINDOW_REHEARSAL:-0}" = 1 ] || [ -z "$(git -C "$root" status --porcelain)" ]; }
+images_present() { [ -x "$daemon" ] && [ -x "$cli" ]; }
+lexicons_installed() { [ -n "$lexicons" ] && [ -d "$lexicons" ]; }
+# An absent store is proven by ENOENT. A path the operator cannot read is not treated as absent.
+store_absent() {
+	err=$(stat -- "$store" 2>&1) && return 1
+	case $err in *"No such file or directory"*) return 0 ;; *) return 1 ;; esac
+}
+socket_short() { [ "$(printf '%s' "$socket_path" | wc -c)" -le 107 ]; }
+archive_on_nfs() { $FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$'; }
+links_restorable() {
+	for link in "$libexec/sparrowd" "$libexec/sparrowd.previous" "$libexec/sparrow" \
+		"$libexec/sparrow.previous" "$cli_link"; do
+		[ ! -e "$link" ] || [ -L "$link" ] || return 1
+	done
+}
+candidate_config() {
+	window_generate_server "$work/server.toml" "$store" "$archive" "$lexicons" &&
+		"$daemon" --check-config "$work/server.toml"
+}
+system_unit_stopped() { ! $SYSTEMCTL is-active --quiet "$SPARROW_UNIT"; }
+
+check "clean tree" "the working tree is dirty" clean_tree
+check "candidate images" "$daemon or $cli is missing; run make install-bin at $rev" images_present
+check "lexicon bundle" "$bin must hold exactly one lexicons-* bundle, installed under $SPARROW_PREFIX/share/sparrow (run deploy/install.sh)" lexicons_installed
+check "new store" "$store exists or cannot be read; run the rehearsal under sudo if its parent is not readable" store_absent
+check "socket path" "$socket_path is over 107 bytes; give --store a shorter path" socket_short
+check "archive on NFS" "$archive is not on an NFS mount" archive_on_nfs
+check "ingest and service groups" "the group sparrow-ingest or sparrow does not exist" sh -c 'getent group sparrow-ingest && getent group sparrow'
+check "configuration" "the configuration does not generate or fail --check-config" candidate_config
+check "links restorable" "a link is a plain file; the way back could not restore it" links_restorable
+check "sudo available" "$SUDO is not installed" command -v "$SUDO"
+check "system unit stopped" "$SPARROW_UNIT is active; stop it first (deploy/stop.sh)" system_unit_stopped
+
+# The development unit is recorded, not checked: the window stops it and the way back restarts it.
+dev_state=$($SYSTEMCTL --user is-active "$SPARROW_UNIT" 2>/dev/null || true)
+pass "development unit: ${dev_state:-unknown}"
+
+if [ "$failed" = 1 ]; then
+	echo "refused: at least one check failed; no change was made" >&2
+	exit 1
 fi
-cp -p "$HOME/.config/sparrow/server.toml" "$HOME/.config/sparrow/server.toml.before-$full"
-printf 'daemon=%s\nlink=%s\n' "$daemon_before" "$link_before" >"$libexec/window-$full.state"
+if [ "$rehearse" = 1 ]; then
+	echo "rehearsal: every check passed; no change was made"
+	exit 0
+fi
+
+# Record the pre-window state before the first change: the development unit, the configuration (kept
+# as a root-owned backup), and every link the start may move.
+link_target() { if [ -L "$1" ]; then readlink -- "$1"; else echo absent; fi; }
+mkdir -p "$state_dir"
+user_unit=no
+[ "$dev_state" = active ] && user_unit=yes
+# The configuration sits in a directory the operator cannot read, so its presence is asked as root.
+if $SUDO test -e "$SPARROW_CONFIG"; then
+	config_before=present
+	$SUDO install -D -m 0600 -- "$SPARROW_CONFIG" "$backup"
+else
+	config_before=absent
+fi
+{
+	echo "user_unit=$user_unit"
+	echo "config=$config_before"
+	echo "daemon_link=$(link_target "$libexec/sparrowd")"
+	echo "daemon_previous=$(link_target "$libexec/sparrowd.previous")"
+	echo "cli_link=$(link_target "$libexec/sparrow")"
+	echo "cli_previous=$(link_target "$libexec/sparrow.previous")"
+	echo "cli_path=$(link_target "$cli_link")"
+} >"$record"
 started=1
+pass "recorded the pre-window state in $record"
 
-# Install: the stable name the unit runs, the revision-qualified copies beside it, and the link.
-install -m 0755 "$daemon" "$libexec/$(basename "$daemon")"
-install -m 0755 "$daemon" "$libexec/sparrowd"
-install -m 0755 "$cli" "$libexec/$(basename "$cli")"
-ln -sfn "$libexec/$(basename "$cli")" "$link"
-install -m 0600 "$work/server.toml" "$HOME/.config/sparrow/server.toml"
+# Live steps. Every privileged call goes through sudo here.
+if [ "$user_unit" = yes ]; then
+	step "development unit stopped" $SYSTEMCTL --user stop "$SPARROW_UNIT"
+fi
+step "configuration directory" $SUDO install -d -m 0755 -- "$(dirname -- "$SPARROW_CONFIG")"
+step "configuration installed" $SUDO install -m 0640 -o root -g sparrow -- "$work/server.toml" "$SPARROW_CONFIG"
+step "store directory" $SUDO install -d -m 0700 -o sparrow -g sparrow -- "$store" "$store/segments"
+step "images installed and daemon started" $SUDO "$root/deploy/start.sh" --rev "$full"
+step "status over the socket" $SUDO "$libexec/sparrow" "$socket_path" status
+step "unit active" $SUDO $SYSTEMCTL is-active --quiet "$SPARROW_UNIT"
 
-# The store directory and the daemon: start it, wait for its socket, and check that it answers.
-install -d -m 0700 "$store" "$store/segments"
-$SYSTEMCTL --user start sparrow.service
-tries=0
-until [ -e "$store/rpc.sock" ]; do
-	tries=$((tries + 1))
-	[ "$tries" -le "$socket_wait" ] || { echo "error: the daemon did not open $store/rpc.sock; see journalctl --user -u sparrow.service" >&2; exit 1; }
-	sleep 1
-done
-state=$($SYSTEMCTL --user is-active sparrow.service 2>/dev/null || true)
-[ "$state" = active ] || { echo "error: sparrow.service is $state after its socket opened" >&2; exit 1; }
-"$link" "$store/rpc.sock" status
-echo "daemon started at $full on $store; the way back is: deploy/window-revert.sh --rev $full"
+echo "started $full on $store; the way back is: deploy/window-revert.sh --rev $full"

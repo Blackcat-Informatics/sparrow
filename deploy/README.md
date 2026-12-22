@@ -26,45 +26,45 @@ copy: the journal keeps each line until it rotates.
 
 ## Window: first start on an empty segment store
 
-The window starts the daemon alone, on a new segment store beside the existing one. It does not
-install or enable the file shipper, and it does not change `sparrow.service`.
+The window starts the installed system daemon, `sparrow.service`, on a new segment store beside the
+existing one. It stops the development user unit first and restarts it on the way back. It does not
+install or enable the file shipper.
 
-`deploy/window-start.sh --rev REV --store DIR --archive DIR [--previous IMAGE]` requires:
+`deploy/window-start.sh --rev REV --store DIR --archive DIR [--rehearse]` requires:
 
 - `--store DIR`: an absent directory on the volume for the new store. It is the daemon's `data_dir`,
-  and its private socket is `DIR/rpc.sock`. The store holds its segments in `DIR/segments`. Linux
-  allows a Unix socket path of 107 bytes, so the start refuses a `DIR` that makes `DIR/rpc.sock`
-  longer, before any change, and names the length. Choose a short `--store` on the store volume.
+  owned by the `sparrow` account, and its private socket is `DIR/rpc.sock`. Linux allows a Unix
+  socket path of 107 bytes, so the start refuses a `DIR` that makes `DIR/rpc.sock` longer.
 - `--archive DIR`: a directory on an NFS mount, written to the `[archive]` table.
 - `--rev REV`: the commit whose `bin/` candidates `make install-bin` built; the tree must be clean.
-- `--previous IMAGE`: optional. It names a daemon image to keep as the previous daemon instead of
-  the one installed under `~/.local/libexec/sparrow/sparrowd`.
+- `--rehearse`: runs every check, prints each as `PASS` or `FAIL`, and changes nothing.
 
-The generated `~/.config/sparrow/server.toml` is the live file with the new `socket_path`,
-`data_dir`, `segment_store_path` and `[archive] dir`, without its `[[consume]]` tables and without
-`rpc_tcp_address`, `ingest_socket_path` and `ingest_socket_gid`. A user-unit daemon cannot bind
-TCP 518 or the system-owned ingest directory, so the window serves the private socket only. The
-generated file passes the candidate's `sparrowd --check-config` before any change.
+Every check runs before the first change. A check that fails refuses the start with its `FAIL` line.
+The checks cover the candidate images, the one release lexicon bundle installed under
+`/usr/local/share/sparrow`, the new store and socket path, the NFS archive, the groups `sparrow` and
+`sparrow-ingest`, the generated configuration (it passes the candidate's `sparrowd --check-config`),
+the links the start may move, and that `sparrow.service` is stopped.
 
-Before its first change, the start records the pre-window state in
-`~/.local/libexec/sparrow/window-REV.state`: whether a daemon image was installed, and the target of
-`~/.local/bin/sparrow`, or `absent`. It keeps the configuration as `server.toml.before-REV` and any
-installed image as `sparrowd.before-REV`. The start then waits up to 60 seconds for the socket
-(`SPARROW_WINDOW_SOCKET_WAIT` overrides it) and checks that `sparrow.service` is active.
+The configuration is generated from `deploy/config/server.toml.example`, with the new store, the new
+archive, the installed lexicons and the ingest socket endpoint in group `sparrow-ingest`. It has no
+development consume watches and no TCP endpoint. It is installed at `/etc/sparrow/server.toml`,
+owned `root:sparrow` with mode 0640.
 
-Any failure after the first change runs `deploy/window-revert.sh --rev REV`, so a daemon that exits at
-start is stopped and the recorded state is restored without a second command.
+A live start then runs its privileged steps under `sudo`. It stops the development unit, installs the
+configuration and the store directory, and runs `deploy/start.sh --rev REV`, which installs the images
+under their stable names and starts `sparrow.service`. It then checks `status` over the socket and that
+the unit is active. Before its first change, the start records the development unit's state, the
+configuration (kept as a root-owned backup beside the record), and every link it may move, in
+`~/.local/state/sparrow-window/window-REV.state`.
 
-`deploy/window-revert.sh --rev REV` restores that state: the configuration, the daemon image when one
-was installed (and starts it), the sparrow link, and the failed state of `sparrow.service`. It
-removes the revision-qualified candidate names the start installed. The new store is kept.
+Any failure after the first change runs `deploy/window-revert.sh --rev REV`. It stops
+`sparrow.service`, restores the configuration and links, removes the candidate images for REV, and
+restarts the development unit when it was running at the start. It runs on any exit, so no failed step
+leaves both daemons down. The new store is kept.
 
-On this host today no `sparrowd` is installed under `~/.local/libexec/sparrow/`, so the record says
-`daemon=absent`. The way back then leaves `sparrow.service` inactive and restores the sparrow link
-to its previous target.
-
-`deploy/tests/window-rehearsal.sh` runs four cases against stub images and a stub `systemctl`: a
-daemon image installed or absent, each with a daemon that binds its socket and one that never does.
+`deploy/tests/window-rehearsal.sh` runs the rehearsal, the two refusals and the way back against stub
+images, a stub `systemctl`, `findmnt` and `sudo`, and a scratch prefix and HOME. It does not run the
+live start, which needs root.
 
 ## Shard release
 

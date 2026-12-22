@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# The way back from deploy/window-start.sh. It restores the state the start recorded: the
-# configuration, the daemon image (when one was installed) and the target of the sparrow link. The
-# backups and the record are checked before anything stops. A previous daemon is started on any later
-# exit. The new store is kept, not removed.
+# The way back from deploy/window-start.sh. It stops sparrow.service, restores the system
+# configuration and every link the start recorded, and removes the candidate images the window
+# installed. The development user unit is restarted on any exit when it was running at the start, so
+# a failed revert does not leave both daemons down. The new store is kept, not removed. Every
+# privileged step runs under sudo here.
 #   deploy/window-revert.sh --rev REV   (REV is the 7-character revision window-start.sh printed)
 set -eu
 
@@ -20,51 +21,73 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$rev" ] || { echo "usage: $0 --rev REV" >&2; exit 2; }
 
-libexec=$HOME/.local/libexec/sparrow
-config=$HOME/.config/sparrow/server.toml
-link=$HOME/.local/bin/sparrow
-record=$libexec/window-$rev.state
+libexec=$SPARROW_PREFIX/libexec/sparrow
+cli_link=$SPARROW_PREFIX/bin/sparrow
+state_dir=$HOME/.local/state/sparrow-window
+record=$state_dir/window-$rev.state
+backup=$state_dir/server.toml.before-$rev
 [ -f "$record" ] || { echo "error: $record is missing; nothing was stopped" >&2; exit 1; }
-daemon_before=$(sed -n 's/^daemon=//p' "$record")
-link_before=$(sed -n 's/^link=//p' "$record")
-[ -n "$daemon_before" ] && [ -n "$link_before" ] || { echo "error: $record is incomplete; nothing was stopped" >&2; exit 1; }
-[ -f "$config.before-$rev" ] || { echo "error: $config.before-$rev is missing; nothing was stopped" >&2; exit 1; }
-if [ "$daemon_before" = present ]; then
-	[ -f "$libexec/sparrowd.before-$rev" ] || { echo "error: $libexec/sparrowd.before-$rev is missing; nothing was stopped" >&2; exit 1; }
+
+field() { sed -n "s/^$1=//p" "$record"; }
+user_unit=$(field user_unit)
+config=$(field config)
+daemon_link=$(field daemon_link)
+daemon_previous=$(field daemon_previous)
+cli_link_before=$(field cli_link)
+cli_previous=$(field cli_previous)
+cli_path=$(field cli_path)
+case $user_unit in yes | no) ;; *) echo "error: $record lacks user_unit; nothing was stopped" >&2; exit 1 ;; esac
+case $config in present | absent) ;; *) echo "error: $record lacks config; nothing was stopped" >&2; exit 1 ;; esac
+for value in "$daemon_link" "$daemon_previous" "$cli_link_before" "$cli_previous" "$cli_path"; do
+	[ -n "$value" ] || { echo "error: $record is incomplete; nothing was stopped" >&2; exit 1; }
+done
+if [ "$config" = present ]; then
+	[ -f "$backup" ] || { echo "error: $backup is missing; nothing was stopped" >&2; exit 1; }
 fi
 
-start_previous() {
-	state=$($SYSTEMCTL --user is-active sparrow.service 2>/dev/null || true)
-	[ "$state" = active ] || $SYSTEMCTL --user start sparrow.service || echo "error: could not start sparrow.service; start it by hand" >&2
+# The development unit comes back on any exit, after the system unit has been stopped.
+restart_development_unit() {
+	[ "$user_unit" = yes ] || return 0
+	$SYSTEMCTL --user start "$SPARROW_UNIT" || echo "error: could not start $SPARROW_UNIT; start it by hand" >&2
 }
-# A previous daemon is started on any later exit; a host with none stays inactive.
-if [ "$daemon_before" = present ]; then
-	trap start_previous EXIT
-fi
+trap restart_development_unit EXIT
 
-$SYSTEMCTL --user stop sparrow.service
-# A daemon that failed to start leaves its unit failed; clear that so the recorded state is the
-# only state the unit is left in.
-$SYSTEMCTL --user reset-failed sparrow.service 2>/dev/null || true
-mv -f "$config.before-$rev" "$config"
+echo "PASS record read: $record"
+$SUDO $SYSTEMCTL stop "$SPARROW_UNIT"
+$SUDO $SYSTEMCTL reset-failed "$SPARROW_UNIT" 2>/dev/null || true
+echo "PASS $SPARROW_UNIT stopped"
 
-# The candidate names are the window's own installs, so they are removed whatever was recorded.
-rm -f "$libexec"/sparrowd-schema*-"$rev" "$libexec"/sparrow-schema*-"$rev"
-if [ "$daemon_before" = present ]; then
-	mv -f "$libexec/sparrowd.before-$rev" "$libexec/sparrowd"
+if [ "$config" = present ]; then
+	$SUDO install -m 0640 -o root -g sparrow -- "$backup" "$SPARROW_CONFIG"
 else
-	rm -f "$libexec/sparrowd"
+	$SUDO rm -f -- "$SPARROW_CONFIG"
 fi
-if [ "$link_before" = absent ]; then
-	[ -L "$link" ] && rm -f "$link"
-else
-	ln -sfn "$link_before" "$link"
-fi
-rm -f "$record"
+echo "PASS configuration restored"
 
-if [ "$daemon_before" = present ]; then
-	start_previous
-	echo "reverted: the previous configuration and daemon image are running; the new store is kept"
-else
-	echo "reverted: no daemon image was installed before the window; the unit is inactive and the new store is kept"
+# Restore a link to its recorded target, or remove it when it was absent.
+restore_link() {
+	if [ "$2" = absent ]; then
+		$SUDO rm -f -- "$1"
+	else
+		$SUDO ln -sfn -- "$2" "$1"
+	fi
+}
+restore_link "$libexec/sparrowd" "$daemon_link"
+restore_link "$libexec/sparrowd.previous" "$daemon_previous"
+restore_link "$libexec/sparrow" "$cli_link_before"
+restore_link "$libexec/sparrow.previous" "$cli_previous"
+restore_link "$cli_link" "$cli_path"
+echo "PASS links restored"
+
+# The candidate images are the window's own installs, named for this revision.
+for image in "$libexec"/sparrowd-schema*-"$rev" "$libexec"/sparrow-schema*-"$rev"; do
+	[ -e "$image" ] || continue
+	$SUDO rm -f -- "$image"
+done
+echo "PASS candidate images removed"
+
+if [ "$config" = present ]; then
+	$SUDO rm -f -- "$backup"
 fi
+rm -f -- "$record"
+echo "reverted: $SPARROW_UNIT is stopped, the recorded configuration and links are restored, and the new store is kept; development unit: $user_unit"
