@@ -85,9 +85,13 @@ identity; its `occurrence`, `sourceStart` and `sourceEnd` are unset, not observe
 segment keeps the time and not the evidence span, so zero there is not a span. A second field, a parent binding, a selection
 other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
 grouping are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
-caps the rows; a result over it is cut at the limit, reported as limited and incomplete with
-an unknown qualified count. The page's next cursor is then the identity of the first record
-over the limit. A request that repeats the scope and the query with that cursor resumes at
+caps the rows; a result over it is cut at the limit, and the page's next cursor is then the
+identity of the first record over the limit. The next cursor is what states that more records
+match. A cut page is complete for the records it covers, so its execution is `complete` and
+its certainty is `exact` unless a gap or an unknown source time makes it incomplete. The scan
+stopped at the cut, so the qualified and eligible counts are unknown, `knownEligibleRecords`
+is the number of records visited, and the diagnostic membership is not complete. The search
+reads no scan budget, so no answer of it is `limited`. A request that repeats the scope and the query with that cursor resumes at
 that record, reads no segment below its sequence and continues the earlier answer without
 repeating or skipping a record; the cursor does not bind the query, and a cursor that is not
 a record identity is refused with `INVALID_ARGUMENT`. The text section names the match:

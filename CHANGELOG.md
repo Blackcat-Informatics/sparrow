@@ -26,6 +26,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - A segment-route `recordsSearch` that is cut at the limit returns the identity of the first
   record over it as the next cursor, and `bytesRead` reads a range of a record by its
   `segment:` artifact identity.
+- On a segment store, status `live_records` includes the segment records and its counts are
+  exact once seeded, and `sources` lists each source's segment records and bytes instead of
+  refusing. No wire field changes.
+- A full segment-route `recordsSearch` page with more matches reports `execution` `complete`,
+  and `certainty` `exact` unless a gap or an unknown source time makes it incomplete. It was
+  `limited` and `incomplete`. Its `eligible_records` is unknown. A caller that read `limited`
+  as "more rows exist" uses `has_more` or the next cursor. No wire field changes.
 - The agent's `records_search` output renders `archive_coverage`, and its ingest output renders
   `segment_receipt`. Both were on the wire and not printed. Consumers that read the JSON see two
   new keys; no wire field or schema version changes.

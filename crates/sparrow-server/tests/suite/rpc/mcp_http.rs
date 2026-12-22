@@ -230,9 +230,10 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
                 for answer in [&cli, &mcp] {
                     assert_eq!(answer["text"]["ranking"]["analyzer"].as_str(), Some("byte-literal"));
                     assert_eq!(answer["text"]["ranking"]["terms"][0].as_str(), Some(literal));
-                    let (execution, certainty) = if truncated { ("limited", "incomplete") } else { ("complete", "exact") };
-                    assert_eq!(answer["receipt"]["execution"].as_str(), Some(execution), "{literal}");
-                    assert_eq!(answer["receipt"]["certainty"].as_str(), Some(certainty), "{literal}");
+                    assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"), "{literal}");
+                    assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"), "{literal}");
+                    assert_eq!(answer["page"]["has_more"].as_bool(), Some(truncated), "{literal}");
+                    assert_eq!(answer["page"]["next_cursor"].is_null(), !truncated, "{literal}");
                     assert_eq!(answer["qualified_records"].is_null(), truncated, "{literal}");
                 }
                 assert_eq!(cli["rows"], mcp["rows"]);

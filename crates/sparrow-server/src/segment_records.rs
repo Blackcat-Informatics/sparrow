@@ -5,8 +5,9 @@
 //!
 //! A segment record has no stored row, so its identity is `segment:<sequence>:<ordinal>`
 //! and its artifact identity is the same string. A result over the scope's limit is cut at
-//! the limit and reported as limited and incomplete, with an unknown qualified count; the
-//! page's next cursor is the identity of the first record over the limit. The answer's
+//! the limit: the page is complete, its next cursor is the identity of the first record over
+//! the limit, and the qualified and eligible counts are unknown, because the scan stopped
+//! there. The scan has no other bound, so its execution is always complete. The answer's
 //! archive coverage names the origin, the retention floor and, when the scope starts before
 //! the floor, the receipt interval no search covered; such an answer is incomplete. A query
 //! with an event interval counts the records in scope that have no source time as unknown and
@@ -146,16 +147,9 @@ pub(crate) fn records_results(
 fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search: &SegmentSearch) {
     out.set_store_id(store_id);
     out.reborrow().init_membership_at().set_unix_millis(now);
-    out.set_execution(if search.truncated {
-        wire::Execution::Limited
-    } else {
-        wire::Execution::Complete
-    });
+    out.set_execution(wire::Execution::Complete);
     out.set_certainty(
-        if search.truncated
-            || search.gap.is_some()
-            || search.event.is_some_and(|window| window.unknown > 0)
-        {
+        if search.gap.is_some() || search.event.is_some_and(|window| window.unknown > 0) {
             wire::Certainty::Incomplete
         } else {
             wire::Certainty::Exact
@@ -163,10 +157,12 @@ fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search
     );
     let mut coverage = out.init_coverage();
     coverage.set_visited(search.visited);
-    coverage
-        .reborrow()
-        .init_eligible_records()
-        .set_known(search.visited);
+    let mut eligible = coverage.reborrow().init_eligible_records();
+    if search.truncated {
+        eligible.set_unknown(());
+    } else {
+        eligible.set_known(search.visited);
+    }
     coverage.set_known_eligible_records(search.visited);
     coverage
         .init_diagnostic_scope()

@@ -293,8 +293,8 @@ struct Status {
   migrations @53 :List(MigrationStatus);
   # Schema 70: true while the store counters seed. liveRecords, uniquePayloadChunks and
   # uniqueJsonProjections then count only the keys through the `store-counters` watermark;
-  # they are not totals until this is false. It stays true on a segment store, whose records
-  # those counters do not include.
+  # they are not totals until this is false. On a segment store liveRecords also includes the
+  # segment records; the other two count database rows, which segment records do not have.
   countsPending @54 :Bool;
   # Schema 70: the online backup (#156), removed in #330. The ordinal stays reserved; the daemon
   # always reports phase `unconfigured`, an empty root and no failure.
@@ -860,12 +860,12 @@ struct CatalogReadReceipt {
   storeId @0 :Text; snapshotId @1 :Text; asOf @2 :Instant; leaseExpiresAt @3 :Instant;
   totalItems @4 :UInt64; pageStart @5 :UInt64; nextCursor @6 :OptionalText;
   pageSize @7 :UInt32; scanBudget @8 :UInt32; scanned @9 :UInt64;
-  # #158: set on a listing page that answers before its build has read what an unfinished
-  # online migration owes. The page has no rows and nextCursor resumes the same build.
+  # Set on a listing page that answers before its build has read what an unfinished online
+  # migration owes, or every segment of a segment store. The page has no rows and nextCursor resumes the same build.
   build @10 :CatalogBuild;
 }
 # How far a listing build has read: catalog entries read of the entries the migration still
-# owed at the build's snapshot. totalPending while the store counters seed (total is 0).
+# owed at the build's snapshot. Segments read are not counted. totalPending while the store counters seed (total is 0).
 struct CatalogBuild { read @0 :UInt64; total @1 :UInt64; totalPending @2 :Bool; }
 struct PinMembers { pin @0 :PinSummary; members @1 :List(Evidence); }
 struct PinReadPage {

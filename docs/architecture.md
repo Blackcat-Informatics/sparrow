@@ -811,8 +811,9 @@ row changes to the same batch, so no writer can change a record or artifact
 entry without them; a count that would go negative or a missing row refuses the
 write. `sources` reads one counter row per source from a snapshot taken under
 the writer lock and released before reading, and the live artifact listing walks
-the index of the selected sources, so neither costs the size of the store. The
-online `source-summary` migration seeds the rows of an older store; until it
+the index of the selected sources, so neither costs the size of the store. On a
+segment store, whose records have no database row, `sources` also counts them by
+reading every segment, so there it does cost the size of the store. The online `source-summary` migration seeds the rows of an older store; until it
 completes both listings add what the migration still owes, computed by its own
 counting passes over a snapshot, once per `sources` capture and once per window
 of owed rows a live artifact listing reaches, and answer as they will after it.

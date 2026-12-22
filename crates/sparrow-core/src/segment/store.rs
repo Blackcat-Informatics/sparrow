@@ -28,11 +28,12 @@ mod tests;
 
 use super::receipts;
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::File,
     ops::{ControlFlow, Range},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -349,6 +350,18 @@ pub struct StoreShutdown {
     pub closed: Result<Option<SegmentClosed>, Box<SegmentCloseFailure>>,
 }
 
+/// How often a count that waits for another one looks again.
+const COUNT_WAIT: Duration = Duration::from_millis(100);
+
+/// What the segments hold of one source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SourceCounts {
+    /// The records.
+    pub(crate) records: u64,
+    /// The bytes of those records, without the segment's framing.
+    pub(crate) bytes: u64,
+}
+
 /// A directory of live segments, written by one thread.
 pub struct SegmentStore {
     dir: std::path::PathBuf,
@@ -357,6 +370,9 @@ pub struct SegmentStore {
     running: Option<Running>,
     catalog: Arc<Mutex<Catalog>>,
     ranges: catalog::Ranges,
+    counts: catalog::Counts,
+    /// Held by the one [`SegmentStore::count_sources`] that reads the segments.
+    counting: Mutex<()>,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
     byte_budget: u64,
@@ -438,10 +454,11 @@ impl SegmentStore {
             None => None,
         };
         let mut catalog = Catalog::load(dir, &present)?;
-        if let Some((sequence, length)) = recovered {
-            catalog.set_length(sequence, length)?;
+        if let Some((sequence, (length, records))) = recovered {
+            catalog.set_held(sequence, length, records)?;
         }
         let ranges = catalog.ranges();
+        let counts = catalog.counts();
         let catalog = Arc::new(Mutex::new(catalog));
         let stats = Arc::new(SharedStats::default());
         let tail = Arc::new(Tail::default());
@@ -458,6 +475,7 @@ impl SegmentStore {
             sync: sync.clone(),
             stats: Arc::clone(&stats),
             catalog: Arc::clone(&catalog),
+            counts: Arc::clone(&counts),
             tail: Arc::clone(&tail),
         };
         // The writer thread builds the core, and so every segment writer, where it
@@ -490,6 +508,8 @@ impl SegmentStore {
             }),
             catalog,
             ranges,
+            counts,
+            counting: Mutex::new(()),
             clock,
             retention_ms,
             byte_budget: config.byte_budget,
@@ -821,6 +841,77 @@ impl SegmentStore {
             }
         }
         Ok(())
+    }
+
+    /// The records of every segment the store holds, the open one included. It reads the
+    /// published counts, not the segments, so its cost is one entry per segment.
+    #[must_use]
+    pub fn record_count(&self) -> u64 {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .sum()
+    }
+
+    /// Keep every count waiting until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_counts(&self) -> MutexGuard<'_, ()> {
+        self.counting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The records of each source, in source order, over the complete pages of every segment.
+    /// `source` selects one source when it is given, and `checkpoint` runs before each page.
+    /// No index is consulted: every segment is read whole, so the cost is the size of the
+    /// directory. One count reads at a time and the others wait, so that concurrent counts
+    /// hold one segment in memory between them; `checkpoint` also runs while a count waits.
+    ///
+    /// # Errors
+    /// Fails with `RESOURCE_LIMIT` when more than `limit` sources are held, with the error of
+    /// `checkpoint`, and as [`SegmentStore::records_received_between`].
+    pub(crate) fn count_sources(
+        &self,
+        source: Option<&str>,
+        limit: usize,
+        mut checkpoint: impl FnMut() -> Result<(), Error>,
+    ) -> Result<BTreeMap<String, SourceCounts>, Error> {
+        let _reading = loop {
+            checkpoint()?;
+            match self.counting.try_lock() {
+                Ok(guard) => break guard,
+                // The lock guards no data, so a panicked count leaves nothing inconsistent.
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => thread::sleep(COUNT_WAIT),
+            }
+        };
+        let mut sources = BTreeMap::<String, SourceCounts>::new();
+        let mut stopped = Ok(());
+        self.scan_pages(None, |_, page| {
+            stopped = checkpoint();
+            if stopped.is_err() {
+                return ControlFlow::Break(());
+            }
+            let held = page.source.as_str();
+            if source.is_some_and(|source| source != held) {
+                return ControlFlow::Continue(());
+            }
+            if !sources.contains_key(held) {
+                if sources.len() == limit {
+                    stopped = Err(Error::new(
+                        "RESOURCE_LIMIT",
+                        format!("the segment store holds more than {limit} sources"),
+                    ));
+                    return ControlFlow::Break(());
+                }
+                sources.insert(held.to_owned(), SourceCounts::default());
+            }
+            if let Some(counts) = sources.get_mut(held) {
+                counts.records += page.record_count();
+                counts.bytes += page.bytes().len() as u64;
+            }
+            ControlFlow::Continue(())
+        })?;
+        stopped.map(|()| sources)
     }
 
     /// The counters now.

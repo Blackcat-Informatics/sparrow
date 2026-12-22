@@ -15,7 +15,7 @@ use std::{
 
 use super::{
     AppendReceipt, Clock, StoreConfig,
-    catalog::Catalog,
+    catalog::{Catalog, Counts},
     queue::{Control, Queue, Request, Wake},
     seal::{finish, finish_panicked},
     stats::{RollCause, SharedStats},
@@ -108,6 +108,8 @@ pub(super) struct Wiring {
     pub(super) stats: Arc<SharedStats>,
     /// The closed segments, recorded by the writer thread as each one closes.
     pub(super) catalog: Arc<Mutex<Catalog>>,
+    /// The records of each segment, which the writer thread keeps for the open one.
+    pub(super) counts: Counts,
     /// The subscribers that follow the appended flushes.
     pub(super) tail: Arc<Tail>,
 }
@@ -126,6 +128,7 @@ pub(super) struct Core {
     stats: Arc<SharedStats>,
     /// The closed segments, recorded by the writer thread as each one closes.
     catalog: Arc<Mutex<Catalog>>,
+    counts: Counts,
     tail: Arc<Tail>,
     /// The highest sequence allocated, including one whose create failed, or
     /// found in the directory.
@@ -151,6 +154,7 @@ impl Core {
             sync,
             stats,
             catalog,
+            counts,
             tail,
         } = wiring;
         let floor = SpaceFloor::new(&dir, config.min_free);
@@ -165,6 +169,7 @@ impl Core {
             sync,
             stats,
             catalog,
+            counts,
             tail,
             highest: highest.map(SegmentSequence::get),
             open: None,
@@ -543,6 +548,10 @@ impl Core {
         if open.first_received_ms.is_none() && records > 0 {
             open.first_received_ms = Some(now);
         }
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(open.writer.sequence(), records);
         let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
         self.stats.update(|stats| {
             stats.requests += count(size.requests);

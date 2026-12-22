@@ -1875,9 +1875,13 @@ Schema 70 adds two flags. `Status.countsPending` (CLI and MCP `counts`,
 exactly the keys through the `store-counters` watermark, and each migration's
 `done` counts its entries through both its own and the seeding watermark; none
 of them is a total. A pending `total` is 0 on the wire and `counting` in CLI and
-MCP. On a store that keeps its records in segment files, `countsPending` stays true:
-the three counters do not include the segment records, so they are never totals there,
-while each migration's `total` is exact once seeding ends. The `store-counters` migration's `done` and `watermark` report the seeding's
+MCP. On a store that keeps its records in segment files, `live_records` is the seeded
+counter plus the records of every segment, the open one included; a segment record counts
+until retention deletes its segment. The segment part comes from the catalogue's record
+counts and the writer's count of the open segment, so status reads no segment.
+`unique_payload_chunks` and `unique_json_projections` count database rows, which segment
+records do not have, so they can be 0 beside a nonzero `live_records`. The
+`store-counters` migration's `done` and `watermark` report the seeding's
 progress. Status answers from the seeding checkpoint and never counts the
 unseeded keys, so its cost is the same at any store size. A query-only
 daemon never runs a page, so its counts stay pending until a writable daemon
@@ -1933,11 +1937,12 @@ big-endian 64-bit count, from one RocksDB snapshot:
 | `payload-index` | `payload-id:` index keys, one per complete artifact (see "Payload id index") |
 | `done:owner-graph-index`, `done:source-summary`, `done:source-context`, `done:payload-index`, `done:owner-summary` | The migration's source entries at or before its checkpoint |
 
-Status `live_records` is `retained-records` and keeps its deadline meaning:
+Status `live_records` is `retained-records`, plus the segment records on a segment
+store (see `Status.countsPending`). `retained-records` keeps its deadline meaning:
 records neither evicted nor retired by expiry. Expiry marks a record `retired`
 in the batch that retires its evidence, when the record's deadline has passed
 and no active pin covers it, so the count drops in that batch rather than when
-the entry is deleted a day later. The count equals the deadline rule
+the entry is deleted a day later. That count equals the deadline rule
 (`retention_metrics` `live_records`) once expiry has run at the same instant;
 between a deadline or pin release and the next expiry pass, and while the
 archive gate holds an expired record, the record still counts. An entry expiry
@@ -2122,12 +2127,16 @@ build after expiry, cancels its thread and releases its snapshot.
 The store retires a finished build once it publishes the resulting page in the
 read registry. A page with `build` has
 no rows and is not a result: `total_items` of a `sources` build page is 0 and does
-not mean an empty catalog, so a client follows `next_cursor`. At most eight builds
+not mean an empty catalog, so a client follows `next_cursor`. CLI and MCP render such
+a page with `execution_status` `partial`, `answer_certainty` `incomplete` and
+`coverage.catalog_complete` false. At most eight builds
 of each listing run at a time, counting a live `artifacts` window continuation; a
 further fresh listing or window refuses with `RESOURCE_LIMIT`. Once the migration
-is complete no listing builds. A build's thread keeps its own handle on the store,
-so closing the store does not cancel it until its lease ends (at most 60 seconds);
-the process exit ends it at once.
+is complete no listing builds, except `sources` on a segment store, which always does.
+One build at a time reads segments; the others wait for it. A build's thread keeps its
+own handle on the store. A daemon that stops cancels its builds once admission has closed
+and waits for their threads, which takes at most the read of one segment, so that the
+segment store closes its open segment.
 
 The migration's own pages keep reading the same entries while a build runs. So
 each time the build has read another 4,096 catalog entries (an artifact's
@@ -3607,7 +3616,9 @@ report the answer as incomplete. A request that starts at or after the floor has
 The agent's `records_search` output (CLI and MCP) renders it as `archive_coverage` with
 `origin`, `floor` and `gap` (`null`, or `from` and `before`); the database route renders `null`.
 A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
-repeats the query with that value as the cursor. The agent's ingest output renders the
+repeats the query with that value as the cursor. A caller learns that more records match from
+`has_more` or the cursor, not from the receipt: a cut page is `complete`, with its qualified
+and eligible counts unknown. The agent's ingest output renders the
 acceptance's `segmentReceipt` as `segment_receipt` (`sequence`, `received_at`, `first_ordinal`,
 `last_ordinal`), from which a caller reads the `segment:<sequence>:<ordinal>` identities
 of its records, and `null` where the daemon sent none.
@@ -4610,9 +4621,18 @@ and MCP `sources_list`. Its optional exact `source` intake key, `cursor`,
 `page_size` and `scan_budget` bind one immutable source capture. CLI uses
 `--source`, `--cursor`, `--page-size` and `--scan-budget`. Store and current
 schema are required on the wire; watch declarations come from the daemon's
-watch owner, never from RPC callers. Older schemas refuse with `UNSUPPORTED`. So does
-a store that keeps its records in segment files, because its per-source counters do not
-include them; `records` with a `source` answers from the segments.
+watch owner, never from RPC callers. Older schemas refuse with `UNSUPPORTED`.
+
+On a store that keeps its records in segment files, `retained_records` and
+`retained_payload_bytes` include the segment records of the source. No per-source count is
+stored for them: each new listing reads every segment whole, so it costs as much as a
+record search without a match. The read is outside the scan and byte budgets; each source
+listed still costs its entries. It runs as a listing build (see "Listing builds"): a call
+that finds it unfinished after 5 seconds returns no rows and a cursor to follow, and `build`
+counts catalog entries, not segments. A later page of the same listing reads no segment. The scan counts the complete pages the segments hold when it runs,
+so a batch accepted during the listing may be absent. A segment record counts until
+retention deletes its segment. It is not an artifact, so `complete_artifacts` and
+`fragment_parents` do not include it.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF

@@ -147,10 +147,12 @@ pub(super) fn lock(dir: &Path) -> Result<File, Error> {
 /// its last whole page, or with units whose envelope was cut, is recovered by
 /// [`recover_torn_tail`]; any other segment the reader refuses blocks the open.
 ///
+/// Returns the file's length after any recovery and the records of its whole pages.
+///
 /// # Errors
 /// Returns the reader's error with the file's path, and the failure of a recovery.
 /// The file is neither removed nor rewritten by a refusal.
-pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<u64, Error> {
+pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(u64, u64), Error> {
     let path = dir.join(sequence.file_name());
     let bytes = fs::read(&path).map_err(|error| {
         Error::new(
@@ -161,16 +163,17 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<u64
     match read(&bytes, sequence) {
         Ok(segment) => {
             let trailing = segment.end.trailing_bytes;
+            let records = segment.records();
             tracing::info!(
                 sequence = %sequence,
                 pages = segment.pages.len(),
-                records = segment.records(),
+                records,
                 trailing_bytes = trailing,
                 unnamed_blobs = segment.end.unnamed_blobs,
                 "the highest segment is read to its last valid frame"
             );
             if trailing == 0 && segment.end.unnamed_blobs == 0 {
-                return u64::try_from(bytes.len()).map_err(|_| {
+                let length = u64::try_from(bytes.len()).map_err(|_| {
                     Error::new(
                         "STORAGE_FAILURE",
                         format!(
@@ -178,10 +181,11 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<u64
                             path.display()
                         ),
                     )
-                });
+                })?;
+                return Ok((length, records));
             }
             drop(bytes);
-            recover_torn_tail(dir, sequence)
+            Ok((recover_torn_tail(dir, sequence)?, records))
         }
         Err(error) => Err(Error::from(error).with_context(&format!(
             "the highest segment {} is refused and stays in place; move it out of the \

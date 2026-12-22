@@ -4446,19 +4446,6 @@ impl wire::sparrow::Server for Rpc {
             );
             return Ok(());
         }
-        // Segment records are not in the database source summaries this listing reads, so its
-        // counts would be an exact zero for records that exist. Refuse until a segment-backed
-        // listing exists; `records` answers from the segments.
-        if self.store.segment_store().is_some() {
-            failure(
-                results.get().init_result(),
-                &Error::new(
-                    "UNSUPPORTED",
-                    "source listing is not available on a segment store: its counts are not kept in the database; use records",
-                ),
-            );
-            return Ok(());
-        }
         for (value, maximum) in [(input.get_source()?, 512), (input.get_cursor()?, 160)] {
             if let wire::optional_text::Value(value) = value.which()?
                 && value?.len() > maximum

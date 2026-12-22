@@ -62,6 +62,12 @@ pub(super) enum Durability {
 /// across I/O, so a read never waits on the catalogue.
 pub(super) type Ranges = Arc<Mutex<BTreeMap<SegmentSequence, Option<(u64, u64)>>>>;
 
+/// The records of each segment the store holds. The writer thread sets the open segment's
+/// count after each flush, and the catalogue replaces it with the entry's count when the
+/// segment closes and drops it with the segment. Like [`Ranges`], no writer holds the lock
+/// across I/O, so a read never waits on the catalogue.
+pub(super) type Counts = Arc<Mutex<BTreeMap<SegmentSequence, u64>>>;
+
 /// The closed segments of one store directory, with their state file.
 #[derive(Debug)]
 pub(super) struct Catalog {
@@ -70,6 +76,7 @@ pub(super) struct Catalog {
     /// The entries differ from the state file, which the next save replaces.
     dirty: bool,
     ranges: Ranges,
+    counts: Counts,
 }
 
 impl Catalog {
@@ -102,8 +109,9 @@ impl Catalog {
             entries,
             dirty: false,
             ranges: Arc::default(),
+            counts: Arc::default(),
         };
-        catalog.publish_ranges();
+        catalog.publish();
         let listed: BTreeSet<SegmentSequence> = present.iter().copied().collect();
         let missing: Vec<SegmentSequence> = catalog
             .entries
@@ -230,23 +238,29 @@ impl Catalog {
         Ok(())
     }
 
-    /// Set the catalogued size of the described segment `sequence` to `length` after the
-    /// open recovered its tail. Its records and receipt range are unchanged: the dropped
-    /// bytes held no complete frame.
+    /// Set the catalogued size and records of the described segment `sequence` to what the
+    /// open read from its file. They differ from the entry when a tail was recovered: a cut
+    /// that dropped only a partial frame changes the length, and one that lost whole pages
+    /// changes both. The receipt range is unchanged and still covers every record kept.
     ///
     /// # Errors
     /// Fails when the state file cannot be saved.
-    pub(super) fn set_length(
+    pub(super) fn set_held(
         &mut self,
         sequence: SegmentSequence,
         length: u64,
+        records: u64,
     ) -> Result<(), Error> {
         if let Some(entry) = self
             .entries
             .get_mut(&sequence)
-            .filter(|entry| entry.bytes != length)
+            .filter(|entry| (entry.bytes, entry.records) != (length, records))
         {
-            entry.bytes = length;
+            (entry.bytes, entry.records) = (length, records);
+            self.counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(sequence, records);
             self.dirty = true;
             self.save()?;
         }
@@ -430,9 +444,14 @@ impl Catalog {
         Ok(())
     }
 
-    /// Insert or replace the entry of `sequence`, keeping the published ranges in step.
+    /// Insert or replace the entry of `sequence`, keeping the published ranges and counts in
+    /// step.
     fn set_entry(&mut self, sequence: SegmentSequence, entry: Entry) {
         let range = range_of(&entry);
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sequence, entry.records);
         self.entries.insert(sequence, entry);
         self.ranges
             .lock()
@@ -440,17 +459,26 @@ impl Catalog {
             .insert(sequence, range);
     }
 
-    /// Drop the entry of `sequence` and its published range.
+    /// Drop the entry of `sequence`, its published range and its count.
     fn remove_entry(&mut self, sequence: SegmentSequence) {
         self.entries.remove(&sequence);
         self.ranges
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&sequence);
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&sequence);
     }
 
-    /// Rebuild the published ranges from every entry.
-    fn publish_ranges(&mut self) {
+    /// Rebuild the published ranges and counts from every entry.
+    fn publish(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        counts.clear();
+        for (sequence, entry) in &self.entries {
+            counts.insert(*sequence, entry.records);
+        }
         let mut ranges = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
         ranges.clear();
         for (sequence, entry) in &self.entries {
@@ -461,6 +489,12 @@ impl Catalog {
     /// The handle readers use to consult the receipt ranges without the catalogue lock.
     pub(super) fn ranges(&self) -> Ranges {
         Arc::clone(&self.ranges)
+    }
+
+    /// The handle the writer thread and readers use for the record counts without the
+    /// catalogue lock.
+    pub(super) fn counts(&self) -> Counts {
+        Arc::clone(&self.counts)
     }
 
     fn entry_mut(&mut self, sequence: SegmentSequence) -> Result<&mut Entry, Error> {
