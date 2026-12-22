@@ -818,10 +818,54 @@ impl Delivery {
         directory: impl Into<PathBuf>,
         timeout: Duration,
     ) -> Result<DeliveryWatermark, FlushError> {
+        Self::drain(endpoint, directory.into(), None, timeout).await
+    }
+
+    /// Bind an existing inactive producer journal to the store `store`, then drain it there as
+    /// [`Self::drain_spool`] does. The endpoint must answer as that store before the journal is
+    /// changed. A batch sealed for another store is released: if that store accepted it, its
+    /// events are in both stores. A journal already bound to `store` keeps its sealed batch.
+    /// The timeout bounds the check of the endpoint and then the drain.
+    ///
+    /// # Errors
+    /// The endpoint answers as another store or not in time, which leaves the journal unchanged,
+    /// or [`Self::drain_spool`] fails.
+    ///
+    /// # Panics
+    /// Outside a [`tokio::task::LocalSet`], which the connection that checks the endpoint needs.
+    pub async fn drain_spool_to(
+        endpoint: crate::Endpoint,
+        directory: impl Into<PathBuf>,
+        store: &str,
+        timeout: Duration,
+    ) -> Result<DeliveryWatermark, FlushError> {
+        let expect = crate::Expect::store(store);
+        let check = crate::Client::connect_producer_expecting(&endpoint, &expect);
+        tokio::time::timeout(timeout, check)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the endpoint did not name its store in time; the spool is unchanged",
+                )))
+            })
+            .map_err(|error| FlushError::Delivery(Arc::new(error)))?;
+        Self::drain(endpoint, directory.into(), Some(store.to_owned()), timeout).await
+    }
+
+    async fn drain(
+        endpoint: crate::Endpoint,
+        directory: PathBuf,
+        store: Option<String>,
+        timeout: Duration,
+    ) -> Result<DeliveryWatermark, FlushError> {
         let settings = crate::SpoolConfig::new(directory);
         let delivery = tokio::task::spawn_blocking(move || {
             endpoint.validate()?;
-            let spool = crate::spool::Log::existing(&settings)?;
+            let mut spool = crate::spool::Log::existing(&settings)?;
+            if let Some(store) = store {
+                spool.release_to(&store)?;
+            }
             let config = DeliveryConfig::lossless(endpoint, spool.head.source.clone(), settings);
             Self::spawn(config, spool.head.instance, Some(spool), None)
         })

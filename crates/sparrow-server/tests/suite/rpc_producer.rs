@@ -960,6 +960,98 @@ async fn a_spool_bound_to_a_replaced_store_holds_until_it_is_rebound() {
     tokio::task::LocalSet::new().run_until(test).await;
 }
 
+/// INVARIANT: `spool-drain --store` moves a spool with a sealed batch from a replaced store to
+/// the store it names, once per unconfirmed event and from a sequence above one. An endpoint that
+/// answers as another store leaves the checkpoint as it was.
+#[tokio::test(flavor = "current_thread")]
+async fn spool_drain_moves_a_sealed_spool_to_the_store_it_names() {
+    use sparrow_client::{Delivery, DeliveryConfig, Endpoint, SpoolConfig};
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemons = Vec::new();
+        for name in ["first", "second"] {
+            let home = dir.path().join(name);
+            std::fs::create_dir(&home).unwrap();
+            let store = home.join("store");
+            let socket = store.join("rpc.sock");
+            let config = write_server_config(&home, &store, &socket);
+            let daemon = start(&config, &socket).await;
+            let id = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            daemons.push((daemon, socket, id));
+        }
+        let (_, first, first_id) = &daemons[0];
+        let (_, second, second_id) = &daemons[1];
+        let proxy_socket = dir.path().join("relay.sock");
+        let backend = connect(first).await.unwrap();
+        let (state, proxy) = relay(&proxy_socket, backend.client.clone());
+        state.drop_first.set(false);
+        let path = dir.path().join("private");
+        let config = DeliveryConfig::lossless(
+            Endpoint::Unix(proxy_socket),
+            "sealed-for-a-replaced-store",
+            SpoolConfig::new(&path),
+        )
+        .with_test_timing(
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+        let delivery = Delivery::start_async(config).await.unwrap();
+        let send = async |text: &str, token: &[u8]| {
+            delivery
+                .send_with_token(delivery_event(text), token)
+                .await
+                .unwrap();
+        };
+        send("confirmed by the first store", b"one").await;
+        delivery.flush_async(FAST_WAIT).await.unwrap();
+        state.drop_first.set(true);
+        send("accepted, reply lost", b"two").await;
+        tokio::time::timeout(FAST_WAIT, state.first_accepted.notified())
+            .await
+            .expect("the second batch was not accepted before the hang guard");
+        state.refuse_discovery.set(true);
+        send("never sent", b"three").await;
+        delivery.close_local(FAST_WAIT).await.unwrap();
+        proxy.abort();
+
+        let drain = async |store: &str| {
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+                .arg(second)
+                .arg("spool-drain")
+                .arg(&path)
+                .args(["--store", store, "--timeout-secs", "10"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .admitted_spawn()
+                .unwrap()
+                .wait_with_output()
+                .await
+                .unwrap()
+        };
+        let checkpoint = std::fs::read(path.join("HEADER")).unwrap();
+        let refused = drain(first_id).await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("INSTANCE_MISMATCH"));
+        assert_eq!(std::fs::read(path.join("HEADER")).unwrap(), checkpoint);
+        for _ in 0..2 {
+            let drained = drain(second_id).await;
+            assert!(drained.status.success(), "{drained:?}");
+            let proof = purrdf_lex::json::read_slice(&drained.stdout, Default::default()).unwrap();
+            assert_eq!(proof["durable_sequence"].as_str(), Some("3"));
+            let status = cli(second, &["status"]);
+            assert_eq!(status["live_records"].as_str(), Some("2"));
+        }
+        // The first store holds the sealed batch too: that is the documented consequence.
+        assert_eq!(cli(first, &["status"])["live_records"].as_str(), Some("2"));
+    };
+    tokio::task::LocalSet::new().run_until(test).await;
+}
+
 /// A newer daemon can acquire the producer profile while a worker is running. Limits apply
 /// before first dispatch and a lost durable reply keeps its exact request across lower limits.
 #[tokio::test(flavor = "current_thread")]
