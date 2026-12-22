@@ -5,10 +5,13 @@
 # SYSTEMCTL, FINDMNT and SPARROW_WINDOW_BIN are overridable so deploy/tests/window-rehearsal.sh can
 # run every step against stubs and a scratch HOME. SPARROW_WINDOW_REHEARSAL=1 skips the git checks.
 
+# The same names deploy/lib.sh reads, so the window and the system start agree on every location.
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
 FINDMNT=${FINDMNT:-findmnt}
-# The installed share root holding the lexicon bundles that deploy/install.sh populates.
-SPARROW_WINDOW_SHARE=${SPARROW_WINDOW_SHARE:-/usr/local/share/sparrow}
+SUDO=${SPARROW_WINDOW_SUDO:-sudo}
+SPARROW_PREFIX=${SPARROW_PREFIX:-/usr/local}
+SPARROW_CONFIG=${SPARROW_CONFIG:-/etc/sparrow/server.toml}
+SPARROW_UNIT=${SPARROW_UNIT:-sparrow.service}
 
 window_root() {
 	git rev-parse --show-toplevel
