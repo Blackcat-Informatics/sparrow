@@ -119,7 +119,10 @@ and over the kept images in `./bin`.
   inside the store directory that the unit and the AppArmor profile grant. The live intake is
   `/mnt/xfs-2/sparrow/intake-live`. `deploy/config/tmpfiles-sparrow.conf` lays out both, and
   `deploy/lib.sh` names them for `install.sh` and `uninstall.sh`. Their parent `/mnt/xfs-2/sparrow`
-  belongs to the volume's operator and must let the `sparrow` group traverse it.
+  must be owned by root with group `sparrow` and mode 0750: `systemd-tmpfiles` refuses to create the store
+  and intake under a parent that an unprivileged account owns ("unsafe path transition"), and `install.sh`
+  refuses with that reason. An account that needs the parent, such as the operator who runs a user-unit
+  store beside it, gets `setfacl -m u:ACCOUNT:rwx` on it.
 - Sparrow is not real time. It runs ahead of ordinary work on the host: nice -20,
   best-effort IO priority 0, OOM score adjustment -900, real-time scheduling
   refused.
@@ -171,7 +174,7 @@ by byte for `--keep-copy`.
 | `/etc/sparrow/server.toml` | root:sparrow, 0640 | The daemon's configuration. |
 | `/etc/sparrow/watches/` | root:sparrow, 0750 | The applied watch definitions. |
 | `/etc/sparrow/tcp.secret` | root, 0600 | The CHAP secret (see [Secrets](#secrets)). |
-| `/mnt/xfs-2/sparrow` | the volume's operator, group sparrow, 0750; not managed by `install.sh` | The parent of the store and intake. |
+| `/mnt/xfs-2/sparrow` | root:sparrow, 0750, with an ACL entry for any other account that needs it; not managed by `install.sh`, which refuses until it is root's | The parent of the store and intake. |
 | `/mnt/xfs-2/sparrow/store-live` | sparrow, 0710, laid out by tmpfiles, no copy-on-write on an xfs volume | The store and `rpc.sock` (0660). |
 | `/mnt/xfs-2/sparrow/store-live/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
 | `/mnt/xfs-2/sparrow/intake-live` | sparrow, 0770, default ACL `group:sparrow:rwx`, laid out by tmpfiles | The parent of the consume roots. |

@@ -126,6 +126,14 @@ if [[ -z $DEST && -e /etc/apparmor.d/sparrow ]] &&
         problems+=("stop sparrow.service through its drain before replacing its AppArmor profile")
     fi
 fi
+# systemd-tmpfiles refuses a path whose parent belongs to an unprivileged account other than the
+# child's owner ("unsafe path transition"), so the parent of the store and intake must be root's.
+if [[ -z $DEST && -d $(dirname -- "$STORE_DIR") ]]; then
+    parent=$(dirname -- "$STORE_DIR")
+    parent_owner=$(stat -c '%u' -- "$parent")
+    [[ $parent_owner == 0 ]] ||
+        problems+=("$parent is owned by uid $parent_owner; systemd-tmpfiles refuses the store and intake beneath it as an unsafe path transition. Make it root:sparrow 0750 and give another account its access by ACL (deploy/README.md, \"Layout\")")
+fi
 images=$(select_images "$REV") || exit 1
 read -r daemon cli <<<"$images"
 verify_image "$daemon" 'usage: sparrowd --config'
