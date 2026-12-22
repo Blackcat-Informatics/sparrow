@@ -180,6 +180,8 @@ step "archive owned by sparrow" test "$(stat -c %u "$archive")" = "$(id -u sparr
 step "configuration directory" $SUDO install -d -m 0755 -- "$(dirname -- "$SPARROW_CONFIG")"
 step "configuration installed" $SUDO install -m 0640 -o root -g sparrow -- "$work/server.toml" "$SPARROW_CONFIG"
 step "store directory" $SUDO install -d -m 0700 -o sparrow -g sparrow -- "$store" "$store/segments"
+# The unit grants the intake directory without an optional prefix, so it must exist before the start.
+step "intake directory" $SUDO install -d -m 0770 -o sparrow -g sparrow -- "$(dirname -- "$store")/intake-live"
 step "images installed and daemon started" $SUDO "$root/deploy/start.sh" --rev "$full"
 step "status over the socket" $SUDO "$libexec/sparrow" "$socket_path" status
 step "unit active" $SUDO $SYSTEMCTL is-active --quiet "$SPARROW_UNIT"
