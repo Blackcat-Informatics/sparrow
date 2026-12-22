@@ -5656,6 +5656,8 @@ its existing watermark.
 store it names. The command first requires that `ENDPOINT` answers as that store
 within the timeout. Another store is refused with `INSTANCE_MISMATCH`. Any failure
 of this check leaves the spool unchanged.
+The timeout applies to this check and then again to the drain, so the command can run
+for about twice the value.
 One checkpoint write then binds the spool to that store and releases a sealed
 batch, and the drain delivers every unconfirmed event with its original sequence.
 A sealed batch is one whose outcome is unknown: if the recorded store accepted it,
