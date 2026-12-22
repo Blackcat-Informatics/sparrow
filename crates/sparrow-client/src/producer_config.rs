@@ -94,8 +94,9 @@ impl DeliveryConfig {
 
     /// Resolve startup configuration without connecting or creating state. A file named
     /// by `SPARROW_CLIENT_CONFIG` takes precedence over the user's `sparrow/client.toml`.
-    /// A file may override the caller's source. With neither file, the local ingest
-    /// socket selects default spooled delivery if present. Its absence returns `None`.
+    /// A file may override the caller's source. With neither file, the directory of the
+    /// local ingest socket selects default spooled delivery, whether or not the daemon has
+    /// bound the socket yet. A host without that directory has no Sparrow and returns `None`.
     pub async fn discover(source: impl Into<String>) -> Result<Option<Self>, ConfigError> {
         let source = source.into();
         tokio::task::spawn_blocking(move || {
@@ -143,14 +144,18 @@ fn discover_config(
             return read(&path);
         }
     }
-    let Some(mut meta) = entry_metadata(socket)? else {
-        return Ok(None);
-    };
-    if meta.is_symlink() {
-        meta = std::fs::metadata(socket).map_err(|cause| ConfigError::at(socket, cause))?;
-    }
-    if !meta.file_type().is_socket() {
-        return Err(ConfigError::at(socket, "expected a Unix ingest socket"));
+    match entry_metadata(socket)? {
+        Some(mut meta) => {
+            if meta.is_symlink() {
+                meta = std::fs::metadata(socket).map_err(|cause| ConfigError::at(socket, cause))?;
+            }
+            if !meta.file_type().is_socket() {
+                return Err(ConfigError::at(socket, "expected a Unix ingest socket"));
+            }
+        }
+        // The host creates the directory at boot, with or without the daemon.
+        None if socket.parent().is_some_and(Path::is_dir) => {}
+        None => return Ok(None),
     }
     let config = DeliveryConfig::configured(Endpoint::Unix(socket.to_owned()), source);
     config
@@ -273,13 +278,15 @@ mod tests {
     use super::*;
 
     /// Startup retains explicit configuration errors, supports a shared destination
-    /// with independent source spools, and recognizes a defunct socket as an outage.
+    /// with independent source spools, and recognizes a defunct or absent socket on a host
+    /// with the ingest directory as an outage. A host without the directory has no producer.
     #[tokio::test]
     async fn discovery_preserves_source_ownership_and_distinguishes_absence_from_failure() {
         use std::os::unix::{fs::symlink, net::UnixListener};
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let socket = home.join("ingest.sock");
+        let ingest = home.join("ingest");
+        let socket = ingest.join("ingest.sock");
         let select = |source: &str, explicit: Option<&Path>, xdg: &Path| {
             discover_config(
                 source.into(),
@@ -291,6 +298,10 @@ mod tests {
         };
         let relative = Path::new("relative-config-home");
         assert!(select("app", None, relative).unwrap().is_none());
+        std::fs::create_dir(&ingest).unwrap();
+        let early = select("app", None, relative).unwrap().unwrap();
+        assert_eq!(early.endpoint, Endpoint::Unix(socket.clone()));
+        assert!(early.mode.spool().is_some());
 
         std::fs::write(&socket, b"wrong file type").unwrap();
         assert!(

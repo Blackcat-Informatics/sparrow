@@ -898,132 +898,126 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
     tokio::task::LocalSet::new().run_until(test).await;
 }
 
-/// INVARIANT: a spool bound to a replaced store holds its batch, sends the new store nothing
-/// and stays held after `retry_held`, until `rebind` names the store now behind the socket.
+/// A daemon, its private socket and its store id.
+type NamedDaemon = (Daemon, std::path::PathBuf, String);
+
+/// Timing that keeps a producer's retries short.
+fn quick(config: sparrow_client::DeliveryConfig) -> sparrow_client::DeliveryConfig {
+    config.with_test_timing(
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+        Duration::from_millis(20),
+    )
+}
+
+/// Two daemons and a closed spool in `dir/private` bound to the first one's store. The spool holds
+/// a sealed batch of one event, which that store accepted without its reply arriving, and one
+/// event that was never sent. One earlier event is confirmed.
+async fn spool_of_a_replaced_store(dir: &Path) -> [NamedDaemon; 2] {
+    use sparrow_client::{Delivery, DeliveryConfig, Endpoint, SpoolConfig};
+    let mut daemons = Vec::new();
+    for name in ["first", "second"] {
+        let home = dir.join(name);
+        std::fs::create_dir(&home).unwrap();
+        let store = home.join("store");
+        let socket = store.join("rpc.sock");
+        let config = write_server_config(&home, &store, &socket);
+        let daemon = start(&config, &socket).await;
+        let id = cli(&socket, &["status"])["store_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        daemons.push((daemon, socket, id));
+    }
+    let proxy_socket = dir.join("relay.sock");
+    let backend = connect(&daemons[0].1).await.unwrap();
+    let (state, proxy) = relay(&proxy_socket, backend.client.clone());
+    state.drop_first.set(false);
+    let delivery = Delivery::start_async(quick(DeliveryConfig::lossless(
+        Endpoint::Unix(proxy_socket),
+        "producer-of-a-replaced-store",
+        SpoolConfig::new(dir.join("private")),
+    )))
+    .await
+    .unwrap();
+    let send = async |text: &str, token: &[u8]| {
+        delivery
+            .send_with_token(delivery_event(text), token)
+            .await
+            .unwrap();
+    };
+    send("confirmed by the first store", b"one").await;
+    delivery.flush_async(FAST_WAIT).await.unwrap();
+    state.drop_first.set(true);
+    send("accepted, reply lost", b"two").await;
+    tokio::time::timeout(FAST_WAIT, state.first_accepted.notified())
+        .await
+        .expect("the second batch was not accepted before the hang guard");
+    state.refuse_discovery.set(true);
+    send("never sent", b"three").await;
+    delivery.close_local(FAST_WAIT).await.unwrap();
+    proxy.abort();
+    daemons.try_into().ok().expect("two daemons")
+}
+
+/// INVARIANT: a producer whose store was replaced delivers to the store that answers its socket
+/// without a call, with the batch of uncertain delivery sent again. A producer that names the
+/// replaced store as its expected store sends nothing to the new one.
 #[tokio::test(flavor = "current_thread")]
-async fn a_spool_bound_to_a_replaced_store_holds_until_it_is_rebound() {
-    use sparrow_client::{Delivery, DeliveryConfig, Endpoint, Error, SpoolConfig};
+async fn a_producer_moves_its_spool_to_the_store_that_replaced_its_own() {
+    use sparrow_client::{Delivery, DeliveryConfig, Endpoint, Error, Expect, SpoolConfig};
     let test = async {
         let dir = tempfile::tempdir().unwrap();
-        let mut daemons = Vec::new();
-        for name in ["first", "second"] {
-            let home = dir.path().join(name);
-            std::fs::create_dir(&home).unwrap();
-            let store = home.join("store");
-            let socket = store.join("rpc.sock");
-            let config = write_server_config(&home, &store, &socket);
-            let daemon = start(&config, &socket).await;
-            daemons.push((daemon, socket));
-        }
-        let endpoint = |index: usize| {
-            DeliveryConfig::lossless(
-                Endpoint::Unix(daemons[index].1.clone()),
-                "replaced-store",
-                SpoolConfig::new(dir.path().join("private")),
-            )
-            .with_test_timing(
-                Duration::from_secs(2),
-                Duration::from_millis(20),
-                Duration::from_millis(20),
-            )
+        let [(_first, _, first_id), (_second, socket, _)] =
+            spool_of_a_replaced_store(dir.path()).await;
+        let config = quick(DeliveryConfig::lossless(
+            Endpoint::Unix(socket.clone()),
+            "producer-of-a-replaced-store",
+            SpoolConfig::new(dir.path().join("private")),
+        ));
+        let live = || {
+            cli(&socket, &["status"])["live_records"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         };
-        let delivery = Delivery::start_async(endpoint(0)).await.unwrap();
-        delivery
-            .send_with_token(delivery_event("bound to the first store"), b"one")
-            .await
-            .unwrap();
-        delivery.shutdown_async(FAST_WAIT).await.unwrap();
-        drop(delivery);
 
-        let delivery = Delivery::start_async(endpoint(1)).await.unwrap();
-        delivery
-            .send_with_token(delivery_event("met the second store"), b"two")
-            .await
-            .unwrap();
-        let mismatch = |stats: &sparrow_client::DeliveryStats| matches!(stats.held.as_deref(), Some(Error::Domain { code, .. }) if code == "STORE_MISMATCH");
-        let held = stats_where(&delivery, "the store mismatch held", mismatch).await;
-        delivery.retry_held();
-        stats_where(&delivery, "the retried batch held again", |stats| {
-            mismatch(stats) && stats.retries > held.retries
+        let mut pinned = config.clone();
+        pinned.expect = Some(Expect::store(&first_id));
+        let delivery = Delivery::start_async(pinned).await.unwrap();
+        stats_where(&delivery, "the replaced store refused", |stats| {
+            matches!(stats.last_transient_failure.as_deref(), Some(Error::Domain { code, .. }) if code == "INSTANCE_MISMATCH")
         })
         .await;
-        let status = cli(&daemons[1].1, &["status"]);
-        assert_eq!(status["live_records"].as_str(), Some("0"));
-        delivery
-            .rebind(status["store_id"].as_str().unwrap())
-            .await
-            .unwrap();
-        delivery.shutdown_async(FAST_WAIT).await.unwrap();
-        let status = cli(&daemons[1].1, &["status"]);
-        assert_eq!(status["live_records"].as_str(), Some("1"));
+        delivery.close_local(FAST_WAIT).await.unwrap();
+        assert_eq!(live(), "0");
+
+        let delivery = Delivery::start_async(config).await.unwrap();
+        let watermark = delivery.shutdown_async(FAST_WAIT).await.unwrap();
+        assert_eq!(watermark.durable_sequence, 3);
+        assert_eq!(live(), "2");
     };
     tokio::task::LocalSet::new().run_until(test).await;
 }
 
 /// INVARIANT: `spool-drain --store` moves a spool with a sealed batch from a replaced store to
 /// the store it names, once per unconfirmed event and from a sequence above one. An endpoint that
-/// answers as another store leaves the checkpoint as it was.
+/// answers as another store leaves the checkpoint as it was. A drain that names no store sends
+/// nothing to another store.
 #[tokio::test(flavor = "current_thread")]
 async fn spool_drain_moves_a_sealed_spool_to_the_store_it_names() {
-    use sparrow_client::{Delivery, DeliveryConfig, Endpoint, SpoolConfig};
     let test = async {
         let dir = tempfile::tempdir().unwrap();
-        let mut daemons = Vec::new();
-        for name in ["first", "second"] {
-            let home = dir.path().join(name);
-            std::fs::create_dir(&home).unwrap();
-            let store = home.join("store");
-            let socket = store.join("rpc.sock");
-            let config = write_server_config(&home, &store, &socket);
-            let daemon = start(&config, &socket).await;
-            let id = cli(&socket, &["status"])["store_id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            daemons.push((daemon, socket, id));
-        }
-        let (_, first, first_id) = &daemons[0];
-        let (_, second, second_id) = &daemons[1];
-        let proxy_socket = dir.path().join("relay.sock");
-        let backend = connect(first).await.unwrap();
-        let (state, proxy) = relay(&proxy_socket, backend.client.clone());
-        state.drop_first.set(false);
+        let [(_first, first, first_id), (_second, second, second_id)] =
+            &spool_of_a_replaced_store(dir.path()).await;
         let path = dir.path().join("private");
-        let config = DeliveryConfig::lossless(
-            Endpoint::Unix(proxy_socket),
-            "sealed-for-a-replaced-store",
-            SpoolConfig::new(&path),
-        )
-        .with_test_timing(
-            Duration::from_secs(2),
-            Duration::from_millis(20),
-            Duration::from_millis(20),
-        );
-        let delivery = Delivery::start_async(config).await.unwrap();
-        let send = async |text: &str, token: &[u8]| {
-            delivery
-                .send_with_token(delivery_event(text), token)
-                .await
-                .unwrap();
-        };
-        send("confirmed by the first store", b"one").await;
-        delivery.flush_async(FAST_WAIT).await.unwrap();
-        state.drop_first.set(true);
-        send("accepted, reply lost", b"two").await;
-        tokio::time::timeout(FAST_WAIT, state.first_accepted.notified())
-            .await
-            .expect("the second batch was not accepted before the hang guard");
-        state.refuse_discovery.set(true);
-        send("never sent", b"three").await;
-        delivery.close_local(FAST_WAIT).await.unwrap();
-        proxy.abort();
 
-        let drain = async |store: &str| {
+        let drain = async |options: &[&str]| {
             tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
                 .arg(second)
                 .arg("spool-drain")
                 .arg(&path)
-                .args(["--store", store, "--timeout-secs", "10"])
+                .args(options)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -1034,12 +1028,15 @@ async fn spool_drain_moves_a_sealed_spool_to_the_store_it_names() {
                 .unwrap()
         };
         let checkpoint = std::fs::read(path.join("HEADER")).unwrap();
-        let refused = drain(first_id).await;
+        let refused = drain(&["--store", first_id, "--timeout-secs", "10"]).await;
         assert!(!refused.status.success());
         assert!(String::from_utf8_lossy(&refused.stderr).contains("INSTANCE_MISMATCH"));
         assert_eq!(std::fs::read(path.join("HEADER")).unwrap(), checkpoint);
+        let unnamed = drain(&["--timeout-secs", "1"]).await;
+        assert!(!unnamed.status.success(), "{unnamed:?}");
+        assert_eq!(cli(second, &["status"])["live_records"].as_str(), Some("0"));
         for _ in 0..2 {
-            let drained = drain(second_id).await;
+            let drained = drain(&["--store", second_id, "--timeout-secs", "10"]).await;
             assert!(drained.status.success(), "{drained:?}");
             let proof = purrdf_lex::json::read_slice(&drained.stdout, Default::default()).unwrap();
             assert_eq!(proof["durable_sequence"].as_str(), Some("3"));

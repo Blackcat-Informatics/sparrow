@@ -195,6 +195,9 @@ pub(crate) struct Log {
     directory: File,
     _lock: crate::ExclusiveFileLock,
     pub(crate) head: Header,
+    /// Whether a producer opened this spool and it moves to the store its socket reaches. A
+    /// drain opens an existing spool, which moves only to a store the operator names.
+    pub(crate) follows_socket: bool,
     sizes: BTreeMap<u64, u64>,
     active: Option<(u64, File)>,
     appended_token: Vec<u8>,
@@ -546,6 +549,7 @@ impl Log {
             config: config.clone(),
             directory,
             _lock: lock,
+            follows_socket: producer.is_some(),
             appended_token: head.token.clone(),
             head,
             sizes,
@@ -806,18 +810,11 @@ impl Log {
         Ok(())
     }
 
-    pub(crate) fn rebind(&mut self, store: &str) -> Result<(), Error> {
-        if self.head.seal.is_some() {
-            return Err(Error::InvalidArgument(
-                "cannot rebind a sealed batch of uncertain delivery to a different store",
-            ));
-        }
-        self.release_to(store)
-    }
-
     /// Bind the spool to `store` and give up a sealed batch of another store, in one checkpoint.
     /// That batch is then sealed again for `store`, so its events are in both stores if the other
-    /// one accepted them. A spool already bound to `store` is unchanged and keeps its seal.
+    /// one accepted them. It takes the next batch number, because the new seal can cover other
+    /// events and a store refuses a request ID it holds with other content. A spool already bound
+    /// to `store` is unchanged and keeps its seal.
     pub(crate) fn release_to(&mut self, store: &str) -> Result<(), Error> {
         if !crate::receipt::valid_store_id(store) {
             return Err(Error::InvalidArgument("invalid persistent store id"));
@@ -827,9 +824,15 @@ impl Log {
         }
         let mut next = self.head.clone();
         next.store = store.to_owned();
-        next.seal = None;
+        if next.seal.take().is_some() {
+            next.batch = next
+                .batch
+                .checked_add(1)
+                .ok_or(Error::Protocol("spool batch id exhausted"))?;
+        }
         self.checkpoint(&next)?;
         self.head = next;
+        self.stats.next_batch = self.head.batch;
         self.stats.sealed_batch = None;
         Ok(())
     }
@@ -1053,7 +1056,6 @@ mod tests {
         assert!(
             matches!(log.prepare(replacement, 30, limits), Err(Error::Domain {code,..}) if code == "STORE_MISMATCH")
         );
-        assert!(log.rebind(replacement).is_err());
         let replay = log.prepare(store, 30, limits).unwrap().unwrap();
         assert_eq!(replay.deadline, prepared.deadline);
         assert_eq!(replay.batch, prepared.batch);
@@ -1085,6 +1087,41 @@ mod tests {
         let next = log.prepare(store, 30, limits).unwrap().unwrap();
         assert_eq!(next.batch.events.as_slice(), [second, event]);
         assert_ne!(next.batch.request_id, prepared.batch.request_id);
+    }
+
+    /// INVARIANT: a request ID names one range of events. A spool that leaves a store with a sealed
+    /// batch and later returns to it seals a longer range, which that store would refuse under the
+    /// first ID.
+    #[test]
+    fn a_batch_released_to_another_store_never_reuses_its_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SpoolConfig::new(dir.path().join("private"));
+        let [first, other] = [1, 2].map(|id| format!("store:{id:032x}"));
+        let limits = crate::events::BatchLimits::NATIVE;
+        let mut log = Log::open(&config, "app", [1; 16]).unwrap();
+        let mut event = ProducerEvent {
+            sequence: 1,
+            event_time: 1,
+            kind: EventKind::Log,
+            level: EventLevel::Info,
+            name: "uncertain".into(),
+            target: "app".into(),
+            fields: vec![],
+            context: vec![],
+            span: None,
+            follows_from: None,
+        };
+        log.append(&event, b"", 1).unwrap();
+        let sealed = log.prepare(&first, 20, limits).unwrap().unwrap();
+        log.release_to(&other).unwrap();
+        event.sequence = 2;
+        log.append(&event, b"", 2).unwrap();
+        log.release_to(&first).unwrap();
+        drop(log);
+        let mut log = Log::open(&config, "app", [2; 16]).unwrap();
+        let again = log.prepare(&first, 20, limits).unwrap().unwrap();
+        assert_eq!(again.batch.events.len(), 2);
+        assert_ne!(again.batch.request_id, sealed.batch.request_id);
     }
 
     /// Recovery scans only the unconfirmed backlog. A confirmed segment is reclaimed without

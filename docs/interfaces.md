@@ -3744,8 +3744,8 @@ retryable daemon refusals such as `STORAGE_PRESSURE`, `SHUTTING_DOWN` and a
 busy `RESOURCE_LIMIT`. Retry an unknown outcome with the same data. If the
 new ceiling cannot admit a possibly committed batch, delivery holds it
 until a compatible daemon returns. The memory worker quarantines permanent
-input refusals. Spooled delivery holds the original batch, as described in
-section 7.
+input refusals. Spooled delivery holds the original batch while the store stays
+the same, as described in section 7.
 
 Extend the profile with trailing Cap'n Proto fields or new operations.
 Removing a field or operation, or changing its meaning, requires a new
@@ -5576,16 +5576,17 @@ Resolution runs once during setup on Tokio's blocking pool.
    `HOME` is absolute.
 3. With no selected file, inspect the directory entry for
    `/run/sparrow-ingest/ingest.sock`. A Unix socket selects the default spooled
-   producer. A missing entry selects standalone display. A stale socket selects
-   the same spooled producer and the delivery worker retries on demand.
+   producer. A stale socket, or a missing one in an existing directory, selects the
+   same spooled producer and the delivery worker retries on demand. A missing
+   directory selects standalone display.
 
 Discovery inspects metadata without opening a connection. Standalone display
 starts no delivery worker, creates no spool and emits no connection warning.
 A selected file must be regular and valid. Unreadable configuration or credentials,
 a dangling selected link and an unexpected socket file type produce setup errors.
 The config file may specify an endpoint whose server is down. To buffer from
-startup while the local server is offline and its socket is absent, place an
-empty `client.toml` at the selected location or explicitly use
+startup on a host without the ingest socket's directory, place an empty
+`client.toml` at the selected location or explicitly use
 `DeliveryConfig::configured_local(source)`.
 
 A discovered file may omit `source`. The caller's source then determines
@@ -5727,33 +5728,41 @@ spool refuses new confirmed sends immediately.
 
 The sender groups entries within the configured and discovered ceilings and
 syncs the exact batch identity, range, store and deadline before its first
-transmission. Reconnect and process restart preserve them. Receipt
+transmission. Reconnect and process restart preserve them while the store stays the
+same. Receipt
 certification and a synchronized local checkpoint precede segment removal.
 After a certified reply, the sender retains the receipt in memory and retries
 a failed local checkpoint even if the daemon goes offline.
 An incomplete final append is truncated on recovery. Interior corruption
-fails recovery and leaves the producer `Failed`. A missing compatible daemon, a replaced store, a permanent
+fails recovery and leaves the producer `Failed`. A missing compatible daemon, a permanent
 input refusal or an uncertain receipt retains the prefix on disk.
 Connection and discovery failures retry on backoff and appear in
-`last_transient_failure`. A permanent refusal or store replacement stops
-transmission until an explicit retry or rebind. `stats().held` identifies
-the cause and `spool.next_batch` identifies the request. A spool bound to a
-replaced store holds until it is rebound, or until the producer is stopped and
-its spool directory renamed, which leaves the held events undelivered in the
-renamed directory until `spool-drain --store` delivers them. End the new name in
-a suffix that is not a number, such as `.held`: a directory named as the spool
-with only a process number added is adopted as the spool of an exited producer. Never remove or rename the directory under a running
-producer: later events would be acknowledged and lost. The producer logs one
-`error` line when a hold begins, naming the cause, the spool directory and the
-remedy for that cause; for a replaced store the cause names both stores. A retry
-that meets the same refusal logs nothing further, and a different refusal is
-logged as a new hold. Local intake
+`last_transient_failure`. A permanent refusal stops transmission until an explicit
+retry. `stats().held` identifies the cause and `spool.next_batch` identifies the
+request. The producer logs one `error` line when a hold begins, naming the cause, the
+spool directory and the remedy. A retry that meets the same refusal logs nothing
+further, and a different refusal is logged as a new hold. Local intake
 continues while space remains. Inspect the spool statistics for byte
 and segment counts, progress, pending cleanup, oldest event time and sealed
 batch number. `retry_held()` wakes the sender after remediation.
-`rebind(store_id).await` can move an unsealed prefix. An unresolved seal
-requires its original store and exact receipt evidence, or its release by
-`spool-drain --store` once the producer has stopped.
+
+A producer's spool follows the store that answers its socket. When that store is not the
+one the spool is bound to, the producer binds the spool to it, logs one `warn` line that
+names both stores, and delivers. The socket decides the destination, so a producer that
+must not change store sets `expected_store`. Another store is then refused with
+`INSTANCE_MISMATCH`, and the spool is unchanged.
+
+The replaced store may hold a sealed batch, because its reply never arrived. The producer
+sends its events again to the store that answers, under the next batch number, so they
+can be in both stores.
+In the `warn` line, `uncertain_batch` is the number the batch had in the replaced store.
+
+A spool with no running producer stays bound to its store. `spool-drain --store` moves it,
+and `spool-drain` without `--store` and the adoption of an orphaned spool refuse another
+store with `STORE_MISMATCH`. Never remove or rename the directory under a running
+producer: later events would be acknowledged and lost. End the name of a directory set
+aside by hand in a suffix that is not a number, such as `.held`: a directory named as the
+spool with only a process number added is adopted as the spool of an exited producer.
 
 ### Disk-free lossy delivery
 
@@ -5940,13 +5949,19 @@ Use `Console::start(None)` for explicitly local output or
 `Console::start(Some(delivery.clone()))` to send the same structured observations to
 Sparrow. Standalone operation opens stdout and stderr for display and starts one output
 thread. All socket, spool and retry activity belongs to a configured delivery handle.
-`install_auto` writes one stderr line naming the ingest socket when none exists at start. Discovery runs once, so that process stays local-only for its whole life; a producer started before its daemon delivers only after it is started again.
+`install_auto` writes one stderr line naming the ingest socket on a host without the
+socket's directory, and that process stays local-only for its whole life.
 The application owns its subscriber and selects its filters.
 
 Discovery runs once per process. With no `client.toml` and no `SPARROW_CLIENT_CONFIG`,
-it returns `None` while the default ingest socket is absent. A process that receives
-`None` runs without delivery for its whole life, including after the daemon creates the
-socket. Its owner restarts it once the socket exists.
+it selects default spooled delivery on a host that has the directory of the default ingest
+socket, `/run/sparrow-ingest`. The host creates that directory at boot, before the daemon
+and without it. A process that starts while the socket is absent keeps its records in its
+spool and delivers them once the daemon binds the socket. The spool keeps its bound, 1 GiB
+by default. At the bound new records are refused and counted, and nothing is deleted.
+The bound applies to each spool, not to the host. On a host without the directory,
+discovery returns `None`: the process writes no spool and runs without delivery for its
+whole life.
 
 A spooled source whose spool another live process holds takes over a free
 `<spool>.<pid>` left by an exited process. It creates its own `<spool>.<pid>` only when

@@ -204,8 +204,8 @@ async fn result_writer_forwards_output_without_capturing_records() {
     assert_eq!(delivery.stats().unwrap().admitted_events, 1);
 }
 
-/// Protects the named failure a producer gets when its ingest socket is absent at start: the
-/// notice names the socket and states that events stay local for the process.
+/// Protects the notice a producer gets on a host without the ingest socket's directory: it names
+/// the socket and states that events stay local for the process.
 #[test]
 fn absent_socket_notice_names_the_socket_and_the_local_consequence() {
     let notice = super::absent_socket_notice();
