@@ -32,10 +32,13 @@ install or enable the file shipper.
 
 `deploy/window-start.sh --rev REV --store DIR --archive DIR [--rehearse]` requires:
 
-- `--store DIR`: an absent directory on the volume for the new store. It is the daemon's `data_dir`,
-  owned by the `sparrow` account, and its private socket is `DIR/rpc.sock`. Linux allows a Unix
-  socket path of 107 bytes, so the start refuses a `DIR` that makes `DIR/rpc.sock` longer.
-- `--archive DIR`: a directory on an NFS mount, written to the `[archive]` table.
+- `--store DIR`: an absent directory on the state volume, `/mnt/xfs-2/sparrow/store-live` for the
+  live store. The installed unit grants that path (`ReadWritePaths=`), and the start refuses any other
+  store the unit does not grant. The store is the daemon's `data_dir`, owned by the `sparrow` account,
+  and its private socket is `DIR/rpc.sock`. Linux allows a Unix socket path of 107 bytes, so the start
+  refuses a `DIR` that makes `DIR/rpc.sock` longer.
+- `--archive DIR`: a directory on an NFS mount, written to the `[archive]` table. The start creates it
+  when absent, as the `sparrow` account with mode 0700, and checks that it is owned by that account.
 - `--rev REV`: the commit whose `bin/` candidates `make install-bin` built; the tree must be clean.
 - `--rehearse`: runs every check, prints each as `PASS` or `FAIL`, and changes nothing.
 

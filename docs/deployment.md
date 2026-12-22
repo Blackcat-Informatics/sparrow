@@ -45,8 +45,8 @@ retired when the installed system unit takes over.
 <summary>Expand the reference for the current build</summary>
 
 The example deployment lives in [`deploy/`](../deploy/README.md): a system
-unit, `sparrow.service`, running as the `sparrow` user, with its store and private socket under `/var/lib/sparrow/store`,
-its consume roots under `/var/lib/sparrow/intake` and its configuration in
+unit, `sparrow.service`, running as the `sparrow` user, with its store and private socket under `/mnt/xfs-2/sparrow/store-live`,
+its consume roots under `/mnt/xfs-2/sparrow/intake-live` and its configuration in
 `/etc/sparrow`. `deploy/README.md` walks from a scratch clone to a running,
 verified service, `deploy/RECOVERY.md` covers failures and rollback,
 and `deploy/MANUAL.md` runs the daemon by hand. This document explains the
@@ -140,7 +140,7 @@ daemon of any role appends its intake to instead of the database: the SDK, the j
 forwarders, the syslog listeners and the tail watches. The daemon creates the directory
 (mode 0700) when it is absent; it holds the segment files beside the store's `lock` and `state`
 files. Without the key the daemon takes intake through the database. The system unit's layout
-is `/var/lib/sparrow/store/segments`: the configuration template sets it, and it lies inside the store directory that the unit's `ReadWritePaths` and the
+is `/mnt/xfs-2/sparrow/store-live/segments`: the configuration template sets it, and it lies inside the store directory that the unit's `ReadWritePaths` and the
 AppArmor profile grant.
 `segment_retention_floor_ms` (an integer in Unix milliseconds, default 0, read only with
 `segment_store_path`) is the receipt time before which segment records were retired to the

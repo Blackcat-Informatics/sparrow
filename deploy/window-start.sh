@@ -87,6 +87,14 @@ store_absent() {
 }
 socket_short() { [ "$(printf '%s' "$socket_path" | wc -c)" -le 107 ]; }
 archive_on_nfs() { $FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$'; }
+# The store sits on the state volume, which must be mounted; the unit refuses to start without it.
+store_on_state_volume() { $FINDMNT -T "$(dirname -- "$store")" -n -o FSTYPE | grep -qx xfs; }
+# The installed unit grants the store its write path; a store the unit does not grant is refused.
+unit_grants_store() { grep -qF "ReadWritePaths=$store " "$SPARROW_WINDOW_UNIT_FILE"; }
+# The archive is created as the sparrow account, so it must be absent or already its directory.
+archive_ready() {
+	[ ! -e "$archive" ] || [ "$(stat -c %u "$archive")" = "$(id -u sparrow)" ]
+}
 links_restorable() {
 	for link in "$libexec/sparrowd" "$libexec/sparrowd.previous" "$libexec/sparrow" \
 		"$libexec/sparrow.previous" "$cli_link"; do
@@ -105,7 +113,11 @@ check "lexicon bundle" "$bin must hold exactly one lexicons-* bundle, installed 
 check "new store" "$store exists or cannot be read; run the rehearsal under sudo if its parent is not readable" store_absent
 check "socket path" "$socket_path is over 107 bytes; give --store a shorter path" socket_short
 check "archive on NFS" "$archive is not on an NFS mount" archive_on_nfs
+check "archive ready" "$archive exists and is not owned by the sparrow account" archive_ready
+check "store on the state volume" "$store is not on a mounted xfs state volume" store_on_state_volume
+check "unit grants the store" "$SPARROW_WINDOW_UNIT_FILE does not grant ReadWritePaths=$store" unit_grants_store
 check "ingest and service groups" "the group sparrow-ingest or sparrow does not exist" sh -c 'getent group sparrow-ingest && getent group sparrow'
+check "sparrow account" "the account sparrow does not exist" id -u sparrow
 check "configuration" "the configuration does not generate or fail --check-config" candidate_config
 check "links restorable" "a link is a plain file; the way back could not restore it" links_restorable
 check "sudo available" "$SUDO is not installed" command -v "$SUDO"
@@ -153,6 +165,11 @@ pass "recorded the pre-window state in $record"
 if [ "$user_unit" = yes ]; then
 	step "development unit stopped" $SYSTEMCTL --user stop "$SPARROW_UNIT"
 fi
+step "sparrow reaches the store parent" $SUDO -u sparrow test -x "$(dirname -- "$store")"
+if [ ! -e "$archive" ]; then
+	step "archive created as sparrow" $SUDO -u sparrow mkdir -m 0700 -- "$archive"
+fi
+step "archive owned by sparrow" test "$(stat -c %u "$archive")" = "$(id -u sparrow)"
 step "configuration directory" $SUDO install -d -m 0755 -- "$(dirname -- "$SPARROW_CONFIG")"
 step "configuration installed" $SUDO install -m 0640 -o root -g sparrow -- "$work/server.toml" "$SPARROW_CONFIG"
 step "store directory" $SUDO install -d -m 0700 -o sparrow -g sparrow -- "$store" "$store/segments"

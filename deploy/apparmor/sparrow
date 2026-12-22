@@ -39,16 +39,18 @@ profile sparrow flags=(attach_disconnected) {
 
   # The store and its socket: RocksDB files, the exclusive LOCK, the WAL and manifests.
   /var/lib/sparrow/ r,
-  /var/lib/sparrow/store/ rw,
-  /var/lib/sparrow/store/** rwk,
+  /mnt/xfs-2/ r,
+  /mnt/xfs-2/sparrow/ r,
+  /mnt/xfs-2/sparrow/store-live/ rw,
+  /mnt/xfs-2/sparrow/store-live/** rwk,
 
   # The producer socket in the optional setgid directory made by tmpfiles.
   /run/sparrow-ingest/ r,
   /run/sparrow-ingest/ingest.sock rw,
 
   # Consume roots: discovery, the claim (a rename into .sparrow-inflight), its lock and deletion.
-  /var/lib/sparrow/intake/ r,
-  /var/lib/sparrow/intake/** rwk,
+  /mnt/xfs-2/sparrow/intake-live/ r,
+  /mnt/xfs-2/sparrow/intake-live/** rwk,
   # Its own descriptors (consume observation through /proc/self/fd/N), thread names, the CPUs the
   # runtime sizes itself from, and RocksDB's identity source. Its maps and status are in
   # abstractions/base.
