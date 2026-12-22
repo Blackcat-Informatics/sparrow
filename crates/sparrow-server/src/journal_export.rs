@@ -13,6 +13,9 @@ use std::fmt;
 
 /// Largest byte count of one journal entry's fields, measured before mapping.
 pub const MAX_ENTRY_BYTES: usize = 1 << 20;
+/// Largest length one binary field may declare. A journal field is never longer, so a larger
+/// value means that the reader has lost its place in the stream.
+const MAX_FIELD_BYTES: u64 = 768 << 20;
 /// Metadata name of every event the forwarder produces.
 pub const EVENT_NAME: &str = "journal_entry";
 /// Prefix of the forwarder's own unit instances, whose entries are never forwarded.
@@ -125,51 +128,105 @@ impl JournalEntry {
     }
 }
 
-/// A refused export stream. Both variants name the last complete entry before the fault, so
-/// a restart can resume from that cursor.
+/// A break in the export framing: a field name, binary length or terminator does not match the
+/// format, so the next entry cannot be found. A restart can resume from `cursor_before`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseError {
-    /// A field name, binary length or terminator does not match the export format.
-    Malformed {
-        /// Cursor of the last complete entry, when one has been read.
-        cursor_before: Option<String>,
-        /// Which part of the format was violated.
-        reason: &'static str,
-    },
-    /// The entry being read exceeds [`MAX_ENTRY_BYTES`].
-    Oversized {
-        /// Cursor of the last complete entry, when one has been read.
-        cursor_before: Option<String>,
-    },
+pub struct ParseError {
+    /// Cursor of the last complete entry, when one has been read.
+    pub cursor_before: Option<String>,
+    /// Which part of the format was violated.
+    pub reason: &'static str,
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let before = |cursor: &Option<String>| {
-            cursor.as_deref().map_or_else(
-                || "at the start of the stream".to_owned(),
-                |c| format!("after cursor {c}"),
-            )
-        };
+        write!(
+            f,
+            "journal export is malformed {}: {}",
+            after(self.cursor_before.as_deref()),
+            self.reason
+        )
+    }
+}
+
+/// The place after the entry `cursor` names.
+fn after(cursor: Option<&str>) -> String {
+    cursor.map_or_else(
+        || "at the start of the stream".to_owned(),
+        |cursor| format!("after cursor {cursor}"),
+    )
+}
+
+impl std::error::Error for ParseError {}
+
+/// What the parser found between two blank lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exported {
+    /// A complete entry.
+    Entry(JournalEntry),
+    /// An entry that was read past and dropped.
+    Unreadable(Unreadable),
+}
+
+/// An entry the parser dropped. The entries before and after it are not affected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unreadable {
+    /// The entry's fields exceed [`MAX_ENTRY_BYTES`].
+    Oversized {
+        /// The entry's own cursor, when it was read.
+        cursor: Option<String>,
+        /// Cursor of the last entry before it.
+        cursor_before: Option<String>,
+    },
+    /// The entry has no text `__CURSOR` field.
+    NoCursor {
+        /// Cursor of the last entry before it.
+        cursor_before: Option<String>,
+    },
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Malformed {
+            Self::Oversized {
+                cursor: Some(cursor),
+                ..
+            } => write!(f, "entry {cursor} exceeds {MAX_ENTRY_BYTES} bytes"),
+            Self::Oversized {
+                cursor: None,
                 cursor_before,
-                reason,
             } => write!(
                 f,
-                "journal export is malformed {}: {reason}",
-                before(cursor_before)
+                "the entry {} exceeds {MAX_ENTRY_BYTES} bytes",
+                after(cursor_before.as_deref())
             ),
-            Self::Oversized { cursor_before } => write!(
+            Self::NoCursor { cursor_before } => write!(
                 f,
-                "journal entry {} exceeds {MAX_ENTRY_BYTES} bytes",
-                before(cursor_before)
+                "the entry {} has no text __CURSOR field",
+                after(cursor_before.as_deref())
             ),
         }
     }
 }
 
-impl std::error::Error for ParseError {}
+/// The rest of a field that belongs to a dropped entry.
+#[derive(Debug, Default, Clone, Copy)]
+enum Discard {
+    /// The next byte starts a field or ends the entry.
+    #[default]
+    Nothing,
+    /// Everything up to and including the next newline.
+    Line,
+    /// This many bytes, then the newline that ends a binary field.
+    Binary(u64),
+}
+
+/// The entry being dropped.
+#[derive(Debug)]
+struct Dropped {
+    /// Its own cursor, when it has been read.
+    cursor: Option<String>,
+}
 
 /// Incremental parser for journal export text. Feed it chunks in order.
 #[derive(Debug, Default)]
@@ -178,6 +235,9 @@ pub struct ExportParser {
     fields: Vec<JournalField>,
     entry_bytes: usize,
     last_cursor: Option<String>,
+    /// Set while the entry being read is dropped.
+    dropping: Option<Dropped>,
+    discard: Discard,
 }
 
 impl ExportParser {
@@ -187,14 +247,16 @@ impl ExportParser {
         Self::default()
     }
 
-    /// Append `input` and return every entry it completes, in stream order.
+    /// Append `input` and return every entry it completes, in stream order. An entry over
+    /// [`MAX_ENTRY_BYTES`] is read past without being held, and it is returned as
+    /// [`Exported::Unreadable`] with the entries around it.
     ///
     /// # Errors
     ///
-    /// Returns [`ParseError`] at the first malformed or oversized entry. The entries completed
+    /// Returns [`ParseError`] at the first break in the framing. The entries completed
     /// earlier in the same call are not returned; the caller restarts from the last cursor it
     /// delivered, so they are read again rather than lost.
-    pub fn push(&mut self, input: &[u8]) -> Result<Vec<JournalEntry>, ParseError> {
+    pub fn push(&mut self, input: &[u8]) -> Result<Vec<Exported>, ParseError> {
         self.pending.extend_from_slice(input);
         let pending = std::mem::take(&mut self.pending);
         let mut entries = Vec::new();
@@ -209,23 +271,29 @@ impl ExportParser {
         &mut self,
         pending: &[u8],
         pos: &mut usize,
-        out: &mut Vec<JournalEntry>,
+        out: &mut Vec<Exported>,
     ) -> Result<(), ParseError> {
         loop {
+            if !self.discarded(pending, pos)? {
+                return Ok(());
+            }
             let rest = &pending[*pos..];
             let Some(&first) = rest.first() else {
                 return Ok(());
             };
             if first == b'\n' {
                 *pos += 1;
-                if !self.fields.is_empty() {
-                    out.push(self.finish()?);
-                }
+                out.extend(self.finish());
                 continue;
             }
             let Some(line_end) = rest.iter().position(|&byte| byte == b'\n') else {
                 if rest.len() > MAX_ENTRY_BYTES {
-                    return Err(self.oversized());
+                    // Only a text field has a line this long, and its name comes first.
+                    let name = rest.split(|&byte| byte == b'=').next().unwrap_or(rest);
+                    self.field_name(name)?;
+                    self.drop_entry();
+                    self.discard = Discard::Line;
+                    continue;
                 }
                 return Ok(());
             };
@@ -243,20 +311,70 @@ impl ExportParser {
         }
     }
 
+    /// Read past the rest of a dropped field. Returns whether its end was reached.
+    fn discarded(&mut self, pending: &[u8], pos: &mut usize) -> Result<bool, ParseError> {
+        let rest = &pending[*pos..];
+        match self.discard {
+            Discard::Nothing => return Ok(true),
+            Discard::Line => {
+                let Some(end) = rest.iter().position(|&byte| byte == b'\n') else {
+                    *pos = pending.len();
+                    return Ok(false);
+                };
+                *pos += end + 1;
+            }
+            Discard::Binary(left) => {
+                let skipped = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
+                *pos += skipped;
+                self.discard = Discard::Binary(left - skipped as u64);
+                let Some(&terminator) = rest.get(skipped) else {
+                    return Ok(false);
+                };
+                if terminator != b'\n' {
+                    return Err(self.malformed("binary field is not followed by a newline"));
+                }
+                *pos += 1;
+            }
+        }
+        self.discard = Discard::Nothing;
+        Ok(true)
+    }
+
+    /// Drop the entry being read, and every field of it still to come. Its cursor is kept.
+    fn drop_entry(&mut self) {
+        if self.dropping.is_none() {
+            self.dropping = Some(Dropped {
+                cursor: cursor_of(&self.fields),
+            });
+            self.fields.clear();
+        }
+    }
+
     /// Admit a `KEY=value` line.
     fn text_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), ParseError> {
         let name = self.field_name(name)?;
-        self.admit(name.len() + value.len())?;
-        self.fields.push(JournalField {
+        if !self.fits(name.len() + value.len()) {
+            self.drop_entry();
+        }
+        let field = JournalField {
             name,
             value: value.to_vec(),
             binary: false,
-        });
+        };
+        if let Some(dropped) = &mut self.dropping {
+            if dropped.cursor.is_none() {
+                dropped.cursor = cursor_of(std::slice::from_ref(&field));
+            }
+            return Ok(());
+        }
+        self.entry_bytes += field.name.len() + field.value.len();
+        self.fields.push(field);
         Ok(())
     }
 
     /// Admit a `KEY` line followed by a 64-bit length and that many bytes. Returns the bytes
-    /// consumed, or `None` when the rest of the field has not arrived yet.
+    /// consumed, or `None` when the rest of the field has not arrived yet. The value of a dropped
+    /// entry's field is left to [`Self::discarded`].
     fn binary_field(&mut self, rest: &[u8], line_end: usize) -> Result<Option<usize>, ParseError> {
         let name = self.field_name(&rest[..line_end])?;
         let header = line_end + 1;
@@ -265,18 +383,26 @@ impl ExportParser {
         };
         let mut length = [0_u8; 8];
         length.copy_from_slice(length_bytes);
-        let length = usize::try_from(u64::from_le_bytes(length)).unwrap_or(usize::MAX);
-        if !self.fits(name.len().saturating_add(length)) {
-            return Err(self.oversized());
+        let declared = u64::from_le_bytes(length);
+        if declared > MAX_FIELD_BYTES {
+            return Err(
+                self.malformed("binary field declares more bytes than a journal field holds")
+            );
         }
         let data = header + 8;
-        let Some(&terminator) = rest.get(data.saturating_add(length)) else {
+        let length = usize::try_from(declared).unwrap_or(usize::MAX);
+        if self.dropping.is_some() || !self.fits(name.len().saturating_add(length)) {
+            self.drop_entry();
+            self.discard = Discard::Binary(declared);
+            return Ok(Some(data));
+        }
+        let Some(&terminator) = rest.get(data + length) else {
             return Ok(None);
         };
         if terminator != b'\n' {
             return Err(self.malformed("binary field is not followed by a newline"));
         }
-        self.admit(name.len() + length)?;
+        self.entry_bytes += name.len() + length;
         self.fields.push(JournalField {
             name,
             value: rest[data..data + length].to_vec(),
@@ -303,41 +429,46 @@ impl ExportParser {
         self.entry_bytes.saturating_add(bytes) <= MAX_ENTRY_BYTES
     }
 
-    fn admit(&mut self, bytes: usize) -> Result<(), ParseError> {
-        if !self.fits(bytes) {
-            return Err(self.oversized());
-        }
-        self.entry_bytes += bytes;
-        Ok(())
-    }
-
-    /// Close the entry being read. It must carry a `__CURSOR` field.
-    fn finish(&mut self) -> Result<JournalEntry, ParseError> {
+    /// Close the entry being read, if a field of it was read.
+    fn finish(&mut self) -> Option<Exported> {
         let fields = std::mem::take(&mut self.fields);
         self.entry_bytes = 0;
-        let cursor = fields
-            .iter()
-            .find(|field| field.name == "__CURSOR")
-            .and_then(|field| field.text().map(str::to_owned));
-        let Some(cursor) = cursor else {
-            return Err(self.malformed("entry has no text __CURSOR field"));
-        };
-        self.last_cursor = Some(cursor.clone());
-        Ok(JournalEntry { fields, cursor })
+        let cursor_before = self.last_cursor.clone();
+        if let Some(Dropped { cursor }) = self.dropping.take() {
+            if cursor.is_some() {
+                self.last_cursor.clone_from(&cursor);
+            }
+            return Some(Exported::Unreadable(Unreadable::Oversized {
+                cursor,
+                cursor_before,
+            }));
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        Some(match cursor_of(&fields) {
+            Some(cursor) => {
+                self.last_cursor = Some(cursor.clone());
+                Exported::Entry(JournalEntry { fields, cursor })
+            }
+            None => Exported::Unreadable(Unreadable::NoCursor { cursor_before }),
+        })
     }
 
     fn malformed(&self, reason: &'static str) -> ParseError {
-        ParseError::Malformed {
+        ParseError {
             cursor_before: self.last_cursor.clone(),
             reason,
         }
     }
+}
 
-    fn oversized(&self) -> ParseError {
-        ParseError::Oversized {
-            cursor_before: self.last_cursor.clone(),
-        }
-    }
+/// The text of the first `__CURSOR` field.
+fn cursor_of(fields: &[JournalField]) -> Option<String> {
+    fields
+        .iter()
+        .find(|field| field.name == "__CURSOR")
+        .and_then(|field| field.text().map(str::to_owned))
 }
 
 /// Why an entry cannot become a producer event.
@@ -687,10 +818,12 @@ mod tests {
     fn journal_export_parser_reads_text_and_binary_fields() {
         let stream = fixture();
         let whole = ExportParser::new().push(&stream).expect("valid stream");
-        assert_eq!(whole.len(), 2);
-        assert_eq!(whole[1].cursor(), "s=one;i=2");
+        let [Exported::Entry(_), Exported::Entry(second)] = &whole[..] else {
+            panic!("expected two entries: {whole:?}");
+        };
+        assert_eq!(second.cursor(), "s=one;i=2");
         assert_eq!(
-            whole[1].get("MESSAGE").map(JournalField::bytes),
+            second.get("MESSAGE").map(JournalField::bytes),
             Some(&b"line one\nline two"[..])
         );
         for split in 1..stream.len() {
@@ -701,35 +834,99 @@ mod tests {
         }
     }
 
-    /// INVARIANT: a malformed or oversized entry stops the parser and names the cursor of the last
-    /// complete entry before it, so a restart resumes from there.
+    /// INVARIANT: a break in the framing stops the parser and names the cursor of the last
+    /// complete entry before it, so a restart resumes from there. A length no journal field can
+    /// have is such a break, because reading past it would drop every later entry.
     #[test]
-    fn journal_export_parser_refuses_malformed_and_oversized_entries() {
-        let mut stream = fixture();
-        stream.extend(b"lower=case\n\n");
-        let error = ExportParser::new().push(&stream).expect_err("bad key");
-        assert_eq!(
-            error,
-            ParseError::Malformed {
-                cursor_before: Some("s=one;i=2".to_owned()),
-                reason: "field name is not a journal key",
-            }
-        );
+    fn journal_export_parser_refuses_broken_framing() {
+        let mut length = b"MESSAGE\n".to_vec();
+        length.extend(u64::MAX.to_le_bytes());
+        for (broken, reason) in [
+            (
+                b"lower=case\n\n".to_vec(),
+                "field name is not a journal key",
+            ),
+            (
+                length,
+                "binary field declares more bytes than a journal field holds",
+            ),
+        ] {
+            let mut stream = fixture();
+            stream.extend(broken);
+            assert_eq!(
+                ExportParser::new().push(&stream),
+                Err(ParseError {
+                    cursor_before: Some("s=one;i=2".to_owned()),
+                    reason,
+                })
+            );
+        }
+    }
 
-        // INVARIANT: an entry over the parser bound is refused, not buffered without limit.
-        let mut parser = ExportParser::new();
-        let big = vec![b'x'; MAX_ENTRY_BYTES + 1];
-        let mut stream = b"MESSAGE=".to_vec();
-        stream.extend(big);
-        let error = parser
-            .push(&stream)
-            .expect_err("no newline inside the bound");
-        assert_eq!(
-            error,
-            ParseError::Oversized {
-                cursor_before: None
+    /// INVARIANT: an entry over the bound or without a cursor costs that entry only, whatever
+    /// the chunks and whether its long field is text or binary, and a long field is not held.
+    #[test]
+    fn journal_export_parser_reads_past_an_entry_it_cannot_return() {
+        let long = "x".repeat(MAX_ENTRY_BYTES + 1);
+        let mut blank_lines = long.clone().into_bytes();
+        blank_lines[10..12].copy_from_slice(b"\n\n");
+        let mut stream = fixture();
+        for field in [
+            text("__CURSOR", "s=one;i=3"),
+            text("MESSAGE", &long),
+            text("PRIORITY", "6"),
+            b"\n".to_vec(),
+            binary("MESSAGE", &blank_lines),
+            text("__CURSOR", "s=one;i=4"),
+            b"\n".to_vec(),
+            text("MESSAGE", "no cursor"),
+            b"\n".to_vec(),
+        ] {
+            stream.extend(field);
+        }
+        stream.extend(fixture());
+        let named = |index: u64| Some(format!("s=one;i={index}"));
+        for chunk in [stream.len(), 8191] {
+            let mut parser = ExportParser::new();
+            let mut found = Vec::new();
+            for bytes in stream.chunks(chunk) {
+                found.extend(parser.push(bytes).expect("intact framing"));
             }
-        );
+            let [
+                Exported::Entry(_),
+                Exported::Entry(_),
+                dropped @ ..,
+                Exported::Entry(_),
+                Exported::Entry(_),
+            ] = &found[..]
+            else {
+                panic!("an ordinary entry was lost with chunks of {chunk}");
+            };
+            assert_eq!(
+                dropped,
+                [
+                    Unreadable::Oversized {
+                        cursor: named(3),
+                        cursor_before: named(2),
+                    },
+                    Unreadable::Oversized {
+                        cursor: named(4),
+                        cursor_before: named(3),
+                    },
+                    Unreadable::NoCursor {
+                        cursor_before: named(4),
+                    },
+                ]
+                .map(Exported::Unreadable)
+            );
+        }
+
+        let mut parser = ExportParser::new();
+        parser.push(b"MESSAGE=").expect("a field starts");
+        for _ in 0..3 {
+            parser.push(long.as_bytes()).expect("a long field");
+        }
+        assert!(parser.pending.is_empty(), "a dropped field is held");
     }
 
     fn entry(fields: &[(&str, &str)]) -> JournalEntry {
@@ -738,10 +935,14 @@ mod tests {
             stream.extend(text(name, value));
         }
         stream.push(b'\n');
-        ExportParser::new()
+        match ExportParser::new()
             .push(&stream)
             .expect("valid entry")
             .remove(0)
+        {
+            Exported::Entry(entry) => entry,
+            Exported::Unreadable(reason) => panic!("{reason}"),
+        }
     }
 
     fn event_of(mapping: Mapping) -> Forwarded {

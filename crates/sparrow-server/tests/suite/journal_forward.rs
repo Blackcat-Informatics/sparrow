@@ -30,7 +30,10 @@ fn cursor(index: u64) -> String {
 
 /// Journal export text for entries `0..=ENTRIES`, each separated by a blank line. Each is
 /// followed by an entry of the excluded unit and one that names no unit. Their cursors have no
-/// index, so one that is forwarded fails [`stored_entries`].
+/// index, so one that is forwarded fails [`stored_entries`]. Two entries of the forwarded unit
+/// cannot be read, one over the size bound and one with an impossible priority. They lie past
+/// [`FIRST_RUN_LAST`], each between two ordinary entries. The oversized one is a marker here, which
+/// the fake `journalctl` expands on its pipe, so no test writes or reads its bulk on disk.
 fn fixture() -> String {
     (0..=ENTRIES)
         .map(|index| {
@@ -42,15 +45,28 @@ fn fixture() -> String {
                 1_700_000_000_000_000 + index,
                 1_700_000_000_000_000 + index,
                 1_700_000_000_000_000 + index
-            )
+            ) + &unreadable(index)
         })
         .collect()
+}
+
+/// The unreadable entry that follows the ordinary entry `index`, if any.
+fn unreadable(index: u64) -> String {
+    let (cursor, priority, message) = match index {
+        30 => ("oversized", 6, "@OVERSIZED@"),
+        31 => ("unmappable", 9, "private"),
+        _ => return String::new(),
+    };
+    format!(
+        "__CURSOR=s=synthetic;i={cursor}\n__REALTIME_TIMESTAMP=1700000000000000\nPRIORITY={priority}\n_SYSTEMD_UNIT=app.service\nMESSAGE={message}\n\n"
+    )
 }
 
 /// A `journalctl` stand-in: prints the fixture entries after `--after-cursor`, or nothing for
 /// `--lines=0`, then blocks as `--follow` does. `SPARROW_JOURNAL_LAST` bounds the output. Each
 /// start appends the cursor it was given to `<fixture>.after`, and `SPARROW_JOURNAL_GATE` holds
-/// the output back until that file exists. The blocked process ends with its parent.
+/// the output back until that file exists. `@OVERSIZED@` prints as 2 MiB of text. The blocked
+/// process ends with its parent.
 const FAKE_JOURNALCTL: &str = r#"#!/bin/sh
 after=""
 for arg in "$@"; do
@@ -71,6 +87,10 @@ if [ -n "$after" ]; then
       if (go) {
         index_of = c; sub(/.*i=/, "", index_of)
         if (last != "" && index_of + 0 > last + 0) exit
+        if (index($0, "@OVERSIZED@")) {
+          bulk = "x"; while (length(bulk) < 2097152) bulk = bulk bulk
+          sub(/@OVERSIZED@/, bulk)
+        }
         print $0
       } else if (c == after) go = 1
     }' "$SPARROW_JOURNAL_FIXTURE"
@@ -436,6 +456,17 @@ async fn forwarder_killed_mid_stream_resumes_without_loss_or_duplicates() {
     kill_group(&mut second);
 
     rig.assert_each_entry_held(None);
+
+    // Each unreadable entry is counted and named once, and its text is not logged.
+    let log = std::fs::read_to_string(rig.dir.path().join("child.err")).expect("forwarder log");
+    let skipped: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("\"skipped\""))
+        .collect();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped[0].contains("\"unreadable\":1") && skipped[0].contains("i=oversized"));
+    assert!(skipped[1].contains("\"unreadable\":2") && skipped[1].contains("i=unmappable"));
+    assert!(!log.contains("private") && !log.contains("xxxx"));
 
     // The mapping the forwarder defines is the one the daemon reports.
     let mapping = cli(&rig.socket, &["diagnostic-get", "journal.system"]);

@@ -24,6 +24,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `sparrow-journal` skips an entry it cannot read or map, counts it as `unreadable` and logs its
+  cursor and the reason once. Such an entry no longer ends the process, which met it again at
+  each restart. A break in the export framing still ends it.
 - `sparrow-client` declares `SCHEMA_VERSION` 77. `RecordsResults.archiveCoverage` reports
   the origin of a segment-route answer, the daemon's retention floor and the receipt interval
   before the floor that no search covered. Version 0.5.0 declares 76; a client on 0.5.0 is

@@ -8,7 +8,7 @@
 //! cursor file names only entries the daemon has confirmed. A restart resumes after the
 //! spool's accepted token, which covers entries that are on local disk but not yet confirmed.
 
-use crate::journal_export::{ExportParser, MapError, Mapping, ParseError, map_entry};
+use crate::journal_export::{ExportParser, Exported, Mapping, ParseError, map_entry};
 use serde::Deserialize;
 use sparrow_client::{
     Client, Delivery, DeliveryConfig, Emitted, Endpoint, FlushError, ProducerEvent, Refusal,
@@ -158,8 +158,8 @@ fn mappings() -> [(wire::DiagnosticDimension, &'static str); 3] {
 /// # Errors
 ///
 /// Returns [`ForwardError`] at the first failure that a restart cannot cure by waiting: a
-/// malformed or oversized journal entry, a refused spool, a held delivery, or a `journalctl`
-/// that exited.
+/// break in the export framing, a refused spool, a held delivery, or a `journalctl` that exited.
+/// An entry that cannot be forwarded is counted and logged, and is not an error.
 pub async fn run(config: &Config, instance: Instance) -> Result<(), ForwardError> {
     // The typed client spawns local tasks, so the whole run lives in one `LocalSet`.
     tokio::task::LocalSet::new()
@@ -310,6 +310,7 @@ struct Counters {
     unattributed: u64,
     truncated: u64,
     omitted_fields: u64,
+    unreadable: u64,
 }
 
 struct Forwarder<'a> {
@@ -356,8 +357,15 @@ impl Forwarder<'_> {
     }
 
     async fn feed(&mut self, bytes: &[u8]) -> Result<(), ForwardError> {
-        for entry in self.parser.push(bytes)? {
+        for exported in self.parser.push(bytes)? {
             self.counters.read += 1;
+            let entry = match exported {
+                Exported::Entry(entry) => entry,
+                Exported::Unreadable(reason) => {
+                    self.skip_unreadable(&reason);
+                    continue;
+                }
+            };
             if entry.belongs_to(self.exclude_units) {
                 self.counters.excluded += 1;
                 continue;
@@ -375,10 +383,26 @@ impl Forwarder<'_> {
                     self.counters.omitted_fields += forwarded.omitted_fields;
                     self.send(forwarded.event, &cursor).await?;
                 }
-                Err(source) => return Err(ForwardError::Map { cursor, source }),
+                Err(reason) => {
+                    self.skip_unreadable(&format_args!(
+                        "entry {cursor} cannot be mapped: {reason}"
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Count an entry that cannot be forwarded and log where it is and why, without its text. It
+    /// is not kept and not tried again.
+    fn skip_unreadable(&mut self, reason: &dyn fmt::Display) {
+        self.counters.unreadable += 1;
+        sparrow_eprintln!(
+            "{{\"instance\":\"{}\",\"unreadable\":{},\"skipped\":{}}}",
+            self.instance.name(),
+            self.counters.unreadable,
+            json_string(&reason.to_string()),
+        );
     }
 
     /// Send one event with its cursor and wait until the spool holds it. The spool's
@@ -440,7 +464,7 @@ impl Forwarder<'_> {
         let spool_bytes = stats.spool.as_ref().map_or(0, |spool| spool.bytes);
         let counters = self.counters;
         sparrow_eprintln!(
-            "{{\"instance\":\"{instance}\",\"read\":{read},\"spooled\":{spooled},\"confirmed\":{confirmed},\"skipped_own\":{skipped},\"excluded\":{excluded},\"unattributed\":{unattributed},\"truncated\":{truncated},\"omitted_fields\":{omitted},\"spool_bytes\":{spool_bytes},\"held\":{held}}}",
+            "{{\"instance\":\"{instance}\",\"read\":{read},\"spooled\":{spooled},\"confirmed\":{confirmed},\"skipped_own\":{skipped},\"excluded\":{excluded},\"unattributed\":{unattributed},\"truncated\":{truncated},\"omitted_fields\":{omitted},\"unreadable\":{unreadable},\"spool_bytes\":{spool_bytes},\"held\":{held}}}",
             instance = self.instance.name(),
             read = counters.read,
             spooled = counters.spooled,
@@ -450,6 +474,7 @@ impl Forwarder<'_> {
             unattributed = counters.unattributed,
             truncated = counters.truncated,
             omitted = counters.omitted_fields,
+            unreadable = counters.unreadable,
             held = held
                 .as_deref()
                 .map_or_else(|| "null".to_owned(), json_string),
@@ -521,15 +546,8 @@ pub enum ForwardError {
     Client(sparrow_client::Error),
     /// A delivery barrier failed.
     Flush(FlushError),
-    /// The journal export stream is malformed or oversized.
+    /// The framing of the journal export stream is broken.
     Parse(ParseError),
-    /// An entry cannot become a producer event.
-    Map {
-        /// Cursor of the entry that could not be mapped.
-        cursor: String,
-        /// Why it could not be mapped.
-        source: MapError,
-    },
     /// The spool refused an event for a reason that waiting does not cure.
     Refused(Refusal),
     /// The spool's append outcome is unknown; the next start recovers it from the spool.
@@ -561,7 +579,6 @@ impl fmt::Display for ForwardError {
             Self::Client(error) => write!(f, "delivery could not start: {error}"),
             Self::Flush(error) => write!(f, "delivery barrier failed: {error}"),
             Self::Parse(error) => write!(f, "{error}"),
-            Self::Map { cursor, source } => write!(f, "entry {cursor} cannot be mapped: {source}"),
             Self::Refused(reason) => write!(f, "spool refused an event: {reason:?}"),
             Self::Uncertain { sequence } => {
                 write!(f, "spool append outcome is unknown for sequence {sequence}")
@@ -586,7 +603,6 @@ impl std::error::Error for ForwardError {
             Self::Client(error) => Some(error),
             Self::Flush(error) => Some(error),
             Self::Parse(error) => Some(error),
-            Self::Map { source, .. } => Some(source),
             Self::Rpc(error) => Some(error),
             _ => None,
         }
