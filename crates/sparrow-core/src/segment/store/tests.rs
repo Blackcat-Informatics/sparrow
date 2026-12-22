@@ -2586,6 +2586,10 @@ fn a_reader_that_breaks_gets_no_further_records() {
     for line in ["a", "b", "c"] {
         seq(&store.appender().append(request(&[line])).expect("appended"));
     }
+    // The sync thread drops a replaced segment's handle when it takes the `Replace` the writer
+    // queued at the segment's creation. A round trip through its channel takes every queued
+    // command first, so no handle closes between the two counts.
+    store.sync_now();
 
     let before = open_handles_under(dir.path());
     let mut visited = Vec::new();
