@@ -45,7 +45,7 @@ fn unlistable(dir: &Path, error: &io::Error) -> Error {
 
 /// The sequence a segment file name carries: exactly 20 decimal digits and
 /// `.gts`, a value that fits a `u64`.
-fn sequence_of(name: &OsStr) -> Option<SegmentSequence> {
+pub(super) fn sequence_of(name: &OsStr) -> Option<SegmentSequence> {
     let digits = name.to_str()?.strip_suffix(EXTENSION)?;
     if digits.len() != SEQUENCE_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;

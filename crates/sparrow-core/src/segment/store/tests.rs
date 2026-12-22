@@ -3005,3 +3005,227 @@ fn an_append_after_the_writer_thread_panics_reports_the_failure_not_a_shutdown()
         .expect_err("an append after the writer panicked fails");
     assert_eq!(later.code, "STORAGE_FAILURE", "{later:?}");
 }
+
+mod record_search {
+    use super::super::search::{FieldPredicate, FieldValue, Origin, Search, SearchQuery};
+    use super::*;
+    use crate::segment::ArchiveScope;
+    use crate::segment::Ordinal;
+
+    /// One batch of JSON-lines records, each given as its bytes without the newline, with the
+    /// source time of each record in nanoseconds, or none.
+    fn records(lines: &[&[u8]], times: Option<Vec<i64>>) -> StoreBatch {
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for line in lines {
+            bytes.extend_from_slice(line);
+            bytes.push(b'\n');
+            ends.push(bytes.len());
+        }
+        let batch = StoreBatch::new(source(), Format::Jsonl, bytes, ends);
+        match times {
+            Some(times) => batch.with_source_times(times),
+            None => batch,
+        }
+    }
+
+    fn text(field: &str, value: &str) -> FieldPredicate {
+        FieldPredicate {
+            pointer: field.to_owned(),
+            value: FieldValue::String(value.to_owned()),
+        }
+    }
+
+    fn ids(found: &Search) -> Vec<String> {
+        found
+            .hits
+            .iter()
+            .map(|hit| String::from_utf8_lossy(&hit.bytes).trim_end().to_owned())
+            .collect()
+    }
+
+    /// INVARIANT: a literal matches inside one record only, a structured predicate compares
+    /// decoded JSON values so an escaped spelling equals the plain one, and a record that is
+    /// not JSON is counted rather than matched.
+    #[test]
+    fn literal_and_structured_predicates_select_by_what_the_record_says() {
+        let fixture = Fixture::new(config());
+        fixture
+            .store
+            .appender()
+            .append(vec![records(
+                &[
+                    r#"{"id":"r1","msg":"caf\u00e9 \"x\""}"#.as_bytes(),
+                    "{\"id\":\"r2\",\"msg\":\"café \\\"x\\\"\"}".as_bytes(),
+                    b"\xff\xfe binary r2",
+                    br#"{"id":"r4","n":10,"ok":true}"#,
+                    br#"{"id":"r5","gone":null}"#,
+                ],
+                None,
+            )])
+            .expect("appended");
+        let search = |query: &SearchQuery| {
+            fixture
+                .store
+                .search(query, ArchiveScope::NotConfigured)
+                .expect("the scan runs")
+        };
+        let literal = search(&SearchQuery {
+            literal: Some(b"r2".to_vec()),
+            ..SearchQuery::default()
+        });
+        assert_eq!(literal.hits.len(), 2, "the JSON record and the binary one");
+        let spelled = search(&SearchQuery {
+            fields: vec![text("/msg", "café \"x\"")],
+            ..SearchQuery::default()
+        });
+        assert_eq!(spelled.hits.len(), 2, "{spelled:?}");
+        assert_eq!(spelled.hits[0].ordinal, Ordinal::new(0));
+        assert_eq!(spelled.not_json, 1, "the binary record is counted");
+        assert!(spelled.is_complete());
+        let number = search(&SearchQuery {
+            fields: vec![
+                FieldPredicate {
+                    pointer: "/n".to_owned(),
+                    value: FieldValue::Number("10".to_owned()),
+                },
+                FieldPredicate {
+                    pointer: "/ok".to_owned(),
+                    value: FieldValue::Bool(true),
+                },
+            ],
+            ..SearchQuery::default()
+        });
+        assert_eq!(ids(&number).len(), 1, "{number:?}");
+        let null = search(&SearchQuery {
+            fields: vec![FieldPredicate {
+                pointer: "/gone".to_owned(),
+                value: FieldValue::Null,
+            }],
+            ..SearchQuery::default()
+        });
+        assert_eq!(ids(&null), vec![r#"{"id":"r5","gone":null}"#], "{null:?}");
+    }
+
+    /// INVARIANT: the receipt window and the event window are half-open, a record with no
+    /// source time is counted and not selected under an event window, and a continuation
+    /// resumes after the last hit without repeating or skipping a record.
+    #[test]
+    fn windows_are_half_open_and_a_continuation_resumes_after_the_last_hit() {
+        let fixture = Fixture::new(config());
+        let appender = fixture.store.appender();
+        appender
+            .append(vec![records(
+                &[br#"{"id":"a"}"#, br#"{"id":"b"}"#, br#"{"id":"c"}"#],
+                Some(vec![100, 200, crate::segment::NO_SOURCE_TIME_NS]),
+            )])
+            .expect("appended");
+        fixture.clock.set(T0 + 1000);
+        appender
+            .append(vec![records(&[br#"{"id":"d"}"#], Some(vec![200]))])
+            .expect("appended");
+        let search = |query: SearchQuery| {
+            fixture
+                .store
+                .search(&query, ArchiveScope::NotConfigured)
+                .expect("the scan runs")
+        };
+        let received = search(SearchQuery {
+            received_ms: Some(T0..T0 + 1000),
+            ..SearchQuery::default()
+        });
+        assert_eq!(received.hits.len(), 3, "the end of the window is excluded");
+        let event = search(SearchQuery {
+            event_ns: Some(100..200),
+            ..SearchQuery::default()
+        });
+        assert_eq!(ids(&event), vec![r#"{"id":"a"}"#], "{event:?}");
+        assert_eq!(event.unplaced, 1, "the record with no source time");
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let page = search(SearchQuery {
+                after,
+                limit: Some(3),
+                ..SearchQuery::default()
+            });
+            seen.extend(ids(&page));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3], r#"{"id":"d"}"#);
+    }
+
+    /// INVARIANT: a segment retired locally is read from its archived copy and its records equal
+    /// the local ones with the origin named, a segment held in both places is read once, and an
+    /// archived copy that cannot be read is a named gap, not an empty answer.
+    #[test]
+    fn archived_segments_are_scanned_once_with_their_origin_and_gaps() {
+        let fixture = Fixture::new(config());
+        let first = fixture
+            .store
+            .appender()
+            .append(vec![records(&[br#"{"id":"a"}"#, br#"{"id":"b"}"#], None)])
+            .expect("appended");
+        let sequence = seq(&first);
+        let Fixture { dir, store, .. } = fixture;
+        let query = SearchQuery {
+            fields: vec![text("/id", "b")],
+            ..SearchQuery::default()
+        };
+        let local = store
+            .search(&query, ArchiveScope::NotConfigured)
+            .expect("the local scan runs");
+        store.shutdown().expect("the store shuts down");
+        let archive_root = tempfile::tempdir().expect("a directory");
+        let archive = archive_root.path().join("archive");
+        fs::create_dir(&archive).expect("the archive directory");
+        fs::copy(
+            dir.path().join(sequence.file_name()),
+            archive.join(sequence.file_name()),
+        )
+        .expect("the segment is archived");
+        let store =
+            SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
+        let both = store
+            .search(&query, ArchiveScope::Directory(&archive))
+            .expect("the scan runs");
+        assert_eq!(both.hits.len(), 1, "a second copy is not counted: {both:?}");
+        assert_eq!(both.hits[0].origin, Origin::Local);
+        assert!(both.is_complete());
+        store.shutdown().expect("the store shuts down");
+        fs::remove_file(dir.path().join(sequence.file_name())).expect("retired locally");
+        let store =
+            SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
+        let archived = store
+            .search(&query, ArchiveScope::Directory(&archive))
+            .expect("the scan runs");
+        assert_eq!(archived.hits.len(), 1, "{archived:?}");
+        assert_eq!(archived.hits[0].origin, Origin::Archive);
+        assert_eq!(archived.hits[0].bytes, local.hits[0].bytes);
+        assert_eq!(archived.hits[0].ordinal, local.hits[0].ordinal);
+        assert!(archived.is_complete());
+        fs::write(archive.join(sequence.file_name()), b"not a segment").expect("damaged");
+        let damaged = store
+            .search(&query, ArchiveScope::Directory(&archive))
+            .expect("the scan runs");
+        assert!(damaged.hits.is_empty(), "{damaged:?}");
+        assert!(!damaged.is_complete(), "{damaged:?}");
+        assert_eq!(damaged.gaps[0].sequence, sequence);
+        assert_eq!(damaged.gaps[0].origin, Origin::Archive);
+        let missing = store
+            .search(
+                &query,
+                ArchiveScope::Directory(&archive_root.path().join("absent")),
+            )
+            .expect("the scan runs");
+        assert!(
+            !missing.archive_read && !missing.is_complete(),
+            "{missing:?}"
+        );
+        store.shutdown().expect("the store shuts down");
+    }
+}
