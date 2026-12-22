@@ -24,6 +24,32 @@ does not exist is skipped and counted in the pass's `sources_skipped`. The mecha
 [docs/deployment.md](../docs/deployment.md#deleting-acknowledged-files). A spool is never the only
 copy: the journal keeps each line until it rotates.
 
+## Journal forwarder
+
+`sparrow-journal@system.service` sends the system journal to the daemon under the source
+`journal.system` ([contract](../docs/interfaces.md#systemd-journal-forwarding)). It carries the
+output of every unit on the host except those in `exclude_units`. Before the first start, list there
+every unit whose journal can hold private text: what is sent cannot be recalled. The template carries a
+placeholder in that list, and the forwarder refuses to start until it is replaced. It runs as the daemon's account, because the ingest socket
+refuses the diagnostic mapping that it defines and that account reaches the private socket.
+It starts at the tail of the journal and imports no earlier history. `install.sh` copies the unit;
+the image, the configuration and the start are separate steps:
+
+```bash
+sudo install -m 0755 bin/sparrow-journal-schemaN-REV /usr/local/libexec/sparrow/
+sudo ln -sfn sparrow-journal-schemaN-REV /usr/local/libexec/sparrow/sparrow-journal
+sudo install -m 0640 -g sparrow deploy/config/journal.toml.example /etc/sparrow/journal.toml
+sudo install -m 0644 deploy/systemd/sparrow-journal@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now sparrow-journal@system.service
+```
+
+Edit `exclude_units` in the installed file before the last command. Set `socket` there when the daemon's `data_dir` differs. Once a minute the unit
+logs its counts: `confirmed` rises and `held` is null while it delivers. To stop it, run
+`sudo systemctl disable --now sparrow-journal@system.service`. The cursor and the spool stay in
+`/var/lib/sparrow-journal`, so a later start resumes where it stopped. The daemon needs no restart
+in either direction.
+
 ## Window: first start on an empty segment store
 
 The window starts the installed system daemon, `sparrow.service`, on a new segment store beside the
@@ -104,7 +130,7 @@ lives.
 | `systemd/` | `sparrow.service`, `sparrow-journal@.service`. |
 | `systemd/user/` | User units: `sparrow-ship-files.{service,timer}`, `sparrow-spool@.service`, `katamari-journal-spool.service`, and the `sparrow.service.d/limits.conf` drop-in. |
 | `apparmor/sparrow` | The daemon's AppArmor profile, enforce mode. |
-| `config/` | Templates: server, shipper (`ship-files.toml.example`), watch, sysusers and tmpfiles configuration. |
+| `config/` | Templates: server, shipper (`ship-files.toml.example`), journal forwarder (`journal.toml.example`), watch, sysusers and tmpfiles configuration. |
 | `libexec/` | `sparrow-unit-spool` and `katamari-journal-spool`, the journal spools. |
 | `tests/` | Checks of the deploy scripts that need no host state; each prints PASS or names its failure. |
 
@@ -121,7 +147,7 @@ and over the kept images in `./bin`.
   `deploy/lib.sh` names them for `install.sh` and `uninstall.sh`. Their parent `/mnt/xfs-2/sparrow`
   must be owned by root with group `sparrow` and mode 0750: `systemd-tmpfiles` refuses to create the store
   and intake under a parent that an unprivileged account owns ("unsafe path transition"), and `install.sh`
-  refuses with that reason. An account that needs the parent, such as the operator who runs a user-unit
+  refuses with that reason. An account that needs the parent, such as one that runs a user-unit
   store beside it, gets `setfacl -m u:ACCOUNT:rwx` on it.
 - Sparrow is not real time. It runs ahead of ordinary work on the host: nice -20,
   best-effort IO priority 0, OOM score adjustment -900, real-time scheduling

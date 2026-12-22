@@ -293,7 +293,8 @@ struct Status {
   migrations @53 :List(MigrationStatus);
   # Schema 70: true while the store counters seed. liveRecords, uniquePayloadChunks and
   # uniqueJsonProjections then count only the keys through the `store-counters` watermark;
-  # they are not totals until this is false.
+  # they are not totals until this is false. It stays true on a segment store, whose records
+  # those counters do not include.
   countsPending @54 :Bool;
   # Schema 70: the online backup (#156), removed in #330. The ordinal stays reserved; the daemon
   # always reports phase `unconfigured`, an empty root and no failure.

@@ -838,31 +838,15 @@ under both names is never shipped twice, because each name is matched by one pat
 
 ## Forwarding the systemd journals
 
-`sparrow-journal` runs one forwarder per journal instance. Install the binary, the
-configuration and the user unit, then enable both instances:
+`sparrow-journal@system.service` forwards the system journal as a system unit, under the daemon's
+account. The [deploy guide](../deploy/README.md#journal-forwarder) states how to install, check and
+stop it, and [the interface](interfaces.md#systemd-journal-forwarding) states what it sends and
+what `exclude_units` leaves out. List every unit whose journal can hold private text before the
+first start.
 
-```sh
-install -D -m 0755 target/release/sparrow-journal ~/.local/libexec/sparrow/sparrow-journal
-install -D -m 0600 journal.toml ~/.config/sparrow/journal.toml
-install -D -m 0644 deploy/systemd/sparrow-journal@.service ~/.config/systemd/user/sparrow-journal@.service
-systemctl --user daemon-reload
-systemctl --user enable --now sparrow-journal@system.service sparrow-journal@user.service
-```
-
-The configuration names the private Sparrow socket and the state directory:
-
-```toml
-socket = "/mnt/xfs-2/sparrow/store-live/rpc.sock"
-state_dir = "/home/example/.local/state/sparrow/journal"
-```
-
-The invoking account reads each journal it follows. `journalctl --system` must work for
-the account without `sudo`, or the `system` instance cannot start.
-
-Read the stats line with `journalctl --user -u sparrow-journal@system.service`. Its
-`held` field is `null` when delivery is running. The cursor file in each instance's
-state directory names the last entry the daemon confirmed. The forwarder restarts on
-failure after ten seconds, and it keeps spooling while the daemon is unreachable.
+The cursor file in the instance's state directory names the last entry the daemon confirmed. The
+forwarder restarts on failure after ten seconds, and it keeps spooling while the daemon is
+unreachable.
 
 ## Archive and backups
 

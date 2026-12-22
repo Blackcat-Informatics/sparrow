@@ -64,10 +64,12 @@ if [[ -n $DEST ]]; then
     note "staging: the units' states and the loaded profile are not checked"
 else
     for unit in "${units[@]}"; do
+        # A template has no state of its own; the system instance is the one this host runs.
+        unit=${unit/@.service/@system.service}
         state=$(systemctl is-active "$unit" || true)
         case $state in
             active | activating | deactivating | reloading | refreshing)
-                problems+=("$unit is $state; stop it first (deploy/stop.sh for sparrow.service, systemctl stop for the others)") ;;
+                problems+=("$unit is $state; stop it first (deploy/stop.sh for sparrow.service, systemctl disable --now for the others)") ;;
         esac
     done
     # The account's own user units hold the store and intake as well; a unit that is up would

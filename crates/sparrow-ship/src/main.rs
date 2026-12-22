@@ -33,10 +33,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::create_dir_all(&config.state_dir)?;
     let mut checkpoints = Checkpoints::load(&config.state_dir)?;
-    let client = local.block_on(
-        &runtime,
-        Client::connect_producer(&Endpoint::Unix(config.socket.clone())),
-    )?;
+    let client = local
+        .block_on(
+            &runtime,
+            Client::connect_producer(&Endpoint::Unix(config.socket.clone())),
+        )
+        .map_err(|error| {
+            format!(
+                "cannot connect to the producer socket {} named by {}: {error}",
+                config.socket.display(),
+                path.display()
+            )
+        })?;
     let intake = DaemonIntake::new(&client, &local, &runtime);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let pass = run_pass(&config, &intake, &mut checkpoints, now)?;

@@ -68,7 +68,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "sources_list",
-        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, a page may have no rows and a build object (read and total entries): the capture is still being built, and next_cursor resumes it.",
+        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, a page may have no rows and a build object (read and total entries): the capture is still being built, and next_cursor resumes it. A segment store refuses with UNSUPPORTED; use records_search with a source.",
     ),
     (
         "artifacts_list",
@@ -112,7 +112,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "status",
-        "Read current storage identity, limits, counters and online migrations. While counts is pending, live_records, unique_payload_chunks and unique_json_projections are not totals, and a migration total reads counting.",
+        "Read current storage identity, limits, counters and online migrations. While counts is pending, live_records, unique_payload_chunks and unique_json_projections are not totals; this is permanent on a segment store. A migration total reads counting while its counters seed.",
     ),
     (
         "keys_list",

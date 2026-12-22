@@ -4,8 +4,8 @@
 # The shipper's sources, at ~/.config/sparrow/ship-files.toml for the user unit sparrow-ship-files.service.
 # Each [[source]] is read by its rule and delivered to the daemon's producer socket.
 # state_dir holds the shipper's checkpoints; it is created if absent.
-# ACCOUNT is the account that runs the user units; socket is DATA_DIR/rpc.sock of its server.toml.
-socket = "/home/ACCOUNT/.local/state/sparrow/store/rpc.sock"
+# ACCOUNT is the account that runs the user units; socket is ingest_socket_path of the daemon's server.toml.
+socket = "/run/sparrow-ingest/ingest.sock"
 state_dir = "/home/ACCOUNT/.local/state/sparrow/ship-files"
 max_chunk_bytes = 67108864     # line formats are read and split in windows of 64 MiB, the largest inline request the
                               # production route accepts; a record or document longer than the window is held in its file (see docs/deployment.md)

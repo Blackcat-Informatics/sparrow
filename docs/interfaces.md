@@ -1502,8 +1502,9 @@ own request ID. Retry the same completed export with the original request ID.
 `sparrow-journal --config FILE system|user` follows one systemd journal instance and
 sends each entry to Sparrow through lossless-confirmed delivery. The `system` instance
 writes source `journal.system`, and the `user` instance writes `journal.user`. The
-configuration file is strict TOML with three keys: `socket` and `state_dir`, both
-absolute, and `spool_max_bytes`, the spool budget, which defaults to 1 GiB. Each instance
+configuration file is strict TOML with four keys: `socket` and `state_dir`, both
+absolute, `spool_max_bytes`, the spool budget, which defaults to 1 GiB, and
+`exclude_units`, a list of unit names, which defaults to empty. Each instance
 keeps its spool in `state_dir/<instance>/spool` and its cursor file in
 `state_dir/<instance>/cursor`.
 
@@ -1530,6 +1531,32 @@ prefix that fits, at a UTF-8 boundary for text. The event then carries `message_
 full message). Fields that do not fit are left out and counted. Entries from a
 `sparrow-journal@` unit are not forwarded and are counted as skipped.
 
+Entries of a unit in `exclude_units` are not forwarded and are counted as `excluded`. An
+entry belongs to a unit when `_SYSTEMD_UNIT`, `_SYSTEMD_USER_UNIT`, `COREDUMP_UNIT`,
+`COREDUMP_USER_UNIT`, `OBJECT_SYSTEMD_UNIT` or `OBJECT_SYSTEMD_USER_UNIT` holds that name. One
+`*` in a name stands for any text: `job@*.service` covers every instance of a template, and
+`session-*.scope` every login session. This covers every process in the unit's control group,
+nested groups included, and crash records that name the unit. The service manager's own lines
+about the unit, such as its start and stop, are still forwarded. A name must end in `.service`
+or `.scope` and hold at most one `*`, and a template is written `job@*.service`, not
+`job@.service`. The forwarder refuses to start on any other name, because that name would
+exclude nothing. A misspelled name that meets those rules is accepted
+and excludes nothing, and so does an alias. Take the name from `systemctl show -p Id --value UNIT`,
+and put it in single quotes when it holds a backslash.
+
+The journal cannot name the unit of a process that exits right after it logs. While
+`exclude_units` is not empty, an entry that has neither `_SYSTEMD_UNIT` nor
+`_SYSTEMD_USER_UNIT` is not forwarded, unless its `_TRANSPORT` is `kernel` or `driver`. It is
+counted as `unattributed`.
+
+The configuration is read at start, and entries already in the spool are delivered whatever it
+says. To exclude a unit whose entries may be in the spool, stop the forwarder, rename
+`state_dir/<instance>/spool`, then start it: it reads the journal again from the cursor file
+through the new list. Entries that were delivered already stay in the store. An entry that is
+not forwarded does not move the cursor. After an exclusion is removed, a restart can forward
+that unit's entries from after the last confirmed cursor, so remove it only once the cursor is
+past the last entry that must not be sent.
+
 The forwarder resumes after the spool's accepted cursor. With no spool, it resumes after
 the cursor file. With neither, it starts at the journal's tail, and it does not import
 earlier history. The cursor file holds the daemon's confirmed cursor and is replaced
@@ -1548,7 +1575,8 @@ entry, an entry it cannot map, a refused spool, a held delivery, or the end of t
 the cursor.
 
 Every minute the forwarder writes one JSON line to stderr with the counts since its start:
-`instance`, `read`, `spooled`, `confirmed`, `skipped_own`, `truncated`, `omitted_fields`,
+`instance`, `read`, `spooled`, `confirmed`, `skipped_own`, `excluded`, `unattributed`, `truncated`,
+`omitted_fields`,
 `spool_bytes` and `held`. `held` is `null` or the message of the failure holding the
 delivery.
 
@@ -1847,7 +1875,9 @@ Schema 70 adds two flags. `Status.countsPending` (CLI and MCP `counts`,
 exactly the keys through the `store-counters` watermark, and each migration's
 `done` counts its entries through both its own and the seeding watermark; none
 of them is a total. A pending `total` is 0 on the wire and `counting` in CLI and
-MCP. The `store-counters` migration's `done` and `watermark` report the seeding's
+MCP. On a store that keeps its records in segment files, `countsPending` stays true:
+the three counters do not include the segment records, so they are never totals there,
+while each migration's `total` is exact once seeding ends. The `store-counters` migration's `done` and `watermark` report the seeding's
 progress. Status answers from the seeding checkpoint and never counts the
 unseeded keys, so its cost is the same at any store size. A query-only
 daemon never runs a page, so its counts stay pending until a writable daemon
@@ -4580,7 +4610,9 @@ and MCP `sources_list`. Its optional exact `source` intake key, `cursor`,
 `page_size` and `scan_budget` bind one immutable source capture. CLI uses
 `--source`, `--cursor`, `--page-size` and `--scan-budget`. Store and current
 schema are required on the wire; watch declarations come from the daemon's
-watch owner, never from RPC callers. Older schemas refuse with `UNSUPPORTED`.
+watch owner, never from RPC callers. Older schemas refuse with `UNSUPPORTED`. So does
+a store that keeps its records in segment files, because its per-source counters do not
+include them; `records` with a `source` answers from the segments.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF
@@ -5648,7 +5680,15 @@ input refusal or an uncertain receipt retains the prefix on disk.
 Connection and discovery failures retry on backoff and appear in
 `last_transient_failure`. A permanent refusal or store replacement stops
 transmission until an explicit retry or rebind. `stats().held` identifies
-the cause and `spool.next_batch` identifies the request. Local intake
+the cause and `spool.next_batch` identifies the request. A spool bound to a
+replaced store holds until it is rebound, or until the producer is stopped and
+its spool directory renamed, which leaves the held events undelivered in the
+renamed directory. Never remove or rename the directory under a running
+producer: later events would be acknowledged and lost. The producer logs one
+`error` line when a hold begins, naming the cause, the spool directory and the
+remedy for that cause; for a replaced store the cause names both stores. A retry
+that meets the same refusal logs nothing further, and a different refusal is
+logged as a new hold. Local intake
 continues while space remains. Inspect the spool statistics for byte
 and segment counts, progress, pending cleanup, oldest event time and sealed
 batch number. `retry_held()` wakes the sender after remediation.

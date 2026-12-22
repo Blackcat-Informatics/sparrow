@@ -17,6 +17,17 @@ pub const MAX_ENTRY_BYTES: usize = 1 << 20;
 pub const EVENT_NAME: &str = "journal_entry";
 /// Prefix of the forwarder's own unit instances, whose entries are never forwarded.
 const OWN_UNIT_PREFIX: &str = "sparrow-journal@";
+/// Fields that name the unit whose process wrote an entry, or whose process an entry
+/// describes. A crash record is written by another unit and carries the crashed process's
+/// command line, so its unit counts as well.
+const UNIT_FIELDS: [&str; 6] = [
+    "_SYSTEMD_UNIT",
+    "_SYSTEMD_USER_UNIT",
+    "COREDUMP_UNIT",
+    "COREDUMP_USER_UNIT",
+    "OBJECT_SYSTEMD_UNIT",
+    "OBJECT_SYSTEMD_USER_UNIT",
+];
 
 /// One field of a journal entry. `binary` records the export encoding, not the content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +68,16 @@ impl JournalField {
     }
 }
 
+/// Whether `pattern` names `unit`. One `*` in the pattern stands for any text.
+fn names_unit(pattern: &str, unit: &[u8]) -> bool {
+    match pattern.split_once('*') {
+        Some((head, tail)) => unit
+            .strip_prefix(head.as_bytes())
+            .is_some_and(|rest| rest.ends_with(tail.as_bytes())),
+        None => pattern.as_bytes() == unit,
+    }
+}
+
 /// One complete journal entry in stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalEntry {
@@ -75,6 +96,27 @@ impl JournalEntry {
     #[must_use]
     pub fn fields(&self) -> &[JournalField] {
         &self.fields
+    }
+
+    /// Whether the entry was written by, or describes a process of, one of `units`. One `*` in a
+    /// name stands for any text. The service manager's own lines about a unit are not matched.
+    #[must_use]
+    pub fn belongs_to(&self, units: &[String]) -> bool {
+        self.fields.iter().any(|field| {
+            UNIT_FIELDS.contains(&field.name())
+                && units.iter().any(|unit| names_unit(unit, field.bytes()))
+        })
+    }
+
+    /// Whether the entry's writer is known: it names a unit, or the kernel or the journal itself
+    /// wrote it. The journal cannot name the unit of a process that exits right after it logs.
+    #[must_use]
+    pub fn is_attributed(&self) -> bool {
+        self.fields.iter().any(|field| match field.name() {
+            "_SYSTEMD_UNIT" | "_SYSTEMD_USER_UNIT" => true,
+            "_TRANSPORT" => matches!(field.bytes(), b"kernel" | b"driver"),
+            _ => false,
+        })
     }
 
     /// The first field with this name.
@@ -769,6 +811,46 @@ mod tests {
             ("_SYSTEMD_USER_UNIT", "sparrow-journal@user.service"),
         ]);
         assert_eq!(map_entry(&own, "journal.user"), Ok(Mapping::OwnUnit));
+    }
+
+    /// INVARIANT: an excluded unit's output and its crash records are recognized by unit
+    /// name or by a name with `*`; another unit's entries never are.
+    #[test]
+    fn excluded_unit_is_recognized_in_output_and_crash_records() {
+        let excluded = ["model.service".to_owned(), "job@*.service".to_owned()];
+        for (field, unit, expected) in [
+            ("_SYSTEMD_UNIT", "model.service", true),
+            ("_SYSTEMD_USER_UNIT", "model.service", true),
+            ("COREDUMP_UNIT", "model.service", true),
+            ("OBJECT_SYSTEMD_UNIT", "model.service", true),
+            ("_SYSTEMD_UNIT", "model.service.d", false),
+            ("_SYSTEMD_UNIT", "job@7-a.service", true),
+            ("_SYSTEMD_UNIT", "job.service", false),
+            ("_SYSTEMD_UNIT", "otherjob@7.service", false),
+            ("UNIT", "model.service", false),
+            ("MESSAGE", "model.service", false),
+        ] {
+            let subject = entry(&[("__CURSOR", "c5"), (field, unit)]);
+            assert_eq!(subject.belongs_to(&excluded), expected, "{field}={unit}");
+        }
+    }
+
+    /// INVARIANT: an entry counts as attributed only through a field the journal itself sets, so
+    /// a sender cannot claim it; the kernel's own lines name no unit and still count.
+    #[test]
+    fn entry_without_a_known_writer_is_not_attributed() {
+        for (field, value, expected) in [
+            ("_SYSTEMD_UNIT", "app.service", true),
+            ("_SYSTEMD_USER_UNIT", "app.service", true),
+            ("_TRANSPORT", "kernel", true),
+            ("_TRANSPORT", "syslog", false),
+            ("_TRANSPORT", "audit", false),
+            ("SYSLOG_IDENTIFIER", "kernel", false),
+            ("UNIT", "app.service", false),
+        ] {
+            let subject = entry(&[("__CURSOR", "c6"), (field, value)]);
+            assert_eq!(subject.is_attributed(), expected, "{field}={value}");
+        }
     }
 
     /// INVARIANT: an entry over the event bound keeps its fixed fields, reports the cut, and
