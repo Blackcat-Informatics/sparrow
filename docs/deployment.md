@@ -379,6 +379,53 @@ to the account that began it; another account's attempt to continue it is
 refused with `PERMISSION_DENIED`. A query-only daemon refuses
 `ingest_socket_path`.
 
+### Query-only group socket
+
+An account that investigates logs reads the store through a third Unix socket,
+without root and without a secret. The socket serves every read of the private
+socket: record search, context, `sources`, `status` and live tail. It refuses
+each write and administrative operation with `PERMISSION_DENIED`. Its members
+read every record in the store, whatever its source. `importGet` names no
+producer class here, so it is refused for a source that a `[[source_bindings]]`
+rule covers.
+
+1. `deploy/install.sh` creates the group `sparrow-query` and the directory
+   `/run/sparrow-query`, owned by `sparrow` with mode 2750. Add each account:
+
+   ```bash
+   sudo usermod -aG sparrow-query ACCOUNT
+   ```
+
+   The account logs in again for the membership to apply.
+
+2. Set the keys above the first table in `server.toml` and restart:
+
+   ```toml
+   query_socket_path = "/run/sparrow-query/query.sock"
+   query_socket_gid = 1002          # getent group sparrow-query | cut -d: -f3
+   max_query_connections = 16       # optional; 1..256, default 16
+   ```
+
+3. Query the store as that account:
+
+   ```bash
+   sparrow /run/sparrow-query/query.sock records --text "connection refused"
+   ```
+
+The directory and the socket obey the rules of the ingest socket, with
+`query_socket_gid`. The two sockets have different paths. The daemon journals
+the socket, its group and its ceiling at start; `status` does not list them.
+`max_query_connections` is a ceiling separate from those of the other sockets.
+Reads on this socket share `max_concurrent_requests` with every other
+operation. A query-only daemon and a no-intake daemon accept
+`query_socket_path`.
+
+The socket holds at most 16 live tails open over all its connections, and refuses
+the next with a retryable `RESOURCE_LIMIT`.
+
+An image without this socket refuses a configuration that names its keys.
+Remove the three keys before rolling back to such an image.
+
 Validate the unit files, and their security exposure, without loading them.
 Before `install.sh` has run, `verify` reports that
 `/usr/local/libexec/sparrow/sparrowd` is missing; that line is expected, and
@@ -642,8 +689,8 @@ a file, or for a `daily` source at the next pass.
 The daemon's consume watches remain: a consume watch owns its root and deletes each file after
 publication, so never make a producer's own directory a consume root. No shipper in this
 repository writes to a consume root. `sparrowd` refuses a consume or tail watch root that equals,
-contains or lies inside `data_dir`, `socket_path`, `ingest_socket_path` or `archive.dir`, naming
-the watch and both paths. It applies the rule to the `consume` seeds in `server.toml` when it loads
+contains or lies inside `data_dir`, `socket_path`, `ingest_socket_path`, `query_socket_path` or
+`archive.dir`, naming the watch and both paths. It applies the rule to the `consume` seeds in `server.toml` when it loads
 them, to the stored catalog at startup, and to every `watch put`. The check is lexical.
 `server.toml` names no log file, so the daemon cannot check where its standard error is redirected;
 keep any such file outside every watch root. The consume worker moves a file the daemon refuses at

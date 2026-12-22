@@ -32,7 +32,7 @@ use sparrow_core::{
     Delivery, Error, QueryAlternatives, SegmentStore, Subscription, TailFilter, TailFlush,
     TailMatcher, TailSeverity,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -46,22 +46,66 @@ use crate::{
 const DEFAULT_CAPACITY: usize = 65_536;
 /// The most records a follow may ask to hold.
 const MAX_CAPACITY: usize = 1_048_576;
+/// The follows the query socket holds open at once, over all its connections. Each is one thread
+/// and up to 64 MiB of queued records, so its group cannot use up the daemon's threads.
+const MAX_QUERY_SOCKET_FOLLOWS: usize = 16;
 
-#[derive(Default)]
 struct Counters {
     active: AtomicU32,
     /// Records any follow lost, added by the store as each is dropped.
     dropped: Arc<AtomicU64>,
+    /// One permit for each follow the query socket may still open.
+    query_socket: Arc<Semaphore>,
 }
 
-/// What `status` reports of the follows since the daemon started; clones share it.
-#[derive(Clone, Default)]
-pub(crate) struct FollowStats(Arc<Counters>);
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            active: AtomicU32::default(),
+            dropped: Arc::default(),
+            query_socket: Arc::new(Semaphore::new(MAX_QUERY_SOCKET_FOLLOWS)),
+        }
+    }
+}
 
-impl FollowStats {
+/// The daemon's follows since it started: what `status` reports, and how many the query socket
+/// may open. Clones share both.
+#[derive(Clone, Default)]
+pub(crate) struct Follows {
+    counters: Arc<Counters>,
+    through_query_socket: bool,
+}
+
+impl Follows {
+    /// The same follows as a query-socket connection opens them, under that socket's limit.
+    pub(crate) fn through_query_socket(self) -> Self {
+        Self {
+            through_query_socket: true,
+            ..self
+        }
+    }
+
     pub(crate) fn encode(&self, mut out: wire::tail_follow_status::Builder<'_>) {
-        out.set_active(self.0.active.load(Ordering::Relaxed));
-        out.set_dropped_records(self.0.dropped.load(Ordering::Relaxed));
+        out.set_active(self.counters.active.load(Ordering::Relaxed));
+        out.set_dropped_records(self.counters.dropped.load(Ordering::Relaxed));
+    }
+
+    /// The place a new follow takes under the query socket's limit; other sockets have none.
+    fn place(&self) -> Result<Option<OwnedSemaphorePermit>, Error> {
+        if !self.through_query_socket {
+            return Ok(None);
+        }
+        Arc::clone(&self.counters.query_socket)
+            .try_acquire_owned()
+            .map(Some)
+            .map_err(|_| {
+                Error::new(
+                    "RESOURCE_LIMIT",
+                    format!(
+                        "the query socket already holds {MAX_QUERY_SOCKET_FOLLOWS} live tails, its limit; retry when one ends"
+                    ),
+                )
+            })
     }
 }
 
@@ -148,13 +192,13 @@ enum Event {
 /// closes, which releases the forwarding thread, and the follow leaves the count.
 struct Running {
     subscription: Arc<Subscription>,
-    stats: FollowStats,
+    follows: Follows,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.subscription.close();
-        self.stats.0.active.fetch_sub(1, Ordering::Relaxed);
+        self.follows.counters.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -196,22 +240,27 @@ impl Drop for Handle {
 ///
 /// # Errors
 /// Returns the store's error when it refuses the capacity, and `RESOURCE_LIMIT` when the
-/// forwarding thread cannot start.
+/// query socket is at its limit or the forwarding thread cannot start.
 pub(crate) fn follow(
     segments: &SegmentStore,
-    stats: &FollowStats,
+    follows: &Follows,
     matcher: TailMatcher,
     capacity: usize,
     callback: wire::tail_callback::Client,
 ) -> Result<wire::tail_follow::Client, Error> {
+    let place = follows.place()?;
     let subscription =
-        Arc::new(segments.subscribe_counting(capacity, Arc::clone(&stats.0.dropped))?);
+        Arc::new(segments.subscribe_counting(capacity, Arc::clone(&follows.counters.dropped))?);
     let (events, mut inbox) = mpsc::channel(1);
     let forwarder = std::thread::Builder::new()
         .name("tail-follow".into())
         .spawn({
             let subscription = Arc::clone(&subscription);
-            move || forward(&subscription, matcher, &events)
+            move || {
+                // The place is free again only when this thread has ended.
+                let _place = place;
+                forward(&subscription, matcher, &events);
+            }
         });
     if let Err(error) = forwarder {
         subscription.close();
@@ -220,10 +269,10 @@ pub(crate) fn follow(
             format!("the live tail forwarder did not start: {error}"),
         ));
     }
-    stats.0.active.fetch_add(1, Ordering::Relaxed);
+    follows.counters.active.fetch_add(1, Ordering::Relaxed);
     let running = Running {
         subscription: Arc::clone(&subscription),
-        stats: stats.clone(),
+        follows: follows.clone(),
     };
     let cancel = CancellationToken::new();
     tokio::task::spawn_local({

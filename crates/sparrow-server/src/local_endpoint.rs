@@ -8,9 +8,10 @@
 //! on each of its one-second observations ([`LocalEndpoint::restore_name`]) and binds it again.
 //! The rules that apply when the daemon starts apply then too: a name that another listener
 //! answers on, or that is not a socket, is preserved, and a socket name is replaced only once a
-//! refused connection proves it dead. The ingest socket's directory, group and mode are checked
+//! refused connection proves it dead. A group socket's directory, group and mode are checked
 //! again on every bind.
 
+use crate::group_socket::{self, GroupRole};
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -24,8 +25,8 @@ use std::{
 enum Kind {
     /// The private socket inside the store directory, mode 0660.
     Private,
-    /// The ingest socket in its checked setgid directory, owned by this group.
-    Ingest { gid: u32 },
+    /// A group socket in its checked setgid directory, owned by this group.
+    Group { role: GroupRole, gid: u32 },
 }
 
 /// A Unix socket the daemon listens on, and the name it is reachable by.
@@ -55,15 +56,15 @@ impl LocalEndpoint {
         Self::bound(path, Kind::Private)
     }
 
-    /// The ingest socket: a checked setgid directory outside the store, and a socket that
+    /// A group socket: a checked setgid directory outside the store, and a socket that
     /// inherited its group and carries mode 0660. A mismatch fails startup.
     ///
     /// # Errors
     /// A directory or socket that fails its checks, a live or unproven listener on the name,
     /// or a bind failure.
-    pub async fn bind_ingest(path: &Path, gid: u32) -> io::Result<Self> {
+    pub async fn bind_group(role: GroupRole, path: &Path, gid: u32) -> io::Result<Self> {
         recover_stale(path).await?;
-        Self::bound(path, Kind::Ingest { gid })
+        Self::bound(path, Kind::Group { role, gid })
     }
 
     /// Bind the free name `path` and give it the mode and group `kind` requires.
@@ -147,25 +148,25 @@ impl LocalEndpoint {
     }
 }
 
-/// Bind the free name `path` for `kind` and return the listener and the name's identity. An
-/// ingest name that fails its group or mode check is removed again.
+/// Bind the free name `path` for `kind` and return the listener and the name's identity. A
+/// group socket name that fails its group or mode check is removed again.
 fn bind_name(path: &Path, kind: Kind) -> io::Result<(tokio::net::UnixListener, (u64, u64))> {
-    if let Kind::Ingest { gid } = kind {
+    if let Kind::Group { role, gid } = kind {
         let directory = path
             .parent()
-            .ok_or_else(|| io::Error::other("ingest socket path has no directory"))?;
-        crate::ingest_socket::check_directory(directory, rustix::process::geteuid().as_raw(), gid)?;
+            .ok_or_else(|| io::Error::other("group socket path has no directory"))?;
+        group_socket::check_directory(role, directory, rustix::process::geteuid().as_raw(), gid)?;
     }
     let listener = tokio::net::UnixListener::bind(path)?;
     let identity = socket_identity(path)?;
     let checked = match kind {
         // Members of the daemon's group connect; data_dir (0710) admits no one else.
         Kind::Private => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)),
-        Kind::Ingest { gid } => std::fs::set_permissions(
+        Kind::Group { role, gid } => std::fs::set_permissions(
             path,
-            std::fs::Permissions::from_mode(crate::ingest_socket::SOCKET_MODE),
+            std::fs::Permissions::from_mode(group_socket::SOCKET_MODE),
         )
-        .and_then(|()| crate::ingest_socket::check_socket(path, gid)),
+        .and_then(|()| group_socket::check_socket(role, path, gid)),
     };
     if let Err(error) = checked {
         return Err(cleanup_rejected_socket(path, identity, error));
@@ -328,7 +329,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
         let gid = std::fs::symlink_metadata(&path).unwrap().gid();
         let validation =
-            crate::ingest_socket::check_socket(&path, gid.wrapping_add(1)).unwrap_err();
+            group_socket::check_socket(GroupRole::Ingest, &path, gid.wrapping_add(1)).unwrap_err();
         let original = validation.to_string();
         let error = cleanup_rejected_socket(&path, identity, validation);
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);

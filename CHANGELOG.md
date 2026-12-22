@@ -9,6 +9,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Added
 
+- A query-only Unix socket for one group: `query_socket_path`, `query_socket_gid` and
+  `max_query_connections`. Its members read the store without root, and every write and
+  administrative operation is refused with `PERMISSION_DENIED`. The socket holds at most 16
+  live tails open. `install.sh` creates the
+  `sparrow-query` group and the socket's directory.
 - A segment store keeps a receipt sidecar per segment that records, for each batch, its
   request identifier, the digest of its bytes and the producer attempt where the producer
   stream supplied one. `payloadLookup` on a segment store finds a batch by payload id,

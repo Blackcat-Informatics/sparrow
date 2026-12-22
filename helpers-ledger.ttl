@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/fed3bc8373b98fa6ae61a864206a5d6d4e9d82723f15c6954e8d9351c8a33815>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/1015eeb19c27c82232b6bed3842c88cc7e2eb1e154899e5ccb8f9e4c5b05fba3>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/1> .
@@ -1963,9 +1963,9 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/fed3bc8373b98f
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::intake::fence" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::rdf_index::intake_metadata" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::writer_format::enable_intake" .
-<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::ingest_socket::IngestSocket::admit" .
-<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::ingest_socket::check_directory" .
-<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::ingest_socket::check_socket" .
+<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::group_socket::GroupSocket::admit" .
+<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::group_socket::check_directory" .
+<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::group_socket::check_socket" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::rpc::Rpc::import_work" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::rpc::Rpc::with_peer" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(peer_credentials_elsewhere|record_caller_identity_elsewhere)$" .
@@ -1974,8 +1974,8 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/fed3bc8373b98f
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: ingest socket and core graph vocabulary; docs/deployment.md: ingest-only group socket." .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#summary> "One intake owner: the ingest socket reads SO_PEERCRED on accept under its own ceiling, the connection's Rpc carries the credential into every ingest and import call, imports bind the importBegin uid, and the store records intake in catalogs and as sp:intakeEndpoint and sp:peerUid/Gid/Pid metadata facts behind one writer fence." .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/src/storage/writer_format.rs" .
+<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/group_socket.rs" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/ingest_gate.rs" .
-<#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/src/ingest_socket.rs" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_consume.rs" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_ingest.rs" .
 <#job/ingest-socket-intake-provenance> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_producer.rs" .
@@ -2587,7 +2587,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/fed3bc8373b98f
 <#job/owned-anonymous-query-observer> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-test-support/src/lib.rs" .
 <#job/owned-local-endpoint> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/owned-local-endpoint> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
-<#job/owned-local-endpoint> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::local_endpoint::LocalEndpoint::bind_ingest" .
+<#job/owned-local-endpoint> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::local_endpoint::LocalEndpoint::bind_group" .
 <#job/owned-local-endpoint> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::local_endpoint::LocalEndpoint::bound" .
 <#job/owned-local-endpoint> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::local_endpoint::LocalEndpoint::rebind" .
 <#job/owned-local-endpoint> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_server::local_endpoint::LocalEndpoint::remove_name" .

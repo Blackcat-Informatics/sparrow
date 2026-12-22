@@ -322,6 +322,56 @@ async fn ingest_socket_refuses_reads_and_administration() {
         .await;
 }
 
+/// INVARIANT: the query socket answers a record search and refuses a write and an
+/// administrative operation with `PERMISSION_DENIED`, storing nothing, while the private socket
+/// of the same daemon still accepts the write.
+#[tokio::test(flavor = "current_thread")]
+async fn the_query_socket_reads_records_and_refuses_writes_and_administration() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let config = write_server_config(dir.path(), &data, &socket);
+            let query = configure_query_socket(dir.path(), &config);
+            let daemon = start(&config, &socket).await;
+            let payload = dir.path().join("payload.log");
+            std::fs::write(&payload, "held once\n").unwrap();
+            let ingest = |request: &str| {
+                ["ingest", request, "app", "log", payload.to_str().unwrap()].map(str::to_owned)
+            };
+            cli(&socket, &ingest("first").each_ref().map(String::as_str));
+
+            let found = cli(&query, &["records", "--text", "held once"]);
+            assert_eq!(found["rows"].as_array().unwrap().len(), 1, "{found:?}");
+
+            let reader = sparrow_client::Client::connect(&query).await.unwrap();
+            let refused = sparrow_access::run_cli(&reader, &ingest("second"))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "PERMISSION_DENIED");
+            let gate = reader.capability();
+            let retire = gate
+                .watch_claim_retire_request()
+                .send()
+                .promise
+                .await
+                .unwrap();
+            assert_eq!(
+                rpc_error_code(retire.get().unwrap().get_result().unwrap()),
+                "PERMISSION_DENIED"
+            );
+            let live = |status: &purrdf_lex::json::Value| {
+                status["live_records"].as_str().unwrap().to_owned()
+            };
+            assert_eq!(live(&cli(&query, &["status"])), "1");
+            cli(&socket, &ingest("second").each_ref().map(String::as_str));
+            assert_eq!(live(&cli(&query, &["status"])), "2");
+            drop(daemon);
+        })
+        .await;
+}
+
 /// INVARIANT (#246): ingest connections have their own ceiling, and a producer over it is not
 /// reset: it connects, waits in the kernel backlog and is served when a slot frees, while a
 /// private-socket CLI connection is served at once. The wait is counted in status.

@@ -3656,6 +3656,9 @@ that capability or releasing it ends the follow, as does a failing callback. End
 cancels the callback task even while a delivery is outstanding, so a stalled callback
 does not keep the follow. An instance with no segment store answers `UNSUPPORTED`, and
 the producer-only endpoints refuse the method. The daemon subscribes once per follow.
+The query socket holds at most 16 follows open over all its connections and refuses the
+next with a retryable `RESOURCE_LIMIT`. A follow that ends frees its place. The private
+socket has no such limit.
 
 The follow's buffer is the store's subscription, bounded by `capacity` records and by
 64 MiB of queued record bytes, the default bound on the record bytes in the writer's queue.
@@ -4018,6 +4021,17 @@ reports the path, group, ceiling, active connections and refused connections,
 which now counts only a peer whose credentials the kernel cannot report; a peer
 over the ceiling waits (see Admission waits).
 
+The query socket (`query_socket_path` and `query_socket_gid`) serves the reads of
+the private socket to the members of one group. It refuses every operation that
+a query-only daemon refuses, with `PERMISSION_DENIED`, on a daemon in any mode,
+and stores nothing. A new operation is refused there until it is classified as a
+read. The socket offers no CHAP session and refuses `authChallenge` and
+`authenticate` with `UNSUPPORTED`. A connection whose uid, gid and pid the kernel
+cannot report is refused and logged. Its connections have their own ceiling,
+`max_query_connections` (1..256, default 16), and use the Unix RPC connection
+deadlines. `Status` has no field for this socket, and `Status.queryOnly` states the
+daemon's mode, not the socket's.
+
 ### Intake transports
 
 Five transports can admit log bytes. Each is off until its configuration key is
@@ -4177,7 +4191,7 @@ Three limits that used to refuse at once now wait, and every wait is counted.
   total capacity and the anonymous threshold. `status.importJournals` reports
   the same limits plus active rows, including cancelled and published journals
   that still occupy a slot before reclamation.
-- Connection ceilings. The private socket and ingest socket each acquire a
+- Connection ceilings. The private, ingest and query sockets each acquire a
   slot before accepting. A peer over its ceiling waits in the kernel listen
   backlog until a connection ends and releases a slot. Public RPC TCP accepts
   independently. [RPC connection admission and leases](#rpc-connection-admission-and-leases)

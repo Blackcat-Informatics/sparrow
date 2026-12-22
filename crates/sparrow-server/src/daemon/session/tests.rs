@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::daemon::recovery;
+use crate::group_socket::{GroupRole, GroupSocket};
 use sparrow_client::{Client, DurabilityWatermark, Error as ClientError};
 use std::{
     cell::Cell,
@@ -50,8 +51,10 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
     fs::set_permissions(&ingest_dir, fs::Permissions::from_mode(0o2750)).unwrap();
     let gid = fs::metadata(&ingest_dir).unwrap().gid();
     let ingest_path = ingest_dir.join("rpc.sock");
-    let ingest = LocalEndpoint::bind_ingest(&ingest_path, gid).await.unwrap();
-    let producer_socket = crate::ingest_socket::IngestSocket::new(ingest_path.clone(), gid, 8);
+    let ingest = LocalEndpoint::bind_group(GroupRole::Ingest, &ingest_path, gid)
+        .await
+        .unwrap();
+    let producer_socket = GroupSocket::new(GroupRole::Ingest, ingest_path.clone(), gid, 8);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let secret = dir.path().join("tcp.secret");
@@ -60,6 +63,7 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
     let sockets = Sockets {
         private: &private,
         ingest: Some((&ingest, &producer_socket)),
+        query: None,
         tcp: Some((&listener, sparrow_client::TcpSecret::read(&secret).unwrap())),
     };
     let names = || {

@@ -247,6 +247,27 @@ pub(crate) fn configure_ingest_socket(
     (socket, gid)
 }
 
+/// Add a query socket for the test user's own group to `config`, in its own setgid 2750
+/// directory. Returns the socket path.
+pub(crate) fn configure_query_socket(root: &Path, config: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = root.join("query");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o2750)).unwrap();
+    let gid = std::fs::metadata(&directory).unwrap().gid();
+    let socket = directory.join("query.sock");
+    let base = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        config,
+        format!(
+            "query_socket_path = \"{}\"\nquery_socket_gid = {gid}\n{base}",
+            socket.display()
+        ),
+    )
+    .unwrap();
+    socket
+}
+
 /// Start the daemon and return once its ingest socket is bound. `start` returns when the private
 /// RPC socket accepts, and `sparrowd` binds the ingest socket after that (see `main.rs`), so a
 /// connect straight after `start` can find no ingest socket (#347). Status is served only after

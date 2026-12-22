@@ -47,6 +47,10 @@ profile sparrow flags=(attach_disconnected) {
   /run/sparrow-ingest/ r,
   /run/sparrow-ingest/ingest.sock rw,
 
+  # The query socket in the setgid directory made by tmpfiles.
+  /run/sparrow-query/ r,
+  /run/sparrow-query/query.sock rw,
+
   # Consume roots: discovery, the claim (a rename into .sparrow-inflight), its lock and deletion.
   /mnt/xfs-2/sparrow/intake-live/ r,
   /mnt/xfs-2/sparrow/intake-live/** rwk,

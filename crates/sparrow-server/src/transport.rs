@@ -127,6 +127,8 @@ pub enum Access {
     /// The group-accessible ingest socket: producer operations only, each recording this
     /// kernel-reported caller in the provenance of the evidence it creates.
     IngestSocket(sparrow_core::PeerCredential),
+    /// The group-accessible query socket: every read, and no write or administrative operation.
+    QuerySocket,
 }
 
 /// Established connections close after this much read inactivity.
@@ -290,6 +292,7 @@ where
                     crate::tcp_gate::AnonymousTcp::new(secret, peer),
                 ))
             }
+            Access::QuerySocket => rpc.into_query_client(),
             Access::IngestSocket(credential) => {
                 capnp_rpc::new_client(crate::ingest_gate::IngestGate::new(
                     rpc.with_peer(credential),
