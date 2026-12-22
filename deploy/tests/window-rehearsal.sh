@@ -149,6 +149,7 @@ daemon_previous=absent
 cli_link=sparrow-schema$schema-old
 cli_previous=absent
 cli_path=$libexec/sparrow
+images=absent
 RECORD
 cd "$root"
 sh deploy/window-revert.sh --rev "$rev" >"$work/revert.out" 2>&1 || { cat "$work/revert.out" >&2; fail way-back "the revert failed"; }
