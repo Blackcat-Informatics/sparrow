@@ -305,16 +305,16 @@ through the ingest-only group socket below, not this socket.
 ### Syslog TCP listener install steps
 
 A `[[syslog]]` listener with `transport = "tcp"` keeps the frames it holds at a stop in
-`/var/lib/sparrow/syslog-spill`, beside the store: a frame the store still refuses for pressure when the
+`/mnt/xfs-2/sparrow/syslog-spill`, beside the store: a frame the store still refuses for pressure when the
 daemon stops is written there and published at the next start (`docs/interfaces.md`, syslog TCP).
 The shipped unit, profile and tmpfiles entry do not grant that directory, so the host needs these
 steps before the first such listener is configured, and the daemon refuses to start with an error
 naming the directory when it cannot write there:
 
-1. Add `d /var/lib/sparrow/syslog-spill 0700 sparrow sparrow -` to `/etc/tmpfiles.d/sparrow.conf` and run
+1. Add `d /mnt/xfs-2/sparrow/syslog-spill 0700 sparrow sparrow -` to `/etc/tmpfiles.d/sparrow.conf` and run
    `systemd-tmpfiles --create sparrow.conf`.
-2. Add `/var/lib/sparrow/syslog-spill` to the unit's `ReadWritePaths=` and run `systemctl daemon-reload`.
-3. Add `/var/lib/sparrow/syslog-spill/ rw,` and `/var/lib/sparrow/syslog-spill/** rwk,` to
+2. Add `/mnt/xfs-2/sparrow/syslog-spill` to the unit's `ReadWritePaths=` and run `systemctl daemon-reload`.
+3. Add `/mnt/xfs-2/sparrow/syslog-spill/ rw,` and `/mnt/xfs-2/sparrow/syslog-spill/** rwk,` to
    `/etc/apparmor.d/sparrow` and reload the profile with `apparmor_parser -r`.
 4. Restart the daemon on the new unit.
 

@@ -38,7 +38,6 @@ profile sparrow flags=(attach_disconnected) {
   /run/sparrow-manual/* r,
 
   # The store and its socket: RocksDB files, the exclusive LOCK, the WAL and manifests.
-  /var/lib/sparrow/ r,
   /mnt/xfs-2/ r,
   /mnt/xfs-2/sparrow/ r,
   /mnt/xfs-2/sparrow/store-live/ rw,

@@ -21,6 +21,12 @@ SPARROW_CONFIG=${SPARROW_CONFIG:-/etc/sparrow/server.toml}
 SPARROW_BIN=${SPARROW_BIN:-$REPO_DIR/bin}
 LIBEXEC=$SPARROW_PREFIX/libexec/sparrow
 CLI_LINK=$SPARROW_PREFIX/bin/sparrow
+# The system unit's store and intake, on the state volume. The unit, the AppArmor profile and
+# config/tmpfiles-sparrow.conf name the same paths. install.sh and uninstall.sh read them.
+# shellcheck disable=SC2034
+STORE_DIR=/mnt/xfs-2/sparrow/store-live
+# shellcheck disable=SC2034
+INTAKE_DIR=/mnt/xfs-2/sparrow/intake-live
 # The daemon takes up to TimeoutStopSec (120 s) to drain; startup can wait longer for disk space.
 READY_SECONDS=${SPARROW_READY_SECONDS:-120}
 
