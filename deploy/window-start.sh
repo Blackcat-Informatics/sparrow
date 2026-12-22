@@ -164,6 +164,12 @@ fi
 	echo "cli_link=$(link_target "$libexec/sparrow")"
 	echo "cli_previous=$(link_target "$libexec/sparrow.previous")"
 	echo "cli_path=$(link_target "$cli_link")"
+	# Images deploy/install.sh placed before the window are kept by the way back.
+	if [ -e "$libexec/$(basename -- "$daemon")" ] || [ -e "$libexec/$(basename -- "$cli")" ]; then
+		echo "images=present"
+	else
+		echo "images=absent"
+	fi
 } >"$record"
 started=1
 pass "recorded the pre-window state in $record"

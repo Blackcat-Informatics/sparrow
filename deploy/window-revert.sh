@@ -36,8 +36,10 @@ daemon_previous=$(field daemon_previous)
 cli_link_before=$(field cli_link)
 cli_previous=$(field cli_previous)
 cli_path=$(field cli_path)
+images=$(field images)
 case $user_unit in yes | no) ;; *) echo "error: $record lacks user_unit; nothing was stopped" >&2; exit 1 ;; esac
 case $config in present | absent) ;; *) echo "error: $record lacks config; nothing was stopped" >&2; exit 1 ;; esac
+case $images in present | absent) ;; *) echo "error: $record lacks images; nothing was stopped" >&2; exit 1 ;; esac
 for value in "$daemon_link" "$daemon_previous" "$cli_link_before" "$cli_previous" "$cli_path"; do
 	[ -n "$value" ] || { echo "error: $record is incomplete; nothing was stopped" >&2; exit 1; }
 done
@@ -79,12 +81,17 @@ restore_link "$libexec/sparrow.previous" "$cli_previous"
 restore_link "$cli_link" "$cli_path"
 echo "PASS links restored"
 
-# The candidate images are the window's own installs, named for this revision.
-for image in "$libexec"/sparrowd-schema*-"$rev" "$libexec"/sparrow-schema*-"$rev"; do
-	[ -e "$image" ] || continue
-	$SUDO rm -f -- "$image"
-done
-echo "PASS candidate images removed"
+# The candidate images are removed only when the window installed them; images deploy/install.sh
+# placed before the window stay, so the restored links keep their targets.
+if [ "$images" = absent ]; then
+	for image in "$libexec"/sparrowd-schema*-"$rev" "$libexec"/sparrow-schema*-"$rev"; do
+		[ -e "$image" ] || continue
+		$SUDO rm -f -- "$image"
+	done
+	echo "PASS candidate images removed"
+else
+	echo "PASS candidate images kept: installed before the window"
+fi
 
 if [ "$config" = present ]; then
 	$SUDO rm -f -- "$backup"
