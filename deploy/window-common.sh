@@ -12,6 +12,8 @@ SUDO=${SPARROW_WINDOW_SUDO:-sudo}
 SPARROW_PREFIX=${SPARROW_PREFIX:-/usr/local}
 SPARROW_CONFIG=${SPARROW_CONFIG:-/etc/sparrow/server.toml}
 SPARROW_UNIT=${SPARROW_UNIT:-sparrow.service}
+# The unit file the window checks for its store grant; the rehearsal points it at a scratch unit.
+SPARROW_WINDOW_UNIT_FILE=${SPARROW_WINDOW_UNIT_FILE:-$(git rev-parse --show-toplevel 2>/dev/null)/deploy/systemd/sparrow.service}
 
 window_root() {
 	git rev-parse --show-toplevel
@@ -51,7 +53,7 @@ if len(cbor) != 5:
 text = open(template, encoding="utf-8").read()
 # Each placeholder must occur exactly once in the template, or the generated file is wrong.
 for old, new, expected in (
-    ('"/var/lib/sparrow/store', f'"{store}', 3),
+    ('"/mnt/xfs-2/sparrow/store-live', f'"{store}', 3),
     ('"/mnt/archive/sparrow-archive"', f'"{archive}"', 1),
     ('"/usr/local/share/sparrow/lexicons-REV/artifacts"', f'"{lexicons}"', 1),
 ):

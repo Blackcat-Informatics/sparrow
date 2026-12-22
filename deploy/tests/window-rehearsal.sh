@@ -25,7 +25,7 @@ scaffold() {
 	dir=$1
 	mkdir -p "$dir/home" "$dir/prefix/libexec/sparrow" "$dir/prefix/bin" "$dir/etc/sparrow" \
 		"$dir/bin/lexicons-stub/artifacts" "$dir/prefix/share/sparrow/lexicons-stub/artifacts" \
-		"$dir/archive" "$dir/home/.local/state/sparrow-window"
+		"$dir/home/.local/state/sparrow-window"
 	for name in a b c d e; do
 		printf x >"$dir/prefix/share/sparrow/lexicons-stub/artifacts/$name.cbor"
 		printf x >"$dir/bin/lexicons-stub/artifacts/$name.cbor"
@@ -35,7 +35,9 @@ scaffold() {
 		chmod 0755 "$dir/bin/$image"
 	done
 	printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\ncase "$*" in *is-active*) echo inactive; exit 3 ;; esac\nexit 0\n' "$dir" >"$dir/systemctl"
-	printf '#!/bin/sh\necho nfs4\n' >"$dir/findmnt"
+	# The archive is on NFS; every other path, including the store's parent, is on the state volume.
+	printf '#!/bin/sh\ncase "$2" in *archive*) echo nfs4 ;; *) echo xfs ;; esac\n' >"$dir/findmnt"
+	printf 'ReadWritePaths=%s/store %s/intake\n' "$dir" "$dir" >"$dir/sparrow.service"
 	# The refusing sudo records the call and fails; it must never run in the refusal and rehearsal cases.
 	printf '#!/bin/sh\necho "sudo $*" >>"%s/sudo.log"\nexit 1\n' "$dir" >"$dir/sudo-refuse"
 	chmod 0755 "$dir/systemctl" "$dir/findmnt" "$dir/sudo-refuse"
@@ -47,7 +49,7 @@ scaffold() {
 window_env() {
 	export HOME="$1/home" SPARROW_PREFIX="$1/prefix" SPARROW_CONFIG="$1/etc/sparrow/server.toml"
 	export SYSTEMCTL="$1/systemctl" FINDMNT="$1/findmnt" SPARROW_WINDOW_BIN="$1/bin"
-	export SPARROW_WINDOW_REHEARSAL=1 SPARROW_WINDOW_SUDO="$1/sudo-refuse"
+	export SPARROW_WINDOW_REHEARSAL=1 SPARROW_WINDOW_SUDO="$1/sudo-refuse" SPARROW_WINDOW_UNIT_FILE="$1/sparrow.service"
 }
 
 snapshot() { find "$1" -path "$1/sudo*" -prune -o -path "$1/systemctl*" -prune -o -print | sort; }
