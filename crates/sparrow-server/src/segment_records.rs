@@ -146,16 +146,12 @@ pub(crate) fn records_results(
 fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search: &SegmentSearch) {
     out.set_store_id(store_id);
     out.reborrow().init_membership_at().set_unix_millis(now);
-    out.set_execution(if search.truncated {
-        wire::Execution::Limited
-    } else {
-        wire::Execution::Complete
-    });
+    // The segment search examines every record it is asked for: a full page is complete for the
+    // page, and `has_more` with the next cursor says that more records follow. Only a gap or an
+    // unknown event count leaves the answer incomplete.
+    out.set_execution(wire::Execution::Complete);
     out.set_certainty(
-        if search.truncated
-            || search.gap.is_some()
-            || search.event.is_some_and(|window| window.unknown > 0)
-        {
+        if search.gap.is_some() || search.event.is_some_and(|window| window.unknown > 0) {
             wire::Certainty::Incomplete
         } else {
             wire::Certainty::Exact
@@ -281,4 +277,62 @@ fn row(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build the receipt of a search and read back its execution and certainty.
+    fn receipt_of(search: &SegmentSearch) -> (wire::Execution, wire::Certainty) {
+        let mut message = capnp::message::Builder::new_default();
+        receipt(message.init_root(), "store:test", 1, search);
+        let reader = message
+            .get_root_as_reader::<wire::receipt::Reader<'_>>()
+            .unwrap();
+        (
+            reader.get_execution().unwrap(),
+            reader.get_certainty().unwrap(),
+        )
+    }
+
+    fn search() -> SegmentSearch {
+        SegmentSearch {
+            matches: Vec::new(),
+            truncated: false,
+            next: None,
+            event: None,
+            visited: 0,
+            literal: None,
+            floor_ms: 0,
+            gap: None,
+        }
+    }
+
+    /// INVARIANT: a full page with a next cursor is complete for its page: `has_more` and the
+    /// cursor carry the pagination, and the receipt does not report a limited scan for it.
+    #[test]
+    fn a_full_page_with_a_next_cursor_is_complete_and_exact() {
+        let page = SegmentSearch {
+            truncated: true,
+            next: Some("segment:00000000000000000001:0".into()),
+            ..search()
+        };
+        let (execution, certainty) = receipt_of(&page);
+        assert!(matches!(execution, wire::Execution::Complete));
+        assert!(matches!(certainty, wire::Certainty::Exact));
+    }
+
+    /// INVARIANT: a gap in the scanned interval leaves the answer incomplete even though the
+    /// scan itself completed.
+    #[test]
+    fn a_gap_before_the_floor_leaves_the_answer_incomplete() {
+        let gapped = SegmentSearch {
+            gap: Some((0, 1000)),
+            ..search()
+        };
+        let (execution, certainty) = receipt_of(&gapped);
+        assert!(matches!(execution, wire::Execution::Complete));
+        assert!(matches!(certainty, wire::Certainty::Incomplete));
+    }
 }
