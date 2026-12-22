@@ -98,10 +98,9 @@ archive_on_nfs() {
 store_on_state_volume() { $FINDMNT -T "$(dirname -- "$store")" -n -o FSTYPE | grep -qx xfs; }
 # The installed unit grants the store its write path; a store the unit does not grant is refused.
 unit_grants_store() { grep -qF "ReadWritePaths=$store " "$SPARROW_WINDOW_UNIT_FILE"; }
-# The archive is created as the sparrow account, so it must be absent or already its directory.
-archive_ready() {
-	[ ! -e "$archive" ] || [ "$(stat -c %u "$archive")" = "$(id -u sparrow)" ]
-}
+# The archive is created by the sparrow account, so an existing path must be a directory. Its owner is
+# not compared: an NFS export may map every client to one uid, and the daemon needs only to write there.
+archive_ready() { [ ! -e "$archive" ] || [ -d "$archive" ]; }
 links_restorable() {
 	for link in "$libexec/sparrowd" "$libexec/sparrowd.previous" "$libexec/sparrow" \
 		"$libexec/sparrow.previous" "$cli_link"; do
@@ -182,7 +181,8 @@ step "sparrow reaches the store parent" $SUDO -u sparrow test -x "$(dirname -- "
 if [ ! -e "$archive" ]; then
 	step "archive created as sparrow" $SUDO -u sparrow mkdir -m 0700 -- "$archive"
 fi
-step "archive owned by sparrow" test "$(stat -c %u "$archive")" = "$(id -u sparrow)"
+# The daemon writes the archive as sparrow: prove that by writing and removing a probe file as it.
+step "archive writable by sparrow" $SUDO -u sparrow sh -c 'probe="$1/.window-probe.$$" && : >"$probe" && rm -f -- "$probe"' sh "$archive"
 step "configuration directory" $SUDO install -d -m 0755 -- "$(dirname -- "$SPARROW_CONFIG")"
 step "configuration installed" $SUDO install -m 0640 -o root -g sparrow -- "$work/server.toml" "$SPARROW_CONFIG"
 step "store directory" $SUDO install -d -m 0700 -o sparrow -g sparrow -- "$store" "$store/segments"

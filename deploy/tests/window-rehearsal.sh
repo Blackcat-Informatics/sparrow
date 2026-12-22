@@ -15,6 +15,11 @@
 set -eu
 
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+# The window's entry scripts run by path, so they must be executable in the tree. A mode-644 script
+# exits 126 when run by path, and only sh can run it; this check catches that before a window.
+for entry in deploy/window-start.sh deploy/window-revert.sh; do
+	[ -x "$root/$entry" ] || { echo "window-rehearsal: FAIL (mode): $entry is not executable" >&2; exit 1; }
+done
 rev=$(git -C "$root" rev-parse --short=7 HEAD)
 purrdf=$(python3 -I -B -c 'import sys, tomllib
 with open(sys.argv[1], "rb") as f:
