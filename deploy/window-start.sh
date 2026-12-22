@@ -55,11 +55,13 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# The release lexicon bundle: exactly one in the release images, installed by deploy/install.sh.
-bundles=$(find "$bin" -mindepth 1 -maxdepth 1 -type d -name 'lexicons-*' 2>/dev/null || true)
-bundle_count=$(printf '%s' "$bundles" | grep -c . || true)
+# The release lexicon bundle is the one for the PurRDF revision the registry records, which
+# tools/install-bin.sh archives into ./bin and deploy/install.sh installs. ./bin keeps older bundles.
+purrdf_rev=$(python3 -I -B -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    print(tomllib.load(f)["supplier"]["purrdf"]["git_revision"])' "$root/registry/compatibility.toml" 2>/dev/null || true)
 lexicons=
-[ "$bundle_count" = 1 ] && lexicons=$SPARROW_PREFIX/share/sparrow/$(basename -- "$bundles")/artifacts
+[ -n "$purrdf_rev" ] && lexicons=$SPARROW_PREFIX/share/sparrow/lexicons-$purrdf_rev/artifacts
 
 failed=0
 pass() { echo "PASS $1"; }
@@ -79,14 +81,19 @@ step() {
 
 clean_tree() { [ "${SPARROW_WINDOW_REHEARSAL:-0}" = 1 ] || [ -z "$(git -C "$root" status --porcelain)" ]; }
 images_present() { [ -x "$daemon" ] && [ -x "$cli" ]; }
-lexicons_installed() { [ -n "$lexicons" ] && [ -d "$lexicons" ]; }
+lexicons_installed() { [ -n "$lexicons" ] && [ -d "$bin/lexicons-$purrdf_rev" ] && [ -d "$lexicons" ]; }
 # An absent store is proven by ENOENT. A path the operator cannot read is not treated as absent.
 store_absent() {
 	err=$(stat -- "$store" 2>&1) && return 1
 	case $err in *"No such file or directory"*) return 0 ;; *) return 1 ;; esac
 }
 socket_short() { [ "$(printf '%s' "$socket_path" | wc -c)" -le 107 ]; }
-archive_on_nfs() { $FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$'; }
+# The archive directory may not exist yet, so the mount is read at its nearest existing ancestor.
+archive_on_nfs() {
+	probe=$archive
+	while [ ! -e "$probe" ] && [ "$probe" != / ]; do probe=$(dirname -- "$probe"); done
+	$FINDMNT -T "$probe" -n -o FSTYPE | grep -qE '^nfs4?$'
+}
 # The store sits on the state volume, which must be mounted; the unit refuses to start without it.
 store_on_state_volume() { $FINDMNT -T "$(dirname -- "$store")" -n -o FSTYPE | grep -qx xfs; }
 # The installed unit grants the store its write path; a store the unit does not grant is refused.
@@ -109,7 +116,7 @@ system_unit_stopped() { ! $SYSTEMCTL is-active --quiet "$SPARROW_UNIT"; }
 
 check "clean tree" "the working tree is dirty" clean_tree
 check "candidate images" "$daemon or $cli is missing; run make install-bin at $rev" images_present
-check "lexicon bundle" "$bin must hold exactly one lexicons-* bundle, installed under $SPARROW_PREFIX/share/sparrow (run deploy/install.sh)" lexicons_installed
+check "lexicon bundle" "lexicons-$purrdf_rev must be in $bin and installed under $SPARROW_PREFIX/share/sparrow (run deploy/install.sh)" lexicons_installed
 check "new store" "$store exists or cannot be read; run the rehearsal under sudo if its parent is not readable" store_absent
 check "socket path" "$socket_path is over 107 bytes; give --store a shorter path" socket_short
 check "archive on NFS" "$archive is not on an NFS mount" archive_on_nfs

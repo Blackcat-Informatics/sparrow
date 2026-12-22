@@ -16,6 +16,9 @@ set -eu
 
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 rev=$(git -C "$root" rev-parse --short=7 HEAD)
+purrdf=$(python3 -I -B -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    print(tomllib.load(f)["supplier"]["purrdf"]["git_revision"])' "$root/registry/compatibility.toml")
 schema=$(sed -n 's/^pub const SCHEMA_VERSION: u32 = \([0-9]*\);/\1/p' "$root/crates/sparrow-client/src/lib.rs")
 
 fail() { echo "window-rehearsal: FAIL ($1): $2" >&2; exit 1; }
@@ -24,11 +27,16 @@ fail() { echo "window-rehearsal: FAIL ($1): $2" >&2; exit 1; }
 scaffold() {
 	dir=$1
 	mkdir -p "$dir/home" "$dir/prefix/libexec/sparrow" "$dir/prefix/bin" "$dir/etc/sparrow" \
-		"$dir/bin/lexicons-stub/artifacts" "$dir/prefix/share/sparrow/lexicons-stub/artifacts" \
-		"$dir/home/.local/state/sparrow-window"
+		"$dir/bin/lexicons-$purrdf/artifacts" "$dir/prefix/share/sparrow/lexicons-$purrdf/artifacts" \
+		"$dir/home/.local/state/sparrow-window" "$dir/nfs"
 	for name in a b c d e; do
-		printf x >"$dir/prefix/share/sparrow/lexicons-stub/artifacts/$name.cbor"
-		printf x >"$dir/bin/lexicons-stub/artifacts/$name.cbor"
+		printf x >"$dir/prefix/share/sparrow/lexicons-$purrdf/artifacts/$name.cbor"
+		printf x >"$dir/bin/lexicons-$purrdf/artifacts/$name.cbor"
+	done
+	# An older bundle beside the current one, as ./bin keeps them: the window must pick by revision.
+	mkdir -p "$dir/bin/lexicons-older/artifacts"
+	for name in a b; do
+		printf x >"$dir/bin/lexicons-older/artifacts/$name.cbor"
 	done
 	for image in "sparrowd-schema$schema-$rev" "sparrow-schema$schema-$rev"; do
 		printf '#!/bin/sh\nexit 0\n' >"$dir/bin/$image"
@@ -36,7 +44,7 @@ scaffold() {
 	done
 	printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\ncase "$*" in *is-active*) echo inactive; exit 3 ;; esac\nexit 0\n' "$dir" >"$dir/systemctl"
 	# The archive is on NFS; every other path, including the store's parent, is on the state volume.
-	printf '#!/bin/sh\ncase "$2" in *archive*) echo nfs4 ;; *) echo xfs ;; esac\n' >"$dir/findmnt"
+	printf '#!/bin/sh\ncase "$2" in *nfs*) echo nfs4 ;; *) echo xfs ;; esac\n' >"$dir/findmnt"
 	printf 'ReadWritePaths=%s/store %s/intake\n' "$dir" "$dir" >"$dir/sparrow.service"
 	# The refusing sudo records the call and fails; it must never run in the refusal and rehearsal cases.
 	printf '#!/bin/sh\necho "sudo $*" >>"%s/sudo.log"\nexit 1\n' "$dir" >"$dir/sudo-refuse"
@@ -61,7 +69,7 @@ scaffold "$work"
 window_env "$work"
 cd "$root"
 snapshot "$work" >"$outputs/before.txt"
-sh deploy/window-start.sh --rev "$rev" --store "$work/store" --archive "$work/archive" --rehearse >"$outputs/out" 2>&1 ||
+sh deploy/window-start.sh --rev "$rev" --store "$work/store" --archive "$work/nfs/archive" --rehearse >"$outputs/out" 2>&1 ||
 	{ cat "$outputs/out" >&2; fail rehearse "the rehearsal did not pass"; }
 grep -q '^PASS candidate images' "$outputs/out" || fail rehearse "candidate images check did not pass"
 grep -q '^rehearsal: every check passed; no change was made' "$outputs/out" || fail rehearse "no completion line"
@@ -81,7 +89,7 @@ scaffold "$work"
 window_env "$work"
 mkdir -p "$work/store"
 cd "$root"
-if sh deploy/window-start.sh --rev "$rev" --store "$work/store" --archive "$work/archive" --rehearse >"$work/out" 2>&1; then
+if sh deploy/window-start.sh --rev "$rev" --store "$work/store" --archive "$work/nfs/archive" --rehearse >"$work/out" 2>&1; then
 	fail refused "a store that exists was accepted"
 fi
 grep -q '^FAIL new store' "$work/out" || fail refused "the refusal does not name the store check"
@@ -95,7 +103,7 @@ scaffold "$work"
 window_env "$work"
 long=$work/$(printf 'x%.0s' $(seq 1 90))
 cd "$root"
-if sh deploy/window-start.sh --rev "$rev" --store "$long" --archive "$work/archive" --rehearse >"$work/out" 2>&1; then
+if sh deploy/window-start.sh --rev "$rev" --store "$long" --archive "$work/nfs/archive" --rehearse >"$work/out" 2>&1; then
 	fail refused-socket "a socket path over 107 bytes was accepted"
 fi
 grep -q '^FAIL socket path' "$work/out" || fail refused-socket "the refusal does not name the socket check"
