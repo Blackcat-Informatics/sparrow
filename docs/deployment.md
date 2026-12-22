@@ -352,7 +352,7 @@ and record, using the kernel's connection credentials (`SO_PEERCRED`).
 
    ```toml
    ingest_socket_path = "/run/sparrow-ingest/ingest.sock"
-   ingest_socket_gid = 948          # getent group sparrow-ingest | cut -d: -f3
+   ingest_socket_gid = 1001         # getent group sparrow-ingest | cut -d: -f3
    max_ingest_connections = 16      # optional; 1..256, default 16
    ```
 
