@@ -445,6 +445,9 @@ profile or scope-workspace allowance before rendering a successful result.
 
 ### Local endpoint recovery
 
+The installed daemon's private socket is `/mnt/xfs-2/sparrow/store-live/rpc.sock`, the endpoint of the
+CLI, MCP and status. Producers use the ingest-only socket `/run/sparrow-ingest/ingest.sock`.
+
 The Unix socket is directly inside the private store directory. Startup first
 obtains the native exclusive store lock and validates the watch catalog. If bind
 finds an occupied name, the daemon requires a socket (never a symlink or regular

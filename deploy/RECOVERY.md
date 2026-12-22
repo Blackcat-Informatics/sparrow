@@ -28,8 +28,8 @@ directory.
 
 | State | Location | Kept by |
 | --- | --- | --- |
-| Store (catalog, bytes, indexes, WAL, watch catalog, consume journals) | `/var/lib/sparrow/store` | Nothing; aged-out evidence is archived to GTS files on the network share before it is retired |
-| Files waiting in consume roots | `/var/lib/sparrow/intake/NAME` | Nothing |
+| Store (catalog, bytes, indexes, WAL, watch catalog, consume journals) | `/mnt/xfs-2/sparrow/store-live` | Nothing; aged-out evidence is archived to GTS files on the network share before it is retired |
+| Files waiting in consume roots | `/mnt/xfs-2/sparrow/intake-live/NAME` | Nothing |
 | Configuration, watch definitions, CHAP secret | `/etc/sparrow` | Nothing; the watch definitions applied are also in the store's catalog |
 | Images and lexicons | `/usr/local/libexec/sparrow`, `/usr/local/share/sparrow` | The kept previous pair (`.previous`); everything else is rebuilt from the repository into `./bin` |
 | Units, profile, layout | `/etc/systemd/system`, `/etc/apparmor.d`, `/etc/{sysusers,tmpfiles}.d` | This directory (`install.sh`) |
@@ -40,7 +40,7 @@ directory.
 sudo deploy/check.sh
 systemctl status sparrow.service
 journalctl -u sparrow.service -b --no-pager | tail -50
-sparrow /var/lib/sparrow/store/rpc.sock status
+sparrow /mnt/xfs-2/sparrow/store-live/rpc.sock status
 ```
 
 In `status`, `pressure.phase` is `ready`, `durability.failure` is `null` and
@@ -88,8 +88,8 @@ for buffered occurrence IDs reported missing or still unverified.
   write-ahead log a stop left behind, the unit waits at startup with
   `waiting to open the store` (nothing can answer then, so `check.sh` cannot
   connect). Above that amount a restart opens the store and serves reads.
-- Diagnose: `df -h /var/lib/sparrow /home`, then find what grew:
-  `sudo du -xsh /home/* /var/lib/sparrow/* | sort -h | tail`.
+- Diagnose: `df -h /mnt/xfs-2 /home`, then find what grew:
+  `sudo du -xsh /home/* /mnt/xfs-2/sparrow/* | sort -h | tail`.
 - Recover: free space on the filesystem (another program's files, a read-only
   pre-move copy once approved). No backup is kept on it. The daemon
   resumes by itself within a second of crossing the floor; nothing needs a
@@ -288,9 +288,9 @@ the old layout is changed only under an authorized window, by its owner.
   retried every minute at most. A root missing when the daemon starts is the same
   case: the daemon starts and serves, reports that watch, and the watch begins
   when the root appears.
-- Diagnose: `sparrow /var/lib/sparrow/store/rpc.sock watch list`;
-  `ls -la /var/lib/sparrow/intake/NAME /var/lib/sparrow/intake/NAME/.sparrow-inflight`;
-  `getfacl /var/lib/sparrow/intake/NAME`. A file the daemon cannot read is mode 0600
+- Diagnose: `sparrow /mnt/xfs-2/sparrow/store-live/rpc.sock watch list`;
+  `ls -la /mnt/xfs-2/sparrow/intake-live/NAME /mnt/xfs-2/sparrow/intake-live/NAME/.sparrow-inflight`;
+  `getfacl /mnt/xfs-2/sparrow/intake-live/NAME`. A file the daemon cannot read is mode 0600
   or not in the `sparrow` group.
 - Recover: no restart is needed: the watch resumes by itself within a minute
   of the exact root being restored. Recreate a missing root with plain `mkdir`
@@ -351,6 +351,6 @@ Each remaining item and why it stays:
 
 Hardening settings that the units do not use, and why:
 `StateDirectory=`, `RuntimeDirectory=`, `CacheDirectory=` and `LogsDirectory=`
-on `sparrow.service`, because the store is `/var/lib/sparrow/store`, the
+on `sparrow.service`, because the store is `/mnt/xfs-2/sparrow/store-live`, the
 daemon keeps no runtime or cache files and it logs to the journal; `WatchdogSec=`, because the
 daemon does not implement the systemd notification protocol (`Type=exec`).

@@ -37,7 +37,7 @@ Expect `inactive` (or `failed`).
 | `UMask=0077` | `umask 0077` in the wrapping shell |
 | `AppArmorProfile=sparrow` | `aa-exec -p sparrow --` (the profile must be loaded) |
 | `LoadCredential=tcp.secret:/etc/sparrow/tcp.secret` | A private copy under `/run/sparrow-manual`, which the profile admits |
-| `WorkingDirectory=/var/lib/sparrow/store` | `cd /var/lib/sparrow/store` |
+| `WorkingDirectory=/mnt/xfs-2/sparrow/store-live` | `cd /mnt/xfs-2/sparrow/store-live` |
 | `KillSignal=SIGINT` | Ctrl-C in the foreground, or `kill -INT PID` |
 | The memory and CPU limits, the namespaces and the seccomp filter | Not reproduced by hand; use `systemd-run` below when systemd works |
 
@@ -51,7 +51,7 @@ sudo install -d -m 0750 -o root -g sparrow /run/sparrow-manual
 sudo install -m 0400 -o sparrow -g sparrow /etc/sparrow/tcp.secret /run/sparrow-manual/tcp.secret
 sudo sed 's|^rpc_tcp_secret_file = .*|rpc_tcp_secret_file = "/run/sparrow-manual/tcp.secret"|' \
     /etc/sparrow/server.toml | sudo install -m 0640 -o root -g sparrow /dev/stdin /run/sparrow-manual/server.toml
-cd /var/lib/sparrow/store
+cd /mnt/xfs-2/sparrow/store-live
 sudo choom -n -900 -- nice -n -20 ionice -c 2 -n 0 \
     setpriv --reuid=sparrow --regid=sparrow --init-groups \
         --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service \
@@ -63,7 +63,7 @@ The daemon logs to standard error: the TCP binding, a free-space wait, watch
 activity. In a second shell, verify it as an administrator:
 
 ```bash
-sparrow /var/lib/sparrow/store/rpc.sock status
+sparrow /mnt/xfs-2/sparrow/store-live/rpc.sock status
 ```
 
 Stop it with Ctrl-C, which is SIGINT: it drains workers, synchronizes the WAL
@@ -98,7 +98,7 @@ sudo systemctl start sparrow.service
       -p AppArmorProfile=sparrow -p UMask=0077 -p KillSignal=SIGINT \
       -p AmbientCapabilities=CAP_NET_BIND_SERVICE \
       -p CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
-      -p WorkingDirectory=/var/lib/sparrow/store --wait --pty \
+      -p WorkingDirectory=/mnt/xfs-2/sparrow/store-live --wait --pty \
       /usr/local/libexec/sparrow/sparrowd --config /run/sparrow-manual/server.toml
   ```
 

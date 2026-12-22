@@ -852,7 +852,7 @@ systemctl --user enable --now sparrow-journal@system.service sparrow-journal@use
 The configuration names the private Sparrow socket and the state directory:
 
 ```toml
-socket = "/var/lib/sparrow/store/rpc.sock"
+socket = "/mnt/xfs-2/sparrow/store-live/rpc.sock"
 state_dir = "/home/example/.local/state/sparrow/journal"
 ```
 
