@@ -1000,6 +1000,26 @@ async fn a_producer_moves_its_spool_to_the_store_that_replaced_its_own() {
     tokio::task::LocalSet::new().run_until(test).await;
 }
 
+/// INVARIANT: adoption delivers the spool of an exited producer to the store that replaced the
+/// spool's own, and removes it once that store confirms every record.
+#[tokio::test(flavor = "current_thread")]
+async fn adoption_delivers_an_orphaned_spool_of_a_replaced_store() {
+    use sparrow_client::{Endpoint, SpoolAdoption, adopt_spool};
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let [_first, (_second, socket, _)] = spool_of_a_replaced_store(dir.path()).await;
+        let spool = dir.path().join("private");
+        let outcome = adopt_spool(Endpoint::Unix(socket.clone()), &spool)
+            .await
+            .unwrap();
+        assert_eq!(outcome, SpoolAdoption::Removed);
+        assert!(!spool.exists());
+        let status = cli(&socket, &["status"]);
+        assert_eq!(status["live_records"].as_str(), Some("2"));
+    };
+    tokio::task::LocalSet::new().run_until(test).await;
+}
+
 /// INVARIANT: `spool-drain --store` moves a spool with a sealed batch from a replaced store to
 /// the store it names, once per unconfirmed event and from a sequence above one. An endpoint that
 /// answers as another store leaves the checkpoint as it was. A drain that names no store sends
