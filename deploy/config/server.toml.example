@@ -24,6 +24,13 @@ segment_store_path = "/mnt/xfs-2/sparrow/store-live/segments"
 # ingest_socket_gid = 1234
 # max_ingest_connections = 16 # optional ceiling, 1..256
 
+# Optional group-accessible Unix socket that serves reads only. Enable both path and group
+# together, with the numeric ID of the sparrow-query group on this host. install.sh creates the
+# group and the directory.
+# query_socket_path = "/run/sparrow-query/query.sock"
+# query_socket_gid = 1235
+# max_query_connections = 16 # optional ceiling, 1..256
+
 # The store's own bytes; other programs share the disk, which min_free_bytes guards (default
 # 4 GiB): below it the daemon refuses writes (keeping connections and reads) instead of failing a write.
 disk_budget = 53687091200

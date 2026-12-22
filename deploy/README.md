@@ -156,6 +156,8 @@ and over the kept images in `./bin`.
   capability as an ambient capability; no file capability is set on images.
 - Only the administrator reaches the private socket, for the CLI and administration, through a
   group, with filesystem ACLs where they help.
+  An account that only queries the store is a member of `sparrow-query` and uses the query
+  socket ([Query socket](../docs/deployment.md#query-only-group-socket)).
   Producers ingest through the ingest-only group socket
   ([Ingest socket](../docs/deployment.md#ingest-only-group-socket)), never the private socket; this
   directory does not configure it.
@@ -205,11 +207,12 @@ by byte for `--keep-copy`.
 | `/mnt/xfs-2/sparrow/store-live/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
 | `/mnt/xfs-2/sparrow/intake-live` | sparrow, 0770, default ACL `group:sparrow:rwx`, laid out by tmpfiles | The parent of the consume roots. |
 | `/mnt/xfs-2/sparrow/intake-live/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
+| `/run/sparrow-query` | sparrow:sparrow-query, 2750, laid out by tmpfiles | The query socket `query.sock` (0660), when configured. |
 | `/mnt/xfs-2/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
 | `/mnt/archive/sparrow-archive` | on the network share (NFSv4), 0700; create it once, owned by the daemon's user | The archive worker's per-store directories and the `STORE_ID` file. |
 | `/etc/systemd/system/sparrow*.service` | root, 0644 | The units, from `systemd/`. |
 | `/etc/apparmor.d/sparrow` | root, 0644 | The profile, from `apparmor/`. |
-| `/etc/sysusers.d/sparrow.conf`, `/etc/tmpfiles.d/sparrow.conf` | root, 0644 | The user, group and layout, from `config/`. |
+| `/etc/sysusers.d/sparrow.conf`, `/etc/tmpfiles.d/sparrow.conf` | root, 0644 | The user, groups and layout, from `config/`. |
 
 When the store's volume shares a device with other trees (for example `/home` on the same
 btrfs device), filling them fills the store's device
@@ -236,7 +239,7 @@ btrfs device), filling them fills the store's device
   TCP reads and administrative operations require a CHAP session.
 
 No other credential exists. The Unix socket admits members of the `sparrow`
-group without a secret.
+group without a secret, and the query socket admits members of `sparrow-query`.
 
 ## Permissions
 
@@ -256,6 +259,10 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
   member, for the CLI and administration. Do not add a
   producer to the group: producers belong on the ingest-only group socket
   ([Ingest socket](../docs/deployment.md#ingest-only-group-socket)).
+- Membership of `sparrow-query` grants reads of every record in the store and no change to it.
+  The daemon refuses each write and administrative operation on
+  `/run/sparrow-query/query.sock`. Add an account that investigates logs to this group, and not
+  to `sparrow`.
 - `/mnt/xfs-2/sparrow/intake-live` carries a default ACL with a named entry for the `sparrow`
   group. A root made with plain `mkdir` by any member therefore grants the
   group `rwx` whatever that member's umask, and the daemon can claim and
@@ -332,7 +339,7 @@ sudo deploy/install.sh --archive /mnt/archive/sparrow-archive
 the AppArmor local include `/etc/apparmor.d/local/sparrow`. It must be an absolute
 path inside the mounted share. An existing configuration must already name it.
 
-It creates the `sparrow` user and group,
+It creates the `sparrow` user and group, the `sparrow-query` group,
 lays out the store and intake with their modes and ACLs, creates `/etc/sparrow` and
 installs the configuration templates where no file exists, then installs the
 units, loads the AppArmor profile, installs the images, lexicons and
@@ -547,8 +554,8 @@ units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-
 the store and the intake tree to ACCOUNT with mode 0700 and no ACLs, so
 that account's user unit can serve a store there. It refuses root as ACCOUNT, and it refuses while
 ACCOUNT's user units `katamari-journal-spool.service`, `sparrow-ship-files.timer` or
-`sparrow.service` are active. It keeps `/etc/sparrow`, the user and group, the images, lexicons and
-documents. It starts and stops nothing: stop the units first.
+`sparrow.service` are active. It keeps `/etc/sparrow`, the user, the groups `sparrow` and
+`sparrow-query`, the images, lexicons and documents. It starts and stops nothing: stop the units first.
 
 The hand-back changes owners, modes and ACLs only. It deletes no data. Undoing it means giving the
 store and intake back to `sparrow:sparrow` (`chown -R`), then reapplying the intake's ACLs. This

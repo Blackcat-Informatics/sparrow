@@ -245,6 +245,13 @@ impl Session {
                 config.max_ingest_connections
             );
         }
+        if let (Some(path), Some(gid)) = (&config.query_socket_path, config.query_socket_gid) {
+            eprintln!(
+                "sparrowd: query_socket={} gid={gid} max_query_connections={}",
+                path.display(),
+                config.max_query_connections
+            );
+        }
         if SERVING.swap(true, std::sync::atomic::Ordering::Relaxed) {
             start_wait::notify_status("serving");
         } else {

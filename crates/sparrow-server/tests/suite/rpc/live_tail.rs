@@ -3,7 +3,9 @@
 
 //! The live tail over a real daemon: a follow's filter, its in-band gap and its status.
 
-use super::{HANG_GUARD, rpc_ok, start, wire, write_server_config};
+use super::{
+    HANG_GUARD, configure_query_socket, rpc_error_code, rpc_ok, start, wire, write_server_config,
+};
 use std::rc::Rc;
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -70,6 +72,7 @@ struct Scratch {
     _dir: tempfile::TempDir,
     _daemon: super::Daemon,
     connection: sparrow_server::Connection,
+    query_socket: std::path::PathBuf,
     store_id: String,
 }
 
@@ -86,6 +89,7 @@ async fn scratch() -> Scratch {
         segments.display()
     ));
     std::fs::write(&config, text).unwrap();
+    let query_socket = configure_query_socket(dir.path(), &config);
     let daemon = start(&config, &socket).await;
     let connection = sparrow_server::connect(&socket).await.unwrap();
     let response = connection
@@ -105,6 +109,7 @@ async fn scratch() -> Scratch {
         _dir: dir,
         _daemon: daemon,
         connection,
+        query_socket,
         store_id,
     }
 }
@@ -195,6 +200,52 @@ async fn a_follow_delivers_the_records_its_filter_matches_and_no_others() {
                 Seen::Batch(vec![(2, "wanted".into(), b"a needle here\n".to_vec())])
             );
             assert_eq!(daemon.follow_status().await, (1, 0));
+        })
+        .await;
+}
+
+/// INVARIANT: the query socket holds at most 16 follows open over all its connections and refuses
+/// the next one, which the private socket still serves; a follow that ends frees its place.
+#[tokio::test(flavor = "current_thread")]
+async fn the_query_socket_limits_open_follows_and_the_private_socket_does_not() {
+    async fn open(
+        daemon: &Scratch,
+        connection: &sparrow_server::Connection,
+    ) -> Result<wire::tail_follow::Client, String> {
+        let mut request = connection.client.tail_follow_request();
+        request.get().init_query().set_store_id(&daemon.store_id);
+        request.get().set_callback(capnp_rpc::new_client(Collector {
+            seen: mpsc::unbounded_channel().0,
+            hold: Rc::new(Semaphore::new(0)),
+        }));
+        let response = request.send().promise.await.unwrap();
+        let result = response.get().unwrap().get_result().unwrap();
+        match result.which().unwrap() {
+            wire::result::Ok(started) => Ok(started.unwrap().get_follow().unwrap()),
+            wire::result::Error(_) => Err(rpc_error_code(result)),
+        }
+    }
+    LocalSet::new()
+        .run_until(async {
+            let daemon = scratch().await;
+            let first = sparrow_server::connect(&daemon.query_socket).await.unwrap();
+            let second = sparrow_server::connect(&daemon.query_socket).await.unwrap();
+            let mut follows = Vec::new();
+            for connection in [&first, &second].into_iter().cycle().take(16) {
+                follows.push(open(&daemon, connection).await.unwrap());
+            }
+            for connection in [&first, &second] {
+                let refused = open(&daemon, connection).await.err();
+                assert_eq!(refused.as_deref(), Some("RESOURCE_LIMIT"));
+            }
+            let _private = open(&daemon, &daemon.connection).await.unwrap();
+
+            drop(follows.pop());
+            tokio::time::timeout(HANG_GUARD, async {
+                while open(&daemon, &second).await.is_err() {}
+            })
+            .await
+            .expect("an ended follow frees its place");
         })
         .await;
 }

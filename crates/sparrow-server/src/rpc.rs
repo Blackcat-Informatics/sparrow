@@ -3,6 +3,7 @@
 
 //! Typed adapters over the shared evidence owner; no transport JSON envelopes.
 
+use crate::query_only::{WriteGate, Writes};
 use crate::sparrow_capnp as wire;
 mod correlation;
 mod ingest_status;
@@ -144,7 +145,7 @@ pub struct Rpc {
     /// Present only on an ingest-socket connection: the caller its evidence records.
     intake: Option<sparrow_core::Intake>,
     /// The configured ingest socket's counters, reported by `status`.
-    ingest_socket: Option<crate::ingest_socket::IngestSocket>,
+    ingest_socket: Option<crate::group_socket::GroupSocket>,
     /// The administrator an admin operation records: the private socket's kernel-reported
     /// peer, or a CHAP-authenticated TCP peer. Absent, an admin operation that records its
     /// caller is refused.
@@ -156,7 +157,7 @@ pub struct Rpc {
     /// The archive directory that holds the segment archive, when one is configured.
     segment_archive_dir: Option<std::path::PathBuf>,
     /// The live tail follows, shared by every connection and reported by `status`.
-    tail: crate::live_tail::FollowStats,
+    tail: crate::live_tail::Follows,
 }
 
 /// The exception a reserved, removed method returns. Its schema method has no result to carry a code.
@@ -323,7 +324,7 @@ impl Rpc {
             intake: None,
             ingest_socket: None,
             admin: None,
-            tail: crate::live_tail::FollowStats::default(),
+            tail: crate::live_tail::Follows::default(),
         }
     }
 
@@ -529,9 +530,20 @@ impl Rpc {
     }
 
     /// The write gate in front of this service; every connection's capability is one.
-    pub(crate) fn into_gate(self) -> crate::query_only::WriteGate {
-        let query_only = self.query_only;
-        crate::query_only::WriteGate::new(self, query_only)
+    pub(crate) fn into_gate(self) -> WriteGate {
+        let writes = if self.query_only {
+            Writes::RefusedByDaemon
+        } else {
+            Writes::Served
+        };
+        WriteGate::new(self, writes)
+    }
+
+    /// The service the query socket gives: every read, with a limit on open live tails, and no
+    /// write of any kind.
+    pub(crate) fn into_query_client(mut self) -> wire::sparrow::Client {
+        self.tail = self.tail.through_query_socket();
+        capnp_rpc::new_client(WriteGate::new(self, Writes::RefusedBySocket))
     }
 
     /// The typed service a Unix connection or CHAP session receives, behind the write gate.
@@ -573,7 +585,7 @@ impl Rpc {
 
     /// Report this configured ingest socket in `status`.
     #[must_use]
-    pub fn with_ingest_socket(mut self, socket: crate::ingest_socket::IngestSocket) -> Self {
+    pub fn with_ingest_socket(mut self, socket: crate::group_socket::GroupSocket) -> Self {
         self.ingest_socket = Some(socket);
         self
     }

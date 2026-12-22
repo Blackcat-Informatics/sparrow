@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The group-accessible ingest-only Unix socket: its startup directory and socket checks,
-//! the caller credentials read on accept, and its own connection ceiling and counters.
+//! The group-accessible Unix sockets, one for producers and one for queries: their startup
+//! directory and socket checks, the caller credentials read on accept, and a connection ceiling
+//! and counters for each.
 
 use crate::admission::{Ceiling, Slot};
 use std::{
@@ -20,29 +21,64 @@ const DIRECTORY_MODE: u32 = 0o2750;
 /// Owner and group may connect; nobody else may.
 pub const SOCKET_MODE: u32 = 0o660;
 
-/// One configured ingest socket: its identity, its own connection ceiling and its refusals.
+/// What the members of a group socket's group may do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupRole {
+    /// Produce evidence and nothing else.
+    Ingest,
+    /// Read, and change nothing.
+    Query,
+}
+
+impl GroupRole {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Query => "query",
+        }
+    }
+
+    const fn ceiling(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest socket connection ceiling",
+            Self::Query => "query socket connection ceiling",
+        }
+    }
+
+    /// The shipped tmpfiles entry that creates the directory.
+    const fn tmpfiles(self) -> &'static str {
+        match self {
+            Self::Ingest => "packaging/tmpfiles/sparrow-ingest.conf",
+            Self::Query => "deploy/config/tmpfiles-sparrow.conf",
+        }
+    }
+}
+
+/// One configured group socket: its identity, its own connection ceiling and its refusals.
 /// Clones share the ceiling and counters, so `status` reports what the accept loop admits.
 #[derive(Clone)]
-pub struct IngestSocket {
+pub struct GroupSocket {
     inner: Arc<Inner>,
 }
 
 struct Inner {
+    role: GroupRole,
     path: PathBuf,
     gid: u32,
     ceiling: Arc<Ceiling>,
     refused: AtomicU64,
 }
 
-impl IngestSocket {
+impl GroupSocket {
     /// Track a socket at `path` for members of `gid`, admitting at most `max_connections`.
     #[must_use]
-    pub fn new(path: PathBuf, gid: u32, max_connections: usize) -> Self {
+    pub fn new(role: GroupRole, path: PathBuf, gid: u32, max_connections: usize) -> Self {
         Self {
             inner: Arc::new(Inner {
+                role,
                 path,
                 gid,
-                ceiling: Ceiling::new("ingest socket connection ceiling", max_connections),
+                ceiling: Ceiling::new(role.ceiling(), max_connections),
                 refused: AtomicU64::new(0),
             }),
         }
@@ -64,12 +100,17 @@ impl IngestSocket {
             Err(error) => {
                 self.inner.refused.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
-                    "sparrowd: refused an ingest-socket connection without peer credentials: {error}"
+                    "sparrowd: refused a connection without peer credentials on the {} socket: {error}",
+                    self.inner.role.name()
                 );
                 return false;
             }
         };
-        crate::admit_connection(stream, rpc, slot, crate::Access::IngestSocket(credential));
+        let access = match self.inner.role {
+            GroupRole::Ingest => crate::Access::IngestSocket(credential),
+            GroupRole::Query => crate::Access::QuerySocket,
+        };
+        crate::admit_connection(stream, rpc, slot, access);
         true
     }
 
@@ -100,39 +141,39 @@ fn evidence_peer(credential: tokio::net::unix::UCred) -> io::Result<sparrow_core
     })
 }
 
-fn refuse(path: &Path, problem: &str, remedy: &str) -> io::Error {
+fn refuse(role: GroupRole, path: &Path, problem: &str, remedy: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "ingest socket directory {}: {problem}; {remedy}",
+            "{} socket directory {}: {problem}; {remedy}",
+            role.name(),
             path.display()
         ),
     )
 }
 
-/// Refuse to serve the ingest socket from `dir` unless it is a real directory, owned by
+/// Refuse to serve the group socket from `dir` unless it is a real directory, owned by
 /// `owner` (the daemon's uid), with group `gid` and mode exactly 2750.
-pub fn check_directory(dir: &Path, owner: u32, gid: u32) -> io::Result<()> {
+pub fn check_directory(role: GroupRole, dir: &Path, owner: u32, gid: u32) -> io::Result<()> {
+    let name = role.name();
+    let refuse = |problem: &str, remedy: &str| refuse(role, dir, problem, remedy);
     let metadata = std::fs::symlink_metadata(dir).map_err(|error| {
         refuse(
-            dir,
             &error.to_string(),
-            "create it as packaging/tmpfiles/sparrow-ingest.conf does",
+            &format!("create it as {} does", role.tmpfiles()),
         )
     })?;
     if metadata.file_type().is_symlink() {
         return Err(refuse(
-            dir,
             "is a symbolic link",
-            "point ingest_socket_path into the real directory",
+            &format!("point {name}_socket_path into the real directory"),
         ));
     }
     if !metadata.is_dir() {
-        return Err(refuse(dir, "is not a directory", "create the directory"));
+        return Err(refuse("is not a directory", "create the directory"));
     }
     if metadata.uid() != owner {
         return Err(refuse(
-            dir,
             &format!(
                 "is owned by uid {}, not the daemon's uid {owner}",
                 metadata.uid()
@@ -142,15 +183,13 @@ pub fn check_directory(dir: &Path, owner: u32, gid: u32) -> io::Result<()> {
     }
     if metadata.gid() != gid {
         return Err(refuse(
-            dir,
-            &format!("has group {}, not ingest_socket_gid {gid}", metadata.gid()),
-            "chgrp it to the ingest group",
+            &format!("has group {}, not {name}_socket_gid {gid}", metadata.gid()),
+            &format!("chgrp it to the {name} group"),
         ));
     }
     let mode = metadata.mode() & 0o7777;
     if mode != DIRECTORY_MODE {
         return Err(refuse(
-            dir,
             &format!("has mode {mode:04o}, not {DIRECTORY_MODE:04o}"),
             "chmod 2750 it so the socket inherits the group and others are refused",
         ));
@@ -159,14 +198,15 @@ pub fn check_directory(dir: &Path, owner: u32, gid: u32) -> io::Result<()> {
 }
 
 /// After binding: the socket must have inherited group `gid` and carry mode 0660.
-pub fn check_socket(path: &Path, gid: u32) -> io::Result<()> {
+pub fn check_socket(role: GroupRole, path: &Path, gid: u32) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     let mode = metadata.mode() & 0o7777;
     if !metadata.file_type().is_socket() || metadata.gid() != gid || mode != SOCKET_MODE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "ingest socket {} has group {} and mode {mode:04o}, not group {gid} and mode {SOCKET_MODE:04o}; check that its directory is setgid and nothing else changes the name",
+                "{} socket {} has group {} and mode {mode:04o}, not group {gid} and mode {SOCKET_MODE:04o}; check that its directory is setgid and nothing else changes the name",
+                role.name(),
                 path.display(),
                 metadata.gid()
             ),
@@ -190,10 +230,12 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2750)).unwrap();
         let metadata = std::fs::metadata(&dir).unwrap();
         let (owner, gid) = (metadata.uid(), metadata.gid());
-        check_directory(&dir, owner, gid).unwrap();
+        check_directory(GroupRole::Ingest, &dir, owner, gid).unwrap();
 
         let refused = |path: &Path, owner: u32, gid: u32, expected: &str| {
-            let error = check_directory(path, owner, gid).unwrap_err().to_string();
+            let error = check_directory(GroupRole::Ingest, path, owner, gid)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(expected), "{error}");
         };
         refused(&dir, owner.wrapping_add(1), gid, "not the daemon's uid");

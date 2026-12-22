@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The daemon's accept loop over the private socket, the ingest socket and public TCP.
+//! The daemon's accept loop over the private socket, the group sockets and public TCP.
 //!
 //! The free-space floor never stops it from accepting (#257). Below the floor every write is
 //! refused by the store with the floor-labelled retryable `STORAGE_PRESSURE`, so a connection
@@ -10,7 +10,7 @@
 //! independently, and the transport enforces the connection deadlines on all listeners.
 
 use crate::{
-    Access, Rpc, admission::Ceiling, floor_pause::PauseJournal, ingest_socket::IngestSocket,
+    Access, Rpc, admission::Ceiling, floor_pause::PauseJournal, group_socket::GroupSocket,
     local_endpoint::LocalEndpoint,
 };
 use std::{error::Error, future::Future, sync::Arc, time::Duration};
@@ -101,7 +101,9 @@ pub struct Sockets<'a> {
     /// The private Unix socket.
     pub private: &'a LocalEndpoint,
     /// The group-accessible ingest socket and its counters, when configured.
-    pub ingest: Option<(&'a LocalEndpoint, &'a IngestSocket)>,
+    pub ingest: Option<(&'a LocalEndpoint, &'a GroupSocket)>,
+    /// The group-accessible query socket and its ceiling, when configured.
+    pub query: Option<(&'a LocalEndpoint, &'a GroupSocket)>,
     /// Public TCP and the secret its sessions authenticate with, when configured.
     pub tcp: Option<(&'a tokio::net::TcpListener, sparrow_client::TcpSecret)>,
 }
@@ -109,20 +111,27 @@ pub struct Sockets<'a> {
 enum Incoming {
     Private(tokio::net::UnixStream),
     Ingest(tokio::net::UnixStream),
+    Query(tokio::net::UnixStream),
+}
+
+/// Accept on a configured group socket; an absent one never resolves.
+async fn accept_group(
+    socket: Option<(&LocalEndpoint, &GroupSocket)>,
+) -> std::io::Result<tokio::net::UnixStream> {
+    match socket {
+        Some((endpoint, _)) => endpoint.accept().await.map(|(stream, _)| stream),
+        None => std::future::pending().await,
+    }
 }
 
 impl Sockets<'_> {
-    async fn accept_unix(&self, rpc: bool, ingest: bool) -> std::io::Result<Incoming> {
+    async fn accept_unix(&self, rpc: bool, ingest: bool, query: bool) -> std::io::Result<Incoming> {
         tokio::select! {
             ready = self.private.accept(), if rpc => {
                 ready.map(|(stream, _)| Incoming::Private(stream))
             }
-            ready = async {
-                match self.ingest {
-                    Some((endpoint, _)) => endpoint.accept().await,
-                    None => std::future::pending().await,
-                }
-            }, if ingest => ready.map(|(stream, _)| Incoming::Ingest(stream)),
+            ready = accept_group(self.ingest), if ingest => ready.map(Incoming::Ingest),
+            ready = accept_group(self.query), if query => ready.map(Incoming::Query),
         }
     }
 
@@ -157,7 +166,7 @@ impl Sockets<'_> {
             tokio::select! {
                 biased;
                 completed = &mut work => return completed,
-                incoming = faults.next(self.accept_unix(true, self.ingest.is_some())) => {
+                incoming = faults.next(self.accept_unix(true, self.ingest.is_some(), self.query.is_some())) => {
                     drop(faults.observe(incoming, &mut journal));
                 }
                 incoming = tcp_faults.next(self.accept_tcp()), if self.tcp.is_some() => {
@@ -194,10 +203,13 @@ pub async fn serve<T>(
     let mut space = tokio::time::interval(SPACE_CHECK_INTERVAL);
     let mut pause_journal = PauseJournal::default();
     let ingest = sockets.ingest;
+    let query = sockets.query;
     let mut rpc_slot = None;
     let mut rpc_wait = None;
     let mut ingest_slot = None;
     let mut ingest_wait = None;
+    let mut query_slot = None;
+    let mut query_wait = None;
     let mut faults = AcceptFaults::default();
     let mut tcp_faults = AcceptFaults::default();
     let mut measuring = None::<String>;
@@ -215,6 +227,12 @@ pub async fn serve<T>(
                 Err(wait) => ingest_wait = Some(wait),
             }
         }
+        if let Some((_, socket)) = query.filter(|_| query_slot.is_none() && query_wait.is_none()) {
+            match socket.ceiling().try_slot() {
+                Ok(slot) => query_slot = Some(slot),
+                Err(wait) => query_wait = Some(wait),
+            }
+        }
         tokio::select! {
             slot = connections.acquire(), if rpc_slot.is_none() => {
                 rpc_slot = Some(slot);
@@ -223,6 +241,10 @@ pub async fn serve<T>(
             slot = async { ingest.expect("enabled ingest branch").1.ceiling().acquire().await }, if ingest.is_some() && ingest_slot.is_none() => {
                 ingest_slot = Some(slot);
                 ingest_wait = None;
+            }
+            slot = async { query.expect("enabled query branch").1.ceiling().acquire().await }, if query.is_some() && query_slot.is_none() => {
+                query_slot = Some(slot);
+                query_wait = None;
             }
             stopped = &mut interrupt => {
                 stopped?;
@@ -247,14 +269,14 @@ pub async fn serve<T>(
                     }
                 }
                 // A socket name removed while the daemon runs is bound again (#447).
-                for endpoint in std::iter::once(sockets.private).chain(ingest.map(|(endpoint, _)| endpoint)) {
+                for endpoint in std::iter::once(sockets.private).chain(ingest.into_iter().chain(query).map(|(endpoint, _)| endpoint)) {
                     if let Some(line) = endpoint.restore_name().await {
                         journal(&line);
                     }
                 }
             }
-            incoming = faults.next(sockets.accept_unix(rpc_slot.is_some(), ingest_slot.is_some())),
-                if rpc_slot.is_some() || ingest_slot.is_some() => {
+            incoming = faults.next(sockets.accept_unix(rpc_slot.is_some(), ingest_slot.is_some(), query_slot.is_some())),
+                if rpc_slot.is_some() || ingest_slot.is_some() || query_slot.is_some() => {
                 match faults.observe(incoming, &mut journal) {
                     Some(Incoming::Private(stream)) => {
                         let Some(slot) = rpc_slot.take() else { continue };
@@ -267,6 +289,11 @@ pub async fn serve<T>(
                     }
                     Some(Incoming::Ingest(stream)) => {
                         let (Some(slot), Some((_, socket))) = (ingest_slot.take(), ingest) else { continue };
+                        rpc.floor_pause().connection_accepted();
+                        let _ = socket.admit(stream, rpc.clone(), slot);
+                    }
+                    Some(Incoming::Query(stream)) => {
+                        let (Some(slot), Some((_, socket))) = (query_slot.take(), query) else { continue };
                         rpc.floor_pause().connection_accepted();
                         let _ = socket.admit(stream, rpc.clone(), slot);
                     }
@@ -349,6 +376,7 @@ mod tests {
                     &Sockets {
                         private: &listener,
                         ingest: None,
+                        query: None,
                         tcp: None,
                     },
                     &rpc,

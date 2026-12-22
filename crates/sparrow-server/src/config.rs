@@ -71,8 +71,18 @@ pub struct ServerConfig {
     pub ingest_socket_gid: Option<u32>,
     /// Ingest-socket connection ceiling, separate from `max_rpc_connections` so producers
     /// cannot starve CLI and MCP connections.
-    #[serde(default = "default_ingest_connections")]
+    #[serde(default = "default_group_connections")]
     pub max_ingest_connections: usize,
+    /// Optional group-accessible Unix socket that serves reads only. Its directory obeys the
+    /// rules of the ingest socket's, with `query_socket_gid`.
+    #[serde(default)]
+    pub query_socket_path: Option<PathBuf>,
+    /// Numeric group whose members may query, required exactly when the socket is set.
+    #[serde(default)]
+    pub query_socket_gid: Option<u32>,
+    /// Query-socket connection ceiling, separate from the other sockets' ceilings.
+    #[serde(default = "default_group_connections")]
+    pub max_query_connections: usize,
     /// Required native analyzer artifact directory.
     pub text_lexicon_dir: PathBuf,
     /// Archive-before-delete. A store that has archived requires this table thereafter.
@@ -348,7 +358,7 @@ const fn default_import_journals() -> usize {
     sparrow_core::DEFAULT_IMPORT_JOURNALS
 }
 
-fn default_ingest_connections() -> usize {
+fn default_group_connections() -> usize {
     16
 }
 
@@ -405,7 +415,7 @@ impl ServerConfig {
         if !config.syslog.is_empty() && config.data_dir.components().as_path().parent().is_none() {
             return Err("syslog listeners keep their spill directory beside data_dir, so data_dir needs a parent directory".into());
         }
-        config.validate_ingest_socket()?;
+        config.validate_group_sockets()?;
         if !config.consume.is_empty() && config.max_concurrent_requests < 2 {
             return Err("consume requires at least two concurrent storage operations".into());
         }
@@ -507,33 +517,59 @@ impl ServerConfig {
         }
     }
 
-    /// Lexical checks; startup checks the directory's owner, group and mode.
-    fn validate_ingest_socket(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if !(1..=256).contains(&self.max_ingest_connections) {
-            return Err("max_ingest_connections must be 1..256".into());
+    /// Lexical checks; startup checks each directory's owner, group and mode.
+    fn validate_group_sockets(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.validate_group_socket(
+            "ingest",
+            self.ingest_socket_path.as_deref(),
+            self.ingest_socket_gid,
+            self.max_ingest_connections,
+        )?;
+        self.validate_group_socket(
+            "query",
+            self.query_socket_path.as_deref(),
+            self.query_socket_gid,
+            self.max_query_connections,
+        )?;
+        if self.query_socket_path.is_some() && self.query_socket_path == self.ingest_socket_path {
+            return Err("query_socket_path and ingest_socket_path must differ".into());
         }
-        if self.ingest_socket_path.is_some() != self.ingest_socket_gid.is_some() {
-            return Err(
-                "ingest_socket_path and ingest_socket_gid must be configured together".into(),
-            );
+        Ok(())
+    }
+
+    fn validate_group_socket(
+        &self,
+        name: &str,
+        path: Option<&Path>,
+        gid: Option<u32>,
+        max_connections: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !(1..=256).contains(&max_connections) {
+            return Err(format!("max_{name}_connections must be 1..256").into());
         }
-        let Some(path) = &self.ingest_socket_path else {
+        if path.is_some() != gid.is_some() {
+            return Err(format!(
+                "{name}_socket_path and {name}_socket_gid must be configured together"
+            )
+            .into());
+        }
+        let Some(path) = path else {
             return Ok(());
         };
         let parent = path.parent().filter(|_| {
             path.is_absolute() && path.file_name().is_some() && without_parent_dir(path)
         });
         let Some(parent) = parent else {
-            return Err(
-                "ingest_socket_path must be an absolute socket path without '..' inside a directory"
-                    .into(),
-            );
+            return Err(format!(
+                "{name}_socket_path must be an absolute socket path without '..' inside a directory"
+            )
+            .into());
         };
         if parent.starts_with(&self.data_dir) || self.data_dir.starts_with(parent) {
-            return Err(
-                "ingest_socket_path must be in a directory outside data_dir that does not contain it"
-                    .into(),
-            );
+            return Err(format!(
+                "{name}_socket_path must be in a directory outside data_dir that does not contain it"
+            )
+            .into());
         }
         Ok(())
     }
@@ -547,6 +583,7 @@ impl ServerConfig {
                 Some(("data_dir", self.data_dir.clone())),
                 Some(("socket_path", self.socket_path.clone())),
                 optional("ingest_socket_path", self.ingest_socket_path.as_ref()),
+                optional("query_socket_path", self.query_socket_path.as_ref()),
                 optional(
                     "archive.dir",
                     self.archive.as_ref().map(|archive| &archive.dir),

@@ -3,9 +3,10 @@
 
 //! The one write gate every connection's typed service passes through.
 //!
-//! Every operation is classified here once. Storage dispatch checks for shutdown, and a
-//! query-only daemon first refuses writes with `READ_ONLY`. Unix connections, CHAP sessions
-//! and the anonymous TCP gate all forward through this type. An operation added to the schema
+//! Every operation is classified here once. Storage dispatch checks for shutdown. A query-only
+//! daemon first refuses writes with `READ_ONLY`, and the query socket of any daemon refuses them
+//! with `PERMISSION_DENIED`. Unix connections, CHAP sessions and the anonymous TCP gate all
+//! forward through this type. An operation added to the schema
 //! without a decision here falls back to the generated `unimplemented` error, so no new
 //! operation can write by omission.
 
@@ -13,17 +14,28 @@ use crate::{rpc::failure, sparrow_capnp::sparrow};
 use sparrow_core::Error;
 use std::rc::Rc;
 
-/// The complete typed service of one connection, with writes refused in query-only mode.
+/// Whether a connection may write, and why not.
+#[derive(Clone, Copy)]
+pub(crate) enum Writes {
+    /// The connection serves the complete service.
+    Served,
+    /// The whole daemon is in query-only mode.
+    RefusedByDaemon,
+    /// The connection came through the query socket.
+    RefusedBySocket,
+}
+
+/// The complete typed service of one connection, with writes refused where `writes` says so.
 pub(crate) struct WriteGate {
     rpc: Rc<crate::Rpc>,
-    query_only: bool,
+    writes: Writes,
 }
 
 impl WriteGate {
-    pub(crate) fn new(rpc: crate::Rpc, query_only: bool) -> Self {
+    pub(crate) fn new(rpc: crate::Rpc, writes: Writes) -> Self {
         Self {
             rpc: Rc::new(rpc),
-            query_only,
+            writes,
         }
     }
 
@@ -33,19 +45,18 @@ impl WriteGate {
     }
 
     fn require_writable(&self) -> Result<(), Error> {
-        if self.query_only {
-            Err(read_only())
-        } else {
-            Ok(())
+        match self.writes {
+            Writes::Served => Ok(()),
+            Writes::RefusedByDaemon => Err(Error::new(
+                "READ_ONLY",
+                "this daemon is in query-only mode and refuses every write; it serves reads only",
+            )),
+            Writes::RefusedBySocket => Err(Error::new(
+                "PERMISSION_DENIED",
+                "the query socket serves reads only; use the private socket for this operation",
+            )),
         }
     }
-}
-
-fn read_only() -> Error {
-    Error::new(
-        "READ_ONLY",
-        "this daemon is in query-only mode and refuses every write; it serves reads only",
-    )
 }
 
 macro_rules! classify {

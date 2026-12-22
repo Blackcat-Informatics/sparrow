@@ -2106,6 +2106,10 @@ fn public_tcp_and_ingest_socket_settings_are_refused_unless_complete() {
             "ingest_socket_gid = 1\n",
             "ingest_socket_path and ingest_socket_gid must be configured together",
         ),
+        (
+            "query_socket_path = \"/nonexistent/query.sock\"\n",
+            "query_socket_path and query_socket_gid must be configured together",
+        ),
     ] {
         std::fs::write(&config, format!("{extra}{base}")).unwrap();
         let error = sparrow_server::ServerConfig::read(&config)

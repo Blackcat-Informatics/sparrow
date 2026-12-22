@@ -9,8 +9,8 @@
 # STORE_DIR and INTAKE_DIR) to the account named by --account, mode 0700 and without ACLs.
 #
 # It leaves in place, and says so: /etc/sparrow (configuration and the secret's copy), the sparrow
-# user, the sparrow group and their sysusers entry, the installed images, lexicons and documents. It
-# never starts or stops a unit: stop them first.
+# user, the sparrow and sparrow-query groups and their sysusers entry, the installed images, lexicons
+# and documents. It never starts or stops a unit: stop them first.
 #
 # Run as root. With SPARROW_DESTDIR=DIR it removes the staged files under DIR instead and prints
 # each step that would change the running host (systemd, AppArmor, ownership, ACLs).
@@ -150,5 +150,5 @@ for tree in "$STORE_DIR" "$INTAKE_DIR"; do
 done
 
 report_changes
-note "kept: /etc/sparrow, the sparrow user and the sparrow group \
+note "kept: /etc/sparrow, the sparrow user, the sparrow and sparrow-query groups \
 (/etc/sysusers.d/sparrow.conf), the images, lexicons and documents under $PREFIX"

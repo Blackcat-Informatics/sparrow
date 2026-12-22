@@ -1531,6 +1531,16 @@ prefix that fits, at a UTF-8 boundary for text. The event then carries `message_
 full message). Fields that do not fit are left out and counted. Entries from a
 `sparrow-journal@` unit are not forwarded and are counted as skipped.
 
+An entry that cannot be forwarded costs that entry and nothing after it. Such an entry has
+more than 1 MiB of fields, has no text `__CURSOR`, has no usable `__REALTIME_TIMESTAMP`, has a
+`PRIORITY` that is not from 0 to 7, or has fixed fields that exceed the event bound. The
+forwarder skips it, counts it as `unreadable`, and writes one JSON line to stderr with the count
+and, in `skipped`, the reason and the entry's cursor, or the cursor before it when it has none.
+The line does not hold the entry's text. The entry is not stored elsewhere and not tried again,
+though a restart whose cursor lies before it reads and logs it again. An entry over 1 MiB is
+read past without being held in memory, and counts as `unreadable` even when its unit is in
+`exclude_units`.
+
 Entries of a unit in `exclude_units` are not forwarded and are counted as `excluded`. An
 entry belongs to a unit when `_SYSTEMD_UNIT`, `_SYSTEMD_USER_UNIT`, `COREDUMP_UNIT`,
 `COREDUMP_USER_UNIT`, `OBJECT_SYSTEMD_UNIT` or `OBJECT_SYSTEMD_USER_UNIT` holds that name. One
@@ -1569,16 +1579,15 @@ On each start, the forwarder defines the source's diagnostic mapping with
 accepts it, and it reads no entries before then.
 
 When the spool has no room, the forwarder waits and offers the same event again, so it
-never drops an entry. It exits with a nonzero status on a malformed or oversized journal
-entry, an entry it cannot map, a refused spool, a held delivery, or the end of the
-`journalctl` output. Each failure names the step that failed, and a restart resumes from
-the cursor.
+never drops an entry. It exits with a nonzero status on a break in the export framing,
+where the next entry cannot be found, a binary field that declares more than 768 MiB, a
+refused spool, a held delivery, or the end of the `journalctl` output. Each failure
+names the step that failed, and a restart resumes from the cursor.
 
 Every minute the forwarder writes one JSON line to stderr with the counts since its start:
 `instance`, `read`, `spooled`, `confirmed`, `skipped_own`, `excluded`, `unattributed`, `truncated`,
-`omitted_fields`,
-`spool_bytes` and `held`. `held` is `null` or the message of the failure holding the
-delivery.
+`omitted_fields`, `unreadable`, `spool_bytes` and `held`. `held` is `null` or the message of the
+failure holding the delivery.
 
 ### CLI ingestion and verification of ordered part sets
 
@@ -3656,6 +3665,9 @@ that capability or releasing it ends the follow, as does a failing callback. End
 cancels the callback task even while a delivery is outstanding, so a stalled callback
 does not keep the follow. An instance with no segment store answers `UNSUPPORTED`, and
 the producer-only endpoints refuse the method. The daemon subscribes once per follow.
+The query socket holds at most 16 follows open over all its connections and refuses the
+next with a retryable `RESOURCE_LIMIT`. A follow that ends frees its place. The private
+socket has no such limit.
 
 The follow's buffer is the store's subscription, bounded by `capacity` records and by
 64 MiB of queued record bytes, the default bound on the record bytes in the writer's queue.
@@ -4018,6 +4030,17 @@ reports the path, group, ceiling, active connections and refused connections,
 which now counts only a peer whose credentials the kernel cannot report; a peer
 over the ceiling waits (see Admission waits).
 
+The query socket (`query_socket_path` and `query_socket_gid`) serves the reads of
+the private socket to the members of one group. It refuses every operation that
+a query-only daemon refuses, with `PERMISSION_DENIED`, on a daemon in any mode,
+and stores nothing. A new operation is refused there until it is classified as a
+read. The socket offers no CHAP session and refuses `authChallenge` and
+`authenticate` with `UNSUPPORTED`. A connection whose uid, gid and pid the kernel
+cannot report is refused and logged. Its connections have their own ceiling,
+`max_query_connections` (1..256, default 16), and use the Unix RPC connection
+deadlines. `Status` has no field for this socket, and `Status.queryOnly` states the
+daemon's mode, not the socket's.
+
 ### Intake transports
 
 Five transports can admit log bytes. Each is off until its configuration key is
@@ -4177,7 +4200,7 @@ Three limits that used to refuse at once now wait, and every wait is counted.
   total capacity and the anonymous threshold. `status.importJournals` reports
   the same limits plus active rows, including cancelled and published journals
   that still occupy a slot before reclamation.
-- Connection ceilings. The private socket and ingest socket each acquire a
+- Connection ceilings. The private, ingest and query sockets each acquire a
   slot before accepting. A peer over its ceiling waits in the kernel listen
   backlog until a connection ends and releases a slot. Public RPC TCP accepts
   independently. [RPC connection admission and leases](#rpc-connection-admission-and-leases)

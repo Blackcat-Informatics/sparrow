@@ -11,7 +11,9 @@ mod session;
 mod shutdown;
 
 use crate::{
-    ServerConfig, local_endpoint,
+    ServerConfig,
+    group_socket::{GroupRole, GroupSocket},
+    local_endpoint,
     start_wait::{self, Wait},
 };
 use std::{
@@ -172,60 +174,57 @@ pub async fn run(
     let endpoint = match bound {
         Ok(Wait::Ready(endpoint)) => endpoint,
         stopped => {
+            return session.finish(ended_binding(stopped), &[]).await.map(drop);
+        }
+    };
+    let ingest = bind_group_socket(
+        &mut interrupt,
+        GroupRole::Ingest,
+        "bind the ingest socket",
+        config
+            .ingest_socket_path
+            .as_deref()
+            .zip(config.ingest_socket_gid),
+        config.max_ingest_connections,
+    )
+    .await;
+    let ingest = match ingest {
+        Ok(Wait::Ready(socket)) => socket,
+        stopped => {
             return session
-                .finish(
-                    stopped
-                        .map(|_| maintenance::End::Stopped)
-                        .map_err(start_wait::bind_failure),
-                    &[],
-                )
+                .finish(ended_binding(stopped), &[&endpoint])
                 .await
                 .map(drop);
         }
     };
-    let ingest = match (&config.ingest_socket_path, config.ingest_socket_gid) {
-        (Some(path), Some(gid)) => {
-            let bound = start_wait::until(
-                &mut interrupt,
-                "bind the ingest socket",
-                async || {
-                    local_endpoint::LocalEndpoint::bind_ingest(path, gid)
-                        .await
-                        .map_err(|error| start_wait::held_path(path, error))
-                },
-                start_wait::bind_hold,
-            )
-            .await;
-            match bound {
-                Ok(Wait::Ready(endpoint)) => Some((
-                    endpoint,
-                    crate::ingest_socket::IngestSocket::new(
-                        path.clone(),
-                        gid,
-                        config.max_ingest_connections,
-                    ),
-                )),
-                stopped => {
-                    return session
-                        .finish(
-                            stopped
-                                .map(|_| maintenance::End::Stopped)
-                                .map_err(start_wait::bind_failure),
-                            &[&endpoint],
-                        )
-                        .await
-                        .map(drop);
-                }
-            }
-        }
-        _ => None,
-    };
-    let endpoints: Vec<&local_endpoint::LocalEndpoint> = std::iter::once(&endpoint)
+    let mut endpoints: Vec<&local_endpoint::LocalEndpoint> = std::iter::once(&endpoint)
         .chain(ingest.as_ref().map(|(endpoint, _)| endpoint))
         .collect();
+    let query = bind_group_socket(
+        &mut interrupt,
+        GroupRole::Query,
+        "bind the query socket",
+        config
+            .query_socket_path
+            .as_deref()
+            .zip(config.query_socket_gid),
+        config.max_query_connections,
+    )
+    .await;
+    let query = match query {
+        Ok(Wait::Ready(socket)) => socket,
+        stopped => {
+            return session
+                .finish(ended_binding(stopped), &endpoints)
+                .await
+                .map(drop);
+        }
+    };
+    endpoints.extend(query.as_ref().map(|(endpoint, _)| endpoint));
     let sockets = crate::serving::Sockets {
         private: &endpoint,
         ingest: ingest.as_ref().map(|(endpoint, socket)| (endpoint, socket)),
+        query: query.as_ref().map(|(endpoint, socket)| (endpoint, socket)),
         tcp: tcp_listener.as_ref().zip(tcp_secret),
     };
     let outcome = async {
@@ -261,4 +260,45 @@ pub async fn run(
     }
     .await;
     shutdown::cleanup(outcome, &endpoints)
+}
+
+/// The end of a start whose bind was interrupted or refused.
+fn ended_binding<T>(
+    stopped: std::io::Result<Wait<T>>,
+) -> Result<maintenance::End, Box<dyn std::error::Error>> {
+    stopped
+        .map(|_| maintenance::End::Stopped)
+        .map_err(start_wait::bind_failure)
+}
+
+/// Bind the group socket `configured` names for `role`, waiting for a departing owner of the
+/// name. An absent configuration binds nothing.
+async fn bind_group_socket(
+    interrupt: &mut (impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Unpin),
+    role: GroupRole,
+    what: &str,
+    configured: Option<(&Path, u32)>,
+    max_connections: usize,
+) -> std::io::Result<Wait<Option<(local_endpoint::LocalEndpoint, GroupSocket)>>> {
+    let Some((path, gid)) = configured else {
+        return Ok(Wait::Ready(None));
+    };
+    let bound = start_wait::until(
+        interrupt,
+        what,
+        async || {
+            local_endpoint::LocalEndpoint::bind_group(role, path, gid)
+                .await
+                .map_err(|error| start_wait::held_path(path, error))
+        },
+        start_wait::bind_hold,
+    )
+    .await?;
+    Ok(match bound {
+        Wait::Ready(endpoint) => Wait::Ready(Some((
+            endpoint,
+            GroupSocket::new(role, path.to_owned(), gid, max_connections),
+        ))),
+        Wait::Interrupted => Wait::Interrupted,
+    })
 }
