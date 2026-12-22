@@ -1665,8 +1665,10 @@ impl Shared {
         {
             return Err(Error::Domain {
                 code: "STORE_MISMATCH".into(),
-                message: "producer socket now identifies a different store; pending batch retained"
-                    .into(),
+                message: format!(
+                    "producer socket now identifies store {store}, not {}; pending batch retained",
+                    state.store.as_deref().unwrap_or("none")
+                ),
                 retryable: false,
                 class: crate::FailureClass::Unclassified,
             });
@@ -1971,7 +1973,15 @@ impl Shared {
         if error.is_free_space_floor() {
             state.floor_refusals = state.floor_refusals.saturating_add(1);
         }
+        // A hold begins once: a retry of a batch already held does not log again.
+        let begins_hold = manual && state.held.is_none();
         let error = Arc::new(error);
+        if begins_hold {
+            tracing::error!(
+                %error,
+                "producer held: the pending batch waits for an operator; rebind the spool to the store now behind the socket, or clear the spool, then retry"
+            );
+        }
         state.held = manual.then(|| error.clone());
         state.transient = Some(error);
         drop(state);
