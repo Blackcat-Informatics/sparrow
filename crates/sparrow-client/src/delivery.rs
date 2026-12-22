@@ -699,6 +699,16 @@ impl Drop for Delivery {
     }
 }
 
+/// The store that receives the records of an existing journal.
+enum Destination {
+    /// The store the journal is bound to. Another store is refused.
+    Bound,
+    /// This store. The journal is bound to it before the drain.
+    Named(String),
+    /// The store that answers, when the expectation admits it.
+    Answering(Option<crate::Expect>),
+}
+
 impl Delivery {
     /// Start a producer from typed configuration on the Tokio blocking pool.
     pub async fn start_async(config: DeliveryConfig) -> Result<Self, Error> {
@@ -818,7 +828,19 @@ impl Delivery {
         directory: impl Into<PathBuf>,
         timeout: Duration,
     ) -> Result<DeliveryWatermark, FlushError> {
-        Self::drain(endpoint, directory.into(), None, timeout).await
+        Self::drain(endpoint, directory.into(), Destination::Bound, timeout).await
+    }
+
+    /// Drain the journal of an exited producer to the store that answers `endpoint`, as that
+    /// producer would after a restart. A store that `expect` refuses receives nothing, and the
+    /// journal keeps its store.
+    pub(crate) async fn adopt(
+        endpoint: crate::Endpoint,
+        directory: PathBuf,
+        expect: Option<crate::Expect>,
+        timeout: Duration,
+    ) -> Result<DeliveryWatermark, FlushError> {
+        Self::drain(endpoint, directory, Destination::Answering(expect), timeout).await
     }
 
     /// Bind an existing inactive producer journal to the store `store`, then drain it there as
@@ -850,23 +872,30 @@ impl Delivery {
                 )))
             })
             .map_err(|error| FlushError::Delivery(Arc::new(error)))?;
-        Self::drain(endpoint, directory.into(), Some(store.to_owned()), timeout).await
+        let destination = Destination::Named(store.to_owned());
+        Self::drain(endpoint, directory.into(), destination, timeout).await
     }
 
     async fn drain(
         endpoint: crate::Endpoint,
         directory: PathBuf,
-        store: Option<String>,
+        destination: Destination,
         timeout: Duration,
     ) -> Result<DeliveryWatermark, FlushError> {
         let settings = crate::SpoolConfig::new(directory);
         let delivery = tokio::task::spawn_blocking(move || {
             endpoint.validate()?;
             let mut spool = crate::spool::Log::existing(&settings)?;
-            if let Some(store) = store {
-                spool.release_to(&store)?;
+            let mut config =
+                DeliveryConfig::lossless(endpoint, spool.head.source.clone(), settings);
+            match destination {
+                Destination::Bound => {}
+                Destination::Named(store) => spool.release_to(&store)?,
+                Destination::Answering(expect) => {
+                    spool.follows_socket = true;
+                    config.expect = expect;
+                }
             }
-            let config = DeliveryConfig::lossless(endpoint, spool.head.source.clone(), settings);
             Self::spawn(config, spool.head.instance, Some(spool), None)
         })
         .await

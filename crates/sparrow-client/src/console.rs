@@ -447,10 +447,17 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
     if dirs.is_empty() {
         return;
     }
+    // Said before the drains, because a short process can exit before one of them reports.
+    eprintln!(
+        "sparrow-client: {} spool(s) left by exited processes beside {}; trying to deliver them",
+        dirs.len(),
+        spool.display()
+    );
     let endpoint = config.endpoint.clone();
+    let expect = config.expect.clone();
     let limit = config.max_concurrent_adoptions;
     tokio::spawn(async move {
-        for (dir, outcome) in adopt_dirs(endpoint, dirs, limit).await {
+        for (dir, outcome) in adopt_dirs(endpoint, expect, dirs, limit).await {
             report_adoption(&dir, outcome);
         }
     });
@@ -459,7 +466,10 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
 /// Drain every orphaned `<spool>.<pid>` beside `spool` to `endpoint`, with at most
 /// [`DEFAULT_MAX_CONCURRENT_ADOPTIONS`] drains in flight, and return one outcome per orphan in the order
 /// the directories were found. A spool is removed only when its watermark confirms every required
-/// sequence; any other outcome keeps the directory, and the caller decides what to report.
+/// sequence; any other outcome keeps the directory, and the caller decides what to report. A spool
+/// of a replaced store moves to the store that answers. This function takes no expectation: a
+/// caller whose own delivery sets [`DeliveryConfig::expect`](crate::DeliveryConfig::expect) checks
+/// the endpoint first, or its orphans can go to a store that its delivery refuses.
 ///
 /// # Errors
 /// Each outcome carries its own drain's error. A failure in one drain does not stop the others.
@@ -469,6 +479,7 @@ pub async fn adopt_orphaned_spools(
 ) -> Vec<(std::path::PathBuf, Result<SpoolAdoption, crate::FlushError>)> {
     adopt_dirs(
         endpoint,
+        None,
         orphan_spools(&spool.into()),
         crate::delivery::DEFAULT_MAX_CONCURRENT_ADOPTIONS,
     )
@@ -478,13 +489,14 @@ pub async fn adopt_orphaned_spools(
 /// Drain `dirs` through the bounded runner and return each directory with its outcome.
 async fn adopt_dirs(
     endpoint: crate::Endpoint,
+    expect: Option<crate::Expect>,
     dirs: Vec<std::path::PathBuf>,
     limit: usize,
 ) -> Vec<(std::path::PathBuf, Result<SpoolAdoption, crate::FlushError>)> {
     run_bounded(dirs, limit, move |dir| {
-        let endpoint = endpoint.clone();
+        let (endpoint, expect) = (endpoint.clone(), expect.clone());
         async move {
-            let outcome = adopt_spool(endpoint, dir.clone()).await;
+            let outcome = adopt_one(endpoint, expect, dir.clone()).await;
             (dir, outcome)
         }
     })
@@ -572,25 +584,40 @@ pub enum SpoolAdoption {
 }
 
 /// Deliver the spool at `dir` to `endpoint` and remove it once its watermark confirms every
-/// required sequence. A spool with a dropped or quarantined record is kept. The drain holds the
-/// spool's lock, so a concurrent adoption fails rather than delivering the same records twice.
+/// required sequence. A spool of a replaced store moves to the store that answers, and a batch of
+/// uncertain delivery is sent again there. Like [`adopt_orphaned_spools`], it takes no expectation.
+/// A spool with a dropped or quarantined record is kept. The drain holds the spool's lock, so a
+/// concurrent adoption fails rather than delivering the same records twice.
 ///
 /// # Errors
 /// The spool cannot be opened or drained, or its directory cannot be removed after confirmation.
+/// A spool that another process took over after the drain stays, and is an error too.
 pub async fn adopt_spool(
     endpoint: crate::Endpoint,
     dir: impl Into<std::path::PathBuf>,
 ) -> Result<SpoolAdoption, crate::FlushError> {
+    adopt_one(endpoint, None, dir.into()).await
+}
+
+/// [`adopt_spool`], with nothing sent to a store that `expect` refuses.
+async fn adopt_one(
+    endpoint: crate::Endpoint,
+    expect: Option<crate::Expect>,
+    dir: std::path::PathBuf,
+) -> Result<SpoolAdoption, crate::FlushError> {
     const ADOPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-    let dir = dir.into();
-    let watermark = Delivery::drain_spool(endpoint, dir.clone(), ADOPTION_TIMEOUT).await?;
+    let watermark = Delivery::adopt(endpoint, dir.clone(), expect, ADOPTION_TIMEOUT).await?;
     if watermark.durable_sequence >= watermark.required_sequence
         && watermark.dropped_before_fence == 0
         && watermark.quarantined_before_fence == 0
     {
-        std::fs::remove_dir_all(&dir).map_err(|cause| {
-            crate::FlushError::Delivery(std::sync::Arc::new(crate::Error::from(cause)))
-        })?;
+        let spool = crate::SpoolConfig::new(dir);
+        tokio::task::spawn_blocking(move || crate::spool::Log::retire(&spool))
+            .await
+            .map_err(std::io::Error::other)
+            .map_err(crate::Error::from)
+            .and_then(|retired| retired)
+            .map_err(|cause| crate::FlushError::Delivery(std::sync::Arc::new(cause)))?;
         Ok(SpoolAdoption::Removed)
     } else {
         Ok(SpoolAdoption::Kept(Box::new(watermark)))
@@ -609,7 +636,20 @@ fn report_adoption(dir: &std::path::Path, outcome: Result<SpoolAdoption, crate::
             watermark.dropped_before_fence,
             watermark.quarantined_before_fence,
         ),
-        Err(cause) => eprintln!("sparrow-client: spool {} kept: {cause}", dir.display()),
+        Err(cause) => {
+            let reason = match &cause {
+                crate::FlushError::TimedOut(stats) => stats
+                    .held
+                    .as_ref()
+                    .or(stats.last_transient_failure.as_ref()),
+                _ => None,
+            };
+            let reason = reason.map_or_else(String::new, |reason| format!(" ({reason})"));
+            eprintln!(
+                "sparrow-client: spool {} not adopted: {cause}{reason}",
+                dir.display()
+            );
+        }
     }
 }
 

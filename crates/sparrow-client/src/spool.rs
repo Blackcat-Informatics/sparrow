@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -195,8 +195,8 @@ pub(crate) struct Log {
     directory: File,
     _lock: crate::ExclusiveFileLock,
     pub(crate) head: Header,
-    /// Whether a producer opened this spool and it moves to the store its socket reaches. A
-    /// drain opens an existing spool, which moves only to a store the operator names.
+    /// Whether this spool moves to the store its socket reaches, as a producer's does and an
+    /// adopted one. A drain by hand moves it only to a store the operator names.
     pub(crate) follows_socket: bool,
     sizes: BTreeMap<u64, u64>,
     active: Option<(u64, File)>,
@@ -377,6 +377,12 @@ fn read_frame(reader: &mut impl Read) -> Result<Frame, Error> {
     Ok(Frame::Entry(entry, (size + PREFIX) as u64))
 }
 
+/// Whether `path` still names the open `file`.
+fn names(path: &Path, file: &File) -> bool {
+    matches!((fs::metadata(path), file.metadata()), (Ok(named), Ok(held))
+        if (named.dev(), named.ino()) == (held.dev(), held.ino()))
+}
+
 impl Log {
     fn entry_message(
         event: &ProducerEvent,
@@ -427,6 +433,33 @@ impl Log {
         Ok(log)
     }
 
+    /// Remove a delivered spool. The directory stays when another process holds it, or when it
+    /// has an unconfirmed record. It leaves its name in one step while this call holds the
+    /// lock, so another process takes over either the whole spool or none of it. An interruption
+    /// can leave `<name>.delivered`, which holds confirmed records only.
+    pub(crate) fn retire(config: &SpoolConfig) -> Result<(), Error> {
+        let log = Self::existing(config)?;
+        if log.stats.spooled_sequence != log.head.confirmed {
+            return Err(Error::Io(std::io::Error::other(
+                "another process wrote to the spool after its delivery; the next start delivers it",
+            )));
+        }
+        let mut name = config
+            .dir
+            .file_name()
+            .ok_or(Error::InvalidArgument("spool directory has no name"))?
+            .to_owned();
+        name.push(".delivered");
+        let delivered = config.dir.with_file_name(name);
+        match fs::remove_dir_all(&delivered) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        fs::rename(&config.dir, &delivered)?;
+        fs::remove_dir_all(&delivered)?;
+        Ok(())
+    }
+
     /// Scan the unconfirmed backlog, publish the recovered checkpoint and reclaim segments
     /// the checkpoint has confirmed. A failure in the scan or its checks changes nothing on
     /// disk. Once they pass, an incomplete final append is cut back to its last whole frame.
@@ -465,12 +498,13 @@ impl Log {
                 "spool directory must be private (mode 0700) and cannot be a symlink",
             ));
         }
+        let path = config.dir.join("LOCK");
         let lock = options()
             .read(true)
             .write(true)
             .create(producer.is_some())
             .truncate(false)
-            .open(config.dir.join("LOCK"))?;
+            .open(&path)?;
         let lock = crate::ExclusiveFileLock::acquire(lock).map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 std::io::Error::new(
@@ -481,6 +515,17 @@ impl Log {
                 error
             }
         })?;
+        // A spool removed before the lock was taken leaves these handles on files with no name,
+        // or beside a new spool of the same name.
+        if !names(&config.dir, &directory) || !names(&path, lock.as_ref()) {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "spool removed while it was opened: {}",
+                    config.dir.display()
+                ),
+            )));
+        }
         let mut sizes = BTreeMap::new();
         for entry in fs::read_dir(&config.dir)? {
             let entry = entry?;
@@ -1122,6 +1167,50 @@ mod tests {
         let again = log.prepare(&first, 20, limits).unwrap().unwrap();
         assert_eq!(again.batch.events.len(), 2);
         assert_ne!(again.batch.request_id, sealed.batch.request_id);
+    }
+
+    /// INVARIANT: a delivered spool is removed only while no other process holds it and every
+    /// record in it is confirmed. A handle opened before the removal does not pass for the spool
+    /// that takes its name.
+    #[test]
+    fn a_spool_taken_over_after_its_delivery_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SpoolConfig::new(dir.path().join("spool.4000123"));
+        let store = "store:00000000000000000000000000000001";
+        let limits = crate::events::BatchLimits::NATIVE;
+        let mut log = Log::open(&config, "app", [1; 16]).unwrap();
+        assert!(
+            matches!(Log::retire(&config), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        let event = ProducerEvent {
+            sequence: 1,
+            event_time: 1,
+            kind: EventKind::Log,
+            level: EventLevel::Info,
+            name: "written after the takeover".into(),
+            target: "app".into(),
+            fields: vec![],
+            context: vec![],
+            span: None,
+            follows_from: None,
+        };
+        log.append(&event, b"", 1).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        assert!(Log::retire(&config).is_err());
+        let lock = File::open(config.dir.join("LOCK")).unwrap();
+        let directory = File::open(&config.dir).unwrap();
+        let mut log = Log::open(&config, "app", [2; 16]).unwrap();
+        let prepared = log.prepare(store, 20, limits).unwrap().unwrap();
+        assert_eq!(prepared.batch.events.as_slice(), [event]);
+        log.confirm(&prepared, "artifact:one").unwrap();
+        drop(log);
+        assert!(names(&config.dir, &directory) && names(&config.dir.join("LOCK"), &lock));
+        Log::retire(&config).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let _new = Log::open(&config, "app", [3; 16]).unwrap();
+        assert!(!names(&config.dir, &directory));
+        assert!(!names(&config.dir.join("LOCK"), &lock));
     }
 
     /// Recovery scans only the unconfirmed backlog. A confirmed segment is reclaimed without

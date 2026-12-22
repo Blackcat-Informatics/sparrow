@@ -33,6 +33,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - `sparrow-client`: a producer's spool moves to the store that answers its socket when that store
   replaced its own. A batch of uncertain delivery is sent again there. Set `expected_store`
   to refuse another store. `Delivery::rebind` applies to disk-free delivery only.
+- `sparrow-client`: adoption of the spools that exited processes left delivers a spool of a
+  replaced store to the store that answers. It refused such a spool at every start before.
+  With `install_auto`, `expected_store` applies to adopted spools too, and each start that finds
+  such spools writes one stderr line with their number.
+- `sparrow-client`: adoption removes a delivered spool while it holds the spool's lock. A process
+  that took the spool over in between could lose the records it wrote there.
 - `sparrow-client` declares `SCHEMA_VERSION` 77. `RecordsResults.archiveCoverage` reports
   the origin of a segment-route answer, the daemon's retention floor and the receipt interval
   before the floor that no search covered. Version 0.5.0 declares 76; a client on 0.5.0 is

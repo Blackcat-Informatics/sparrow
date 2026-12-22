@@ -5757,9 +5757,10 @@ sends its events again to the store that answers, under the next batch number, s
 can be in both stores.
 In the `warn` line, `uncertain_batch` is the number the batch had in the replaced store.
 
-A spool with no running producer stays bound to its store. `spool-drain --store` moves it,
-and `spool-drain` without `--store` and the adoption of an orphaned spool refuse another
-store with `STORE_MISMATCH`. Never remove or rename the directory under a running
+Adoption of an orphaned spool follows the same rule: the spool moves to the store that answers,
+and with `install_auto` the `expected_store` of the adopting producer applies to it. A drain by
+hand does not follow. `spool-drain` refuses another store with `STORE_MISMATCH`, and `spool-drain --store`
+moves the spool to the store it names. Never remove or rename the directory under a running
 producer: later events would be acknowledged and lost. End the name of a directory set
 aside by hand in a suffix that is not a number, such as `.held`: a directory named as the
 spool with only a process number added is adopted as the spool of an exited producer.
@@ -5972,7 +5973,20 @@ resumes its records and sequence.
 beside a spool root for an application that builds its own subscriber. It returns one outcome per
 orphan, in discovery order, and runs at most four drains at once. A spool is removed only when its
 watermark confirms every required sequence; any other outcome keeps the directory. `install_auto`
-drains through the same function.
+drains through the same runner.
+
+The next start of a source collects the spools its exited processes left, and nothing else does.
+`install_auto` does this and writes one stderr line with their number. An application that builds
+its own subscriber calls `adopt_orphaned_spools` at start. That function takes no expectation, so
+an application that sets `expected_store` checks the endpoint before it calls. The check does not
+cover a store that is replaced later. Each adoption runs
+for at most 60 seconds and ends when the process exits; the spool keeps its progress and the next
+start continues it. The spools of a source that never starts again stay on disk until
+`spool-drain --store` delivers them.
+
+A delivered spool stays while another process holds it or while it has an unconfirmed record. An
+interrupted removal can leave `<spool>.<pid>.delivered`. It holds confirmed records only, nothing
+collects it, and it is safe to delete.
 
 ```rust
 use sparrow_client::{Console, sparrow_eprintln};
