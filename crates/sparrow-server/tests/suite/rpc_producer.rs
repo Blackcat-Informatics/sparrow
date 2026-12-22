@@ -898,6 +898,68 @@ async fn sealed_spool_holds_across_fences_and_retries_the_original_receipt_after
     tokio::task::LocalSet::new().run_until(test).await;
 }
 
+/// INVARIANT: a spool bound to a replaced store holds its batch, sends the new store nothing
+/// and stays held after `retry_held`, until `rebind` names the store now behind the socket.
+#[tokio::test(flavor = "current_thread")]
+async fn a_spool_bound_to_a_replaced_store_holds_until_it_is_rebound() {
+    use sparrow_client::{Delivery, DeliveryConfig, Endpoint, Error, SpoolConfig};
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemons = Vec::new();
+        for name in ["first", "second"] {
+            let home = dir.path().join(name);
+            std::fs::create_dir(&home).unwrap();
+            let store = home.join("store");
+            let socket = store.join("rpc.sock");
+            let config = write_server_config(&home, &store, &socket);
+            let daemon = start(&config, &socket).await;
+            daemons.push((daemon, socket));
+        }
+        let endpoint = |index: usize| {
+            DeliveryConfig::lossless(
+                Endpoint::Unix(daemons[index].1.clone()),
+                "replaced-store",
+                SpoolConfig::new(dir.path().join("private")),
+            )
+            .with_test_timing(
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+            )
+        };
+        let delivery = Delivery::start_async(endpoint(0)).await.unwrap();
+        delivery
+            .send_with_token(delivery_event("bound to the first store"), b"one")
+            .await
+            .unwrap();
+        delivery.shutdown_async(FAST_WAIT).await.unwrap();
+        drop(delivery);
+
+        let delivery = Delivery::start_async(endpoint(1)).await.unwrap();
+        delivery
+            .send_with_token(delivery_event("met the second store"), b"two")
+            .await
+            .unwrap();
+        let mismatch = |stats: &sparrow_client::DeliveryStats| matches!(stats.held.as_deref(), Some(Error::Domain { code, .. }) if code == "STORE_MISMATCH");
+        let held = stats_where(&delivery, "the store mismatch held", mismatch).await;
+        delivery.retry_held();
+        stats_where(&delivery, "the retried batch held again", |stats| {
+            mismatch(stats) && stats.retries > held.retries
+        })
+        .await;
+        let status = cli(&daemons[1].1, &["status"]);
+        assert_eq!(status["live_records"].as_str(), Some("0"));
+        delivery
+            .rebind(status["store_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        delivery.shutdown_async(FAST_WAIT).await.unwrap();
+        let status = cli(&daemons[1].1, &["status"]);
+        assert_eq!(status["live_records"].as_str(), Some("1"));
+    };
+    tokio::task::LocalSet::new().run_until(test).await;
+}
+
 /// A newer daemon can acquire the producer profile while a worker is running. Limits apply
 /// before first dispatch and a lost durable reply keeps its exact request across lower limits.
 #[tokio::test(flavor = "current_thread")]

@@ -1,19 +1,41 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-# One forwarder per journal instance: sparrow-journal@system.service or
-# sparrow-journal@user.service. A user unit installed in ~/.config/systemd/user.
+# The system journal's forwarder: sparrow-journal@system.service, a system unit.
+# It defines its source's diagnostic mapping, which the ingest socket refuses, so it uses the
+# daemon's private socket as the daemon's account. The systemd-journal group lets that account
+# read every unit's journal. deploy/README.md states how to install it.
 [Unit]
 Description=Forward the %i systemd journal into Sparrow
 After=sparrow.service
 
 [Service]
-ExecStart=%h/.local/libexec/sparrow/sparrow-journal --config %h/.config/sparrow/journal.toml %i
+User=sparrow
+Group=sparrow
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/local/libexec/sparrow/sparrow-journal --config /etc/sparrow/journal.toml %i
+StateDirectory=sparrow-journal
+StateDirectoryMode=0700
+# The forwarder's own console keeps its spool here too; ProtectSystem makes the account's home read-only.
+Environment=XDG_STATE_HOME=/var/lib/sparrow-journal
+UMask=0077
 Restart=always
 RestartSec=10
 CPUQuota=25%
 MemoryMax=256M
 Nice=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

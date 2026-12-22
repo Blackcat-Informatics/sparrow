@@ -50,6 +50,9 @@ pub struct Config {
     /// Spool budget in bytes for each instance.
     #[serde(default = "default_spool_bytes")]
     spool_max_bytes: u64,
+    /// Units whose entries are never forwarded. One `*` in a name stands for any text.
+    #[serde(default)]
+    exclude_units: Vec<String>,
 }
 
 const fn default_spool_bytes() -> u64 {
@@ -62,7 +65,7 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ForwardError`] when the file cannot be read, is not valid TOML for this
-    /// schema, or names a relative path.
+    /// schema, names a relative path, or excludes a unit by an incomplete name.
     pub fn load(path: &Path) -> Result<Self, ForwardError> {
         let text = std::fs::read_to_string(path).map_err(|source| ForwardError::Io {
             context: "reading the forwarder configuration",
@@ -74,6 +77,16 @@ impl Config {
             return Err(ForwardError::Config(
                 "socket and state_dir must be absolute paths".to_owned(),
             ));
+        }
+        // Such a name matches nothing, which would forward the unit it meant to exclude.
+        if let Some(unit) = config.exclude_units.iter().find(|unit| {
+            !(unit.ends_with(".service") || unit.ends_with(".scope"))
+                || unit.matches('*').count() > 1
+                || unit.contains("@.")
+        }) {
+            return Err(ForwardError::Config(format!(
+                "exclude_units needs full unit names ending in .service or .scope with at most one *, and NAME@*.service for a template, not {unit:?}"
+            )));
         }
         Ok(config)
     }
@@ -182,6 +195,7 @@ async fn run_in_local_set(config: &Config, instance: Instance) -> Result<(), For
         delivery: &delivery,
         instance,
         source: &source,
+        exclude_units: &config.exclude_units,
         cursor_path: &cursor_path,
         parser: ExportParser::new(),
         counters: Counters::default(),
@@ -292,6 +306,8 @@ struct Counters {
     read: u64,
     spooled: u64,
     skipped_own: u64,
+    excluded: u64,
+    unattributed: u64,
     truncated: u64,
     omitted_fields: u64,
 }
@@ -300,6 +316,7 @@ struct Forwarder<'a> {
     delivery: &'a Delivery,
     instance: Instance,
     source: &'a str,
+    exclude_units: &'a [String],
     cursor_path: &'a Path,
     parser: ExportParser,
     counters: Counters,
@@ -341,6 +358,15 @@ impl Forwarder<'_> {
     async fn feed(&mut self, bytes: &[u8]) -> Result<(), ForwardError> {
         for entry in self.parser.push(bytes)? {
             self.counters.read += 1;
+            if entry.belongs_to(self.exclude_units) {
+                self.counters.excluded += 1;
+                continue;
+            }
+            // An excluded unit may have written an entry that names no unit.
+            if !self.exclude_units.is_empty() && !entry.is_attributed() {
+                self.counters.unattributed += 1;
+                continue;
+            }
             let cursor = entry.cursor().to_owned();
             match map_entry(&entry, self.source) {
                 Ok(Mapping::OwnUnit) => self.counters.skipped_own += 1,
@@ -414,12 +440,14 @@ impl Forwarder<'_> {
         let spool_bytes = stats.spool.as_ref().map_or(0, |spool| spool.bytes);
         let counters = self.counters;
         sparrow_eprintln!(
-            "{{\"instance\":\"{instance}\",\"read\":{read},\"spooled\":{spooled},\"confirmed\":{confirmed},\"skipped_own\":{skipped},\"truncated\":{truncated},\"omitted_fields\":{omitted},\"spool_bytes\":{spool_bytes},\"held\":{held}}}",
+            "{{\"instance\":\"{instance}\",\"read\":{read},\"spooled\":{spooled},\"confirmed\":{confirmed},\"skipped_own\":{skipped},\"excluded\":{excluded},\"unattributed\":{unattributed},\"truncated\":{truncated},\"omitted_fields\":{omitted},\"spool_bytes\":{spool_bytes},\"held\":{held}}}",
             instance = self.instance.name(),
             read = counters.read,
             spooled = counters.spooled,
             confirmed = stats.durable_events,
             skipped = counters.skipped_own,
+            excluded = counters.excluded,
+            unattributed = counters.unattributed,
             truncated = counters.truncated,
             omitted = counters.omitted_fields,
             held = held
@@ -568,5 +596,32 @@ impl std::error::Error for ForwardError {
 impl From<ParseError> for ForwardError {
     fn from(error: ParseError) -> Self {
         Self::Parse(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// INVARIANT: a unit name that could match nothing stops the forwarder at start instead of
+    /// forwarding the unit it was meant to exclude.
+    #[test]
+    fn incomplete_excluded_unit_name_is_refused() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("journal.toml");
+        let load = |unit: &str| {
+            std::fs::write(
+                &path,
+                format!("socket = \"/s\"\nstate_dir = \"/d\"\nexclude_units = [{unit:?}]\n"),
+            )
+            .expect("write the configuration");
+            Config::load(&path)
+        };
+        load("model.service").expect("a full unit name");
+        load("job@*.service").expect("every instance of a template");
+        for unit in ["model", "*model*.service", "job@.service"] {
+            let error = load(unit).expect_err("a name that can match nothing");
+            assert!(error.to_string().contains(&format!("{unit:?}")), "{error}");
+        }
     }
 }

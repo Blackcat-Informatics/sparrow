@@ -323,8 +323,15 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
             let socket = data.join("rpc.sock");
             let (config, _segments) =
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
-            // The configured archive root is present; startup creates the store's scope in it.
-            std::fs::create_dir_all(dir.path().join("archive-destination")).unwrap();
+            // An archive must be on another device than `/`, which the temporary directory need
+            // not be. Startup creates the store's scope in it.
+            let archive = tempfile::tempdir_in("/dev/shm").unwrap();
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(
+                &config,
+                format!("archive = {{ dir = {:?} }}\n{text}", archive.path()),
+            )
+            .unwrap();
             let _daemon = start(&config, &socket).await;
             let store = cli(&socket, &["status"])["store_id"]
                 .as_str()
@@ -367,6 +374,33 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
             );
             assert!(absent["segment_matches"].as_array().unwrap().is_empty());
             assert_eq!(absent["receipts_read"].as_str(), Some("1"), "{absent:?}");
+        })
+        .await;
+}
+
+/// INVARIANT: on a segment-store daemon that holds records, the source listing refuses and
+/// status reports its counts as pending. Neither answers an exact zero for records that exist.
+#[tokio::test(flavor = "current_thread")]
+async fn a_segment_store_never_answers_an_exact_zero_for_records_it_holds() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let _daemon = start(&config, &socket).await;
+            let payload = dir.path().join("held.log");
+            std::fs::write(&payload, b"held once\n").unwrap();
+            cli(
+                &socket,
+                &["ingest", "one", "app", "log", payload.to_str().unwrap()],
+            );
+            let status = cli(&socket, &["status"]);
+            assert_eq!(status["counts"].as_str(), Some("pending"), "{status:?}");
+            let store = status["store_id"].as_str().unwrap();
+            let refusal = cli_failure(socket.to_str().unwrap(), &["sources", store]);
+            assert!(refusal.contains("UNSUPPORTED"), "{refusal}");
         })
         .await;
 }

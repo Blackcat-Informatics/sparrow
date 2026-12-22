@@ -28,13 +28,19 @@ fn cursor(index: u64) -> String {
     format!("s=synthetic;i={index}")
 }
 
-/// Journal export text for entries `0..=ENTRIES`, each separated by a blank line.
+/// Journal export text for entries `0..=ENTRIES`, each separated by a blank line. Each is
+/// followed by an entry of the excluded unit and one that names no unit. Their cursors have no
+/// index, so one that is forwarded fails [`stored_entries`].
 fn fixture() -> String {
     (0..=ENTRIES)
         .map(|index| {
             format!(
-                "__CURSOR={}\n__REALTIME_TIMESTAMP={}\nPRIORITY=6\n_SYSTEMD_UNIT=app.service\n_HOSTNAME=host-a\nMESSAGE=entry {index}\n\n",
+                "__CURSOR={}\n__REALTIME_TIMESTAMP={}\nPRIORITY=6\n_SYSTEMD_UNIT=app.service\n_HOSTNAME=host-a\nMESSAGE=entry {index}\n\n\
+                 __CURSOR=s=synthetic;i=excluded\n__REALTIME_TIMESTAMP={}\n_SYSTEMD_UNIT=model.service\nMESSAGE=private\n\n\
+                 __CURSOR=s=synthetic;i=unattributed\n__REALTIME_TIMESTAMP={}\n_TRANSPORT=syslog\nMESSAGE=private\n\n",
                 cursor(index),
+                1_700_000_000_000_000 + index,
+                1_700_000_000_000_000 + index,
                 1_700_000_000_000_000 + index
             )
         })
@@ -260,7 +266,7 @@ impl Rig {
         std::fs::write(
             dir.path().join("journal.toml"),
             format!(
-                "socket = {:?}\nstate_dir = {:?}\n",
+                "socket = {:?}\nstate_dir = {:?}\nexclude_units = [\"model.service\"]\n",
                 socket.display().to_string(),
                 state.display().to_string()
             ),

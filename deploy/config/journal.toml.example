@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+# SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+
+# The journal forwarder's configuration, at /etc/sparrow/journal.toml for sparrow-journal@system.service.
+# socket is the daemon's private socket, rpc.sock in the data_dir of its server.toml. The ingest socket
+# refuses the diagnostic mapping that the forwarder defines at each start.
+socket = "/mnt/xfs-2/sparrow/store-live/rpc.sock"
+# The unit's StateDirectory. It holds the cursor and the spool.
+state_dir = "/var/lib/sparrow-journal"
+# The spool budget while the daemon is unreachable. A full spool pauses reading and drops nothing.
+spool_max_bytes = 268435456
+# Units whose entries are never forwarded, by full name. One * stands for any text. A filter on
+# the text cannot find all private text, so the whole unit is left out. Remove a unit only when its owner
+# confirms that its journal holds no private text.
+# Replace the first entry with this host's units, one line each with the reason. The forwarder refuses to
+# start while it is here, so an unedited copy sends nothing.
+exclude_units = [
+    "REPLACE-WITH-THE-UNITS-OF-THIS-HOST",
+    "session-*.scope", # login sessions: sudo logs command lines there
+    "user@*.service",  # crash records of session programs carry their command lines
+]

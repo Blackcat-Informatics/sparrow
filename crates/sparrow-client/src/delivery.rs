@@ -1665,8 +1665,10 @@ impl Shared {
         {
             return Err(Error::Domain {
                 code: "STORE_MISMATCH".into(),
-                message: "producer socket now identifies a different store; pending batch retained"
-                    .into(),
+                message: format!(
+                    "producer socket now identifies store {store}, not {}; pending batch retained",
+                    state.store.as_deref().unwrap_or("none")
+                ),
                 retryable: false,
                 class: crate::FailureClass::Unclassified,
             });
@@ -1971,12 +1973,46 @@ impl Shared {
         if error.is_free_space_floor() {
             state.floor_refusals = state.floor_refusals.saturating_add(1);
         }
+        // A retry that meets the same refusal continues the hold. Another cause, such as a
+        // refusal by the store the spool was rebound to, is a new hold with its own remedy.
+        let begins_hold = manual
+            && state
+                .held
+                .as_ref()
+                .is_none_or(|held| held.to_string() != error.to_string());
+        let sealed = state
+            .spool
+            .as_ref()
+            .is_some_and(|spool| spool.sealed_batch.is_some());
         let error = Arc::new(error);
         state.held = manual.then(|| error.clone());
-        state.transient = Some(error);
+        state.transient = Some(error.clone());
         drop(state);
+        // The subscriber may offer this event to this same producer, which takes the state lock.
+        if begins_hold {
+            let spool = self.config.mode.spool().map(|spool| spool.dir.display());
+            tracing::error!(
+                %error,
+                spool = spool.map(tracing::field::display),
+                remedy = hold_remedy(&error, sealed),
+                "producer held: the pending batch waits for an operator"
+            );
+        }
         self.notify_barrier();
         Ok(())
+    }
+}
+
+/// What an operator does about a held batch. Each step leaves the spooled events on disk.
+fn hold_remedy(error: &Error, sealed: bool) -> &'static str {
+    match error {
+        Error::Domain { code, .. } if code == STORE_MISMATCH && sealed => {
+            "restore the store the spool is bound to; or stop the producer, rename the spool directory and start it again, which leaves the held events undelivered in the renamed directory"
+        }
+        Error::Domain { code, .. } if code == STORE_MISMATCH => {
+            "rebind the spool to the store now behind the socket, a call inside the producer; or stop the producer, rename the spool directory and start it again, which leaves the held events undelivered in the renamed directory"
+        }
+        _ => "correct the cause of the refusal, then retry the held batch",
     }
 }
 
@@ -3438,6 +3474,89 @@ mod tests {
             DeliveryConfig::new("unused.sock", "test").with_quarantine_dir(quarantine),
             [9; 16],
         )
+    }
+
+    /// Records each event's fields as text, and whether the producer's state lock was free.
+    struct HoldCapture {
+        shared: Arc<Shared>,
+        seen: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HoldCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    write!(self.0, "{field}={value:?} ").unwrap();
+                }
+            }
+            let mut text = Text(event.metadata().level().to_string() + " ");
+            event.record(&mut text);
+            let free = self.shared.state.try_lock().is_ok();
+            self.seen.lock().unwrap().push((text.0, free));
+        }
+    }
+
+    /// INVARIANT: a hold logs one error that names both stores, the spool and the remedy, and
+    /// logs nothing more while the same refusal holds the batch; another refusal is logged with
+    /// its own remedy. The state lock is free when it logs, so a subscriber that offers the
+    /// event to this same producer cannot deadlock the sender.
+    #[test]
+    fn a_hold_is_logged_once_with_its_remedy_and_outside_the_state_lock() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::SpoolConfig::new(dir.path().join("private"));
+        let bound = "store:00000000000000000000000000000001";
+        let connected = "store:00000000000000000000000000000002";
+        let mut log = crate::spool::Log::open(&config, "test", [9; 16]).unwrap();
+        log.rebind(bound).unwrap();
+        let mut refuse = || {
+            log.prepare(connected, 30, crate::events::BatchLimits::NATIVE)
+                .err()
+                .expect("a replaced store is refused")
+        };
+        let (first, second) = (refuse(), refuse());
+        let shared = Shared::new(
+            DeliveryConfig::lossless(
+                crate::Endpoint::Unix("unused.sock".into()),
+                "test",
+                config.clone(),
+            ),
+            [9; 16],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = HoldCapture {
+            shared: shared.clone(),
+            seen: seen.clone(),
+        };
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(capture), || {
+            shared.retry(first, true).unwrap();
+            shared.retry(second, true).unwrap();
+            shared
+                .retry(Error::InvalidArgument("refused after the rebind"), true)
+                .unwrap();
+        });
+        let seen = seen.lock().unwrap();
+        let [(text, free), (after, _)] = seen.as_slice() else {
+            panic!("one event for each cause: {seen:?}");
+        };
+        assert!(after.contains("refused after the rebind"), "{after}");
+        assert!(!after.contains("rebind the spool"), "{after}");
+        assert!(!hold_remedy(&refuse(), true).contains("rebind"));
+        let spool = config.dir.display().to_string();
+        for part in ["ERROR", bound, connected, &spool, "rebind the spool"] {
+            assert!(text.contains(part), "{part} is missing from {text}");
+        }
+        assert!(free, "the hold was logged under the state lock");
+        assert!(shared.state.lock().unwrap().held.is_some());
     }
 
     fn batch_of(request: &str, sequence: u64) -> EventBatch {

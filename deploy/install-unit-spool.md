@@ -141,50 +141,35 @@ never written in place.
 
 ### 5. Verify arrival on the store (live read, its own order)
 
-The check reads the store's exact per-source counts. The count does not use the query scan budget, so it holds for a batch
-of any size. The store read is a live read of the production daemon, so it has its own order. Run it twice, once before
-a shipper run that sends this source's first settled bucket and once after.
+The check counts the source's records that arrived during one shipper run. The per-source listing, `sources`, refuses
+with `UNSUPPORTED` on a store that keeps its records in segment files, as the production store does. The store read is a
+live read of the production daemon, so it has its own order. Run it once, after a shipper run that sends this source's
+first settled bucket.
 
 - Runs as: the account that may read the store socket.
 - Needs: step 4 passes, and a bucket has been quiet for `settle_seconds`.
-- Read the store identifier: `sparrow SOCKET status`. Its reply has the `store_id` field, which is `STORE_ID` below.
-- Read the counts:
+- Record `START`, the time just before the shipper run, and `END`, at least one second after it finished, both in RFC 3339 form
+  such as `2030-01-02T03:04:05Z`. Take the line total of the files the run sends (`wc -l` on each) before the shipper
+  deletes them.
+- Read the records:
 
-      sparrow SOCKET sources STORE_ID --source SOURCE
+      sparrow SOCKET records --source SOURCE --received-from START --received-before END --page-size 100
 
-  The reply's row for `SOURCE` has `retained_records`.
-- A reply that is still building is not a count. It has a `build` field, no rows and a `next_cursor`, and its
-  `execution_status`, `answer_certainty` and `coverage.catalog_complete` still read `complete`, `exact` and `true`. If the
-  reply has `build`, run the same command with `--cursor NEXT_CURSOR` (same source and budget) until it has no `build`
-  field. Use the counts from that reply only.
-- Check: the reply exits 0, has no `build` field and has a row for `SOURCE`. A missing row after the run is a failed
-  check, not a zero count. `retained_records` increases by the line total of the files that run sent (`wc -l` on each,
-  read before the shipper deletes them), and `journalctl --user -u sparrow-ship-files.service` shows that run's
-  `shipping pass finished` line with `chunks_refused=0`.
+  While `page.next_cursor` is not null, repeat the command with `--cursor` set to that value. Add the rows of every page.
+- Check: every reply exits 0, the last one reports `receipt.execution` `complete`, and the number of rows equals the line
+  total. A retried batch is stored again, so a higher number is a repeat to explain, and a lower one is a failed check.
+  `journalctl --user -u sparrow-ship-files.service` shows that run's `shipping pass finished` line with
+  `chunks_refused=0`.
 - Leaves: nothing.
 
-Optional: a unit's own lines. The constraints form is a JSON array on a path the account owns:
+Optional: a unit's own lines. The constraints form is a JSON array on a path the account owns. A store that keeps its
+records in segment files accepts one constraint, and `--source` already selects the source:
 
-      [{"path":"/source","decoded":"systemd-unit"},{"path":"/unit","decoded":"UNIT.service"}]
+      [{"path":"/unit","decoded":"UNIT.service"}]
 
       sparrow SOCKET records --where-file CONSTRAINTS.json --source SOURCE --received-from START --received-before END --page-size 100
 
-Do not pass `--scan-budget`. A `RESOURCE_LIMIT` means the window is too wide: narrow it, or skip this query, because the
-count check above is the check. Remove `CONSTRAINTS.json` afterwards.
-
-## Scan budget
-
-`--scan-budget` is the number of field occurrences the store may examine for one page. The command accepts 1 to 100000 and
-the default is 10000. Each constraint charges one occurrence for every occurrence of a record it examines, in the order
-the constraint file lists them, and a record that fails one constraint is not examined for the rest. A spooled journal
-line has 8 occurrences, so the constraint file above, which lists `/source` first, charges 8 occurrences for each
-eligible record and 8 more for each record that matches `/source`. On a measured 2,571-record store where 604 records
-matched `/source`, that came to about 10 per eligible record, so the default covered about 1,000 records of a window.
-A window where most records match `/source` approaches 16 per record, about 600 at the default. A refusal is
-`RESOURCE_LIMIT` and returns no rows, so a window that holds more records than the budget covers cannot be read at the
-default. The count check in step 5
-does not use the budget. `--cursor CURSOR`
-continues a page from a previous reply's `next_cursor`; use the same constraints and budget.
+Page through it as above. Remove `CONSTRAINTS.json` afterwards.
 
 ## A unit with an existing spool
 

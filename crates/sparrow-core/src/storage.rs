@@ -3930,7 +3930,9 @@ impl Store {
         .with("active_pins", active_pins.to_string())
         .with(
             "counts",
-            if positions.seeded() {
+            // A segment store keeps its records outside the database counters, so these counts
+            // are never totals there.
+            if positions.seeded() && self.segments.is_none() {
                 "exact"
             } else {
                 "pending"
