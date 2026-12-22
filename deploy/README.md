@@ -114,9 +114,11 @@ and over the kept images in `./bin`.
 ## Deployment requirements
 
 - `sparrow.service` is a system unit running as the `sparrow` user and group.
-- The store location is `/var/lib/sparrow`: the store is `/var/lib/sparrow/store` and its
-  socket `/var/lib/sparrow/store/rpc.sock`. The segment store is `/var/lib/sparrow/store/segments`,
-  inside the store directory that the unit and the AppArmor profile grant.
+- The live store is on the state volume: the store is `/mnt/xfs-2/sparrow/store-live` and its
+  socket `/mnt/xfs-2/sparrow/store-live/rpc.sock`. The segment store is `/mnt/xfs-2/sparrow/store-live/segments`,
+  inside the store directory that the unit and the AppArmor profile grant. The live intake is
+  `/mnt/xfs-2/sparrow/intake-live`. `deploy/config/tmpfiles-sparrow.conf` and `install.sh` still lay out
+  `/var/lib/sparrow/store` and `/var/lib/sparrow/intake`, which the live unit does not use.
 - Sparrow is not real time. It runs ahead of ordinary work on the host: nice -20,
   best-effort IO priority 0, OOM score adjustment -900, real-time scheduling
   refused.
@@ -169,9 +171,9 @@ by byte for `--keep-copy`.
 | `/etc/sparrow/watches/` | root:sparrow, 0750 | The applied watch definitions. |
 | `/etc/sparrow/tcp.secret` | root, 0600 | The CHAP secret (see [Secrets](#secrets)). |
 | `/var/lib/sparrow` | root:sparrow, 0750 | The service's tree. |
-| `/var/lib/sparrow/store` | sparrow, 0710, no copy-on-write (`C`) | The store and `rpc.sock` (0660). |
-| `/var/lib/sparrow/store/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
-| `/var/lib/sparrow/intake/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
+| `/mnt/xfs-2/sparrow/store-live` | sparrow, created by the window, no copy-on-write on an xfs volume | The store and `rpc.sock` (0660). |
+| `/mnt/xfs-2/sparrow/store-live/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
+| `/mnt/xfs-2/sparrow/intake-live/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
 | `/var/lib/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
 | `/mnt/archive/sparrow-archive` | on the network share (NFSv4), 0700; create it once, owned by the daemon's user | The archive worker's per-store directories and the `STORE_ID` file. |
 | `/etc/systemd/system/sparrow*.service` | root, 0644 | The units, from `systemd/`. |
@@ -210,13 +212,13 @@ group without a secret.
 The modes, ACLs and the writers' umasks are designed together, because an
 explicit `chmod` or a umask can cancel an ACL grant. The rules:
 
-- The store `/var/lib/sparrow/store` and its socket are reached through the owning
+- The store `/mnt/xfs-2/sparrow/store-live` and its socket are reached through the owning
   group. The daemon sets the store to 0710 and the socket to 0660 every time
   it starts, so a member of `sparrow` can connect and cannot list or read the
   store. The unit's `UMask=0077` keeps every store file owner-only. There is no
   ACL on the store: the daemon's own `chmod` would reset the ACL mask and cancel
   it.
-- The segment store `/var/lib/sparrow/store/segments` is the daemon's alone: it creates the
+- The segment store `/mnt/xfs-2/sparrow/store-live/segments` is the daemon's alone: it creates the
   directory 0700 inside the store. Reads of its records go through the socket.
 - Membership of `sparrow` is full local administration of Sparrow: the Unix
   socket admits every operation. The administrator (`config/sysusers-sparrow.conf`) is the
@@ -331,7 +333,7 @@ Skip this step while the TCP listener is off, which is the shipped configuration
 When it is on, expect `root 600`. Then edit `/etc/sparrow/server.toml`: replace `REV` in
 `text_lexicon_dir` with the installed bundle's suffix (`ls
 /usr/local/share/sparrow`), and review the budgets. A configuration that `install.sh` created
-sets `segment_store_path = "/var/lib/sparrow/store/segments"`, so intake takes the segment route. Add that
+sets `segment_store_path = "/mnt/xfs-2/sparrow/store-live/segments"`, so intake takes the segment route. Add that
 line to a configuration that predates it; `install.sh` names the missing key, and refuses any
 other `segment_store_path`, because the unit and profile grant no directory outside the store. The server file refuses the removed
 `backup_root` and `backup_keep` keys; Sparrow takes no online backup.
@@ -342,7 +344,7 @@ For each producer that hands over finished files, choose a name, make its
 consume root and apply its watch:
 
 ```bash
-mkdir /var/lib/sparrow/intake/NAME
+mkdir /mnt/xfs-2/sparrow/intake-live/NAME
 sudo install -m 0640 -g sparrow deploy/config/watch.toml.example /etc/sparrow/watches/NAME.toml
 sudoedit /etc/sparrow/watches/NAME.toml
 ```
@@ -368,7 +370,7 @@ pressure phase, durability and the number of watches.
 
 ```bash
 for watch in /etc/sparrow/watches/*.toml; do
-    sparrow /var/lib/sparrow/store/rpc.sock watch put "$(basename "$watch" .toml)-$(date -u +%Y%m%dT%H%M%SZ)" 0 "$watch"
+    sparrow /mnt/xfs-2/sparrow/store-live/rpc.sock watch put "$(basename "$watch" .toml)-$(date -u +%Y%m%dT%H%M%SZ)" 0 "$watch"
 done
 sudo deploy/check.sh
 ```
