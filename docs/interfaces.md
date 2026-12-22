@@ -5633,7 +5633,7 @@ The checkpoint records the producer identity, span epoch, confirmed cursor,
 artifact identity and any in-flight seal. Writers synchronize the replacement
 checkpoint and its directory before reclaiming segment files.
 
-Use `sparrow ENDPOINT spool-drain ABSOLUTE_DIRECTORY [--timeout-secs SECONDS]`
+Use `sparrow ENDPOINT spool-drain ABSOLUTE_DIRECTORY [--store STORE_ID] [--timeout-secs SECONDS]`
 to drain an inactive spool. The command acquires the existing directory's
 writer lock, reads its verified checkpoint and uses producer-profile discovery.
 It replays the original source, producer instance and sealed requests on the
@@ -5651,6 +5651,20 @@ The remote wait defaults to 30 seconds
 after local recovery. A timeout preserves pending bytes and reports the last
 known delivery refusal when available. Repeating a completed drain returns
 its existing watermark.
+
+`--store STORE_ID` delivers a spool whose recorded store no longer exists to the
+store it names. The command first requires that `ENDPOINT` answers as that store
+within the timeout. Another store is refused with `INSTANCE_MISMATCH`. Any failure
+of this check leaves the spool unchanged.
+The timeout applies to this check and then again to the drain, so the command can run
+for about twice the value.
+One checkpoint write then binds the spool to that store and releases a sealed
+batch, and the drain delivers every unconfirmed event with its original sequence.
+A sealed batch is one whose outcome is unknown: if the recorded store accepted it,
+its events are in both stores. A spool already bound to the named store keeps its
+sealed batch, so a repeat after a timeout sends the same batch again; on a segment
+store a repeated batch appends its records again. The binding
+to the earlier store is not kept. In Rust, call `Delivery::drain_spool_to`.
 
 File configuration selects `mode = "lossless"` by default. Fast offers report
 `Admission::Refused` on capacity or other admission failures. In
@@ -5683,7 +5697,9 @@ transmission until an explicit retry or rebind. `stats().held` identifies
 the cause and `spool.next_batch` identifies the request. A spool bound to a
 replaced store holds until it is rebound, or until the producer is stopped and
 its spool directory renamed, which leaves the held events undelivered in the
-renamed directory. Never remove or rename the directory under a running
+renamed directory until `spool-drain --store` delivers them. End the new name in
+a suffix that is not a number, such as `.held`: a directory named as the spool
+with only a process number added is adopted as the spool of an exited producer. Never remove or rename the directory under a running
 producer: later events would be acknowledged and lost. The producer logs one
 `error` line when a hold begins, naming the cause, the spool directory and the
 remedy for that cause; for a replaced store the cause names both stores. A retry
@@ -5693,7 +5709,8 @@ continues while space remains. Inspect the spool statistics for byte
 and segment counts, progress, pending cleanup, oldest event time and sealed
 batch number. `retry_held()` wakes the sender after remediation.
 `rebind(store_id).await` can move an unsealed prefix. An unresolved seal
-requires its original store and exact receipt evidence.
+requires its original store and exact receipt evidence, or its release by
+`spool-drain --store` once the producer has stopped.
 
 ### Disk-free lossy delivery
 

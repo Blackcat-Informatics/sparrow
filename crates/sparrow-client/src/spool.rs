@@ -812,13 +812,25 @@ impl Log {
                 "cannot rebind a sealed batch of uncertain delivery to a different store",
             ));
         }
+        self.release_to(store)
+    }
+
+    /// Bind the spool to `store` and give up a sealed batch of another store, in one checkpoint.
+    /// That batch is then sealed again for `store`, so its events are in both stores if the other
+    /// one accepted them. A spool already bound to `store` is unchanged and keeps its seal.
+    pub(crate) fn release_to(&mut self, store: &str) -> Result<(), Error> {
         if !crate::receipt::valid_store_id(store) {
             return Err(Error::InvalidArgument("invalid persistent store id"));
         }
+        if self.head.store == store {
+            return Ok(());
+        }
         let mut next = self.head.clone();
         next.store = store.to_owned();
+        next.seal = None;
         self.checkpoint(&next)?;
         self.head = next;
+        self.stats.sealed_batch = None;
         Ok(())
     }
 
