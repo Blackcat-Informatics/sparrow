@@ -7,6 +7,8 @@
 
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
 FINDMNT=${FINDMNT:-findmnt}
+# The installed share root holding the lexicon bundles that deploy/install.sh populates.
+SPARROW_WINDOW_SHARE=${SPARROW_WINDOW_SHARE:-/usr/local/share/sparrow}
 
 window_root() {
 	git rev-parse --show-toplevel
@@ -23,39 +25,42 @@ window_require_clean() {
 	[ -z "$(git -C "$1" status --porcelain)" ] || { echo "error: the working tree is dirty" >&2; exit 1; }
 }
 
-# window_generate_server OUT STORE ARCHIVE: the live configuration with the new store and archive,
-# and without its development consume watches. Everything else is kept as the live file has it,
-# except the TCP endpoint with its secret and the ingest-socket endpoint: a user-unit daemon can bind neither (TCP 518 needs
-# privilege, and /run/sparrow-ingest belongs to the system user), so the window serves the private
-# socket under the new store only.
+# window_generate_server OUT STORE ARCHIVE LEXICONS: the installed system-unit configuration. It starts
+# from the shipped template deploy/config/server.toml.example, binds the new store and archive, and
+# names the installed lexicon artifacts. It adds the ingest-socket endpoint in the group sparrow-ingest,
+# which the system unit's account can bind. It carries no development consume watches and no TCP endpoint.
 window_generate_server() {
-	python3 -I -B - "$HOME/.config/sparrow/server.toml" "$1" "$2" "$3" <<'PY'
-import re, sys
-src, out, store, archive = sys.argv[1:5]
-text = open(src, encoding="utf-8").read()
-# Split the top-level keys from the tables that follow them.
-first_table = re.search(r'(?m)^\[', text)
-head, tables = (text[:first_table.start()], text[first_table.start():]) if first_table else (text, "")
-# Drop every [[consume]] table: the new store starts with no watches.
-tables = re.sub(r'(?ms)^\[\[consume\]\].*?(?=^\[|\Z)', '', tables)
-def set_key(block, key, value):
-    line = f'{key} = "{value}"'
-    if re.search(rf'(?m)^{key} = ', block):
-        return re.sub(rf'(?m)^{key} = .*$', line, block, count=1)
-    return block.rstrip("\n") + "\n" + line + "\n"
-def drop_key(block, key):
-    return re.sub(rf'(?m)^{key} = .*\n?', '', block)
-head = set_key(head, "socket_path", f"{store}/rpc.sock")
-head = set_key(head, "data_dir", store)
-head = set_key(head, "segment_store_path", f"{store}/segments")
-for key in ("rpc_tcp_address", "rpc_tcp_secret_file", "ingest_socket_path", "ingest_socket_gid", "max_ingest_connections"):
-    head = drop_key(head, key)
-if re.search(r'(?m)^\[archive\]', tables):
-    sections = re.split(r'(?m)^(?=\[)', tables)
-    sections = [set_key(sec, "dir", archive) if sec.startswith("[archive]") else sec for sec in sections]
-    tables = "".join(sections)
-else:
-    tables = tables.rstrip("\n") + f'\n\n[archive]\ndir = "{archive}"\n'
-open(out, "w", encoding="utf-8").write(head + tables)
+	python3 -I -B - "$(window_root)/deploy/config/server.toml.example" "$1" "$2" "$3" "$4" <<'PY'
+import grp, os, sys
+template, out, store, archive, lexicons = sys.argv[1:6]
+
+def fail(message):
+    sys.exit(f"error: {message}")
+
+try:
+    gid = grp.getgrnam("sparrow-ingest").gr_gid
+except KeyError:
+    fail("group sparrow-ingest does not exist; create it before the window")
+cbor = [name for name in os.listdir(lexicons) if name.endswith(".cbor")] if os.path.isdir(lexicons) else []
+if len(cbor) != 5:
+    fail(f"{lexicons} must hold the five native CBOR lexicons")
+
+text = open(template, encoding="utf-8").read()
+# Each placeholder must occur exactly once in the template, or the generated file is wrong.
+for old, new, expected in (
+    ('"/var/lib/sparrow/store', f'"{store}', 3),
+    ('"/mnt/archive/sparrow-archive"', f'"{archive}"', 1),
+    ('"/usr/local/share/sparrow/lexicons-REV/artifacts"', f'"{lexicons}"', 1),
+):
+    if text.count(old) != expected:
+        fail(f"the template no longer carries {expected} of {old}; update window_generate_server")
+    text = text.replace(old, new)
+# Top-level keys must precede the first table, or TOML would put them under [archive].
+ingest = (
+    'ingest_socket_path = "/run/sparrow-ingest/ingest.sock"\n'
+    f'ingest_socket_gid = {gid}\n'
+    'max_ingest_connections = 16\n'
+)
+open(out, "w", encoding="utf-8").write(ingest + text)
 PY
 }

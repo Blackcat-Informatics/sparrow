@@ -82,7 +82,13 @@ on_exit() {
 	exit "$status"
 }
 trap on_exit EXIT
-window_generate_server "$work/server.toml" "$store" "$archive"
+# The lexicons the release names: exactly one bundle in the release images, read from its installed
+# location under /usr/local/share/sparrow, which deploy/install.sh populates.
+bundles=$(find "$bin" -mindepth 1 -maxdepth 1 -type d -name 'lexicons-*')
+[ "$(printf '%s\n' "$bundles" | grep -c .)" = 1 ] || { echo "error: $bin must hold exactly one lexicons-* bundle" >&2; exit 1; }
+lexicons=$SPARROW_WINDOW_SHARE/$(basename -- "$bundles")/artifacts
+[ -d "$lexicons" ] || { echo "error: $lexicons is not installed; run deploy/install.sh for $full first" >&2; exit 1; }
+window_generate_server "$work/server.toml" "$store" "$archive" "$lexicons"
 "$daemon" --check-config "$work/server.toml"
 
 # Record the pre-window state and keep the backups before the first change.

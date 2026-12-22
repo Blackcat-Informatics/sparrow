@@ -76,6 +76,15 @@ CONF
 		chmod 0755 "$libexec/sparrowd"
 	fi
 
+	# Stub lexicon bundle in the release images and its installed copy under a scratch share root,
+	# which window-start.sh checks for the five CBOR lexicons.
+	mkdir -p "$bin/lexicons-stub/artifacts" "$work/share/lexicons-stub/artifacts"
+	for name in a b c d e; do
+		for dir in "$bin/lexicons-stub/artifacts" "$work/share/lexicons-stub/artifacts"; do
+			printf x >"$dir/$name.cbor"
+		done
+	done
+
 	# Stub systemctl: logs each call. A start of sparrow.service marks it running and, when the stub
 	# daemon binds, opens the socket; a stop clears the mark.
 	cat >"$work/systemctl" <<STUB
@@ -95,7 +104,7 @@ STUB
 	chmod 0755 "$work/findmnt"
 
 	export HOME="$home" SYSTEMCTL="$work/systemctl" FINDMNT="$work/findmnt"
-	export SPARROW_WINDOW_BIN="$bin" SPARROW_WINDOW_REHEARSAL=1
+	export SPARROW_WINDOW_BIN="$bin" SPARROW_WINDOW_REHEARSAL=1 SPARROW_WINDOW_SHARE="$work/share"
 	cd "$root"
 
 	if [ "$socket" = ok ]; then
@@ -107,8 +116,10 @@ STUB
 		grep -q "^dir = \"$archive\"" "$server" || fail "$case_name" "archive dir not the new archive"
 		grep -q "consume" "$server" && fail "$case_name" "a development consume watch was kept"
 		grep -q "^disk_budget = " "$server" || fail "$case_name" "a live setting was dropped"
-		grep -Eq '^(rpc_tcp_address|rpc_tcp_secret_file|ingest_socket_path|ingest_socket_gid) = ' "$server" &&
-			fail "$case_name" "a TCP or ingest endpoint was kept"
+		grep -Eq '^(rpc_tcp_address|rpc_tcp_secret_file) = ' "$server" &&
+			fail "$case_name" "a TCP endpoint was kept"
+		grep -q '^ingest_socket_path = "/run/sparrow-ingest/ingest.sock"' "$server" || fail "$case_name" "ingest socket endpoint missing"
+		grep -q "^ingest_socket_gid = $(getent group sparrow-ingest | cut -d: -f3)\$" "$server" || fail "$case_name" "ingest socket group not the sparrow-ingest gid"
 		grep -q "^daemon=$installed\$" "$libexec/window-$rev.state" || fail "$case_name" "the record does not state the daemon as $installed"
 		grep -q "^link=$libexec/sparrow-segment-old\$" "$libexec/window-$rev.state" || fail "$case_name" "the record does not state the link target"
 		[ "$(readlink "$link")" = "$libexec/sparrow-schema$schema-$rev" ] || fail "$case_name" "the link does not name the candidate"
