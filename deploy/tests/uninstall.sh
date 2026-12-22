@@ -4,7 +4,7 @@
 #
 # Checks deploy/uninstall.sh in staging mode (SPARROW_DESTDIR): it removes every unit file, the
 # AppArmor profile, the tmpfiles entry and the CLI link install.sh stages, prints each host step it
-# would run (disable, daemon-reload, the hand-back of /var/lib/sparrow to the named account) without
+# would run (disable, daemon-reload, the hand-back of the store and intake to the named account) without
 # running it, and keeps the configuration, images, helpers and the sysusers entry. Its argument
 # refusals change nothing. It runs as an unprivileged user and touches no host state. Prints PASS,
 # or names the failed check and exits 1.
@@ -48,8 +48,7 @@ for kept in etc/sysusers.d/sparrow.conf etc/sparrow/server.toml \
     [[ -e $dest/$kept || -L $dest/$kept ]] || fail "$kept was removed; it is kept"
 done
 for step in "systemctl disable sparrow.service" "systemctl daemon-reload" \
-    "chown $account:root /var/lib/sparrow" "chmod 0700 /var/lib/sparrow" \
-    "chown -R $account:$account /var/lib/sparrow/store" "chown -R $account:$account /var/lib/sparrow/intake"; do
+    "chown -R $account:$account /mnt/xfs-2/sparrow/store-live" "chown -R $account:$account /mnt/xfs-2/sparrow/intake-live"; do
     grep -qF "staged, not run: $step" <<<"$out" || fail "the host step \"$step\" was not printed: $out"
 done
 

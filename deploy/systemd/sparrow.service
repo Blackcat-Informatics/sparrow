@@ -3,21 +3,20 @@
 #
 # The Sparrow evidence server, installed verbatim as /etc/systemd/system/sparrow.service by
 # deploy/install.sh. It is complete: no drop-in is expected. deploy/README.md lays out the host it
-# needs (the sparrow user and group, /var/lib/sparrow, /etc/sparrow, the images under
-# /usr/local/libexec/sparrow) and deploy/RECOVERY.md justifies every item systemd-analyze security
-# still reports.
+# needs (the sparrow user and group, the store and intake under /mnt/xfs-2/sparrow, /etc/sparrow,
+# the images under /usr/local/libexec/sparrow) and deploy/RECOVERY.md justifies every item
+# systemd-analyze security still reports.
 #
-# Permissions (deploy/README.md, "Permissions"): the store /var/lib/sparrow/store is the daemon's, mode
-# 0710, and its socket rpc.sock is 0660; the daemon sets both itself every time it starts, so
-# members of the sparrow group can reach the socket and nothing else in the store. No ACL is set
-# on the store, because the daemon's own chmod would mask it away. /var/lib/sparrow/intake carries a
-# default ACL with a named entry for the sparrow group, so a new root is writable by the daemon
-# whatever the umask of the member who made it.
+# Permissions (deploy/README.md, "Permissions"): the store /mnt/xfs-2/sparrow/store-live is the
+# daemon's, mode 0710, and its socket rpc.sock is 0660; the daemon sets both itself every time it
+# starts, so members of the sparrow group can reach the socket and nothing else in the store. No
+# ACL is set on the store, because the daemon's own chmod would mask it away.
+# /mnt/xfs-2/sparrow/intake-live carries a default ACL with a named entry for the sparrow group, so
+# a new root is writable by the daemon whatever the umask of the member who made it.
 
 [Unit]
 Description=Sparrow typed diagnostic evidence server
 Documentation=file:///usr/local/share/doc/sparrow/deploy/README.md
-RequiresMountsFor=/var/lib/sparrow
 RequiresMountsFor=/mnt/xfs-2/sparrow/store-live /mnt/xfs-2/sparrow/intake-live
 # Automatic crash recovery uses the bounded delay below. Keep retrying after
 # the delay reaches its maximum. A refused start exits with status 78 and

@@ -96,7 +96,7 @@ lives.
 | `MANUAL.md` | Running the daemon by hand without systemd, with the unit's environment. |
 | `install.sh` | Idempotent install of everything below onto the host; prints what changed. |
 | `start.sh`, `stop.sh`, `restart.sh` | The lifecycle scripts; `restart.sh --rollback` swaps back. |
-| `uninstall.sh` | Removes what `install.sh` installed and gives `/var/lib/sparrow` to the account that runs a user unit. |
+| `uninstall.sh` | Removes what `install.sh` installed and gives the store and intake to the account that runs a user unit. |
 | `user-unit-upgrade.sh` | The image switch of a host that runs Sparrow as user units ([User-unit hosts](#user-unit-hosts)). |
 | `check.sh` | Post-deploy verification. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
@@ -117,8 +117,9 @@ and over the kept images in `./bin`.
 - The live store is on the state volume: the store is `/mnt/xfs-2/sparrow/store-live` and its
   socket `/mnt/xfs-2/sparrow/store-live/rpc.sock`. The segment store is `/mnt/xfs-2/sparrow/store-live/segments`,
   inside the store directory that the unit and the AppArmor profile grant. The live intake is
-  `/mnt/xfs-2/sparrow/intake-live`. `deploy/config/tmpfiles-sparrow.conf` and `install.sh` still lay out
-  `/var/lib/sparrow/store` and `/var/lib/sparrow/intake`, which the live unit does not use.
+  `/mnt/xfs-2/sparrow/intake-live`. `deploy/config/tmpfiles-sparrow.conf` lays out both, and
+  `deploy/lib.sh` names them for `install.sh` and `uninstall.sh`. Their parent `/mnt/xfs-2/sparrow`
+  belongs to the volume's operator and must let the `sparrow` group traverse it.
 - Sparrow is not real time. It runs ahead of ordinary work on the host: nice -20,
   best-effort IO priority 0, OOM score adjustment -900, real-time scheduling
   refused.
@@ -145,7 +146,7 @@ and over the kept images in `./bin`.
 ## Layout
 
 The system unit's store has copy-on-write off. `install.sh`
-sets the btrfs no-copy-on-write attribute on `/var/lib/sparrow/store` while it is empty, so every file
+sets the btrfs no-copy-on-write attribute on the store while it is empty, so every file
 created in it inherits it. Restart refuses a store in the old layout, one that lacks the attribute or
 holds files with copy-on-write. It does not convert the store
 ([RECOVERY.md](RECOVERY.md#store-in-the-old-layout)). The store gives up
@@ -170,17 +171,18 @@ by byte for `--keep-copy`.
 | `/etc/sparrow/server.toml` | root:sparrow, 0640 | The daemon's configuration. |
 | `/etc/sparrow/watches/` | root:sparrow, 0750 | The applied watch definitions. |
 | `/etc/sparrow/tcp.secret` | root, 0600 | The CHAP secret (see [Secrets](#secrets)). |
-| `/var/lib/sparrow` | root:sparrow, 0750 | The service's tree. |
-| `/mnt/xfs-2/sparrow/store-live` | sparrow, created by the window, no copy-on-write on an xfs volume | The store and `rpc.sock` (0660). |
+| `/mnt/xfs-2/sparrow` | the volume's operator, group sparrow, 0750; not managed by `install.sh` | The parent of the store and intake. |
+| `/mnt/xfs-2/sparrow/store-live` | sparrow, 0710, laid out by tmpfiles, no copy-on-write on an xfs volume | The store and `rpc.sock` (0660). |
 | `/mnt/xfs-2/sparrow/store-live/segments` | sparrow, 0700, created by the daemon | The segment store: segment files and their `identity`, `lock` and `state` files. |
+| `/mnt/xfs-2/sparrow/intake-live` | sparrow, 0770, default ACL `group:sparrow:rwx`, laid out by tmpfiles | The parent of the consume roots. |
 | `/mnt/xfs-2/sparrow/intake-live/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
-| `/var/lib/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
+| `/mnt/xfs-2/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
 | `/mnt/archive/sparrow-archive` | on the network share (NFSv4), 0700; create it once, owned by the daemon's user | The archive worker's per-store directories and the `STORE_ID` file. |
 | `/etc/systemd/system/sparrow*.service` | root, 0644 | The units, from `systemd/`. |
 | `/etc/apparmor.d/sparrow` | root, 0644 | The profile, from `apparmor/`. |
 | `/etc/sysusers.d/sparrow.conf`, `/etc/tmpfiles.d/sparrow.conf` | root, 0644 | The user, group and layout, from `config/`. |
 
-When `/var/lib/sparrow` shares a device with other trees (for example `/home` on the same
+When the store's volume shares a device with other trees (for example `/home` on the same
 btrfs device), filling them fills the store's device
 ([RECOVERY.md](RECOVERY.md#a-shared-filesystem-fills-and-durability-latches)).
 
@@ -225,7 +227,7 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
   member, for the CLI and administration. Do not add a
   producer to the group: producers belong on the ingest-only group socket
   ([Ingest socket](../docs/deployment.md#ingest-only-group-socket)).
-- `/var/lib/sparrow/intake` carries a default ACL with a named entry for the `sparrow`
+- `/mnt/xfs-2/sparrow/intake-live` carries a default ACL with a named entry for the `sparrow`
   group. A root made with plain `mkdir` by any member therefore grants the
   group `rwx` whatever that member's umask, and the daemon can claim and
   delete its files. Never make a root with `install -d` or `mkdir -m`: their
@@ -235,8 +237,8 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
   the bit on. The daemon creates that directory and its lock (0600) with
   explicit modes, which the inherited ACL's mask follows, so its ownership
   checks still pass.
-- `systemd-tmpfiles` re-asserts the modes, owners and ACLs of `/var/lib/sparrow`, the
-  store and the intake parent at
+- `systemd-tmpfiles` re-asserts the modes, owners and ACLs of the store and the
+  intake parent at
   boot from `/etc/tmpfiles.d/sparrow.conf`. Each root keeps what `mkdir` and
   the inherited ACL gave it.
 
@@ -302,7 +304,7 @@ the AppArmor local include `/etc/apparmor.d/local/sparrow`. It must be an absolu
 path inside the mounted share. An existing configuration must already name it.
 
 It creates the `sparrow` user and group,
-lays out `/var/lib/sparrow` with its modes and ACLs, creates `/etc/sparrow` and
+lays out the store and intake with their modes and ACLs, creates `/etc/sparrow` and
 installs the configuration templates where no file exists, then installs the
 units, loads the AppArmor profile, installs the images, lexicons and
 these documents, reloads systemd and enables the service. It
@@ -513,7 +515,7 @@ acknowledged stays.
 
 `sudo deploy/uninstall.sh --account ACCOUNT` removes what `install.sh` installed (the system
 units, the AppArmor profile, the tmpfiles entry and the CLI link), runs `daemon-reload` and gives
-`/var/lib/sparrow`, its store and its intake tree to ACCOUNT with mode 0700 and no ACLs, so
+the store and the intake tree to ACCOUNT with mode 0700 and no ACLs, so
 that account's user unit can serve a store there. It refuses root as ACCOUNT, and it refuses while
 ACCOUNT's user units `katamari-journal-spool.service`, `sparrow-ship-files.timer` or
 `sparrow.service` are active. It keeps `/etc/sparrow`, the user and group, the images, lexicons and
@@ -522,13 +524,14 @@ documents. It starts and stops nothing: stop the units first.
 The hand-back changes owners, modes and ACLs only. It deletes no data. Undoing it means giving the
 store and intake back to `sparrow:sparrow` (`chown -R`), then reapplying the intake's ACLs. This
 repository does not document the ACL commands, so restoring them is a manual step. A rerun of
-`install.sh` re-owns the three directories through tmpfiles but not the files beneath them.
+`install.sh` re-owns the two directories through tmpfiles but not the files beneath them.
 `deploy/tests/uninstall.sh` checks it in staging mode.
 
 ## Moving a store
 
-The installed example uses `/var/lib/sparrow`. Moving the store requires a
-maintenance window and coordinated changes to the daemon configuration, the
+The installed layout uses `/mnt/xfs-2/sparrow`. Moving the store requires a
+maintenance window and coordinated changes to the daemon configuration, the tmpfiles entry and
+`deploy/lib.sh`, the
 systemd unit's `WorkingDirectory`, `RequiresMountsFor` and `ReadWritePaths`,
 and the AppArmor store rules, and the shipper's `socket` in `ship-files.toml`. If
 intake moves, update its watch roots and the shipper's `reserved_roots`.

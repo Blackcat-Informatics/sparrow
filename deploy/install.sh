@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Install everything Sparrow's units need onto this host, idempotently, and print what changed:
-# the user and group, the /var/lib/sparrow layout and its ACLs, /etc/sparrow (templates only where a file
+# the user and group, the store and intake layout and its ACLs, /etc/sparrow (templates only where a file
 # is absent; never a secret), the units, the AppArmor profile (loaded), the helper scripts, the
 # kept images from ./bin, the lexicon bundle and these documents. Then daemon-reload and enable.
 # It never starts, stops or restarts a unit: start.sh and restart.sh do that.
@@ -192,11 +192,11 @@ template() {
 if put "$DEPLOY_DIR/config/sysusers-sparrow.conf" /etc/sysusers.d/sparrow.conf 0644; then :; fi
 host systemd-sysusers sparrow.conf
 
-# 2. /var/lib/sparrow, its modes and ACLs (re-asserted at every boot by systemd-tmpfiles).
+# 2. The store and intake, their modes and ACLs (re-asserted at every boot by systemd-tmpfiles).
 if put "$DEPLOY_DIR/config/tmpfiles-sparrow.conf" /etc/tmpfiles.d/sparrow.conf 0644; then :; fi
 host systemd-tmpfiles --create sparrow.conf
 # Copy-on-write off for the store (lib.sh, switch_off_copy_on_write).
-switch_off_copy_on_write /var/lib/sparrow/store
+switch_off_copy_on_write "$STORE_DIR"
 
 # 2b. The ingest socket directory. The shipped entry is the template; for an account it also grants the
 # account read and write access through default ACLs, so every socket the daemon binds carries the entry.
@@ -229,7 +229,7 @@ fi
 template "$server_template" /etc/sparrow/server.toml
 [[ $server_template == "$DEPLOY_DIR"/* ]] || rm -f -- "$server_template"
 if ! grep -q '^segment_store_path' "$DEST/etc/sparrow/server.toml"; then
-    note "/etc/sparrow/server.toml sets no segment_store_path, so intake goes to the database; add segment_store_path = \"/var/lib/sparrow/store/segments\" to take intake on the segment route"
+    note "/etc/sparrow/server.toml sets no segment_store_path, so intake goes to the database; add segment_store_path = \"$STORE_DIR/segments\" to take intake on the segment route"
 fi
 if grep -q '^rpc_tcp_address' "$DEST/etc/sparrow/server.toml" && [[ ! -f $secret ]]; then
     note "MISSING $secret: the public listener needs it (README.md, step 4); the unit will not start without it"
@@ -314,5 +314,5 @@ fi
 
 # The commands under "ran" re-assert state on every run, and their effects are not itemized: on a
 # first run sysusers creates the user and group and tmpfiles sets the owners, modes and ACLs that
-# README.md, "Layout", lists, re-owning /var/lib/sparrow and /var/lib/sparrow/store. deploy/uninstall.sh undoes them.
+# README.md, "Layout", lists, re-owning the store and the intake parent. deploy/uninstall.sh undoes them.
 report_changes

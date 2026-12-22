@@ -41,7 +41,7 @@ buffered_flush_interval_ms = 2000
 text_lexicon_dir = "/usr/local/share/sparrow/lexicons-REV/artifacts"
 
 # Consume watches live in the store's catalog; an entry here only seeds a missing catalog. Add
-# roots with `sparrow /var/lib/sparrow/store/rpc.sock watch put ...` (deploy/config/watch.toml.example).
+# roots with `sparrow /mnt/xfs-2/sparrow/store-live/rpc.sock watch put ...` (deploy/config/watch.toml.example).
 
 # Required: the daemon refuses to start without an archive destination, because evidence is
 # deleted only after a verified archive copy exists. deploy/install.sh --archive DIR writes this

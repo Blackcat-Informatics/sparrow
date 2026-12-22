@@ -4,9 +4,9 @@
 #
 # Undo what deploy/install.sh changed on the host, so an account's user unit can serve the store
 # again (deploy/README.md, "User-unit hosts"): disable the system units and remove them, unload and
-# remove the AppArmor profile, remove the tmpfiles entry that re-owns /var/lib/sparrow at every boot
-# and the CLI link, run daemon-reload, and give /var/lib/sparrow, /var/lib/sparrow/store and
-# /var/lib/sparrow/intake to the account named by --account, mode 0700 and without ACLs.
+# remove the AppArmor profile, remove the tmpfiles entry that re-owns the store and intake at every
+# boot and the CLI link, run daemon-reload, and give the store and the intake tree (deploy/lib.sh,
+# STORE_DIR and INTAKE_DIR) to the account named by --account, mode 0700 and without ACLs.
 #
 # It leaves in place, and says so: /etc/sparrow (configuration and the secret's copy), the sparrow
 # user, the sparrow group and their sysusers entry, the installed images, lexicons and documents. It
@@ -22,8 +22,8 @@ if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
 Usage: deploy/uninstall.sh --account ACCOUNT
 
 Remove the system units, the AppArmor profile, the tmpfiles entry and the CLI link that
-install.sh installed, and give /var/lib/sparrow, its store and its intake tree to ACCOUNT, the
-account that runs the user unit. Stop the units first.
+install.sh installed, and give the store /mnt/xfs-2/sparrow/store-live and the intake tree
+/mnt/xfs-2/sparrow/intake-live to ACCOUNT, the account that runs the user unit. Stop the units first.
 Set SPARROW_DESTDIR=DIR to remove the files staged under DIR without touching the host.
 USAGE
     exit 0
@@ -51,9 +51,9 @@ fi
 
 # Preconditions, all read-only, before anything changes.
 problems=()
-getent passwd "$account" >/dev/null || problems+=("no account $account to give /var/lib/sparrow to")
+getent passwd "$account" >/dev/null || problems+=("no account $account to give the store and intake to")
 if [[ $account == root ]] || [[ $(id -u -- "$account" 2>/dev/null || echo none) == 0 ]]; then
-    problems+=("account $account is root; give /var/lib/sparrow to the account that runs the user unit")
+    problems+=("account $account is root; give the store and intake to the account that runs the user unit")
 fi
 units=()
 for unit in "$DEPLOY_DIR"/systemd/*.service; do
@@ -118,7 +118,7 @@ if ((profile_loaded)); then
 fi
 remove /etc/apparmor.d/sparrow
 
-# 3. The tmpfiles entry, which would re-own /var/lib/sparrow to sparrow at the next boot.
+# 3. The tmpfiles entry, which would re-own the store and intake to sparrow at the next boot.
 remove /etc/tmpfiles.d/sparrow.conf
 # The ingest socket directory's entry, which would recreate the producer grant at the next boot.
 remove /etc/tmpfiles.d/sparrow-ingest.conf
@@ -135,22 +135,17 @@ if ((units_removed)); then
     host systemctl daemon-reload
 fi
 
-# 6. /var/lib/sparrow to the account: owner ACCOUNT, group root, mode 0700, no ACL; the store and
-# the intake tree the account's, directories 0700, without ACLs.
-if [[ -n $DEST || -d /var/lib/sparrow ]]; then
-    host chown "$account:root" /var/lib/sparrow
-    host chmod 0700 /var/lib/sparrow
-    host setfacl -b /var/lib/sparrow
-    for tree in /var/lib/sparrow/store /var/lib/sparrow/intake; do
-        if [[ -n $DEST || -d $tree ]]; then
-            host chown -R "$account:$account" "$tree"
-            host setfacl -R -b "$tree"
-            host find "$tree" -type d -exec chmod 0700 '{}' +
-        fi
-    done
-else
-    note "no /var/lib/sparrow; nothing to give back"
-fi
+# 6. The store and the intake tree to the account: owner ACCOUNT, directories 0700, without ACLs.
+# Their parent belongs to the volume operator and is left as it is.
+for tree in "$STORE_DIR" "$INTAKE_DIR"; do
+    if [[ -n $DEST || -d $tree ]]; then
+        host chown -R "$account:$account" "$tree"
+        host setfacl -R -b "$tree"
+        host find "$tree" -type d -exec chmod 0700 '{}' +
+    else
+        note "no $tree; nothing to give back"
+    fi
+done
 
 report_changes
 note "kept: /etc/sparrow, the sparrow user and the sparrow group \
