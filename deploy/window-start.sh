@@ -80,7 +80,11 @@ step() {
 clean_tree() { [ "${SPARROW_WINDOW_REHEARSAL:-0}" = 1 ] || [ -z "$(git -C "$root" status --porcelain)" ]; }
 images_present() { [ -x "$daemon" ] && [ -x "$cli" ]; }
 lexicons_installed() { [ -n "$lexicons" ] && [ -d "$lexicons" ]; }
-store_absent() { [ ! -e "$store" ]; }
+# An absent store is proven by ENOENT. A path the operator cannot read is not treated as absent.
+store_absent() {
+	err=$(stat -- "$store" 2>&1) && return 1
+	case $err in *"No such file or directory"*) return 0 ;; *) return 1 ;; esac
+}
 socket_short() { [ "$(printf '%s' "$socket_path" | wc -c)" -le 107 ]; }
 archive_on_nfs() { $FINDMNT -T "$archive" -n -o FSTYPE | grep -qE '^nfs4?$'; }
 links_restorable() {
@@ -98,7 +102,7 @@ system_unit_stopped() { ! $SYSTEMCTL is-active --quiet "$SPARROW_UNIT"; }
 check "clean tree" "the working tree is dirty" clean_tree
 check "candidate images" "$daemon or $cli is missing; run make install-bin at $rev" images_present
 check "lexicon bundle" "$bin must hold exactly one lexicons-* bundle, installed under $SPARROW_PREFIX/share/sparrow (run deploy/install.sh)" lexicons_installed
-check "new store" "$store exists; a new store needs an absent directory" store_absent
+check "new store" "$store exists or cannot be read; run the rehearsal under sudo if its parent is not readable" store_absent
 check "socket path" "$socket_path is over 107 bytes; give --store a shorter path" socket_short
 check "archive on NFS" "$archive is not on an NFS mount" archive_on_nfs
 check "ingest and service groups" "the group sparrow-ingest or sparrow does not exist" sh -c 'getent group sparrow-ingest && getent group sparrow'
@@ -126,7 +130,8 @@ link_target() { if [ -L "$1" ]; then readlink -- "$1"; else echo absent; fi; }
 mkdir -p "$state_dir"
 user_unit=no
 [ "$dev_state" = active ] && user_unit=yes
-if [ -e "$SPARROW_CONFIG" ]; then
+# The configuration sits in a directory the operator cannot read, so its presence is asked as root.
+if $SUDO test -e "$SPARROW_CONFIG"; then
 	config_before=present
 	$SUDO install -D -m 0600 -- "$SPARROW_CONFIG" "$backup"
 else
