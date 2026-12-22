@@ -17,6 +17,8 @@ mod lookup;
 mod neighbors;
 mod queue;
 mod seal;
+#[cfg(test)]
+mod search;
 mod stats;
 mod syncer;
 mod tail;
