@@ -36,6 +36,50 @@ refusals, retries, overflow and uncertain acceptance separately. Distinguish
 local queue admission from server acceptance. Expose the limits before
 submission. Keep status usable even when ingestion saturates the server.
 
+### File source ownership
+
+The shipper owns file identity, provider configuration, rotation and checkpoints for
+every file source. It sends new complete records to intake and nothing else. The
+daemon holds no consume roots and no watch management.
+
+Each source rule maps to one collector:
+
+| Source rule | Collector | When a file is read |
+| --- | --- | --- |
+| `daily` | Follow by offset | Always; the newest file may still grow. |
+| `settled` | Read once when finished | After the file is quiet for `settle_seconds`. |
+| `sealed` | Read once when finished | After the file is quiet for `settle_seconds` and its manifest exists. |
+| Journal | Owned by the journal forwarder | Its own cursor; it is not a shipper collector. |
+
+Positions and rotation:
+
+- A file with no checkpoint starts at its first byte.
+- A file is identified by device and inode. A file rotated under the same name is a new
+  file and starts at its first byte.
+- A file that shrinks under its checkpoint, with the same identity, is read again from its
+  first byte, and the pass counts the truncation.
+- Only complete records are read. A final record without its terminator is read only when the
+  file is finished.
+
+Malformed and oversized input:
+
+- The shipper splits lines and ships the bytes unchanged. It does not parse record content.
+- A record longer than the chunk bound is held in place, never cut. Its checkpoint stays
+  before it, and the file is kept.
+- A document larger than the chunk bound is held the same way.
+
+Timestamps and retries:
+
+- The shipper assigns no receipt time. Intake assigns it, and a source timestamp is kept
+  only when the source provides one.
+- A checkpoint moves only past a chunk intake accepted. A refused chunk is offered again on a
+  later pass and counted as refused.
+- A finished file is deleted only after intake acknowledges every byte of it, and only when
+  the rule allows deletion.
+
+Validation of this mapping is pending on the ingest and live-tail work that the source
+collectors feed.
+
 ### Investigation examples
 
 | Request | Selection and result |
