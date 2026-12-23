@@ -6,8 +6,8 @@
 
 use super::daemon::{Daemon, start_daemon};
 use sparrow_client::{
-    Delivery, DeliveryConfig, Endpoint, ProducerEvent, ProducerState, SpoolAdoption, SpoolConfig,
-    adopt_orphaned_spools, adopt_spool,
+    Console, Delivery, DeliveryConfig, DeliveryMode, Endpoint, ProducerEvent, ProducerState,
+    SpoolAdoption, SpoolConfig, adopt_orphaned_spools, adopt_spool,
 };
 use sparrow_server::sparrow_capnp as wire;
 use std::{
@@ -22,11 +22,20 @@ use std::{
 
 const EVENTS: usize = 3;
 
+/// Set for the child process of the moved default's test.
+const MOVED: &str = "SPARROW_TEST_MOVED_DEFAULT";
+
 /// The number of records the daemon holds for `source`.
 fn records(socket: &Path, source: &str) -> usize {
+    records_with(socket, source, &[])
+}
+
+/// [`records`], narrowed by more query arguments.
+fn records_with(socket: &Path, source: &str, narrow: &[&str]) -> usize {
     let output = Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
         .arg(socket)
         .args(["records", "--source", source])
+        .args(narrow)
         .output()
         .expect("run the CLI");
     assert!(
@@ -117,6 +126,76 @@ async fn orphaned_spool_is_removed_only_after_the_daemon_confirms_it() {
     assert_eq!(outcome, SpoolAdoption::Removed);
     assert!(!orphan.exists(), "a confirmed spool is removed");
     assert_eq!(records(&rig.socket, source), EVENTS, "every record is held");
+}
+
+/// INVARIANT: once a unit's state directory is preferred to the home, `install_auto` delivers the
+/// spool and the orphan that the source left under the home, and removes both. The next start
+/// finds nothing there. The environment selects the directories, so each start is a child process.
+#[tokio::test]
+async fn install_auto_delivers_what_the_source_left_at_the_former_default() {
+    let source = "adoption.moved";
+    if let Some(former) = std::env::var_os(MOVED) {
+        let _console = Console::install_auto(source).await.expect("start");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::fs::read_dir(&former).expect("former").next().is_some() {
+            assert!(std::time::Instant::now() < deadline, "a spool stays");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        return;
+    }
+    let rig = Rig::new().await;
+    let (home, unit) = (rig.dir.path().join("home"), rig.dir.path().join("unit"));
+    let former = home.join(".local/state/sparrow-client/spool");
+    let DeliveryMode::LosslessConfirmed(default) =
+        DeliveryConfig::configured(Endpoint::Unix(rig.socket.clone()), source).mode
+    else {
+        panic!("the default producer has a lossless spool");
+    };
+    let name = default.dir.file_name().expect("a spool name").to_owned();
+    let mut orphan = name.clone();
+    orphan.push(".4000126");
+    for spool in [&name, &orphan] {
+        let delivery = Delivery::start_async(DeliveryConfig::lossless(
+            Endpoint::Unix(rig.dir.path().join("absent.sock")),
+            source,
+            SpoolConfig::new(former.join(spool)),
+        ))
+        .await
+        .expect("start the producer");
+        delivery.ready().await.expect("recover the spool");
+        delivery.send(event("left-behind")).await.expect("spool");
+        delivery
+            .close_local(Duration::from_secs(5))
+            .await
+            .expect("close the spool");
+    }
+    let config = rig.dir.path().join("client.toml");
+    std::fs::write(&config, format!("endpoint = {:?}\n", rig.socket)).expect("configuration");
+    let start = || {
+        let child = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "--nocapture"])
+            .arg("spool_adoption::install_auto_delivers_what_the_source_left_at_the_former_default")
+            .env_remove("XDG_STATE_HOME")
+            .env("HOME", &home)
+            .env("STATE_DIRECTORY", &unit)
+            .env("SPARROW_CLIENT_CONFIG", &config)
+            .env(MOVED, &former)
+            .output()
+            .expect("run the child");
+        let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+        assert!(child.status.success(), "{stderr}");
+        stderr
+    };
+    let first = start();
+    assert!(
+        first.contains("2 spool(s) left at the former default"),
+        "{first}"
+    );
+    let delivered = || records_with(&rig.socket, source, &["--text", "left-behind"]);
+    assert_eq!(delivered(), 2, "one record from each spool");
+    let second = start();
+    assert!(!second.contains("former default"), "{second}");
+    assert_eq!(delivered(), 2);
 }
 
 /// A producer whose daemon disappears while it is connected keeps accepting events into its

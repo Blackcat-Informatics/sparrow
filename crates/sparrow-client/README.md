@@ -105,8 +105,8 @@ To set the destination in Rust, pass `DeliveryConfig::configured(endpoint, sourc
 to `Delivery::start_async`, then pass the handle to `Console::install(Some(handle))`.
 
 A shared configuration can supply just an endpoint. By default the caller's
-source determines its private spool under `$XDG_STATE_HOME/sparrow-client/spool`
-(default state home `~/.local/state`). Give concurrent producers with the same
+source determines its private spool, `sparrow-client/spool` in the state directory:
+`XDG_STATE_HOME`, else systemd's `STATE_DIRECTORY`, else `~/.local/state`. Give concurrent producers with the same
 source distinct spool directories. File paths in the TOML resolve beside it.
 
 ```toml
