@@ -9,6 +9,9 @@
 # installed beside any other spool units (docs/deployment.md, "Spooling one unit's journal lines"), with
 # the install and removal steps in that section. Installing the template starts nothing.
 #
+# The spool and the cursor are in the account's state root outside its home directory (deploy/README.md, "State
+# of the user units"). The root must exist: without it the program cannot create its spool, and the unit fails.
+#
 # The program is the tracked copy, installed under its own name (sparrow-unit-spool). The template never
 # changes or replaces another spool program in ~/.local/libexec/sparrow, such as one an existing spool
 # unit runs. The unit's own lines are kept (SPARROW_UNIT_SPOOL_OWN_LINES=keep): a system unit logs through
@@ -21,7 +24,7 @@ Description=Spool %i.service journal lines for Sparrow
 [Service]
 Type=exec
 Environment="SPARROW_UNIT_SPOOL_OWN_LINES=keep"
-ExecStart=%h/.local/libexec/sparrow/sparrow-unit-spool %i.service %S/sparrow/unit-spool/%i.service %S/sparrow/unit-spool/%i.service.cursor
+ExecStart=%h/.local/libexec/sparrow/sparrow-unit-spool %i.service /var/lib/sparrow-user/%u/unit-spool/%i.service /var/lib/sparrow-user/%u/unit-spool/%i.service.cursor
 IgnoreSIGPIPE=no
 Restart=always
 RestartSec=10

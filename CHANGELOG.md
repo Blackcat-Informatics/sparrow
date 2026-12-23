@@ -29,6 +29,14 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   its spool, quarantine and import receipts in the unit's directory. `install_auto` delivers the
   spools of the same source that are still under the home, and removes them. Quarantined batches
   and the receipts of interrupted imports stay there.
+- The examples of the user units keep spools, cursors and checkpoints in `/var/lib/sparrow-user/ACCOUNT`,
+  outside the home directory. `deploy/README.md` gives the steps that move existing state. A unit
+  installed without them reads its whole retained journal again.
+- `sparrow-ship-files` waits up to five seconds at its end for the delivery of its own log. It
+  ended before the confirmation, so each pass sent the same first batch and the later lines
+  stayed in its spool.
+- `sparrow-client`: a shutdown during the recovery of the spool no longer reports the client's own
+  log line as a dropped event.
 - `sparrow-journal` reads `forward_units`, the exact names of units to forward although
   `exclude_units` covers them. An older image refuses a configuration with this key.
 - `sparrow-journal` skips an entry it cannot read or map, counts it as `unreadable` and logs its

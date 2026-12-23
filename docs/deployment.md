@@ -677,11 +677,14 @@ the daemon's count of records of unknown durability is the only account of that 
 so no record reaches the store twice. `sparrow-ship-files --check CONFIG` validates a configuration
 and exits nonzero on any refusal, before anything ships. Each pass logs one `shipping pass finished`
 line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`,
-`lines_held`, `files_deleted` and `sources_skipped`.
+`lines_held`, `files_deleted` and `sources_skipped`. The shipper also delivers its log to the store, as the source
+`sparrow.ship`. It waits up to five seconds at its end for that delivery. Lines that are not delivered then stay in its
+spool for the next run, and do not change the exit status.
 
 The shipper runs as the user unit `sparrow-ship-files.service`, started by
 `sparrow-ship-files.timer` five minutes after boot and five minutes after each run.
-`deploy/install-ship-files.sh` installs the binary. Shipped data arrives when its producer finishes
+`deploy/install-ship-files.sh` installs the binary. The unit sets `XDG_STATE_HOME` to the account's state root, so
+the spool of the shipper's own log is there and not in the home directory. Shipped data arrives when its producer finishes
 a file, or for a `daily` source at the next pass.
 
 ### Consume roots
@@ -740,7 +743,8 @@ host's literal commands belong in that host's install document, not here, becaus
 examples (AGENTS.md).
 
 The spool account must be able to read the system journal. A spool for one unit uses its own directory and
-cursor file, both under the account's state directory (`~/.local/state/sparrow/unit-spool`). Install the tracked
+cursor file, both under the account's state root (`/var/lib/sparrow-user/ACCOUNT/unit-spool`), which is outside its home
+directory ([State of the user units](../deploy/README.md#state-of-the-user-units)). Install the tracked
 program under its own name, `sparrow-unit-spool`, beside any spool program the host already runs. The template
 unit never changes or replaces another file in `~/.local/libexec/sparrow`, such as the program an existing spool
 unit runs: that unit keeps running its own program until it moves to the tracked program in a separate change.
@@ -754,7 +758,7 @@ program with a hyphenated instance.
 Find a unit's lines with the unit name:
 
 ```sh
-jq -c 'select(.unit == "UNIT.service")' ~/.local/state/sparrow/unit-spool/UNIT.service/*.jsonl
+jq -c 'select(.unit == "UNIT.service")' /var/lib/sparrow-user/ACCOUNT/unit-spool/UNIT.service/*.jsonl
 ```
 
 #### The shipper
@@ -789,7 +793,7 @@ candidate. The source entry is:
 ```toml
 [[source]]
 name = "NAME"
-dir = "/home/USER/.local/state/sparrow/unit-spool/UNIT.service"
+dir = "/var/lib/sparrow-user/ACCOUNT/unit-spool/UNIT.service"
 pattern = "unit-spool-*.jsonl"
 rule = "settled"
 format = "jsonl"
@@ -803,7 +807,7 @@ After the source is added, expect nothing in the store for the first minutes. A 
 `settle_seconds` (900) after its last write, plus one shipper run, so the first arrival takes about 15 minutes. Silence
 in that time is not a failure.
 
-- In the spool, for one unit's lines: `jq -c 'select(.unit == "UNIT.service")' ~/.local/state/sparrow/unit-spool/UNIT.service/*.jsonl`
+- In the spool, for one unit's lines: `jq -c 'select(.unit == "UNIT.service")' /var/lib/sparrow-user/ACCOUNT/unit-spool/UNIT.service/*.jsonl`
 - In the store: `sparrow SOCKET records --text UNIT.service`. Its `total_items` grows as lines arrive. A stored
   record's Sparrow `source` is the shipper source name. Read one record back with `bytes`: the spool line inside it
   has `"source":"systemd-unit"` for the unit's own lines and `"unit":"UNIT.service"`.

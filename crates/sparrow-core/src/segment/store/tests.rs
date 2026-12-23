@@ -2597,9 +2597,11 @@ fn a_reader_that_breaks_gets_no_further_records() {
     for line in ["a", "b", "c"] {
         seq(&store.appender().append(request(&[line])).expect("appended"));
     }
-    // The sync thread drops a replaced segment's handle when it takes the `Replace` the writer
-    // queued at the segment's creation. A round trip through its channel takes every queued
-    // command first, so no handle closes between the two counts.
+    // No handle may close between the two counts. The writer thread closes a full segment after
+    // it answers the append, so a tick waits for that close. The sync thread drops a replaced
+    // segment's handle when it takes the `Replace` the writer queued at the segment's creation,
+    // so a round trip through its channel takes every queued command.
+    store.tick();
     store.sync_now();
 
     let before = open_handles_under(dir.path());

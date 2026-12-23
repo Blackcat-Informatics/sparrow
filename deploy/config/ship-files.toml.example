@@ -4,15 +4,17 @@
 # The shipper's sources, at ~/.config/sparrow/ship-files.toml for the user unit sparrow-ship-files.service.
 # Each [[source]] is read by its rule and delivered to the daemon's producer socket.
 # state_dir holds the shipper's checkpoints; it is created if absent.
-# ACCOUNT is the account that runs the user units; socket is ingest_socket_path of the daemon's server.toml.
+# ACCOUNT is the account that runs the user units; its state root is outside its home directory (deploy/README.md,
+# "State of the user units").
+# socket is ingest_socket_path of the daemon's server.toml.
 socket = "/run/sparrow-ingest/ingest.sock"
-state_dir = "/home/ACCOUNT/.local/state/sparrow/ship-files"
+state_dir = "/var/lib/sparrow-user/ACCOUNT/ship-files"
 max_chunk_bytes = 67108864     # line formats are read and split in windows of 64 MiB, the largest inline request the
                               # production route accepts; a record or document longer than the window is held in its file (see docs/deployment.md)
 max_chunk_lines = 32768        # ... or above 32,768 records; other formats ship whole
 max_pass_bytes = 1073741824    # a pass stops after about 1 GiB shipped; the next pass continues from the checkpoints
 # The daemon's consume roots. No source may lie under one, so no record reaches the store twice.
-reserved_roots = ["/home/ACCOUNT/.local/state/sparrow/intake"]
+reserved_roots = ["/mnt/xfs-2/sparrow/intake-live"]
 
 # The producer directories below are examples; replace them with your own.
 # daily: dated files; the newest name may still be appended to; followed by byte offset.

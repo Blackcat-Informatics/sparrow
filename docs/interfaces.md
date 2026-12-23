@@ -5624,7 +5624,7 @@ an exclusive lock and binds one persistent producer instance to its source.
 | `ready().await` | Recovery has ended and every event held during it is sequenced behind the recovered backlog. It returns the failure of a producer that could not recover. |
 | `flush_local(timeout).await` | Recovery has ended and all admitted events through the captured sequence have reached synchronized local disk. |
 | `close_local(timeout).await` | Local flush completes and both workers stop. Release other producer handles before reopening its directory. |
-| `flush_async(timeout).await` or `shutdown_async(timeout).await` | Sparrow has durably acknowledged the captured prefix. Shutdown also closes admission and stops delivery. |
+| `flush_async(timeout).await` or `shutdown_async(timeout).await` | Sparrow has durably acknowledged the captured prefix. Shutdown also closes admission and stops delivery. An event of the program after that is a loss; a line that the client itself logs while it closes a spooled producer is not. |
 
 Read `accepted_token()` for the synchronized local cursor and
 `confirmed_token()` for the remotely acknowledged cursor. Both survive restart
