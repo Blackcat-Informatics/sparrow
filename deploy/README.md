@@ -28,7 +28,8 @@ copy: the journal keeps each line until it rotates.
 
 `sparrow-journal@system.service` sends the system journal to the daemon under the source
 `journal.system` ([contract](../docs/interfaces.md#systemd-journal-forwarding)). It carries the
-output of every unit on the host except those in `exclude_units`. Before the first start, list there
+output of every unit on the host except those in `exclude_units`, less the exceptions in
+`forward_units`. Before the first start, list there
 every unit whose journal can hold private text: what is sent cannot be recalled. The template carries a
 placeholder in that list, and the forwarder refuses to start until it is replaced. It runs as the daemon's account, because the ingest socket
 refuses the diagnostic mapping that it defines and that account reaches the private socket.

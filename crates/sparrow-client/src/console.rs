@@ -131,14 +131,9 @@ impl Console {
         let subscriber = tracing_subscriber::registry().with(console.layer());
         tracing::subscriber::set_global_default(subscriber)
             .map_err(|error| io::Error::new(io::ErrorKind::AlreadyExists, error))?;
-        // A spool can fail its recovery before this subscriber exists to hear the report.
-        if let Some(delivery) = &console.delivery
-            && let crate::ProducerState::Failed(cause) = delivery.state()
-        {
-            tracing::error!(
-                error = %cause,
-                "producer spool recovery failed; the spool was left as found and the producer refuses events"
-            );
+        // A spool can recover, or fail to, before this subscriber exists to hear the report.
+        if let Some(delivery) = &console.delivery {
+            delivery.report_recovery();
         }
         Ok(console)
     }
@@ -466,7 +461,8 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
 /// Drain every orphaned `<spool>.<pid>` beside `spool` to `endpoint`, with at most
 /// [`DEFAULT_MAX_CONCURRENT_ADOPTIONS`] drains in flight, and return one outcome per orphan in the order
 /// the directories were found. A spool is removed only when its watermark confirms every required
-/// sequence; any other outcome keeps the directory, and the caller decides what to report. A spool
+/// sequence, or when its producer exited before it could accept a record; any other outcome keeps
+/// the directory, and the caller decides what to report. A spool
 /// of a replaced store moves to the store that answers. This function takes no expectation: a
 /// caller whose own delivery sets [`DeliveryConfig::expect`](crate::DeliveryConfig::expect) checks
 /// the endpoint first, or its orphans can go to a store that its delivery refuses.
@@ -559,13 +555,23 @@ fn orphan_spools(spool: &std::path::Path) -> Vec<std::path::PathBuf> {
                 .parse::<u32>()
                 .ok()?;
             let path = entry.path();
-            is_unheld(&path).then_some(path)
+            is_orphan(&path).then_some(path)
         })
         .collect()
 }
 
 /// Whether no process holds `dir`'s spool lock. A directory without a `LOCK` file is not a spool.
-fn is_unheld(dir: &std::path::Path) -> bool {
+/// One without a `HEADER` that changed in the last minute can belong to a process that is creating
+/// it, and trying the lock could fail that process, so it is not an orphan yet.
+fn is_orphan(dir: &std::path::Path) -> bool {
+    const CREATION: std::time::Duration = std::time::Duration::from_secs(60);
+    let settled = || {
+        let changed = std::fs::metadata(dir)?.modified()?;
+        Ok::<_, io::Error>(changed.elapsed().is_ok_and(|age| age >= CREATION))
+    };
+    if !dir.join("HEADER").exists() && !settled().unwrap_or(false) {
+        return false;
+    }
     let Ok(lock) = std::fs::File::open(dir.join("LOCK")) else {
         return false;
     };
@@ -577,7 +583,7 @@ fn is_unheld(dir: &std::path::Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpoolAdoption {
     /// Every required sequence is durable and nothing was dropped or quarantined, so the directory
-    /// was removed.
+    /// was removed. A spool whose producer exited before it could accept a record is removed too.
     Removed,
     /// The watermark does not confirm the whole spool, so the directory stays.
     Kept(Box<crate::DeliveryWatermark>),
@@ -606,22 +612,33 @@ async fn adopt_one(
     dir: std::path::PathBuf,
 ) -> Result<SpoolAdoption, crate::FlushError> {
     const ADOPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    let unstarted = dir.clone();
+    if on_spool(move || crate::spool::Log::discard_unstarted(&unstarted)).await? {
+        return Ok(SpoolAdoption::Removed);
+    }
     let watermark = Delivery::adopt(endpoint, dir.clone(), expect, ADOPTION_TIMEOUT).await?;
     if watermark.durable_sequence >= watermark.required_sequence
         && watermark.dropped_before_fence == 0
         && watermark.quarantined_before_fence == 0
     {
         let spool = crate::SpoolConfig::new(dir);
-        tokio::task::spawn_blocking(move || crate::spool::Log::retire(&spool))
-            .await
-            .map_err(std::io::Error::other)
-            .map_err(crate::Error::from)
-            .and_then(|retired| retired)
-            .map_err(|cause| crate::FlushError::Delivery(std::sync::Arc::new(cause)))?;
+        on_spool(move || crate::spool::Log::retire(&spool)).await?;
         Ok(SpoolAdoption::Removed)
     } else {
         Ok(SpoolAdoption::Kept(Box::new(watermark)))
     }
+}
+
+/// Run file work on a spool off the async threads.
+async fn on_spool<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, crate::Error> + Send + 'static,
+) -> Result<T, crate::FlushError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(std::io::Error::other)
+        .map_err(crate::Error::from)
+        .and_then(|done| done)
+        .map_err(|cause| crate::FlushError::Delivery(std::sync::Arc::new(cause)))
 }
 
 /// Name on stderr what an adoption left behind. A removed spool is silent.
@@ -695,10 +712,19 @@ mod adoption_tests {
         // A spool directory must be private, so the fixture creates it as the delivery would.
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let lock = std::fs::File::create(path.join("LOCK")).unwrap();
+        settle(path);
         held.then(|| {
             lock.lock().unwrap();
             lock
         })
+    }
+
+    /// Date the directory's last change before the time a creation can take.
+    fn settle(path: &std::path::Path) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
     }
 
     #[test]
@@ -711,6 +737,13 @@ mod adoption_tests {
         // A spool whose id a live unrelated process now carries is an orphan: only the lock counts.
         let _reused = spool_with_lock(&dir.path().join("spool.1"), false);
         let _unrelated = spool_with_lock(&dir.path().join("spool-other.4000003"), false);
+        // A process can be creating this one: it has no header yet and changed just now.
+        let creating = dir.path().join("spool.4000004");
+        let _creating = spool_with_lock(&creating, false);
+        std::fs::File::open(&creating)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
         let mut found = orphan_spools(&base);
         found.sort();
         assert_eq!(
@@ -777,18 +810,26 @@ mod adoption_tests {
         );
     }
 
+    /// INVARIANT: a spool without a header is removed when it holds no segment, with no daemon
+    /// needed. One with a segment can hold records, so it stays and its adoption fails.
     #[tokio::test]
-    async fn an_unreachable_daemon_keeps_an_orphan_spool() {
+    async fn adoption_removes_a_headerless_spool_only_when_it_holds_no_segment() {
         let dir = tempfile::tempdir().unwrap();
-        let orphan = dir.path().join("spool.4000000");
-        let _unheld = spool_with_lock(&orphan, false);
+        let unstarted = dir.path().join("spool.4000000");
+        let damaged = dir.path().join("spool.4000001");
+        let _unstarted = spool_with_lock(&unstarted, false);
+        let _damaged = spool_with_lock(&damaged, false);
+        std::fs::write(unstarted.join("HEADER.new"), b"partial").unwrap();
+        std::fs::write(damaged.join(format!("seg-{:020}", 0)), b"record").unwrap();
+        settle(&unstarted);
+        settle(&damaged);
         let endpoint = crate::Endpoint::Unix(dir.path().join("absent.sock"));
-        let outcomes = adopt_orphaned_spools(endpoint, dir.path().join("spool")).await;
-        assert_eq!(outcomes.len(), 1, "one outcome per orphan");
-        assert!(
-            !matches!(outcomes[0].1, Ok(SpoolAdoption::Removed)),
-            "a spool that was not confirmed must not be reported removed"
-        );
-        assert!(orphan.is_dir(), "a spool that was not confirmed must stay");
+        let mut outcomes = adopt_orphaned_spools(endpoint, dir.path().join("spool")).await;
+        outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(outcomes.len(), 2, "one outcome per orphan");
+        assert!(matches!(outcomes[0].1, Ok(SpoolAdoption::Removed)));
+        assert!(!unstarted.exists());
+        assert!(outcomes[1].1.is_err());
+        assert!(damaged.join(format!("seg-{:020}", 0)).is_file());
     }
 }

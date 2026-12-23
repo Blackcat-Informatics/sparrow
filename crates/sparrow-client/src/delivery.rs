@@ -763,6 +763,52 @@ impl Delivery {
         }
     }
 
+    /// Report through a console that has just started what recovery did before it. Recovery runs
+    /// on its own thread from the start of delivery, so its own lines can precede the console.
+    pub(crate) fn report_recovery(&self) {
+        let Ok(stats) = self.stats() else { return };
+        let (Some(progress), Some(settings)) = (stats.recovery, self.shared.config.mode.spool())
+        else {
+            return;
+        };
+        let dir = settings.dir.display();
+        if let ProducerState::Failed(cause) = &stats.producer {
+            if progress.duration.is_some() {
+                tracing::error!(error = %cause, %dir, "producer failed after its spool recovery");
+            } else {
+                tracing::error!(
+                    error = %cause,
+                    %dir,
+                    "producer spool recovery failed; the spool was left as found and the producer refuses events"
+                );
+            }
+        }
+        if progress.segments_total == 0 {
+            return;
+        }
+        // The duration decides, because the scan ends just before the state leaves `Recovering`.
+        if let Some(duration) = progress.duration {
+            let spool = stats.spool.unwrap_or_default();
+            tracing::info!(
+                %dir,
+                segments = progress.segments_total,
+                bytes = progress.bytes_total,
+                duration_ms = duration.as_millis() as u64,
+                replayed_batches = spool.replayed_batches,
+                replayed_events = progress.replayed_events,
+                oldest_unconfirmed_age_ms = spooled::age_ms(spool.oldest_spooled_at_ms),
+                "producer spool recovery finished before the console started"
+            );
+        } else if matches!(stats.producer, ProducerState::Recovering) {
+            tracing::info!(
+                %dir,
+                segments = progress.segments_total,
+                bytes = progress.bytes_total,
+                "producer spool recovery is running"
+            );
+        }
+    }
+
     /// Wait until the spool is recovered and every event queued during recovery is
     /// sequenced behind it. Returns at once for a producer without a spool.
     ///

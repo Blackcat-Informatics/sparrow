@@ -103,10 +103,15 @@ impl JournalEntry {
 
     /// Whether the entry was written by, or describes a process of, one of `units`. One `*` in a
     /// name stands for any text. The service manager's own lines about a unit are not matched.
+    /// A unit in `except`, by its exact name, does not match as the writer. An entry of another
+    /// writer that describes it, such as a crash record, still does.
     #[must_use]
-    pub fn belongs_to(&self, units: &[String]) -> bool {
+    pub fn belongs_to(&self, units: &[String], except: &[String]) -> bool {
         self.fields.iter().any(|field| {
+            let written = matches!(field.name(), "_SYSTEMD_UNIT" | "_SYSTEMD_USER_UNIT")
+                && except.iter().any(|unit| unit.as_bytes() == field.bytes());
             UNIT_FIELDS.contains(&field.name())
+                && !written
                 && units.iter().any(|unit| names_unit(unit, field.bytes()))
         })
     }
@@ -1015,10 +1020,12 @@ mod tests {
     }
 
     /// INVARIANT: an excluded unit's output and its crash records are recognized by unit
-    /// name or by a name with `*`; another unit's entries never are.
+    /// name or by a name with `*`; another unit's entries never are. An exception frees only
+    /// what that unit wrote, and only under its exact name.
     #[test]
     fn excluded_unit_is_recognized_in_output_and_crash_records() {
-        let excluded = ["model.service".to_owned(), "job@*.service".to_owned()];
+        let excluded = ["model.service", "job@*.service", "lab-*.service"].map(str::to_owned);
+        let except = ["lab-open.service".to_owned()];
         for (field, unit, expected) in [
             ("_SYSTEMD_UNIT", "model.service", true),
             ("_SYSTEMD_USER_UNIT", "model.service", true),
@@ -1030,9 +1037,16 @@ mod tests {
             ("_SYSTEMD_UNIT", "otherjob@7.service", false),
             ("UNIT", "model.service", false),
             ("MESSAGE", "model.service", false),
+            ("_SYSTEMD_UNIT", "lab-open.service", false),
+            ("_SYSTEMD_UNIT", "lab-open-2.service", true),
+            ("COREDUMP_UNIT", "lab-open.service", true),
         ] {
             let subject = entry(&[("__CURSOR", "c5"), (field, unit)]);
-            assert_eq!(subject.belongs_to(&excluded), expected, "{field}={unit}");
+            assert_eq!(
+                subject.belongs_to(&excluded, &except),
+                expected,
+                "{field}={unit}"
+            );
         }
     }
 

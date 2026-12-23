@@ -19,3 +19,7 @@ exclude_units = [
     "session-*.scope", # login sessions: sudo logs command lines there
     "user@*.service",  # crash records of session programs carry their command lines
 ]
+# Units forwarded although a name above covers them, by exact name. List one only when its owner
+# confirms that its journal holds no private text. Its crash records stay excluded. A restart can send
+# what the unit wrote since the last confirmed entry, so add it only once that is past any private text.
+# forward_units = ["example-daemon.service"]
