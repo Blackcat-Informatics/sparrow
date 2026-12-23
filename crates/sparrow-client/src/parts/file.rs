@@ -129,7 +129,7 @@ pub async fn import_file_or_set(
         class: crate::FailureClass::Unclassified,
     })?;
     let directory = directory.ok_or(Error::InvalidArgument(
-        "ordered file import requires an absolute XDG_STATE_HOME or HOME for its receipt journal",
+        "ordered file import requires an absolute XDG_STATE_HOME, STATE_DIRECTORY or HOME for its receipt journal",
     ))?;
     let (manifest, parts) = publish_file_set(
         &client, &directory, request, source, format, &input, &limits,

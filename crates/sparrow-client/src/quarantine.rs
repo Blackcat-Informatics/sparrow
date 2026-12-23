@@ -18,16 +18,16 @@ use std::{
 };
 
 /// Directory used when the configuration names none: `sparrow-client/quarantine` under an
-/// absolute `XDG_STATE_HOME`, else under `$HOME/.local/state`. Empty when neither is usable:
+/// absolute `XDG_STATE_HOME`, `STATE_DIRECTORY` or `$HOME/.local/state`. Empty when none is usable:
 /// configuration validation then fails with an actionable error. There is no volatile fallback,
 /// because this directory holds the only copy of a refused log.
 pub(crate) fn default_dir() -> PathBuf {
     state_directory().map_or_else(PathBuf::new, |dir| dir.join("quarantine"))
 }
 
-/// The SDK state root: the absolute XDG state directory, else `$HOME/.local/state` for an
-/// absolute `HOME`, else the first absolute entry of systemd's `STATE_DIRECTORY` (set for a
-/// unit that declares a state directory and has no home).
+/// The SDK state root: the absolute XDG state directory, else the first absolute entry of
+/// systemd's `STATE_DIRECTORY` (set for a unit that declares a state directory), else
+/// `$HOME/.local/state` for an absolute `HOME`.
 pub(crate) fn state_directory() -> Option<PathBuf> {
     state_directory_from(|name| std::env::var_os(name))
 }
@@ -38,12 +38,6 @@ fn state_directory_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            var("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/state"))
-        })
-        .or_else(|| {
             var("STATE_DIRECTORY").and_then(|value| {
                 value
                     .to_string_lossy()
@@ -53,16 +47,43 @@ fn state_directory_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
             })
         })
         .map(|state| state.join("sparrow-client"))
+        .or_else(|| home_state_directory(&var))
+}
+
+/// The state root under an absolute `HOME`.
+fn home_state_directory(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join(".local/state/sparrow-client"))
+}
+
+/// The state root under `HOME` when `STATE_DIRECTORY` is preferred to it. An earlier release
+/// preferred `HOME`, so spools of this source can still be there.
+pub(crate) fn former_state_directory() -> Option<PathBuf> {
+    former_state_directory_from(|name| std::env::var_os(name))
+}
+
+fn former_state_directory_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if var("XDG_STATE_HOME").is_some_and(|path| PathBuf::from(path).is_absolute()) {
+        return None;
+    }
+    let current = state_directory_from(&var)?;
+    home_state_directory(&var).filter(|home| *home != current)
 }
 
 #[cfg(test)]
 mod state_directory_tests {
-    use super::state_directory_from;
+    use super::{former_state_directory_from, state_directory_from};
     use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
-    /// One state-root case: the environment and the expected root.
+    /// One state-root case: the environment, the expected root and the root of earlier releases
+    /// when it differs.
     type Case = (
         &'static [(&'static str, &'static str)],
+        Option<&'static str>,
         Option<&'static str>,
     );
 
@@ -74,37 +95,46 @@ mod state_directory_tests {
         move |name| map.get(name).cloned()
     }
 
-    /// INVARIANT: the state root is the absolute XDG state directory, else `$HOME/.local/state`
-    /// for an absolute `HOME`, else the first absolute entry of `STATE_DIRECTORY` (a service
-    /// with no home gets this from systemd). A spool under an existing home stays where it was.
-    /// Relative entries and unusable variables never yield a root, so discovery refuses the
+    /// INVARIANT: the state root is the absolute XDG state directory, else the first absolute entry
+    /// of `STATE_DIRECTORY`, else `$HOME/.local/state` for an absolute `HOME`. Only a root that
+    /// moved from the home names a former root. Relative entries and unusable variables never yield a root, so discovery refuses the
     /// default instead of spooling somewhere unplanned.
     #[test]
-    fn the_state_root_follows_xdg_then_home_then_the_unit_directory() {
+    fn the_state_root_follows_xdg_then_the_unit_directory_then_home() {
         let cases: [Case; 6] = [
             (
                 &[("STATE_DIRECTORY", "/var/lib/svc")],
                 Some("/var/lib/svc/sparrow-client"),
+                None,
             ),
             (
                 &[("HOME", "/home/user"), ("STATE_DIRECTORY", "/var/lib/svc")],
+                Some("/var/lib/svc/sparrow-client"),
                 Some("/home/user/.local/state/sparrow-client"),
             ),
             (
                 &[("STATE_DIRECTORY", "relative/svc"), ("HOME", "/home/user")],
                 Some("/home/user/.local/state/sparrow-client"),
+                None,
             ),
             (
                 &[
                     ("XDG_STATE_HOME", "/xdg/state"),
                     ("STATE_DIRECTORY", "/var/lib/svc"),
+                    ("HOME", "/home/user"),
                 ],
                 Some("/xdg/state/sparrow-client"),
+                None,
             ),
-            (&[("HOME", "relative")], None),
-            (&[], None),
+            (&[("HOME", "relative")], None, None),
+            (&[], None, None),
         ];
-        for (index, (pairs, expected)) in cases.iter().enumerate() {
+        for (index, (pairs, expected, former)) in cases.iter().enumerate() {
+            assert_eq!(
+                former_state_directory_from(env(pairs)),
+                former.map(PathBuf::from),
+                "former root case {index}"
+            );
             let state = state_directory_from(env(pairs));
             assert_eq!(
                 state,

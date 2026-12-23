@@ -425,7 +425,8 @@ async fn reuse_orphan(config: &crate::DeliveryConfig) -> Option<(std::path::Path
 }
 
 /// Deliver the spools that exited processes left beside `config`'s spool: `<spool>.<pid>` for a
-/// process id that no longer exists, except `skip`, which this process has taken over. Each runs
+/// process id that no longer exists, except `skip`, which this process has taken over. For a
+/// default spool whose state root moved from the home, the source's spools there follow. Each runs
 /// in the background, so no process waits on another's backlog. A spool is removed only when its
 /// watermark shows every required sequence durable with nothing dropped or quarantined; any other
 /// outcome keeps it and names it on stderr.
@@ -435,19 +436,36 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
     };
     // The spool this process took over is not an orphan to drain; every other orphan is drained
     // through the bounded runner.
-    let dirs: Vec<_> = orphan_spools(&spool)
+    let mut dirs: Vec<_> = orphan_spools(&spool)
         .into_iter()
         .filter(|dir| skip != Some(dir.as_path()))
         .collect();
+    // Said before the drains, because a short process can exit before one of them reports.
+    if !dirs.is_empty() {
+        eprintln!(
+            "sparrow-client: {} spool(s) left by exited processes beside {}; trying to deliver them",
+            dirs.len(),
+            spool.display()
+        );
+    }
+    if let Some(former) = former_spool(
+        &spool,
+        crate::quarantine::state_directory(),
+        crate::quarantine::former_state_directory(),
+    ) {
+        let left = spools_left_at(&former);
+        if !left.is_empty() {
+            eprintln!(
+                "sparrow-client: {} spool(s) left at the former default {}; trying to deliver them",
+                left.len(),
+                former.display()
+            );
+        }
+        dirs.extend(left);
+    }
     if dirs.is_empty() {
         return;
     }
-    // Said before the drains, because a short process can exit before one of them reports.
-    eprintln!(
-        "sparrow-client: {} spool(s) left by exited processes beside {}; trying to deliver them",
-        dirs.len(),
-        spool.display()
-    );
     let endpoint = config.endpoint.clone();
     let expect = config.expect.clone();
     let limit = config.max_concurrent_adoptions;
@@ -456,6 +474,28 @@ fn adopt_orphans(config: &crate::DeliveryConfig, skip: Option<&std::path::Path>)
             report_adoption(&dir, outcome);
         }
     });
+}
+
+/// Where the default spool `spool` under `root` was while the state root was `former`. `None` for
+/// a spool the configuration placed, or when the root did not move.
+fn former_spool(
+    spool: &std::path::Path,
+    root: Option<std::path::PathBuf>,
+    former: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if spool.parent()? != root?.join("spool") {
+        return None;
+    }
+    Some(former?.join("spool").join(spool.file_name()?))
+}
+
+/// The unheld spools at `spool`: the directory itself and every orphaned `<spool>.<pid>`.
+fn spools_left_at(spool: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = orphan_spools(spool);
+    if is_orphan(spool) {
+        dirs.push(spool.to_owned());
+    }
+    dirs
 }
 
 /// Drain every orphaned `<spool>.<pid>` beside `spool` to `endpoint`, with at most
@@ -750,6 +790,31 @@ mod adoption_tests {
             found,
             vec![dir.path().join("spool.1"), dir.path().join("spool.4000002")]
         );
+    }
+
+    /// INVARIANT: a default spool whose root moved finds its own unheld spool and its orphans at
+    /// the former root, and no other source's. A spool the configuration placed finds none.
+    #[test]
+    fn a_moved_default_spool_finds_what_the_source_left_at_the_former_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, former) = (dir.path().join("unit"), dir.path().join("home"));
+        std::fs::create_dir_all(former.join("spool")).unwrap();
+        let at = |name: &str| former.join("spool").join(name);
+        let _own = spool_with_lock(&at("source"), false);
+        let _orphan = spool_with_lock(&at("source.4000001"), false);
+        let _running = spool_with_lock(&at("source.4000002"), true);
+        let _set_aside = spool_with_lock(&at("source.held"), false);
+        let _other = spool_with_lock(&at("other"), false);
+        let find = |spool: &std::path::Path, former: Option<&std::path::Path>| {
+            former_spool(spool, Some(root.clone()), former.map(Into::into))
+        };
+        let spool = root.join("spool/source");
+        let found = find(&spool, Some(&former)).unwrap();
+        let mut left = spools_left_at(&found);
+        left.sort();
+        assert_eq!(left, vec![at("source"), at("source.4000001")]);
+        assert_eq!(find(&spool, None), None);
+        assert_eq!(find(&dir.path().join("placed/source"), Some(&former)), None);
     }
 
     #[tokio::test]

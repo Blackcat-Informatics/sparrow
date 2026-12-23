@@ -1612,8 +1612,7 @@ path on success, refusal and interruption.
 
 Resume with the same request, source, format, original file and local state
 directory. The per-store journal lives under
-`${XDG_STATE_HOME}/sparrow-client/file-sets`, with `~/.local/state` as the
-default state root. It preserves the completed prefix and the original
+`sparrow-client/file-sets` in the [state directory](#configured-spool). It preserves the completed prefix and the original
 publication identity. Retry an uncertain publication within the daemon's
 48-hour retry window. Once an unconfirmed part's native attempt has expired
 and been reclaimed, the CLI re-offers it under the same request ID.
@@ -5610,9 +5609,10 @@ Explicit console and typed delivery constructors bypass discovery.
 Use `DeliveryConfig::configured(endpoint, source)` for Unix or TCP, or
 `DeliveryConfig::lossless(endpoint, source, SpoolConfig::new(directory))` to
 select the spool directory. The default lives under
-`$XDG_STATE_HOME/sparrow-client/spool/<source-digest>`. The state directory is
-`$XDG_STATE_HOME` when absolute, else `$HOME/.local/state` when `HOME` is absolute,
-else the first absolute entry of `STATE_DIRECTORY`. Concurrent processes
+`sparrow-client/spool/<source-digest>` in the state directory. The state directory is
+`$XDG_STATE_HOME` when absolute, else the first absolute entry of `STATE_DIRECTORY`,
+else `$HOME/.local/state` when `HOME` is absolute. systemd sets `STATE_DIRECTORY` for a unit
+with `StateDirectory=`, and the programs that the unit starts inherit it. Concurrent processes
 sharing a source require separate spool directories. Each directory holds
 an exclusive lock and binds one persistent producer instance to its source.
 
@@ -5786,6 +5786,26 @@ moves the spool to the store it names. Never remove or rename the directory unde
 producer: later events would be acknowledged and lost. End the name of a directory set
 aside by hand in a suffix that is not a number, such as `.held`: a directory named as the
 spool with only a process number added is adopted as the spool of an exited producer.
+
+When the default spool is under `STATE_DIRECTORY` and `HOME` is set too, `install_auto` also
+adopts what the same source left under `$HOME/.local/state`, the default of earlier releases:
+its spool and each `<spool>.<pid>`. A spool that is confirmed there is removed. A spool that a
+running process holds stays. A home that the unit cannot read is passed over without a message.
+Before the first start with the new directory:
+
+- Stop every process of the source that runs an earlier release. One that starts while its spool
+  is removed can write to the removed directory and lose those records.
+- A program that resumes its input from `accepted_token()` or `confirmed_token()` reads the
+  cursor of the old spool and keeps it. The new spool starts without a cursor.
+
+Quarantined batches and the receipts of interrupted file imports are not moved. An interrupted
+import starts again, so the store can hold its finished parts twice. To resume it, set
+`XDG_STATE_HOME` to the old state home for that run.
+
+A program that starts its delivery itself, without `install_auto`, gets no adoption at its start.
+It calls `adopt_spool` for the old directory of its source and `adopt_orphaned_spools` for the
+`<spool>.<pid>` directories beside it. The same applies to a program that changes a configured
+`spool_dir`: `install_auto` never looks in a directory that the configuration named before.
 
 ### Disk-free lossy delivery
 

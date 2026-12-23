@@ -24,6 +24,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `sparrow-client`: the default state directory is `XDG_STATE_HOME`, then `STATE_DIRECTORY`, then
+  `$HOME/.local/state`. `HOME` came before `STATE_DIRECTORY`. A program that has both now keeps
+  its spool, quarantine and import receipts in the unit's directory. `install_auto` delivers the
+  spools of the same source that are still under the home, and removes them. Quarantined batches
+  and the receipts of interrupted imports stay there.
 - `sparrow-journal` reads `forward_units`, the exact names of units to forward although
   `exclude_units` covers them. An older image refuses a configuration with this key.
 - `sparrow-journal` skips an entry it cannot read or map, counts it as `unreadable` and logs its

@@ -54,8 +54,8 @@ pub struct DeliveryConfig {
     /// Directory that keeps every batch set aside, with the reason and count, as one file per
     /// batch. Created on first use. The worker never deletes a file here; only a successful
     /// [`crate::replay_quarantine`] removes one. Its size is bounded only by the disk. Default: `sparrow-client/quarantine` under
-    /// an absolute `XDG_STATE_HOME`, else under `$HOME/.local/state`. With neither the default
-    /// is empty and [`Delivery::start`] fails until a directory is set: a refused log is never
+    /// an absolute `XDG_STATE_HOME`, `STATE_DIRECTORY` or `$HOME/.local/state`, in that order. With
+    /// none the default is empty and [`Delivery::start`] fails until a directory is set: a refused log is never
     /// parked in a volatile fallback.
     pub quarantine_dir: PathBuf,
     /// Shortest accepted `flush_interval` and `retry_interval`. Production configuration
@@ -195,7 +195,7 @@ impl DeliveryConfig {
             && !self.quarantine_dir.is_absolute()
         {
             return Err(Error::InvalidArgument(
-                "quarantine_dir must be an absolute directory: set DeliveryConfig::quarantine_dir, or provide an absolute XDG_STATE_HOME or HOME for the default",
+                "quarantine_dir must be an absolute directory: set DeliveryConfig::quarantine_dir, or provide an absolute XDG_STATE_HOME, STATE_DIRECTORY or HOME for the default",
             ));
         }
         let upper = Duration::from_secs(60);
@@ -3565,7 +3565,7 @@ mod tests {
     }
 
     /// INVARIANT (#216): with no usable quarantine directory (the empty default of a host
-    /// with no absolute `XDG_STATE_HOME` or `HOME`, or a relative path) delivery refuses to
+    /// with no absolute state root variable, or a relative path) delivery refuses to
     /// start with an actionable error; there is no volatile fallback for the only copy of a
     /// refused log.
     #[test]
