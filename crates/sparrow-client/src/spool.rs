@@ -113,8 +113,8 @@ pub struct SpoolStats {
 }
 
 /// How far the scan of the unconfirmed backlog has advanced. Segments before the
-/// checkpoint's cursor are not scanned and are not counted. All zero for a spool without a
-/// backlog, and the final values remain after the scan ends.
+/// checkpoint's cursor are not scanned and are not counted. The counts are zero for a spool
+/// without a backlog, and the final values remain after the scan ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryProgress {
     /// Segments whose frames the scan has read completely.
@@ -125,6 +125,10 @@ pub struct RecoveryProgress {
     pub bytes_scanned: u64,
     /// Bytes in the segments the scan reads.
     pub bytes_total: u64,
+    /// Unconfirmed events recovery found. Zero until it has succeeded.
+    pub replayed_events: u64,
+    /// How long recovery took. `None` until it has succeeded.
+    pub duration: Option<std::time::Duration>,
 }
 
 /// The scan's counters, read without taking the log's lock.
@@ -134,15 +138,20 @@ pub(crate) struct ScanProgress {
     segments_total: AtomicU64,
     bytes_scanned: AtomicU64,
     bytes_total: AtomicU64,
+    /// The time recovery took and the unconfirmed events it found.
+    outcome: std::sync::OnceLock<(std::time::Duration, u64)>,
 }
 
 impl ScanProgress {
     pub(crate) fn snapshot(&self) -> RecoveryProgress {
+        let outcome = self.outcome.get().copied();
         RecoveryProgress {
             segments_scanned: self.segments_scanned.load(Ordering::Relaxed),
             segments_total: self.segments_total.load(Ordering::Relaxed),
             bytes_scanned: self.bytes_scanned.load(Ordering::Relaxed),
             bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            replayed_events: outcome.map_or(0, |(_, events)| events),
+            duration: outcome.map(|(duration, _)| duration),
         }
     }
 }
@@ -438,24 +447,46 @@ impl Log {
     /// lock, so another process takes over either the whole spool or none of it. An interruption
     /// can leave `<name>.delivered`, which holds confirmed records only.
     pub(crate) fn retire(config: &SpoolConfig) -> Result<(), Error> {
-        let log = Self::existing(config)?;
+        let mut log = Self::acquire(config, None)?;
+        log.recover()?;
         if log.stats.spooled_sequence != log.head.confirmed {
             return Err(Error::Io(std::io::Error::other(
                 "another process wrote to the spool after its delivery; the next start delivers it",
             )));
         }
-        let mut name = config
-            .dir
+        Self::unlink(&config.dir)
+    }
+
+    /// Remove `dir` if its producer exited before it wrote the first `HEADER`, and return whether
+    /// it did. Such a spool has accepted no record. A directory with any other file stays.
+    pub(crate) fn discard_unstarted(dir: &Path) -> Result<bool, Error> {
+        if dir.join("HEADER").try_exists()? {
+            return Ok(false);
+        }
+        let _held = Self::hold(dir, false)?;
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if name != "LOCK" && name != "HEADER.new" {
+                return Ok(false);
+            }
+        }
+        Self::unlink(dir)?;
+        Ok(true)
+    }
+
+    /// Remove a spool whose lock the caller holds. Its name goes first, in one step.
+    fn unlink(dir: &Path) -> Result<(), Error> {
+        let mut name = dir
             .file_name()
             .ok_or(Error::InvalidArgument("spool directory has no name"))?
             .to_owned();
         name.push(".delivered");
-        let delivered = config.dir.with_file_name(name);
+        let delivered = dir.with_file_name(name);
         match fs::remove_dir_all(&delivered) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
-        fs::rename(&config.dir, &delivered)?;
+        fs::rename(dir, &delivered)?;
         fs::remove_dir_all(&delivered)?;
         Ok(())
     }
@@ -468,48 +499,34 @@ impl Log {
         self.recover()?;
         self.checkpoint(&self.head)?;
         self.cleanup()?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        tracing::info!(
-            dir = %self.config.dir.display(),
-            duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            replayed_events = self.stats.spooled_sequence.saturating_sub(self.head.confirmed),
-            oldest_unconfirmed_age_ms = self
-                .stats
-                .oldest_spooled_at_ms
-                .map(|at| now_ms.saturating_sub(at)),
-            "producer spool recovery finished"
-        );
+        let replayed = self.stats.spooled_sequence - self.head.confirmed;
+        self.progress
+            .outcome
+            .get_or_init(|| (started.elapsed(), replayed));
         Ok(())
     }
 
-    fn acquire(config: &SpoolConfig, producer: Option<(&str, [u8; 16])>) -> Result<Self, Error> {
-        config.validate()?;
-        if producer.is_some() {
-            crate::quarantine::create_dir(&config.dir)?;
-        }
-        let directory = options().read(true).open(&config.dir)?;
+    /// Open the private spool directory `dir` and take its lock, creating `LOCK` on request.
+    fn hold(dir: &Path, create: bool) -> Result<(File, crate::ExclusiveFileLock), Error> {
+        let directory = options().read(true).open(dir)?;
         let metadata = directory.metadata()?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
             return Err(Error::InvalidArgument(
                 "spool directory must be private (mode 0700) and cannot be a symlink",
             ));
         }
-        let path = config.dir.join("LOCK");
+        let path = dir.join("LOCK");
         let lock = options()
             .read(true)
             .write(true)
-            .create(producer.is_some())
+            .create(create)
             .truncate(false)
             .open(&path)?;
         let lock = crate::ExclusiveFileLock::acquire(lock).map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 std::io::Error::new(
                     error.kind(),
-                    format!("spool already open: {}", config.dir.display()),
+                    format!("spool already open: {}", dir.display()),
                 )
             } else {
                 error
@@ -517,15 +534,21 @@ impl Log {
         })?;
         // A spool removed before the lock was taken leaves these handles on files with no name,
         // or beside a new spool of the same name.
-        if !names(&config.dir, &directory) || !names(&path, lock.as_ref()) {
+        if !names(dir, &directory) || !names(&path, lock.as_ref()) {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                format!(
-                    "spool removed while it was opened: {}",
-                    config.dir.display()
-                ),
+                format!("spool removed while it was opened: {}", dir.display()),
             )));
         }
+        Ok((directory, lock))
+    }
+
+    fn acquire(config: &SpoolConfig, producer: Option<(&str, [u8; 16])>) -> Result<Self, Error> {
+        config.validate()?;
+        if producer.is_some() {
+            crate::quarantine::create_dir(&config.dir)?;
+        }
+        let (directory, lock) = Self::hold(&config.dir, producer.is_some())?;
         let mut sizes = BTreeMap::new();
         for entry in fs::read_dir(&config.dir)? {
             let entry = entry?;
@@ -580,6 +603,12 @@ impl Log {
                 .checked_add(1)
                 .ok_or(Error::Protocol("spool span epoch exhausted"))?;
         }
+        let backlog = sizes.range(head.cursor.segment..).map(|(_, size)| *size);
+        let progress = ScanProgress {
+            segments_total: AtomicU64::new(backlog.clone().count() as u64),
+            bytes_total: AtomicU64::new(backlog.sum()),
+            ..ScanProgress::default()
+        };
         let stats = SpoolStats {
             next_batch: head.batch,
             spooled_sequence: head.confirmed,
@@ -600,7 +629,7 @@ impl Log {
             sizes,
             active: None,
             stats,
-            progress: Arc::default(),
+            progress: Arc::new(progress),
             #[cfg(test)]
             after_segment: None,
         })
@@ -629,21 +658,6 @@ impl Log {
         // The incomplete final append is cut only after every check passes, so a failed
         // recovery changes nothing on disk.
         let mut torn = None;
-        let (mut segments, mut bytes) = (0, 0);
-        for (_, &size) in self.sizes.range(self.head.cursor.segment..) {
-            segments += 1;
-            bytes += size;
-        }
-        self.progress
-            .segments_total
-            .store(segments, Ordering::Relaxed);
-        self.progress.bytes_total.store(bytes, Ordering::Relaxed);
-        tracing::info!(
-            dir = %self.config.dir.display(),
-            segments,
-            bytes,
-            "producer spool recovery started"
-        );
         let mut scanned = 0_u64;
         for (&index, size) in &mut self.sizes {
             if index < self.head.cursor.segment {

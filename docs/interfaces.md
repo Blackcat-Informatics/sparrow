@@ -1502,9 +1502,9 @@ own request ID. Retry the same completed export with the original request ID.
 `sparrow-journal --config FILE system|user` follows one systemd journal instance and
 sends each entry to Sparrow through lossless-confirmed delivery. The `system` instance
 writes source `journal.system`, and the `user` instance writes `journal.user`. The
-configuration file is strict TOML with four keys: `socket` and `state_dir`, both
+configuration file is strict TOML with five keys: `socket` and `state_dir`, both
 absolute, `spool_max_bytes`, the spool budget, which defaults to 1 GiB, and
-`exclude_units`, a list of unit names, which defaults to empty. Each instance
+`exclude_units` and `forward_units`, lists of unit names, which default to empty. Each instance
 keeps its spool in `state_dir/<instance>/spool` and its cursor file in
 `state_dir/<instance>/cursor`.
 
@@ -1554,6 +1554,15 @@ exclude nothing. A misspelled name that meets those rules is accepted
 and excludes nothing, and so does an alias. Take the name from `systemctl show -p Id --value UNIT`,
 and put it in single quotes when it holds a backslash.
 
+`forward_units` names the exceptions: units whose own output is forwarded although a name in
+`exclude_units` covers them. Use it to keep a whole family excluded, with each new unit of it,
+and to forward one member. Each is an exact name without `*`, ending in `.service` or `.scope`.
+It frees only entries whose `_SYSTEMD_UNIT` or `_SYSTEMD_USER_UNIT` is that name. A crash record
+that describes the unit stays excluded, because it can carry a command line. A misspelled
+exception leaves the unit excluded. The forwarder refuses to start when both lists hold the
+same name. An exception does not free a user unit whose user manager is excluded, as with
+`user@*.service`.
+
 The journal cannot name the unit of a process that exits right after it logs. While
 `exclude_units` is not empty, an entry that has neither `_SYSTEMD_UNIT` nor
 `_SYSTEMD_USER_UNIT` is not forwarded, unless its `_TRANSPORT` is `kernel` or `driver`. It is
@@ -1563,9 +1572,10 @@ The configuration is read at start, and entries already in the spool are deliver
 says. To exclude a unit whose entries may be in the spool, stop the forwarder, rename
 `state_dir/<instance>/spool`, then start it: it reads the journal again from the cursor file
 through the new list. Entries that were delivered already stay in the store. An entry that is
-not forwarded does not move the cursor. After an exclusion is removed, a restart can forward
-that unit's entries from after the last confirmed cursor, so remove it only once the cursor is
-past the last entry that must not be sent.
+not forwarded does not move the cursor. After an exclusion is removed or a name is added to
+`forward_units`, a restart can forward that unit's entries from after the last confirmed cursor.
+Make that change only once the cursor is past the last entry that must not be sent: let the
+forwarder run with the old list until then.
 
 The forwarder resumes after the spool's accepted cursor. With no spool, it resumes after
 the cursor file. With neither, it starts at the journal's tail, and it does not import
@@ -5634,6 +5644,8 @@ reclaims confirmed segments. `Delivery::state()` and `DeliveryStats::producer`
 report `Recovering` until that task ends, then `Ready`, or `Failed` with the
 cause. A caller binds its own service at once; the scan's duration depends only
 on the unconfirmed backlog, not on the confirmed segments still on disk.
+Sending begins when recovery ends, so a damaged spool is found before anything of it is sent.
+A large backlog delays the first delivery by the time of the scan.
 `DeliveryStats::spool` reports the checkpoint's counters until recovery ends.
 
 - Events emitted while `Recovering` wait in one FIFO in memory, bounded by the
@@ -5660,6 +5672,12 @@ on the unconfirmed backlog, not on the confirmed segments still on disk.
   when that segment is opened for replay. Confirmed segments are deleted after
   the checkpoint that confirmed them is durable, so damage in one is not
   detected before deletion.
+- The producer logs when recovery starts, with the spool directory, segments and bytes, and
+  when it finishes, with its duration, the replayed batches, the replayed events and the age of
+  the oldest one. A replayed batch is one that was sealed for sending, so there is at most one.
+  Recovery can run before the console listens. `Console::install` and `install_auto`
+  therefore log its state once at their start when the spool had a backlog, so one recovery
+  can appear twice. A drain or an adoption of another spool logs neither line.
 - A recovery failure (a corrupt frame, a gap in the segments, a checkpoint past
   the recoverable data) moves the producer to `Failed`. The cause is reported
   as an error event through the console, in `DeliveryStats::terminal_failure`
@@ -5758,7 +5776,11 @@ can be in both stores.
 In the `warn` line, `uncertain_batch` is the number the batch had in the replaced store.
 
 Adoption of an orphaned spool follows the same rule: the spool moves to the store that answers,
-and with `install_auto` the `expected_store` of the adopting producer applies to it. A drain by
+and with `install_auto` the `expected_store` of the adopting producer applies to it. A spool with
+no `HEADER` and no segment has accepted no record: its producer exited while it created the
+directory. Adoption removes it without a daemon. The search for orphaned spools passes over it
+until the directory is unchanged for a minute, because a process can still be creating it. A
+spool with a segment and no `HEADER` stays, and each start names it. A drain by
 hand does not follow. `spool-drain` refuses another store with `STORE_MISMATCH`, and `spool-drain --store`
 moves the spool to the store it names. Never remove or rename the directory under a running
 producer: later events would be acknowledged and lost. End the name of a directory set
@@ -5972,7 +5994,8 @@ resumes its records and sequence.
 `sparrow_client::adopt_orphaned_spools(endpoint, spool)` drains every orphaned `<spool>.<pid>`
 beside a spool root for an application that builds its own subscriber. It returns one outcome per
 orphan, in discovery order, and runs at most four drains at once. A spool is removed only when its
-watermark confirms every required sequence; any other outcome keeps the directory. `install_auto`
+watermark confirms every required sequence, or when it has no `HEADER` and no segment; any other
+outcome keeps the directory. `install_auto`
 drains through the same runner.
 
 The next start of a source collects the spools its exited processes left, and nothing else does.

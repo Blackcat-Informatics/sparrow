@@ -502,17 +502,39 @@ fn state(shared: &Shared) -> Result<std::sync::MutexGuard<'_, State>, Error> {
         .map_err(|_| Error::Protocol("producer queue state poisoned"))
 }
 
+/// Milliseconds since the wall clock time `at`.
+pub(super) fn age_ms(at: Option<u64>) -> Option<u64> {
+    Some(crate::unix_millis_now().ok()?.saturating_sub(at?))
+}
+
 /// Scan the spool, then place the events held meanwhile behind its backlog in arrival order.
 /// Runs once on the intake worker, before it writes anything.
 fn recover(shared: &Shared) -> Result<(), Error> {
-    let budget = shared
+    let settings = shared
         .config
         .mode
         .spool()
-        .ok_or(Error::Protocol("disk intake requires spool limits"))?
-        .max_bytes;
+        .ok_or(Error::Protocol("disk intake requires spool limits"))?;
+    let budget = settings.max_bytes;
     let mut log = disk(shared)?;
+    // Reported here and not by the log, so a drain or an adoption of another spool is silent.
+    let backlog = log.progress.snapshot();
+    tracing::info!(
+        dir = %settings.dir.display(),
+        segments = backlog.segments_total,
+        bytes = backlog.bytes_total,
+        "producer spool recovery started"
+    );
     log.finish_open()?;
+    let done = log.progress.snapshot();
+    tracing::info!(
+        dir = %settings.dir.display(),
+        duration_ms = done.duration.map(|duration| duration.as_millis() as u64),
+        replayed_batches = log.stats.replayed_batches,
+        replayed_events = done.replayed_events,
+        oldest_unconfirmed_age_ms = age_ms(log.stats.oldest_spooled_at_ms),
+        "producer spool recovery finished"
+    );
     let mut state = state(shared)?;
     let confirmed = log.head.confirmed;
     let mut sequence = log.stats.spooled_sequence;

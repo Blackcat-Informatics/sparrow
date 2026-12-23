@@ -53,6 +53,9 @@ pub struct Config {
     /// Units whose entries are never forwarded. One `*` in a name stands for any text.
     #[serde(default)]
     exclude_units: Vec<String>,
+    /// Units whose own output is forwarded although a name in `exclude_units` covers them.
+    #[serde(default)]
+    forward_units: Vec<String>,
 }
 
 const fn default_spool_bytes() -> u64 {
@@ -65,7 +68,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ForwardError`] when the file cannot be read, is not valid TOML for this
-    /// schema, names a relative path, or excludes a unit by an incomplete name.
+    /// schema, names a relative path, names a unit incompletely, or both excludes and forwards
+    /// the same name.
     pub fn load(path: &Path) -> Result<Self, ForwardError> {
         let text = std::fs::read_to_string(path).map_err(|source| ForwardError::Io {
             context: "reading the forwarder configuration",
@@ -86,6 +90,22 @@ impl Config {
         }) {
             return Err(ForwardError::Config(format!(
                 "exclude_units needs full unit names ending in .service or .scope with at most one *, and NAME@*.service for a template, not {unit:?}"
+            )));
+        }
+        if let Some(unit) = config.forward_units.iter().find(|unit| {
+            !(unit.ends_with(".service") || unit.ends_with(".scope")) || unit.contains('*')
+        }) {
+            return Err(ForwardError::Config(format!(
+                "forward_units needs full unit names ending in .service or .scope with no *, not {unit:?}"
+            )));
+        }
+        if let Some(unit) = config
+            .forward_units
+            .iter()
+            .find(|unit| config.exclude_units.contains(unit))
+        {
+            return Err(ForwardError::Config(format!(
+                "{unit:?} is in both exclude_units and forward_units; keep it in one"
             )));
         }
         Ok(config)
@@ -196,6 +216,7 @@ async fn run_in_local_set(config: &Config, instance: Instance) -> Result<(), For
         instance,
         source: &source,
         exclude_units: &config.exclude_units,
+        forward_units: &config.forward_units,
         cursor_path: &cursor_path,
         parser: ExportParser::new(),
         counters: Counters::default(),
@@ -318,6 +339,7 @@ struct Forwarder<'a> {
     instance: Instance,
     source: &'a str,
     exclude_units: &'a [String],
+    forward_units: &'a [String],
     cursor_path: &'a Path,
     parser: ExportParser,
     counters: Counters,
@@ -366,7 +388,7 @@ impl Forwarder<'_> {
                     continue;
                 }
             };
-            if entry.belongs_to(self.exclude_units) {
+            if entry.belongs_to(self.exclude_units, self.forward_units) {
                 self.counters.excluded += 1;
                 continue;
             }
@@ -620,24 +642,33 @@ mod tests {
     use super::*;
 
     /// INVARIANT: a unit name that could match nothing stops the forwarder at start instead of
-    /// forwarding the unit it was meant to exclude.
+    /// forwarding the unit it was meant to exclude. An exception names one whole unit.
     #[test]
     fn incomplete_excluded_unit_name_is_refused() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = dir.path().join("journal.toml");
-        let load = |unit: &str| {
+        let load = |key: &str, unit: &str| {
             std::fs::write(
                 &path,
-                format!("socket = \"/s\"\nstate_dir = \"/d\"\nexclude_units = [{unit:?}]\n"),
+                format!("socket = \"/s\"\nstate_dir = \"/d\"\n{key} = [{unit:?}]\n"),
             )
             .expect("write the configuration");
             Config::load(&path)
         };
-        load("model.service").expect("a full unit name");
-        load("job@*.service").expect("every instance of a template");
-        for unit in ["model", "*model*.service", "job@.service"] {
-            let error = load(unit).expect_err("a name that can match nothing");
+        load("exclude_units", "model.service").expect("a full unit name");
+        load("exclude_units", "job@*.service").expect("every instance of a template");
+        load("forward_units", "model.service").expect("a full unit name");
+        for (key, unit) in [
+            ("exclude_units", "model"),
+            ("exclude_units", "*model*.service"),
+            ("exclude_units", "job@.service"),
+            ("forward_units", "model"),
+            ("forward_units", "model-*.service"),
+        ] {
+            let error = load(key, unit).expect_err("an incomplete name");
             assert!(error.to_string().contains(&format!("{unit:?}")), "{error}");
         }
+        let both = "exclude_units = [\"model.service\"]\nforward_units";
+        load(both, "model.service").expect_err("one name in both lists");
     }
 }

@@ -24,6 +24,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `sparrow-journal` reads `forward_units`, the exact names of units to forward although
+  `exclude_units` covers them. An older image refuses a configuration with this key.
 - `sparrow-journal` skips an entry it cannot read or map, counts it as `unreadable` and logs its
   cursor and the reason once. Such an entry no longer ends the process, which met it again at
   each restart. A break in the export framing still ends it.
@@ -37,6 +39,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   replaced store to the store that answers. It refused such a spool at every start before.
   With `install_auto`, `expected_store` applies to adopted spools too, and each start that finds
   such spools writes one stderr line with their number.
+- `sparrow-client`: `Console::install` and `install_auto` log a spool recovery that ran before
+  the console listened. Adoption and `spool-drain` no longer log a recovery for each spool.
+  `RecoveryProgress` gains `replayed_events` and `duration`.
+- `sparrow-client`: adoption removes the spool directory of a producer that exited before it wrote
+  a `HEADER`. Every start named such a directory before, and none removed it.
 - `sparrow-client`: adoption removes a delivered spool while it holds the spool's lock. A process
   that took the spool over in between could lose the records it wrote there.
 - `sparrow-client` declares `SCHEMA_VERSION` 77. `RecordsResults.archiveCoverage` reports
