@@ -30,6 +30,7 @@ Placeholders. Each host records its values in its own host record, outside this 
 | `UNIT` | The system unit's name without `.service`. |
 | `REPO` | The checkout of this repository at a head that contains the tracked program at `fd34bc5` or later. |
 | `HOME` | The home directory of the account that runs the spool and the shipper. |
+| `STATE` | The account's state root, `/var/lib/sparrow-user/ACCOUNT` ([State of the user units](README.md#state-of-the-user-units)). |
 | `SOCKET` | The store socket: the `socket_path` of the daemon's server configuration. |
 | `SOURCE` | The shipper source name for this unit. Use the name of the existing source when one exists. |
 
@@ -39,7 +40,8 @@ spool and shipper state. Step 5 reads the store. Each live step needs its own or
 ## Which path applies
 
 - No instance exists: `systemctl --user is-enabled sparrow-spool@UNIT.service` fails, and
-  `HOME/.local/state/sparrow/unit-spool/UNIT.service` does not exist. Run steps 0 to 5.
+  neither `STATE/unit-spool/UNIT.service` nor `HOME/.local/state/sparrow/unit-spool/UNIT.service` exists. Run steps 0 to
+  5. The second path is where an earlier template keeps the spool.
 - An instance exists, or its spool directory exists: do not run steps 2 to 4 as written. Follow "A unit with an
   existing spool".
 
@@ -54,6 +56,7 @@ spool and shipper state. Step 5 reads the store. Each live step needs its own or
 - Check the tools on the account's PATH: `jq`, `journalctl`, `sync`, `stat` (GNU coreutils), `date`, `mv`.
 - Check that the account reads the system journal: `journalctl --system --unit=UNIT.service -n 3 --no-pager` prints
   lines. The account is in the group that may read the journal; `sudo` is not needed.
+- Check the state root: `test -d STATE && test -w STATE` exits 0. The template fails without it.
 - Check the shipper: `HOME/.local/libexec/sparrow/sparrow-ship-files --check HOME/.config/sparrow/ship-files.toml`
   exits 0.
 - Undo: none.
@@ -87,7 +90,7 @@ spool and shipper state. Step 5 reads the store. Each live step needs its own or
 - Command: `systemctl --user enable --now sparrow-spool@UNIT.service`
 - Check, after the unit has read its first journal entries:
   - `systemctl --user is-active sparrow-spool@UNIT.service` prints `active`.
-  - `HOME/.local/state/sparrow/unit-spool/UNIT.service/` exists, and `HOME/.local/state/sparrow/unit-spool/UNIT.service.cursor` exists
+  - `STATE/unit-spool/UNIT.service/` exists, and `STATE/unit-spool/UNIT.service.cursor` exists
     once the unit has written a line.
 - Leaves: a running user unit, spool files, a cursor file. A first start with no cursor spools the unit's retained journal.
 - Undo: `systemctl --user disable --now sparrow-spool@UNIT.service`. Keep the spool directory and the cursor file; the
@@ -106,7 +109,7 @@ never written in place.
 
       [[source]]
       name = "SOURCE"
-      dir = "HOME/.local/state/sparrow/unit-spool/UNIT.service"
+      dir = "STATE/unit-spool/UNIT.service"
       pattern = "unit-spool-*.jsonl"
       rule = "settled"
       format = "jsonl"
@@ -208,6 +211,15 @@ E2. Stop and disable the instance. Runs as: the account, through its user manage
   as active, `systemctl --user start sparrow-spool@UNIT.service`. Each value is restored on its own.
 
 E3. Install the program and template from `fd34bc5` or later. Runs as: the account. Live: no process starts.
+
+  The template keeps its state below `STATE`. If the instance keeps its spool and cursor below the home directory, move
+  them before this step, with the instance stopped. An instance that starts without its cursor spools the retained
+  journal of the unit again.
+
+  - Do E4 first. The shipper empties the old spool directory only after that change.
+  - Then do steps 1 to 6 of
+    [Moving the state out of the home directory](README.md#moving-the-state-out-of-the-home-directory).
+  - Then do E3, and step 7 of that procedure for the shipper and its timer only. E5 starts the instance.
 
   Use the commands of step 2 (`install`, then `systemctl --user daemon-reload`), with `REPO` at that head.
   Check: `cmp` of each installed file against its repository file prints nothing.

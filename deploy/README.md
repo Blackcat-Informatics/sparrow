@@ -483,6 +483,61 @@ such a host:
 | `bin/sparrow-ship-files-schemaN-REV` | `~/.local/libexec/sparrow/sparrow-ship-files` | `make install-ship-files` (`install-ship-files.sh`), which refuses a dirty tree, a missing candidate and a configuration the candidate's `--check` rejects, and keeps the revision-qualified copy and any previous image beside it |
 | `user-unit-upgrade.sh`, `uninstall.sh` | run from the checkout | not installed |
 
+### State of the user units
+
+The spools, cursors and checkpoints of the user units are in one directory for each account, outside its home
+directory. In a user unit the specifier `%S` and the setting `StateDirectory=` name a directory inside the home
+directory, so the units name the path in full. Create it one time, before the first start of a unit:
+
+```sh
+sudo install -d -m 0711 -o root -g root /var/lib/sparrow-user
+sudo install -d -m 0700 -o ACCOUNT -g ACCOUNT /var/lib/sparrow-user/ACCOUNT
+```
+
+| Path below `/var/lib/sparrow-user/ACCOUNT` | Written by |
+| --- | --- |
+| `ship-files/checkpoints.toml` | `sparrow-ship-files`, at the `state_dir` of its configuration |
+| `sparrow-client/` | `sparrow-ship-files`, for the spool of its own log, through `XDG_STATE_HOME` in its unit |
+| `unit-spool/UNIT.service/` and `unit-spool/UNIT.service.cursor` | `sparrow-spool@UNIT.service` |
+| `katamari-journal/` and `katamari-journal-ns.cursor` | `katamari-journal-spool.service` |
+
+A directory on a dedicated volume can take the place of `/var/lib/sparrow-user`, through a mount or a symbolic link.
+Without the directory a program cannot create its files, and its unit fails.
+
+The shipper logs through its spool also when a person runs it. Set `XDG_STATE_HOME` to the directory of the account
+for each `sparrow-ship-files --check`, or that log goes to a spool in the home directory.
+
+#### Moving the state out of the home directory
+
+An account whose units keep their state below `~/.local/state/sparrow` moves it while the units are stopped. OLD is
+that directory and NEW is `/var/lib/sparrow-user/ACCOUNT`. Each step changes live state.
+
+1. Stop the spool units. Let the shipper run until each spool directory is empty. It deletes a file in two passes
+   after the intake has acknowledged it, and only for a source with `delete_acknowledged = true`. Set that for each
+   spool source first; without it the directory never becomes empty.
+2. Stop `sparrow-ship-files.timer`, and wait until `sparrow-ship-files.service` is inactive.
+3. Deliver the spool of the shipper's own log. It is not below OLD: a unit without `XDG_STATE_HOME` keeps it in
+   `~/.local/state/sparrow-client/spool/DIGEST`, and the new unit does not look there. The lines `producer spool
+   recovery` in `journalctl --user -u sparrow-ship-files.service` name the directory. Run
+   `sparrow SOCKET spool-drain DIRECTORY`, with the `socket` of `ship-files.toml`. Check that it exits 0 and that the
+   directory holds no `seg-*` file.
+4. Create NEW with the two commands above.
+5. Copy the cursor files and the checkpoints with `cp -p`: `OLD/unit-spool/*.cursor` to `NEW/unit-spool/`,
+   `OLD/katamari-journal-ns.cursor` to `NEW/`, and `OLD/ship-files/checkpoints.toml` to `NEW/ship-files/`. Create the
+   directories with mode 0700. Check each copy with `cmp`.
+6. Write a candidate of `ship-files.toml` with the new `state_dir` and the new `dir` of each spool source. Check it
+   with `XDG_STATE_HOME=NEW sparrow-ship-files --check CANDIDATE`, and rename it into place. A check without that
+   variable writes its own log to the old spool of step 3.
+7. Install the units, run `systemctl --user daemon-reload`, and start the spool units and the timer.
+8. Check that the first pass of the shipper sends no file a second time, and that each spool continues after its
+   cursor.
+
+A spool unit without its cursor file reads the whole retained journal again, and a shipper without its checkpoints
+sends every file again. The way back is to stop the units, restore the old units and configuration, and start them:
+the old files stay in place until a person removes them. A record that the new units delivered is then delivered a
+second time. Before that start, deliver the spool below `NEW/sparrow-client/spool` as in step 3, because the old unit
+does not look there.
+
 The store may sit on a separate volume. Point `data_dir` at a directory on that volume and keep
 the path that clients already use with a symlink to it, so `rpc.sock` keeps its client path. Add
 a drop-in with `RequiresMountsFor=MOUNT_POINT` so the unit refuses to start while the volume is
@@ -512,12 +567,12 @@ copy in the store's place while the unit is stopped; without one the way out is 
 directory on btrfs; run it after changing the script.
 
 `katamari-journal-spool.service` follows `katamari-stored.service` in the `katamari` journal
-namespace and writes JSON Lines to `~/.local/state/sparrow/katamari-journal/katamari-stored-STAMP.jsonl`,
+namespace and writes JSON Lines to
+`/var/lib/sparrow-user/ACCOUNT/katamari-journal/katamari-stored-STAMP.jsonl`,
 one file per ten minutes of entry time, with the fields `event`, `vault`, `vault_name`,
 `priority`, `realtime_usec`, `time`, `unit` and `message`. Its cursor is
-`~/.local/state/sparrow/katamari-journal-ns.cursor`. At each start the unit creates the spool
-directory (`ExecStartPre=mkdir -p`, the one directive the installed unit does not carry, since its
-directory exists) and removes nothing; the shipper deletes a file once the intake has acknowledged
+`/var/lib/sparrow-user/ACCOUNT/katamari-journal-ns.cursor`. At each start the unit creates the spool
+directory (`ExecStartPre=mkdir -p`) and removes nothing; the shipper deletes a file once the intake has acknowledged
 it ([Retention of spool files](#retention-of-spool-files)). The program needs `jq` and read access
 to that journal namespace. The `katamari.stored` source in the account's `ship-files.toml` reads the
 directory.
@@ -536,7 +591,7 @@ with it.
 ### The `katamari.stored` source
 
 The `[[source]]` block named `katamari.stored` in `~/.config/sparrow/ship-files.toml` reads
-`~/.local/state/sparrow/katamari-journal` with `rule = "settled"`, `settle_seconds = 900` and
+`/var/lib/sparrow-user/ACCOUNT/katamari-journal` with `rule = "settled"`, `settle_seconds = 900` and
 `delete_acknowledged = true`. A bucket ships about 900 seconds after its last write, plus one
 shipper run. To change the setting, edit a copy of the file, run
 `~/.local/libexec/sparrow/sparrow-ship-files --check COPY`, and rename the copy into place only

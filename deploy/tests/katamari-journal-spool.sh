@@ -40,12 +40,15 @@ pre=$(sed -n 's/^ExecStartPre=//p' "$unit_file")
 grep -Eq '(^|[[:space:]])(find|-delete|-mtime)([[:space:]]|$)' "$unit_file" \
     && fail "the unit removes files; no prune is carried by this change"
 
-# Render ExecStart the way systemd does (%h, %S) and run the program with those arguments.
-home=$work/home state=$work/home/.local/state
-rendered=${exec_line//%h/$home}; rendered=${rendered//%S/$state}
+# The spool and the cursor are in the account's state root, outside its home directory.
+[[ ${argv[2]} == /var/lib/sparrow-user/%u/* && ${argv[3]} == /var/lib/sparrow-user/%u/* ]] || fail "the unit keeps state outside /var/lib/sparrow-user"
+
+# Render ExecStart as systemd does, with the state root in the scratch directory, and run the program.
+home=$work/home state=$work/state
+rendered=${exec_line//%h/$home}; rendered=${rendered//'/var/lib/sparrow-user/%u'/$state}
 read -r -a argv <<< "$rendered"
 bash "$script" "${argv[1]}" "${argv[2]}" "${argv[3]}"
-spool=$state/sparrow/katamari-journal
+spool=$state/katamari-journal
 [[ $(stat -c %a -- "$spool") == 700 ]] || fail "the spool directory is not private (0700)"
 for expected in "$fixtures"/katamari-stored-*.jsonl; do
     cmp -s -- "$expected" "$spool/${expected##*/}" || fail "${expected##*/} differs from the recorded output"
@@ -56,7 +59,7 @@ done
 call=$(cat -- "$JOURNAL_ARGS_LOG")
 [[ $call == *"--namespace=katamari "* ]] || fail "journalctl did not read the katamari namespace: $call"
 [[ $call == *"--unit=katamari-stored.service "* ]] || fail "journalctl did not select the unit: $call"
-[[ $call == *"--cursor-file=$state/sparrow/katamari-journal-ns.cursor "* ]] \
+[[ $call == *"--cursor-file=$state/katamari-journal-ns.cursor "* ]] \
     || fail "journalctl did not use the namespace cursor file katamari-journal-ns.cursor: $call"
 
 printf 'PASS\n'

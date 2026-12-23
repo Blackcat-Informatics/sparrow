@@ -5,15 +5,15 @@
 # Installed as ~/.config/systemd/user/katamari-journal-spool.service, with its program as
 # ~/.local/libexec/sparrow/katamari-journal-spool (deploy/README.md, "User-unit hosts"). The program
 # appends "-ns" to the cursor file name, so the cursor is katamari-journal-ns.cursor.
-# ExecStartPre creates the spool directory on a new host. The installed unit omits it because that
-# directory already exists; apart from this line, the directives match the installed unit.
+# ExecStartPre creates the spool directory in the account's state root outside its home directory. The root
+# must exist (deploy/README.md, "State of the user units"); without it the unit fails.
 
 [Unit]
 Description=Spool the katamari-stored journal as JSON Lines for sparrow-ship-files
 
 [Service]
-ExecStartPre=/usr/bin/mkdir -p -m 0700 %S/sparrow/katamari-journal
-ExecStart=%h/.local/libexec/sparrow/katamari-journal-spool katamari-stored.service %S/sparrow/katamari-journal %S/sparrow/katamari-journal.cursor
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/sparrow-user/%u/katamari-journal
+ExecStart=%h/.local/libexec/sparrow/katamari-journal-spool katamari-stored.service /var/lib/sparrow-user/%u/katamari-journal /var/lib/sparrow-user/%u/katamari-journal.cursor
 Restart=always
 RestartSec=10
 Nice=10

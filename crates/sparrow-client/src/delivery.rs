@@ -1021,7 +1021,7 @@ impl Delivery {
     pub fn try_send(&self, event: ProducerEvent) -> Admission {
         let shared = &self.shared;
         if shared.spool.is_some() {
-            return self.spool_offer(event);
+            return self.spool_offer(event, false);
         }
         let ticket = match shared.offer_ticket() {
             Some(n) => n,
@@ -1103,8 +1103,16 @@ impl Delivery {
     }
 
     /// A capture adapter has no caller to reclaim a refused event. Report that loss at its fence.
+    /// The client logs while it closes, such as the end of a recovery that the shutdown waits for.
+    /// Such a line is not counted: it would report a loss to a program that lost nothing.
     pub(crate) fn observe(&self, event: ProducerEvent) {
-        if let Admission::Refused { reason } = self.try_send(event) {
+        let admission = if self.shared.spool.is_some() {
+            let own = logged_by_client(&event);
+            self.spool_offer(event, own)
+        } else {
+            self.try_send(event)
+        };
+        if let Admission::Refused { reason } = admission {
             self.shared.reject(reason.drop_reason(), None);
         }
     }
@@ -1255,6 +1263,14 @@ impl Drop for Fence<'_> {
     fn drop(&mut self) {
         self.shared.barrier_active.store(false, Ordering::SeqCst);
     }
+}
+
+/// Whether this crate logged `event`.
+fn logged_by_client(event: &ProducerEvent) -> bool {
+    event
+        .target
+        .strip_prefix(env!("CARGO_CRATE_NAME"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
 impl Fence<'_> {
@@ -2879,6 +2895,27 @@ mod tests {
             delivery.close_local(Duration::from_secs(5)).await.unwrap(),
             3
         );
+    }
+
+    /// INVARIANT: a line that the client logs after the close is not a loss, so a shutdown during
+    /// recovery reports none. An event of the program after the close is counted.
+    #[tokio::test]
+    async fn a_closed_producer_counts_the_programs_events_and_not_its_own_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (delivery, open) = start_gated(lossless_in(dir.path(), 1 << 20)).await;
+        assert!(matches!(
+            delivery.shutdown_async(Duration::from_millis(1)).await,
+            Err(FlushError::TimedOut(_))
+        ));
+        let dropped = || delivery.stats().unwrap().dropped_by_reason[DropReason::Closed as usize];
+        let mut own = named("recovery finished");
+        own.target = "sparrow_client::delivery::spooled".into();
+        delivery.observe(own);
+        assert_eq!(dropped(), 0);
+        delivery.observe(named("late"));
+        assert_eq!(dropped(), 1);
+        open.send(()).unwrap();
+        delivery.ready().await.unwrap();
     }
 
     /// INVARIANT: the events held during recovery are bounded by the spool byte budget. The

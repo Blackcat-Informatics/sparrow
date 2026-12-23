@@ -3,7 +3,8 @@
 #
 # The file and journal shipper: reads the sources in ~/.config/sparrow/ship-files.toml and delivers
 # each complete record to the daemon's producer socket. It runs once per timer activation.
-# The binary is installed by deploy/install-ship-files.sh; the unit runs once per timer activation.
+# The binary is installed by deploy/install-ship-files.sh. XDG_STATE_HOME places the spool of the shipper's
+# own log beside its checkpoints, outside the home directory (deploy/README.md, "State of the user units").
 
 [Unit]
 Description=Ship file and journal sources to the Sparrow daemon
@@ -11,6 +12,7 @@ Documentation=file:///home/%u/.local/share/doc/sparrow/deploy/README.md
 
 [Service]
 Type=oneshot
+Environment=XDG_STATE_HOME=/var/lib/sparrow-user/%u
 ExecStart=%h/.local/libexec/sparrow/sparrow-ship-files %h/.config/sparrow/ship-files.toml
 UMask=0077
 MemoryMax=512M

@@ -74,8 +74,8 @@ fi
 [[ ! -e $work/blocked.cursor ]] || fail "cursor written after a failed append"
 
 # The template unit passes the instance verbatim (%i), so a unit name with hyphens keeps them in the spool
-# directory, the cursor file and the unit field. Render its ExecStart the way systemd does, with %h, %S and %i
-# filled in, and run the program with those arguments against the fixture renamed to the hyphenated unit.
+# directory, the cursor file and the unit field. Render its ExecStart the way systemd does, with %h, %i and the
+# account's state root filled in, and run the program with those arguments against the fixture renamed to the hyphenated unit.
 template=$here/../systemd/user/sparrow-spool@.service
 instance=example-sync-nightly-job
 grep -v '^#' "$template" | grep -q '%I' && fail "the template uses the unescaping specifier %I"
@@ -83,19 +83,20 @@ exec_line=$(sed -n 's/^ExecStart=//p' "$template")
 [[ $exec_line == "%h/.local/libexec/sparrow/sparrow-unit-spool "* ]] || fail "the template does not run sparrow-unit-spool"
 [[ $exec_line != *existing-spool* ]] || fail "the template runs another spool program"
 grep -qx 'Environment="SPARROW_UNIT_SPOOL_OWN_LINES=keep"' "$template" || fail "the template does not keep the unit's own lines"
-home=$work/home state=$work/home/.local/state
+home=$work/home state=$work/state
 mkdir -p "$home/.local/libexec/sparrow"
 printf 'program of an existing spool unit\n' > "$home/.local/libexec/sparrow/existing-spool"
 cp -- "$home/.local/libexec/sparrow/existing-spool" "$work/existing.before"
-rendered=${exec_line//%h/$home}; rendered=${rendered//%S/$state}; rendered=${rendered//%i/$instance}
+rendered=${exec_line//%h/$home}; rendered=${rendered//'/var/lib/sparrow-user/%u'/$state}; rendered=${rendered//%i/$instance}
 read -r -a argv <<< "$rendered"
 [[ ${#argv[@]} -eq 4 ]] || fail "the template's ExecStart does not have the program and three arguments"
+[[ ${argv[2]} == "$state"/* && ${argv[3]} == "$state"/* ]] || fail "the template keeps state outside the account's state root"
 [[ ${argv[1]} == "$instance.service" ]] || fail "the template did not pass the instance as the unit name"
 sed "s/example-sync\.service/$instance.service/g" "$fixtures/journal.jsonl" > "$work/hyphen.jsonl"
 JOURNAL_FIXTURE=$work/hyphen.jsonl bash "$script" "${argv[1]}" "${argv[2]}" "${argv[3]}"
-[[ -d $state/sparrow/unit-spool/$instance.service && -f $state/sparrow/unit-spool/$instance.service.cursor ]] \
+[[ -d $state/unit-spool/$instance.service && -f $state/unit-spool/$instance.service.cursor ]] \
     || fail "the hyphenated instance did not keep its name in the spool directory and cursor file"
-grep -q "\"unit\":\"$instance.service\"" "$state"/sparrow/unit-spool/"$instance".service/unit-spool-*.jsonl \
+grep -q "\"unit\":\"$instance.service\"" "$state"/unit-spool/"$instance".service/unit-spool-*.jsonl \
     || fail "the hyphenated instance's records do not carry its unit name"
 cmp -s "$home/.local/libexec/sparrow/existing-spool" "$work/existing.before" || fail "the existing spool program changed"
 

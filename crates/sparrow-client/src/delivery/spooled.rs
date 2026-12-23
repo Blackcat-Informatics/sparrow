@@ -161,7 +161,9 @@ impl Delivery {
         self.shared.intake_work.notify_one();
     }
 
-    pub(super) fn spool_offer(&self, event: ProducerEvent) -> Admission {
+    /// Offer `event` to the spool. With `own`, a line of this crate, a refusal because the producer
+    /// is closed is not counted.
+    pub(super) fn spool_offer(&self, event: ProducerEvent, own: bool) -> Admission {
         self.shared.bump(&self.shared.offered);
         let Ok(bytes) = event.admission_bytes() else {
             return self.refuse(Refusal::Invalid);
@@ -185,6 +187,10 @@ impl Delivery {
                 self.enqueue(state, sequence, offer);
                 Admission::Queued { sequence }
             }
+            Err(Denied::Refusal(Refusal::Closed)) if own => Admission::Dropped {
+                reason: DropReason::Closed,
+                sequence: None,
+            },
             Err(Denied::Refusal(reason)) => self.refuse(reason),
             Err(Denied::HeldFull(_)) => self.refuse(Refusal::SpoolFull),
             Err(Denied::Failed(_)) => self.refuse(Refusal::SpoolFailed),

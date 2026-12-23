@@ -198,6 +198,52 @@ async fn install_auto_delivers_what_the_source_left_at_the_former_default() {
     assert_eq!(delivered(), 2);
 }
 
+/// INVARIANT: the shipper waits for the delivery of its own log. Two passes store the line of each
+/// pass one time and leave no segment in its spool.
+#[tokio::test]
+async fn each_shipper_pass_delivers_its_own_log_one_time() {
+    let rig = Rig::new().await;
+    let path = |name: &str| rig.dir.path().join(name);
+    let (input, state) = (path("in"), path("state"));
+    std::fs::create_dir(&input).expect("source directory");
+    let (ship, client) = (path("ship.toml"), path("client.toml"));
+    std::fs::write(
+        &ship,
+        format!(
+            "socket = {:?}\nstate_dir = {:?}\nmax_chunk_bytes = 65536\nmax_chunk_lines = 1024\n\
+             max_pass_bytes = 1048576\nreserved_roots = []\n[[source]]\nname = \"shipped\"\n\
+             dir = {input:?}\npattern = \"*.jsonl\"\nrule = \"daily\"\nformat = \"jsonl\"\n",
+            rig.socket,
+            state.join("ship-files"),
+        ),
+    )
+    .expect("shipper configuration");
+    std::fs::write(&client, format!("endpoint = {:?}\n", rig.socket)).expect("configuration");
+    for _ in 0..2 {
+        let pass = Command::new(env!("CARGO_BIN_EXE_sparrow-ship-fixture"))
+            .arg(&ship)
+            .env("XDG_STATE_HOME", &state)
+            .env("SPARROW_CLIENT_CONFIG", &client)
+            .output()
+            .expect("run the shipper");
+        let stderr = String::from_utf8_lossy(&pass.stderr);
+        assert!(pass.status.success(), "{stderr}");
+        assert!(!stderr.contains("was not fully delivered"), "{stderr}");
+    }
+    let finished = ["--text", "shipping pass finished"];
+    assert_eq!(records_with(&rig.socket, "sparrow.ship", &finished), 2);
+    let spools = std::fs::read_dir(state.join("sparrow-client/spool")).expect("spools");
+    for file in
+        spools.flat_map(|spool| std::fs::read_dir(spool.expect("spool").path()).expect("files"))
+    {
+        let name = file.expect("file").file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("seg-"),
+            "{name:?} stays"
+        );
+    }
+}
+
 /// A producer whose daemon disappears while it is connected keeps accepting events into its
 /// spool, neither blocking nor failing.
 #[tokio::test]
