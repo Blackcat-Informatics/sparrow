@@ -89,14 +89,15 @@ impl SegmentStore {
     ///
     /// # Errors
     /// `NOT_FOUND` when the store holds no segment `anchor.0`, when the anchor is not a record
-    /// of it, and when `bounds.received` or `keep` rejects the anchor; `STORAGE_FAILURE` when a
-    /// segment cannot be read or parsed.
+    /// of it, and when `bounds.received` or `keep` rejects the anchor; `CANCELLED` when
+    /// `cancellation` ends the walk; `STORAGE_FAILURE` when a segment cannot be read or parsed.
     pub fn neighbors(
         &self,
         anchor: (SegmentSequence, Ordinal),
         (before, after): (usize, usize),
         bounds: &NeighborBounds,
         keep: &dyn Fn(&str) -> bool,
+        cancellation: &crate::QueryCancellation,
     ) -> Result<Neighborhood, Error> {
         let missing = || {
             Error::new(
@@ -139,6 +140,7 @@ impl SegmentStore {
                 wanted: before,
                 bounds,
                 keep,
+                cancellation,
             },
         )?;
         let later = self.walk(
@@ -150,6 +152,7 @@ impl SegmentStore {
                 wanted: after,
                 bounds,
                 keep,
+                cancellation,
             },
         )?;
         // Records received before the floor were retired with their segments, so an earlier
@@ -190,6 +193,7 @@ impl SegmentStore {
                 if segments_read as usize >= walk.bounds.max_segments {
                     break 'segments NeighborFrontier::Limited;
                 }
+                walk.cancellation.checkpoint()?;
                 segments_read += 1;
                 // A segment the retention pass deleted while the walk ran held records that
                 // are now in the archive only.
@@ -215,9 +219,9 @@ impl SegmentStore {
 
     /// Whether the published range of the closed segment `sequence` shows that it holds no
     /// record received within `received`. The open segment has no published range and is
-    /// always read. The ranges lock is never held across I/O, so a walk never waits on a
+    /// always read. The ranges lock is never held across I/O, so a reader never waits on a
     /// writer.
-    fn misses(&self, sequence: SegmentSequence, received: &Range<u64>) -> bool {
+    pub(super) fn misses(&self, sequence: SegmentSequence, received: &Range<u64>) -> bool {
         let ranges = self
             .ranges
             .lock()
@@ -290,6 +294,8 @@ struct Walk<'a> {
     wanted: usize,
     bounds: &'a NeighborBounds,
     keep: &'a dyn Fn(&str) -> bool,
+    /// Checked before each further segment is read.
+    cancellation: &'a crate::QueryCancellation,
 }
 
 impl Walk<'_> {

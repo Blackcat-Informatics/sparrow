@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The segment route's record search: an exhaustive scan of the segment store with the live
-//! tail's per-record filter and an exact byte literal, and no index.
+//! The segment route's record search: a scan of the segments that meet the receipt interval,
+//! with the live tail's per-record filter and an exact byte literal, and no content index.
 //!
 //! The query's text is a byte literal verified as a substring within each record. At most
 //! one field constraint is applied, through [`TailFilter`]. Every other part of a record
@@ -98,7 +98,8 @@ pub struct SegmentSearch {
 }
 
 impl Store {
-    /// Search the segment store of this instance by exhaustive scan.
+    /// Search the segment store of this instance by a scan of every segment that can hold a record
+    /// received in the scope's interval.
     ///
     /// The scope's receipt interval, exact source and source alternatives select records;
     /// the query's text is an exact byte literal within one record, and at most one field
@@ -116,7 +117,7 @@ impl Store {
         scope: &QueryScope,
         query: &RecordQuery,
     ) -> Result<SegmentSearch, Error> {
-        self.segment_search_after(scope, query, None)
+        self.segment_search_after(scope, query, None, &crate::QueryCancellation::default())
     }
 
     /// As [`Store::segment_search`], resuming at the record `cursor` names: the `next` of a
@@ -124,14 +125,17 @@ impl Store {
     /// selects follow the earlier answer's without repeating or skipping one. The cursor
     /// does not bind the query: the caller repeats the scope and the query it truncated.
     ///
+    /// The scan checks `cancellation` before each segment it reads and before each page.
+    ///
     /// # Errors
-    /// As [`Store::segment_search`], and `INVALID_ARGUMENT` when `cursor` is not a
-    /// [`segment_record_id`].
+    /// As [`Store::segment_search`], `INVALID_ARGUMENT` when `cursor` is not a
+    /// [`segment_record_id`], and `CANCELLED` when `cancellation` ends the scan.
     pub fn segment_search_after(
         &self,
         scope: &QueryScope,
         query: &RecordQuery,
         cursor: Option<&str>,
+        cancellation: &crate::QueryCancellation,
     ) -> Result<SegmentSearch, Error> {
         let segments = self.segments.as_ref().ok_or_else(|| {
             Error::new(
@@ -209,84 +213,88 @@ impl Store {
         let mut failure = None;
         let mut profiles: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
-        segments.scan_located(resume, |sequence, record, source_time_ns| {
-            if !(scope.received_from..scope.received_before).contains(&record.received_at_ms)
-                || !scope.matches_source(record.source.as_str())
-            {
-                return ControlFlow::Continue(());
-            }
-            if let (Some(window), Some(counts)) = (query.event_interval, search.event.as_mut()) {
-                counts.evaluated += 1;
-                // The interval is half-open in source milliseconds. A record with no source
-                // time is counted and never matches; its receipt time is not substituted.
-                match source_time_ns.and_then(|ns| u64::try_from(ns / 1_000_000).ok()) {
-                    None => {
-                        counts.unknown += 1;
-                        return ControlFlow::Continue(());
-                    }
-                    Some(ms) if !(window.from..window.before).contains(&ms) => {
-                        counts.outside += 1;
-                        return ControlFlow::Continue(());
-                    }
-                    Some(_) => {}
-                }
-            }
-            search.visited += 1;
-            let span = match literal {
-                Some(literal) => match find(&record.bytes, literal) {
-                    Some(start) => Some((start as u64, (start + literal.len()) as u64)),
-                    None => return ControlFlow::Continue(()),
-                },
-                None => None,
-            };
-            if let Some(matcher) = matcher.as_mut() {
-                match matcher.matches(record) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(error) => {
-                        failure = Some(error);
-                        return ControlFlow::Break(());
+        let received = scope.received_from..scope.received_before;
+        let selects = |source: &str| scope.matches_source(source);
+        segments.scan_located(
+            resume,
+            &received,
+            selects,
+            || cancellation.checkpoint(),
+            |sequence, record, source_time_ns| {
+                if let (Some(window), Some(counts)) = (query.event_interval, search.event.as_mut())
+                {
+                    counts.evaluated += 1;
+                    // The interval is half-open in source milliseconds. A record with no source
+                    // time is counted and never matches; its receipt time is not substituted.
+                    match source_time_ns.and_then(|ns| u64::try_from(ns / 1_000_000).ok()) {
+                        None => {
+                            counts.unknown += 1;
+                            return ControlFlow::Continue(());
+                        }
+                        Some(ms) if !(window.from..window.before).contains(&ms) => {
+                            counts.outside += 1;
+                            return ControlFlow::Continue(());
+                        }
+                        Some(_) => {}
                     }
                 }
-            }
-            if search.matches.len() == scope.limit {
-                search.truncated = true;
-                search.next = Some(segment_record_id(sequence, record.ordinal));
-                return ControlFlow::Break(());
-            }
-            let source_time = match source_time_ns.and_then(|ns| u64::try_from(ns / 1_000_000).ok())
-            {
-                None => None,
-                Some(millis) => {
-                    let source = record.source.as_str();
-                    if !profiles.contains_key(source) {
-                        match self.segment_time_profile_id(source) {
-                            Ok(id) => {
-                                profiles.insert(source.to_owned(), id);
-                            }
-                            Err(error) => {
-                                failure = Some(error);
-                                return ControlFlow::Break(());
-                            }
+                search.visited += 1;
+                let span = match literal {
+                    Some(literal) => match find(&record.bytes, literal) {
+                        Some(start) => Some((start as u64, (start + literal.len()) as u64)),
+                        None => return ControlFlow::Continue(()),
+                    },
+                    None => None,
+                };
+                if let Some(matcher) = matcher.as_mut() {
+                    match matcher.matches(record) {
+                        Ok(true) => {}
+                        Ok(false) => return ControlFlow::Continue(()),
+                        Err(error) => {
+                            failure = Some(error);
+                            return ControlFlow::Break(());
                         }
                     }
-                    profiles
-                        .get(source)
-                        .cloned()
-                        .flatten()
-                        .map(|id| (millis, id))
                 }
-            };
-            search.matches.push(SegmentMatch {
-                id: segment_record_id(sequence, record.ordinal),
-                source: record.source.as_str().to_owned(),
-                received_at_ms: record.received_at_ms,
-                length: record.bytes.len() as u64,
-                literal_span: span,
-                source_time,
-            });
-            ControlFlow::Continue(())
-        })?;
+                if search.matches.len() == scope.limit {
+                    search.truncated = true;
+                    search.next = Some(segment_record_id(sequence, record.ordinal));
+                    return ControlFlow::Break(());
+                }
+                let source_time =
+                    match source_time_ns.and_then(|ns| u64::try_from(ns / 1_000_000).ok()) {
+                        None => None,
+                        Some(millis) => {
+                            let source = record.source.as_str();
+                            if !profiles.contains_key(source) {
+                                match self.segment_time_profile_id(source) {
+                                    Ok(id) => {
+                                        profiles.insert(source.to_owned(), id);
+                                    }
+                                    Err(error) => {
+                                        failure = Some(error);
+                                        return ControlFlow::Break(());
+                                    }
+                                }
+                            }
+                            profiles
+                                .get(source)
+                                .cloned()
+                                .flatten()
+                                .map(|id| (millis, id))
+                        }
+                    };
+                search.matches.push(SegmentMatch {
+                    id: segment_record_id(sequence, record.ordinal),
+                    source: record.source.as_str().to_owned(),
+                    received_at_ms: record.received_at_ms,
+                    length: record.bytes.len() as u64,
+                    literal_span: span,
+                    source_time,
+                });
+                ControlFlow::Continue(())
+            },
+        )?;
         match failure {
             Some(error) => Err(error),
             None => Ok(search),
@@ -384,13 +392,15 @@ impl Store {
     /// segment record identity, when the scope is invalid or holds a part the walk does not
     /// answer (a selection other than the live store, diagnostic scope dimensions,
     /// `require_complete_index`), or when the requested neighbors do not fit the scope's limit;
-    /// `NOT_FOUND` when the anchor is not held or the scope does not select it; and the segment
+    /// `NOT_FOUND` when the anchor is not held or the scope does not select it; `CANCELLED` when
+    /// `cancellation` ends the walk, which checks it before each further segment; and the segment
     /// store's error when a segment cannot be read.
     pub fn segment_context(
         &self,
         id: &str,
         scope: &QueryScope,
         (before, after): (usize, usize),
+        cancellation: &crate::QueryCancellation,
     ) -> Result<SegmentContext, Error> {
         let segments = self.segments.as_ref().ok_or_else(|| {
             Error::new(
@@ -436,9 +446,13 @@ impl Store {
             anchor,
             earlier,
             later,
-        } = segments.neighbors((sequence, ordinal), (before, after), &bounds, &|source| {
-            scope.matches_source(source)
-        })?;
+        } = segments.neighbors(
+            (sequence, ordinal),
+            (before, after),
+            &bounds,
+            &|source| scope.matches_source(source),
+            cancellation,
+        )?;
         let mut profiles = std::collections::HashMap::new();
         let anchor_event = self.context_event(&mut profiles, &anchor)?;
         let mut rows = |side: crate::segment::NeighborSide| -> Result<SegmentContextSide, Error> {

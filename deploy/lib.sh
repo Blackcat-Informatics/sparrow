@@ -542,3 +542,18 @@ require_store_layout() {
     fi
     die "$data is in the old layout: it lacks the no-copy-on-write attribute or holds files with copy-on-write. Restart does not convert a store; see deploy/RECOVERY.md, Store in the old layout"
 }
+
+# The tmpfiles entry that gives ACCOUNT the ingest directory DIR: entry to the directory, and a default
+# ACL that gives read and write access to each socket the daemon binds there. A default mask rw- keeps
+# the daemon's exact-mode checks true: its chmod to 0660 sets the mask. The type is `a`, which sets the
+# ACL of the directory only. The type `A` is recursive: on a bound socket it replaces the account's
+# write access with r-x and narrows the mask, so every client loses the socket until the next bind.
+ingest_acl_entry() {
+    printf 'a %s - - - - u:%s:r-x,d:u::rw-,d:u:%s:rw-,d:g::rw-,d:m::rw-,d:o::---\n' "$2" "$1" "$1"
+}
+
+# Whether ACCOUNT can read and write the bound socket SOCKET through its ACL. getfacl marks an entry
+# that the mask narrows with `#effective`, so the whole line matches only when the access is in force.
+ingest_socket_grants() {
+    grep -qxF "user:$1:rw-" <<<"$(getfacl -p -- "$2" 2>/dev/null)"
+}

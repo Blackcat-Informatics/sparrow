@@ -25467,6 +25467,7 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
                 &scope(7, 0, u64::MAX),
                 &text("disk error"),
                 cursor.as_deref(),
+                &sparrow_core::QueryCancellation::default(),
             )
             .unwrap();
         paged.extend(page.matches);
@@ -25483,7 +25484,12 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         "record:1",
     ] {
         let error = store
-            .segment_search_after(&all, &text("disk error"), Some(bad))
+            .segment_search_after(
+                &all,
+                &text("disk error"),
+                Some(bad),
+                &sparrow_core::QueryCancellation::default(),
+            )
             .unwrap_err();
         assert_eq!(error.code, "INVALID_ARGUMENT", "{bad}");
     }
