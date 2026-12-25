@@ -116,7 +116,7 @@ matches it, and refuses a row that does not verify. Without `--in-place` it
 writes to standard output, or to a new file with `--out`. Check the result
 with `cargo-raf-census dump-ledger --format turtle`. Commit the re-sealed
 ledger with the helper.
-[RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.10.0/docs/capabilities/census-ledger.md)
+[RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.10.1/docs/capabilities/census-ledger.md)
 
 ### Commit hooks
 
