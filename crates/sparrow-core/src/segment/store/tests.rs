@@ -2326,7 +2326,13 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
     let walk = |anchor, counts, bounds: &NeighborBounds| {
         let found = fixture
             .store
-            .neighbors(anchor, counts, bounds, &|_| true)
+            .neighbors(
+                anchor,
+                counts,
+                bounds,
+                &|_| true,
+                &crate::QueryCancellation::default(),
+            )
             .expect("neighbors");
         (found.earlier, found.later)
     };
@@ -2419,13 +2425,25 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
     // A source selection narrows the neighbors and must select the anchor.
     let only_a = fixture
         .store
-        .neighbors(anchors[2], (3, 3), &open, &|source| source == "a")
+        .neighbors(
+            anchors[2],
+            (3, 3),
+            &open,
+            &|source| source == "a",
+            &crate::QueryCancellation::default(),
+        )
         .expect("neighbors");
     assert_eq!(text(&only_a.earlier), ["r0"]);
     assert_eq!(text(&only_a.later), ["r4"]);
     let error = fixture
         .store
-        .neighbors(anchors[3], (1, 1), &open, &|source| source == "a")
+        .neighbors(
+            anchors[3],
+            (1, 1),
+            &open,
+            &|source| source == "a",
+            &crate::QueryCancellation::default(),
+        )
         .expect_err("r3 is of source b");
     assert_eq!(error.code, "NOT_FOUND");
 
@@ -2436,7 +2454,13 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
     for anchor in [missing_ordinal, absent_segment] {
         let error = fixture
             .store
-            .neighbors(anchor, (1, 1), &open, &|_| true)
+            .neighbors(
+                anchor,
+                (1, 1),
+                &open,
+                &|_| true,
+                &crate::QueryCancellation::default(),
+            )
             .expect_err("no such record");
         assert_eq!(error.code, "NOT_FOUND");
     }
@@ -2494,7 +2518,13 @@ fn a_neighbors_walk_does_not_wait_on_the_catalogue_lock() {
         scope.spawn(|| {
             let answer = fixture
                 .store
-                .neighbors(anchors[2], (1, 1), &open, &|_| true)
+                .neighbors(
+                    anchors[2],
+                    (1, 1),
+                    &open,
+                    &|_| true,
+                    &crate::QueryCancellation::default(),
+                )
                 .map(|found| found.earlier.records.len());
             // A receiver dropped after a timeout is the failure below, not a panic here.
             let _ = sent.send(answer);
@@ -2662,6 +2692,87 @@ fn a_scan_does_not_visit_records_appended_while_it_runs() {
     store.shutdown().expect("the store shuts down");
 }
 
+/// INVARIANT: a search of a receipt interval does not read a closed segment whose catalogued
+/// receipt range misses the interval, and reads every segment that can hold a selected record.
+/// The first segment is damaged, so a read of it fails the scan.
+#[test]
+fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
+    let fixture = Fixture::new(retention_config());
+    let damaged = seq(&fixture.append(&["a"]).expect("appended"));
+    fixture.clock.set(T0 + 10);
+    fixture.append(&["b"]).expect("appended");
+    fixture.clock.set(T0 + 20);
+    fixture.append(&["c"]).expect("appended");
+    // The writer closes a full segment, and catalogues its range, after it answers the append.
+    fixture.store.tick();
+    fixture.store.sync_now();
+    fs::write(fixture.dir.path().join(damaged.file_name()), b"damaged").expect("the damage");
+
+    let scan = |received: std::ops::Range<u64>, selected: bool| {
+        let mut visited = Vec::new();
+        fixture
+            .store
+            .scan_located(
+                None,
+                &received,
+                |_| selected,
+                || Ok(()),
+                |_, record, _| {
+                    visited.push(record.bytes.clone());
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .map(|()| visited)
+    };
+    assert_eq!(
+        scan(T0 + 10..T0 + 20, true).expect("the damaged segment is outside"),
+        [b"b\n".to_vec()]
+    );
+    assert_eq!(
+        scan(T0 + 1..u64::MAX, true).expect("the damaged segment is outside"),
+        [b"b\n".to_vec(), b"c\n".to_vec()]
+    );
+    assert!(
+        scan(T0 + 10..u64::MAX, false)
+            .expect("no source is selected")
+            .is_empty()
+    );
+    assert_eq!(
+        scan(T0..T0 + 1, true)
+            .expect_err("the damaged segment is inside")
+            .code,
+        "STORAGE_FAILURE"
+    );
+}
+
+/// INVARIANT: a scan whose caller is gone fails with `CANCELLED` and visits no later segment, also
+/// when it has selected no page.
+#[test]
+fn a_cancelled_scan_visits_no_later_segment() {
+    let fixture = Fixture::new(retention_config());
+    fixture.append(&["a"]).expect("appended");
+    fixture.append(&["b"]).expect("appended");
+
+    let cancellation = crate::QueryCancellation::default();
+    let selections = std::cell::Cell::new(0);
+    let error = fixture
+        .store
+        .scan_located(
+            None,
+            &(0..u64::MAX),
+            |_| {
+                selections.set(selections.get() + 1);
+                cancellation.cancel();
+                false
+            },
+            || cancellation.checkpoint(),
+            |_, _, _| std::ops::ControlFlow::Continue(()),
+        )
+        .expect_err("the scan is cancelled");
+    assert_eq!(error.code, "CANCELLED");
+    assert_eq!(selections.get(), 1);
+}
+
 mod receipt_lookup {
     use super::*;
     use crate::segment::{ArchiveScope, ReceiptAttempt, ReceiptKey, receipts::Identity};
@@ -2748,8 +2859,8 @@ mod receipt_lookup {
         store.shutdown().expect("the store shuts down");
     }
 
-    /// INVARIANT: an archived sidecar that cannot be decoded leaves its retired segment unread,
-    /// so the lookup is not complete and names that segment.
+    /// INVARIANT: an archived sidecar that cannot be decoded, or that was never archived with its
+    /// segment, leaves the retired segment unread, so the lookup is not complete and names it.
     #[test]
     fn an_unreadable_archived_sidecar_is_not_complete() {
         let fixture = Fixture::new(config());
@@ -2760,18 +2871,27 @@ mod receipt_lookup {
         let archive = archive_root.path().join("archive");
         fs::create_dir(&archive).expect("the archive directory");
         let name = sequence.receipts_name();
-        fs::write(archive.join(&name), b"not a sidecar").expect("a corrupt archived sidecar");
+        fs::copy(
+            dir.path().join(sequence.file_name()),
+            archive.join(sequence.file_name()),
+        )
+        .expect("the segment is archived");
         fs::remove_file(dir.path().join(&name)).expect("the local sidecar is retired");
         fs::remove_file(dir.path().join(sequence.file_name()))
             .expect("the local segment is retired");
         let store =
             SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
         let key = ReceiptKey::Request("request-1".to_owned());
-        let corrupt = store
-            .find_receipts(&key, None, ArchiveScope::Directory(&archive))
-            .expect("the lookup runs");
-        assert!(!corrupt.is_complete(), "{corrupt:?}");
-        assert_eq!(corrupt.without_receipts, vec![sequence], "{corrupt:?}");
+        let unread = || {
+            let found = store
+                .find_receipts(&key, None, ArchiveScope::Directory(&archive))
+                .expect("the lookup runs");
+            assert!(!found.is_complete(), "{found:?}");
+            found.without_receipts
+        };
+        assert_eq!(unread(), vec![sequence], "the sidecar is absent");
+        fs::write(archive.join(&name), b"not a sidecar").expect("a corrupt archived sidecar");
+        assert_eq!(unread(), vec![sequence], "the sidecar is corrupt");
         store.shutdown().expect("the store shuts down");
     }
 

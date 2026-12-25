@@ -413,7 +413,7 @@ impl Rpc {
         };
         let limit = page_size.clamp(1, 32);
         let found = self
-            .lookup(move |store, _| {
+            .read_work(move |store, _, cancellation| {
                 let segments = store.segment_store().ok_or_else(|| {
                     Error::new(
                         "INVALID_ARGUMENT",
@@ -427,7 +427,7 @@ impl Rpc {
                         sparrow_core::ArchiveScope::Unreadable(cause)
                     }
                 };
-                segments.find_receipts(&key, window, scope)
+                segments.find_receipts_cancellable(&key, window, scope, &cancellation)
             })
             .await;
         let found = match found {
@@ -3340,9 +3340,9 @@ impl wire::sparrow::Server for Rpc {
             let answer = match (self.check_store(&store_id), scope, ordering) {
                 (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
                 (Ok(()), Ok(scope), Ok(wire::ContextOrder::ReceivedAtRecordId)) => {
-                    self.lookup(move |store, now| {
+                    self.read_work(move |store, now, cancellation| {
                         store
-                            .segment_context(&id, &scope, neighbors)
+                            .segment_context(&id, &scope, neighbors, &cancellation)
                             .map(|context| (context, now))
                     })
                     .await
@@ -3661,9 +3661,9 @@ impl wire::sparrow::Server for Rpc {
                 Ok(scope) => {
                     let wanted = scope.clone();
                     let cursor = optional(input.get_cursor()?)?;
-                    self.lookup(move |store, now| {
+                    self.read_work(move |store, now, cancellation| {
                         store
-                            .segment_search_after(&scope, &query, cursor.as_deref())
+                            .segment_search_after(&scope, &query, cursor.as_deref(), &cancellation)
                             .map(|found| (found, now))
                     })
                     .await
@@ -5496,6 +5496,71 @@ mod tests {
             matches!(result.which().unwrap(), wire::result::Ok(_)),
             "status was refused while writers held the budget"
         );
+    }
+
+    /// INVARIANT: the segment reads that can walk the whole store end when their connection is
+    /// gone. A handler that ran without the connection's cancellation would answer here, and
+    /// would keep its reader permit until the walk ended.
+    #[tokio::test]
+    async fn segment_reads_of_a_closed_connection_are_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("store");
+        let config =
+            sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let mut store = crate::ServerConfig::read(&config)
+            .unwrap()
+            .open_store()
+            .unwrap();
+        let segments = tempfile::tempdir().unwrap();
+        store
+            .open_segment_store(segments.path(), Default::default())
+            .unwrap();
+        let store_id = store.store_id().unwrap();
+        let rpc = Rpc::new(store, Arc::new(Semaphore::new(4)), 100);
+        let (connection, guard) = rpc.for_connection();
+        let client = connection.into_client();
+        drop(guard);
+        let scoped = |mut scope: wire::scope::Builder<'_>| {
+            scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
+            scope.init_received_before().set_unix_millis(u64::MAX);
+        };
+        macro_rules! refusal {
+            ($request:expr) => {{
+                let response = $request.send().promise.await.unwrap();
+                match response
+                    .get()
+                    .unwrap()
+                    .get_result()
+                    .unwrap()
+                    .which()
+                    .unwrap()
+                {
+                    wire::result::Error(error) => {
+                        error.unwrap().get_code().unwrap().to_string().unwrap()
+                    }
+                    wire::result::Ok(_) => String::new(),
+                }
+            }};
+        }
+
+        let mut search = client.records_search_request();
+        scoped(search.get().init_query().init_scope());
+        assert_eq!(refusal!(search), "CANCELLED", "records_search");
+
+        let mut context = client.records_context_request();
+        let mut query = context.get().init_query();
+        let mut anchor = query.reborrow().init_anchor();
+        anchor.set_store_id(&store_id);
+        anchor.set_id("segment:00000000000000000001:0");
+        scoped(query.init_scope());
+        assert_eq!(refusal!(context), "CANCELLED", "records_context");
+
+        let mut lookup = client.payload_lookup_request();
+        let mut query = lookup.get().init_query();
+        query.set_store_id(&store_id);
+        query.set_schema_version(sparrow_client::SCHEMA_VERSION);
+        query.init_request_id().set_value("request-1");
+        assert_eq!(refusal!(lookup), "CANCELLED", "payload_lookup");
     }
 
     /// Watch list remains available under saturation and refuses fresh private requests

@@ -52,9 +52,10 @@ if [[ -z $DEST && $EUID -ne 0 ]]; then
     die "run as root (sudo deploy/install.sh), or set SPARROW_DESTDIR to stage into a directory"
 fi
 
-# Preconditions, all read-only, before anything changes. Every check that can refuse runs here, so a
-# refusal leaves the host as it was. A substitution is captured before use, because a die inside
-# <(...) or inside a command's arguments would end only a subshell.
+# Preconditions, all read-only, before anything changes. A refusal here leaves the host as it was. The
+# checks of the ingest directory and its running socket (2b) refuse later, after their rule is applied. A
+# substitution is captured before use, because a die inside <(...) or inside a command's arguments
+# would end only a subshell.
 problems=()
 if [[ -z $PRODUCER ]]; then
     die "--producer-account is required: name the account whose consoles deliver through the ingest socket, or pass none"
@@ -207,13 +208,11 @@ host systemd-tmpfiles --create sparrow.conf
 switch_off_copy_on_write "$STORE_DIR"
 
 # 2b. The ingest socket directory. The shipped entry is the template; for an account it also grants the
-# account read and write access through default ACLs, so every socket the daemon binds carries the entry.
-# A default mask rw- keeps the daemon's exact-mode checks true: its chmod to 0660 sets the mask.
+# account read and write access to every socket the daemon binds (lib.sh, ingest_acl_entry).
 ingest_entry=$(mktemp)
 cp -- "$REPO_DIR/packaging/tmpfiles/sparrow-ingest.conf" "$ingest_entry"
 if [[ $PRODUCER != none ]]; then
-    printf 'A /run/sparrow-ingest - - - - u:%s:r-x,d:u::rw-,d:u:%s:rw-,d:g::rw-,d:m::rw-,d:o::---\n' \
-        "$PRODUCER" "$PRODUCER" >>"$ingest_entry"
+    ingest_acl_entry "$PRODUCER" /run/sparrow-ingest >>"$ingest_entry"
 fi
 if put "$ingest_entry" /etc/tmpfiles.d/sparrow-ingest.conf 0644; then :; fi
 rm -f -- "$ingest_entry"
@@ -221,6 +220,11 @@ host systemd-tmpfiles --create sparrow-ingest.conf
 if [[ -z $DEST && $PRODUCER != none ]]; then
     grep -qxF "default:user:$PRODUCER:rw-" <<<"$(getfacl -p /run/sparrow-ingest 2>/dev/null)" ||
         die "the ingest socket directory lacks the default ACL for $PRODUCER after systemd-tmpfiles; check /etc/tmpfiles.d/sparrow-ingest.conf"
+    # The default ACL reaches a socket only when the daemon binds it, so a running socket is read itself.
+    ingest_socket=/run/sparrow-ingest/ingest.sock
+    if [[ -S $ingest_socket ]] && ! ingest_socket_grants "$PRODUCER" "$ingest_socket"; then
+        die "the running socket $ingest_socket has no write entry in force for $PRODUCER; run: setfacl -m u:$PRODUCER:rw-,m::rw- $ingest_socket, then run install.sh again"
+    fi
 fi
 
 # 3. /etc/sparrow: configuration templates, watch definitions, and the secret's location.

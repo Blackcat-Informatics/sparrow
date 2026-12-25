@@ -35,8 +35,18 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   outside the home directory. `deploy/README.md` gives the steps that move existing state. A unit
   installed without them reads its whole retained journal again.
 - `sparrow-ship-files` waits up to five seconds at its end for the delivery of its own log. It
-  ended before the confirmation, so each pass sent the same first batch and the later lines
-  stayed in its spool.
+  ended before the confirmation, so its lines stayed in the spool and reached the store hours late.
+- `deploy/install.sh` writes the access rule of `/run/sparrow-ingest` for the directory only. The rule
+  was recursive, so each time the host applied its folder rules, the producer account lost write
+  access to the running ingest socket. The installer also reads the access list of a running socket
+  and refuses when the account cannot write to it.
+- `recordsSearch` on a segment store does not read a closed segment whose receipt range misses
+  the receipt interval of the query. It read such segments before.
+- `recordsSearch`, `recordsContext` and `payloadLookup` on a segment store end when their caller
+  disconnects or gives up. They ran to their end before and kept their reader place, so a few
+  abandoned searches refused every other read with `RESOURCE_LIMIT`.
+- `payloadLookup` names an archived segment whose receipt sidecar was not archived as unread, so a
+  miss refuses with `LOOKUP_INCOMPLETE`. Such a segment was left out, and the miss read as complete.
 - `sparrow-client`: a shutdown during the recovery of the spool no longer reports the client's own
   log line as a dropped event.
 - `sparrow-journal` reads `forward_units`, the exact names of units to forward although

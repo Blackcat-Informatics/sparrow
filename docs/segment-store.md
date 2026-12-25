@@ -71,8 +71,14 @@ was ever durable, the whole file is read again from its start. No record is lost
 and the stored format does not change. The in-memory count of unrecorded tails does not survive
 a restart, so a restart does not report these duplicates.
 
-A scratch daemon answers `recordsSearch` by an exhaustive scan of its segment store, one
-segment at a time, with no index. A record's identity is `segment:<sequence>:<ordinal>`, the
+A scratch daemon answers `recordsSearch` by a scan of its segment store, one
+segment at a time, with no content index. The scan leaves out each closed segment whose
+catalogued receipt range (section 4.1) misses the receipt interval, and reads each segment it
+visits whole. The cost of a query is therefore at most the size of the segments that its receipt
+interval meets and of the open segment, and a damaged segment fails only the queries that read
+it. The scan checks before each segment and each page whether its caller is still there, and ends
+with `CANCELLED` when it is not, so an abandoned search gives its reader place back. A record's
+identity is `segment:<sequence>:<ordinal>`, the
 sequence as 20 decimal digits. The query text is an exact byte literal verified within each
 record; at most one field constraint without a parent binding applies; the receipt interval
 and sources select records; an event interval selects by the record's source time, half-open
@@ -168,10 +174,11 @@ request identifier, digest or producer attempt, and no index is kept.
   removes the sidecar with its segment.
 - **Lookup.** `find_receipts` finds the batches whose digest, request identifier or attempt
   matches, among those received in an optional window. Closed segments whose receipt range
-  lies outside the window are not opened. Sidecars in the archive whose segment is no longer
-  local are read when the archive directory is given; their matches carry no records. The
-  answer counts the entries read and names the segments whose sidecar is missing or
-  torn. A match returns with `complete` stating whether every part of the scope was read.
+  lies outside the window are not opened. When the archive directory is given, the sidecar of
+  each archived segment that is no longer local is read, and the records of a match come from
+  the archived copy. An archived segment without a sidecar is unread, whatever the window. The
+  lookup ends with `CANCELLED` when its caller is gone. The answer counts the entries read and
+  names the segments whose sidecar is missing or torn. A match returns with `complete` stating whether every part of the scope was read.
   A lookup that matches nothing while any part of its scope was unread refuses with
   `LOOKUP_INCOMPLETE`, naming the unread segments and whether the archive was read. The
   archive is part of the scope only when one is configured: with none configured, a miss

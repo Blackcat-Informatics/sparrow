@@ -675,9 +675,9 @@ impl SegmentStore {
     /// The records whose receipt time lies in `from_ms..to_ms`, across every segment file in
     /// the directory, in segment order and then ordinal order. The range is half-open.
     ///
-    /// Each segment is read whole through the segment reader, which returns only complete
-    /// pages, and its pages are filtered by receipt time. No index is consulted, so the cost
-    /// is the size of the directory.
+    /// A closed segment whose catalogued receipt range misses the range is not read. Every other
+    /// segment is read whole through the segment reader, which returns only complete pages, and
+    /// its pages are filtered by receipt time.
     ///
     /// # Errors
     /// Fails with `STORAGE_FAILURE` when the directory cannot be listed, when a segment file
@@ -688,19 +688,25 @@ impl SegmentStore {
         to_ms: u64,
     ) -> Result<Vec<ReceivedRecord>, Error> {
         let mut records = Vec::new();
-        self.scan_pages(None, |sequence, page| {
-            if (from_ms..to_ms).contains(&page.received_from_ms) {
-                for (index, record) in page.records().enumerate() {
-                    records.push(ReceivedRecord {
-                        sequence,
-                        ordinal: Ordinal::new(page.first.get() + index as u64),
-                        received_at_ms: page.received_from_ms,
-                        bytes: record.to_vec(),
-                    });
+        let received = from_ms..to_ms;
+        self.scan_pages(
+            None,
+            Some(&received),
+            || Ok(()),
+            |sequence, page| {
+                if received.contains(&page.received_from_ms) {
+                    for (index, record) in page.records().enumerate() {
+                        records.push(ReceivedRecord {
+                            sequence,
+                            ordinal: Ordinal::new(page.first.get() + index as u64),
+                            received_at_ms: page.received_from_ms,
+                            bytes: record.to_vec(),
+                        });
+                    }
                 }
-            }
-            ControlFlow::Continue(())
-        })?;
+                ControlFlow::Continue(())
+            },
+        )?;
         Ok(records)
     }
 
@@ -713,37 +719,54 @@ impl SegmentStore {
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
     pub fn scan(&self, mut visit: impl FnMut(&TailRecord) -> ControlFlow<()>) -> Result<(), Error> {
-        self.scan_pages(None, |_, page| {
-            for (index, record) in page.records().enumerate() {
-                let record = TailRecord {
-                    ordinal: Ordinal::new(page.first.get() + index as u64),
-                    source: page.source.clone(),
-                    format: page.format,
-                    received_at_ms: page.received_from_ms,
-                    bytes: record.to_vec(),
-                };
-                visit(&record)?;
-            }
-            ControlFlow::Continue(())
-        })
+        self.scan_pages(
+            None,
+            None,
+            || Ok(()),
+            |_, page| {
+                for (index, record) in page.records().enumerate() {
+                    let record = TailRecord {
+                        ordinal: Ordinal::new(page.first.get() + index as u64),
+                        source: page.source.clone(),
+                        format: page.format,
+                        received_at_ms: page.received_from_ms,
+                        bytes: record.to_vec(),
+                    };
+                    visit(&record)?;
+                }
+                ControlFlow::Continue(())
+            },
+        )
     }
 
-    /// As [`SegmentStore::scan`], with the sequence of the segment that holds each record,
+    /// Visit the records received within `received` whose source `selects` accepts, in the order
+    /// of [`SegmentStore::scan`], with the sequence of the segment that holds each record,
     /// starting at the record `resume` names when it is given. The visitor also receives the
     /// record's source time in UTC nanoseconds, or `None` when the record has none.
     ///
+    /// A closed segment whose catalogued receipt range misses `received` is not read.
     /// Segments below `resume`'s sequence are not read, and the records of its segment
     /// before its ordinal are not visited. A `resume` whose segment is no longer held starts
     /// at the next segment held.
+    ///
+    /// `checkpoint` runs before each segment is read and before each page, selected or not, so
+    /// a scan whose caller is gone ends within one segment read.
     ///
     /// # Errors
     /// As [`SegmentStore::records_received_between`].
     pub fn scan_located(
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
+        received: &Range<u64>,
+        selects: impl Fn(&str) -> bool,
+        checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
-        self.scan_pages(resume.map(|(sequence, _)| sequence), |sequence, page| {
+        let from = resume.map(|(sequence, _)| sequence);
+        self.scan_pages(from, Some(received), checkpoint, |sequence, page| {
+            if !received.contains(&page.received_from_ms) || !selects(page.source.as_str()) {
+                return ControlFlow::Continue(());
+            }
             for (index, record) in page.records().enumerate() {
                 let ordinal = Ordinal::new(page.first.get() + index as u64);
                 if resume.is_some_and(|resume| (sequence, ordinal) < resume) {
@@ -791,14 +814,24 @@ impl SegmentStore {
     /// segment order. Each segment is read only up to the length it had at that moment, so a
     /// record that intake appends later is not visited, and a segment retention deletes after
     /// the listing is skipped.
+    ///
+    /// With `received`, a closed segment whose catalogued receipt range misses it is not read. The
+    /// pages of a segment that is read are all visited, whatever their receipt time.
+    ///
+    /// `checkpoint` runs before each segment is read and before each page is visited; its error
+    /// ends the scan and is returned.
     fn scan_pages(
         &self,
         from: Option<SegmentSequence>,
+        received: Option<&Range<u64>>,
+        mut checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
         let mut snapshot = Vec::new();
         for sequence in directory::segment_sequences(&self.dir)? {
-            if from.is_some_and(|from| sequence < from) {
+            if from.is_some_and(|from| sequence < from)
+                || received.is_some_and(|received| self.misses(sequence, received))
+            {
                 continue;
             }
             let path = self.dir.join(sequence.file_name());
@@ -815,6 +848,7 @@ impl SegmentStore {
             }
         }
         for (sequence, length) in snapshot {
+            checkpoint()?;
             let path = self.dir.join(sequence.file_name());
             let bytes = match read_prefix(&path, length) {
                 Ok(bytes) => bytes,
@@ -835,6 +869,7 @@ impl SegmentStore {
                 )
             })?;
             for page in &read.pages {
+                checkpoint()?;
                 if visit(sequence, page).is_break() {
                     return Ok(());
                 }
@@ -868,7 +903,7 @@ impl SegmentStore {
     ///
     /// # Errors
     /// Fails with `RESOURCE_LIMIT` when more than `limit` sources are held, with the error of
-    /// `checkpoint`, and as [`SegmentStore::records_received_between`].
+    /// `checkpoint`, which runs before each segment and each page, and as [`SegmentStore::records_received_between`].
     pub(crate) fn count_sources(
         &self,
         source: Option<&str>,
@@ -886,11 +921,7 @@ impl SegmentStore {
         };
         let mut sources = BTreeMap::<String, SourceCounts>::new();
         let mut stopped = Ok(());
-        self.scan_pages(None, |_, page| {
-            stopped = checkpoint();
-            if stopped.is_err() {
-                return ControlFlow::Break(());
-            }
+        self.scan_pages(None, None, checkpoint, |_, page| {
             let held = page.source.as_str();
             if source.is_some_and(|source| source != held) {
                 return ControlFlow::Continue(());

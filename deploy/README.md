@@ -274,6 +274,12 @@ explicit `chmod` or a umask can cancel an ACL grant. The rules:
   the bit on. The daemon creates that directory and its lock (0600) with
   explicit modes, which the inherited ACL's mask follows, so its ownership
   checks still pass.
+- `/run/sparrow-ingest` gives the account of `--producer-account` entry to the directory, and
+  carries a default ACL that gives it read and write access to each socket the daemon binds there.
+  The entry in `/etc/tmpfiles.d/sparrow-ingest.conf` has the type `a`, which sets the ACL of the
+  directory only. Never change it to `A`: that type is recursive, and each time the host applies
+  its folder rules it takes write access to the running socket away. `install.sh` reads the access
+  list of a running socket and refuses when the account cannot write to it.
 - `systemd-tmpfiles` re-asserts the modes, owners and ACLs of the store and the
   intake parent at
   boot from `/etc/tmpfiles.d/sparrow.conf`. Each root keeps what `mkdir` and

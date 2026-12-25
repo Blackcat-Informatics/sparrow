@@ -46,7 +46,17 @@ fn unlistable(dir: &Path, error: &io::Error) -> Error {
 /// The sequence a segment file name carries: exactly 20 decimal digits and
 /// `.gts`, a value that fits a `u64`.
 pub(super) fn sequence_of(name: &OsStr) -> Option<SegmentSequence> {
-    let digits = name.to_str()?.strip_suffix(EXTENSION)?;
+    sequence_before(name, EXTENSION)
+}
+
+/// The sequence a receipt sidecar's name carries: exactly 20 decimal digits and `.receipts`,
+/// a value that fits a `u64`.
+pub(super) fn sidecar_sequence_of(name: &OsStr) -> Option<SegmentSequence> {
+    sequence_before(name, SegmentSequence::RECEIPTS_EXTENSION)
+}
+
+fn sequence_before(name: &OsStr, extension: &str) -> Option<SegmentSequence> {
+    let digits = name.to_str()?.strip_suffix(extension)?;
     if digits.len() != SEQUENCE_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -67,7 +77,7 @@ pub(super) fn segment_sequences(dir: &Path) -> Result<Vec<SegmentSequence>, Erro
         let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
         match sequence_of(&name) {
             Some(sequence) if is_file => sequences.push(sequence),
-            _ if is_file && (is_store_file(&name) || is_sidecar(&name)) => {}
+            _ if is_file && (is_store_file(&name) || sidecar_sequence_of(&name).is_some()) => {}
             _ => {
                 return Err(Error::new(
                     "STORAGE_FAILURE",
@@ -82,15 +92,6 @@ pub(super) fn segment_sequences(dir: &Path) -> Result<Vec<SegmentSequence>, Erro
     }
     sequences.sort_unstable();
     Ok(sequences)
-}
-
-/// Whether `name` is a receipt sidecar: exactly 20 decimal digits and `.receipts`.
-fn is_sidecar(name: &OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_suffix(SegmentSequence::RECEIPTS_EXTENSION))
-        .is_some_and(|digits| {
-            digits.len() == SEQUENCE_DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
 }
 
 /// Whether `name` is one of the store's own files that carry no segment: the lock

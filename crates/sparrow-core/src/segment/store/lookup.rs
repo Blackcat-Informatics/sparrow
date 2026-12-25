@@ -11,7 +11,7 @@ use crate::{
     segment::{Ordinal, SegmentSequence, receipts},
 };
 use purrdf_hash::hex;
-use std::{fs, ops::Range, path::Path};
+use std::{collections::BTreeSet, fs, ops::Range, path::Path};
 
 /// The identity a lookup searches for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub struct ReceiptMatch {
 pub enum ArchiveScope<'a> {
     /// No archive is configured, so there is no archived scope to read.
     NotConfigured,
-    /// The store's archive directory, listed for sidecars of retired segments.
+    /// The store's archive directory, listed for retired segments and their sidecars.
     Directory(&'a Path),
     /// An archive is configured but cannot be read; the reason is named in the answer.
     Unreadable(&'a str),
@@ -159,6 +159,21 @@ impl SegmentStore {
         window: Option<Range<u64>>,
         archive: ArchiveScope<'_>,
     ) -> Result<Lookup, Error> {
+        self.find_receipts_cancellable(key, window, archive, &crate::QueryCancellation::default())
+    }
+
+    /// As [`SegmentStore::find_receipts`]. `cancellation` is checked before each sidecar is read
+    /// and before the records of each match are read.
+    ///
+    /// # Errors
+    /// As [`SegmentStore::find_receipts`], and `CANCELLED` when `cancellation` ends the lookup.
+    pub fn find_receipts_cancellable(
+        &self,
+        key: &ReceiptKey,
+        window: Option<Range<u64>>,
+        archive: ArchiveScope<'_>,
+        cancellation: &crate::QueryCancellation,
+    ) -> Result<Lookup, Error> {
         let mut lookup = Lookup::default();
         let local = directory::segment_sequences(&self.dir)?;
         let ranges = self
@@ -175,6 +190,7 @@ impl SegmentStore {
                     continue;
                 }
             }
+            cancellation.checkpoint()?;
             let path = self.dir.join(sequence.receipts_name());
             Self::read_sidecar(&mut lookup, *sequence, &path, key, window.as_ref());
         }
@@ -185,13 +201,19 @@ impl SegmentStore {
                 lookup.archive_note = Some(cause.to_owned());
             }
             ArchiveScope::Directory(root) => {
-                Self::read_archive(&mut lookup, root, &local, key, window.as_ref())?;
+                let retired = Self::archived_sequences(&mut lookup, root, &local)?;
+                for sequence in retired {
+                    cancellation.checkpoint()?;
+                    let path = root.join(sequence.receipts_name());
+                    Self::read_sidecar(&mut lookup, sequence, &path, key, window.as_ref());
+                }
             }
         }
         lookup
             .matches
             .sort_by_key(|m| (m.entry.sequence, m.entry.ordinals.start));
         for found in &mut lookup.matches {
+            cancellation.checkpoint()?;
             let (sequence, first, end) = (
                 found.entry.sequence,
                 found.entry.ordinals.start.get(),
@@ -213,21 +235,20 @@ impl SegmentStore {
         Ok(lookup)
     }
 
-    /// List the archive directory and read the sidecars of segments that are not local. A
-    /// directory that does not exist yet holds no archived segment, so it is read as empty.
-    fn read_archive(
+    /// The archived segments that are not local, and whether the archive was listed, recorded in
+    /// `lookup`. A segment is in scope when its file or its sidecar is there, so one archived
+    /// without its sidecar is found unread. A directory that does not exist is not read.
+    fn archived_sequences(
         lookup: &mut Lookup,
         root: &Path,
         local: &[SegmentSequence],
-        key: &ReceiptKey,
-        window: Option<&Range<u64>>,
-    ) -> Result<(), Error> {
+    ) -> Result<BTreeSet<SegmentSequence>, Error> {
         let names = match fs::read_dir(root) {
             Ok(names) => names,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 lookup.archive_read = false;
                 lookup.archive_note = Some(format!("{} does not exist", root.display()));
-                return Ok(());
+                return Ok(BTreeSet::new());
             }
             Err(error) => {
                 return Err(Error::new(
@@ -236,7 +257,7 @@ impl SegmentStore {
                 ));
             }
         };
-        let mut retired = Vec::new();
+        let mut retired = BTreeSet::new();
         for item in names {
             let item = item.map_err(|error| {
                 Error::new(
@@ -245,27 +266,12 @@ impl SegmentStore {
                 )
             })?;
             let name = item.file_name();
-            let Some(digits) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(SegmentSequence::RECEIPTS_EXTENSION))
-                .filter(|d| d.len() == 20 && d.bytes().all(|b| b.is_ascii_digit()))
-            else {
-                continue;
-            };
-            let Ok(value) = digits.parse::<u64>() else {
-                continue;
-            };
-            let sequence = SegmentSequence::new(value);
-            if !local.contains(&sequence) {
-                retired.push((sequence, item.path()));
-            }
-        }
-        retired.sort();
-        for (sequence, path) in retired {
-            Self::read_sidecar(lookup, sequence, &path, key, window);
+            let listed =
+                directory::sequence_of(&name).or_else(|| directory::sidecar_sequence_of(&name));
+            retired.extend(listed.filter(|sequence| !local.contains(sequence)));
         }
         lookup.archive_read = true;
-        Ok(())
+        Ok(retired)
     }
 
     /// Read one sidecar into `lookup`. A sidecar that cannot be read, local or archived, is
