@@ -66,4 +66,4 @@ body:
     attributes:
       label: Platform
       description: Linux distribution, kernel, architecture, filesystem and rustc version.
-      placeholder: "Debian 13, Linux 6.12, x86_64, ext4, rustc 1.98"
+      placeholder: "Debian 13, Linux 6.12, x86_64, ext4, rustc 1.101.0"

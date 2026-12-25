@@ -301,7 +301,7 @@ Commands prefixed with `sudo` need root.
   `Yes`) and cgroup v2. btrfs is preferred, because images are reflinks.
 - Packages: `git` 2.54 or newer (for `make install-hooks`), `b3sum`, `tar`, `capnp` (Cap'n Proto compiler), `python3` 3.11 or
   newer, `util-linux` (`flock`, `setpriv`), `acl`, `apparmor`, a C/C++ compiler
-  and `clang` (RocksDB and bindgen), and Rust 1.98.1 or newer through `rustup`
+  and `clang` (RocksDB and bindgen), and Rust 1.101.0 or newer through `rustup`
   for the helper census and build.
 ### 2. Clone and build the kept images
 

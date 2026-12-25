@@ -44,7 +44,7 @@ install-bin: tools-check
 	tools/install-bin.sh
 
 tools-check:
-	@command -v cargo >/dev/null || { echo "error: cargo is required (Rust 1.98 or newer)"; exit 1; }
+	@command -v cargo >/dev/null || { echo "error: cargo is required (Rust 1.101.0 or newer)"; exit 1; }
 	@command -v git >/dev/null || { echo "error: git is required for the pinned PurRDF scan"; exit 1; }
 	@command -v tar >/dev/null || { echo "error: tar is required for the pinned PurRDF scan"; exit 1; }
 	@command -v python3 >/dev/null && python3 -c 'import tomllib' 2>/dev/null || { echo "error: python3 3.11 or newer (tomllib) is required for tools/purrdf-lexicons.sh"; exit 1; }
