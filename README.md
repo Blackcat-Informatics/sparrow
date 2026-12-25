@@ -15,7 +15,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 <p align="center">
   <a href="./LICENSING.md"><img src="https://img.shields.io/badge/runtime%20license-MIT%20OR%20Apache--2.0%20OR%20MulanPSL--2.0-blue.svg" alt="Runtime license: MIT OR Apache-2.0 OR MulanPSL-2.0"></a>
-  <img src="https://img.shields.io/badge/MSRV-1.98-orange.svg" alt="MSRV 1.98">
+  <img src="https://img.shields.io/badge/MSRV-1.101.0-orange.svg" alt="MSRV 1.101.0">
   <a href="https://github.com/Blackcat-Informatics/purrdf"><img src="https://img.shields.io/badge/built%20on-PurRDF-111214.svg" alt="Built on PurRDF"></a>
 </p>
 
@@ -46,7 +46,7 @@ installation. The commands below exercise the current build only.
 
 ## Quickstart
 
-Build from source on Linux with Rust 1.98 or newer, a C and C++ toolchain, Make,
+Build from source on Linux with Rust 1.101.0 or newer, a C and C++ toolchain, Make,
 `capnp` (the Cap'n Proto compiler), libclang, Git, `tar`, and Python 3.11 or
 newer. Clone PurRDF beside Sparrow. The lexicon tool reads the revision pinned
 in [`registry/compatibility.toml`](registry/compatibility.toml).
@@ -95,7 +95,7 @@ service and the [archive format](docs/archive-format.md) for retention setup.
 
 ## Contributing
 
-Use Rust 1.98.1 or newer with rustfmt and Clippy for verification. The gate
+Use Rust 1.101.0 or newer with rustfmt and Clippy for verification. The gate
 uses Git 2.54 or newer and the same sibling PurRDF checkout as the quickstart.
 `b3sum` is not a gate prerequisite: CI (`.github/workflows/ci-lane.yaml`) uses
 it. Install the helper census and

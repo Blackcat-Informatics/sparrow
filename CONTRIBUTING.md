@@ -52,8 +52,7 @@ Read [the delivery plan](PLAN.md), [the architecture](docs/architecture.md) and
 
 Prerequisites:
 
-- Rust 1.98.1 or newer with rustfmt and Clippy. The helper census requires
-  Rust 1.98.1.
+- Rust 1.101.0 or newer with rustfmt and Clippy
 - `capnp` (the Cap'n Proto compiler) and libclang, for the RPC schema and the
   RocksDB bindings
 - Git 2.54 or newer, Python 3.11 or newer, `b3sum` and `tar`
@@ -117,7 +116,7 @@ matches it, and refuses a row that does not verify. Without `--in-place` it
 writes to standard output, or to a new file with `--out`. Check the result
 with `cargo-raf-census dump-ledger --format turtle`. Commit the re-sealed
 ledger with the helper.
-[RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.10.0/docs/capabilities/census-ledger.md)
+[RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.10.1/docs/capabilities/census-ledger.md)
 
 ### Commit hooks
 

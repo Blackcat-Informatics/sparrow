@@ -5468,7 +5468,7 @@ any record is prepared.
 `cargo add sparrow-client@0.3.0`. The [SDK guide](../crates/sparrow-client/README.md)
 covers console output, local spooling and bulk imports. The package
 includes the Cap'n Proto schemas and builds with the host `capnp` compiler and
-Rust 1.98 on Linux, independently of Sparrow storage. The ingest socket admits the
+Rust 1.101.0 on Linux, independently of Sparrow storage. The ingest socket admits the
 [producer operations](#producer-contract-sparrow-producer1). A producer that writes its own client speaks
 the same schema and owns every rule the crate holds: resuming from the durable checkpoint,
 canceling on terminal failure and checking receipts.

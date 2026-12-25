@@ -26,7 +26,7 @@ disk and network I/O.
 
 ## Install
 
-Build on Linux with Rust 1.98 or later and the Cap'n Proto compiler
+Build on Linux with Rust 1.101.0 or later and the Cap'n Proto compiler
 (`capnp` on `PATH`). The SDK ships both schemas and builds independently of
 Sparrow's storage engine. Add the SDK from crates.io.
 

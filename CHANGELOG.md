@@ -24,6 +24,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- The minimum supported Rust version is 1.101.0.
+- The census gate uses `cargo-raf-census` 0.10.1.
 - `sparrow-client`: the default state directory is `XDG_STATE_HOME`, then `STATE_DIRECTORY`, then
   `$HOME/.local/state`. `HOME` came before `STATE_DIRECTORY`. A program that has both now keeps
   its spool, quarantine and import receipts in the unit's directory. `install_auto` delivers the

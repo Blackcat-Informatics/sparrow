@@ -131,7 +131,7 @@ implement a second RDF parser, SPARQL evaluator, JSON-to-RDF converter, Markdown
 slicer, tokenizer, or scoring law. Missing public integration seams are an
 upstream integration task, not a reason to copy private implementation code.
 
-Sparrow builds with Rust 1.98 or later. Cargo resolves the PurRDF 5 packages
+Sparrow builds with Rust 1.101.0 or later. Cargo resolves the PurRDF 5 packages
 from crates.io. `Cargo.lock` identifies the compiled packages and
 `registry/compatibility.toml` records the matching source revision for the
 text lexicons and helper census.
