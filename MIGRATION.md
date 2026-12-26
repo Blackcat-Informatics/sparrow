@@ -62,7 +62,9 @@ Send a uniquely identifiable test line. Observe it on a filtered tail and
 retrieve it through both search clients. Roll a shard, verify the unchanged
 NAS copy, read it through the archive path and check that it appears once.
 Check all write locations and counters. Activate the [source cohorts](PLAN.md#workload-checks)
-only when these checks pass.
+only when these checks pass, each with
+[`deploy/activate-sources.sh`](deploy/README.md#8-activate-the-sources). It stops at the first
+source that has no record in the store.
 
 If any step fails, stop activation and report the failed step, affected
 sources and time gap. Correct the installation and repeat from a clean state
