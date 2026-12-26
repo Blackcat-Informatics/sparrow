@@ -35,8 +35,8 @@ jobs:
   publish:
     name: Publish to crates.io
     needs: [compile, test]
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     # The environment requires no approval, so a pushed release tag publishes when its lanes pass.
     environment: crates-io
     permissions:
@@ -102,7 +102,7 @@ jobs:
   release:
     name: Create the GitHub release
     needs: [publish]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write

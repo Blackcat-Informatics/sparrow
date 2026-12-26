@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+# Policy: ci 2
 name: CI
 
 on:
@@ -9,23 +10,50 @@ on:
       - main
   workflow_dispatch:
 
-# Cancel obsolete pull request runs. Runs on main are never cancelled.
+# A new push to a pull request cancels its older run. Each commit on main has its own group, so no
+# run on main is cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  compile:
+  plan:
+    name: Plan the lanes
     if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.plan.outputs.code }}
+    steps:
+      # The history without its file contents: enough to compare the changed paths.
+      - name: Checkout Sparrow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Read the changed paths
+        id: plan
+        shell: bash # with pipefail, so a failure of the script ends the step
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: tools/ci-plan.sh "$BASE" | tee -a "$GITHUB_OUTPUT"
+
+  compile:
+    needs: plan
+    if: needs.plan.outputs.code == 'true'
     uses: ./.github/workflows/ci-lane.yaml
     with:
       lane: compile
 
+  # The compile lane is the cheaper one, so the tests wait for it.
   test:
-    if: github.server_url == 'https://github.com'
+    needs: [plan, compile]
+    if: needs.plan.outputs.code == 'true'
     uses: ./.github/workflows/ci-lane.yaml
     with:
       lane: test
@@ -33,13 +61,21 @@ jobs:
   check:
     name: make check
     if: always() && github.server_url == 'https://github.com'
-    needs: [compile, test]
-    runs-on: ubuntu-latest
+    needs: [plan, compile, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - name: Require both jobs to pass
+      - name: Require the plan and each planned lane to pass
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CODE: ${{ needs.plan.outputs.code }}
           COMPILE_RESULT: ${{ needs.compile.result }}
           TEST_RESULT: ${{ needs.test.result }}
         run: |
-          printf 'Compile and census checks %s\nRelease tests %s\n' "$COMPILE_RESULT" "$TEST_RESULT"
-          test "$COMPILE_RESULT" = success && test "$TEST_RESULT" = success
+          printf 'Plan %s, code=%s\nCompile and census checks %s\nRelease tests %s\n' \
+            "$PLAN_RESULT" "$CODE" "$COMPILE_RESULT" "$TEST_RESULT"
+          case "$PLAN_RESULT/$CODE/$COMPILE_RESULT/$TEST_RESULT" in
+            success/true/success/success) ;;
+            success/false/skipped/skipped) echo 'Documents alone changed, so nothing is built.' ;;
+            *) exit 1 ;;
+          esac
