@@ -3734,6 +3734,19 @@ running and the records they have lost since the daemon started. The store adds 
 to the total as it drops it, so the total is current while a callback is stalled and keeps
 the records of a follow that ends before it takes its gap.
 
+A follow ends with its connection, and the connection limits apply to it (see
+[RPC connection admission and leases](#rpc-connection-admission-and-leases)). A
+connection closes after 60 seconds without bytes from the peer, and at the latest 10
+minutes after its admission. The reply to a delivery counts as bytes from the peer; a
+delivery the daemon sends does not. A follow with no matching record for 60 seconds, or
+with a callback that holds a delivery that long, therefore loses its connection unless
+the peer sends another request. No `ended` delivery reports such a close; the abort
+reason of the connection names the limit. A new follow delivers only the records accepted
+after its own call. To continue without a gap, a client connects again and starts a new
+follow first. It then searches from the receipt time of the last record it holds, and
+drops the records it already has. The segment `sequence` of a batch and the `ordinal` of
+a record identify a record on both paths, as `segment:<sequence>:<ordinal>`.
+
 ### Producer contract `sparrow-producer/1`
 
 `Discovery.producerProfiles` names the ingestion contracts the daemon serves.
