@@ -8,7 +8,7 @@
 //! on `PATH`. The fake prints fixture entries after the `--after-cursor` it is given, so the
 //! cursor semantics are exercised exactly as `journalctl` applies them.
 
-use super::daemon::{DEADLINE, Daemon, start_daemon};
+use super::daemon::{Daemon, HANG_GUARD, start_daemon};
 use std::{
     os::unix::fs::PermissionsExt,
     os::unix::process::CommandExt,
@@ -141,7 +141,7 @@ fn stored_entries(segments: &Path) -> Vec<u64> {
 
 /// Wait until the segment store holds entries `1..=count`, failing at the deadline.
 async fn wait_for_entries(segments: &Path, count: u64) -> Result<(), String> {
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         let mut held = stored_entries(segments);
         held.sort_unstable();
@@ -410,7 +410,7 @@ impl Rig {
 
 /// Poll `condition` until it holds, failing at the deadline.
 fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = Instant::now() + HANG_GUARD;
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting: {what}");
         std::thread::sleep(Duration::from_millis(20));

@@ -2608,9 +2608,7 @@ async fn startup_below_the_maintenance_reserve_waits_without_opening_the_store()
     // The service manager's notification socket: the wait is also its StatusText.
     let notify = dir.path().join("notify");
     let receiver = std::os::unix::net::UnixDatagram::bind(&notify).unwrap();
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    receiver.set_read_timeout(Some(HANG_GUARD)).unwrap();
     sparrow_test_support::ensure_archive_destination(&config);
     let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrowd-rpc-fixture"))
         .arg("--config")
@@ -2624,7 +2622,7 @@ async fn startup_below_the_maintenance_reserve_waits_without_opening_the_store()
     let pid = rustix::process::Pid::from_raw(daemon.id().unwrap() as i32).unwrap();
     let mut stderr = tokio::io::BufReader::new(daemon.stderr.take().unwrap());
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(30), stderr.read_line(&mut line))
+    tokio::time::timeout(HANG_GUARD, stderr.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
@@ -2641,7 +2639,7 @@ async fn startup_below_the_maintenance_reserve_waits_without_opening_the_store()
     );
     assert!(!data.exists(), "store opened below the maintenance reserve");
     rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(30), daemon.wait())
+    let status = tokio::time::timeout(HANG_GUARD, daemon.wait())
         .await
         .unwrap()
         .unwrap();
@@ -2676,7 +2674,7 @@ async fn interrupt_during_startup_is_retained_until_owned_teardown() {
     let pid = rustix::process::Pid::from_raw(daemon.id().unwrap() as i32).unwrap();
     let mut stderr = tokio::io::BufReader::new(daemon.stderr.take().unwrap());
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(30), stderr.read_line(&mut line))
+    tokio::time::timeout(HANG_GUARD, stderr.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
@@ -2686,7 +2684,7 @@ async fn interrupt_during_startup_is_retained_until_owned_teardown() {
         format!("sparrowd: capnp_tcp=0.0.0.0:{}", address.port())
     );
     rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(30), daemon.wait())
+    let status = tokio::time::timeout(HANG_GUARD, daemon.wait())
         .await
         .unwrap()
         .unwrap();

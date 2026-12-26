@@ -3,7 +3,9 @@
 
 //! Loopback HTTP MCP acceptance against a scratch daemon.
 
-use super::{Duration, ProcessOutput, ProcessStart, Stdio, cli, start, wire, write_server_config};
+use super::{
+    Duration, HANG_GUARD, ProcessOutput, ProcessStart, Stdio, cli, start, wire, write_server_config,
+};
 use purrdf_lex::json::{self, Value};
 use std::net::SocketAddr;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -35,12 +37,13 @@ async fn loopback_http_mcp_discovers_and_searches_logs() {
                 .unwrap();
             let mut ready = String::new();
             tokio::time::timeout(
-                Duration::from_secs(10),
+                HANG_GUARD,
                 BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
             )
             .await
-            .expect("HTTP MCP startup timed out")
+            .expect("the HTTP MCP adapter never named its address")
             .unwrap();
+            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
             let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
                 .strip_suffix("/mcp").unwrap().parse().unwrap();
 
@@ -186,12 +189,13 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
                 .unwrap();
             let mut ready = String::new();
             tokio::time::timeout(
-                Duration::from_secs(10),
+                HANG_GUARD,
                 BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
             )
             .await
-            .expect("HTTP MCP startup timed out")
+            .expect("the HTTP MCP adapter never named its address")
             .unwrap();
+            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
             let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
                 .strip_suffix("/mcp").unwrap().parse().unwrap();
             let host = address.to_string();
@@ -440,12 +444,13 @@ async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_t
                 .unwrap();
             let mut ready = String::new();
             tokio::time::timeout(
-                Duration::from_secs(10),
+                HANG_GUARD,
                 BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
             )
             .await
-            .expect("HTTP MCP startup timed out")
+            .expect("the HTTP MCP adapter never named its address")
             .unwrap();
+            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
             let address: SocketAddr = ready
                 .trim()
                 .strip_prefix("http://")

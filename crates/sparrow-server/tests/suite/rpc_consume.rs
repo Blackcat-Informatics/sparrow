@@ -1402,7 +1402,7 @@ async fn startup_waits_for_the_space_to_replay_a_left_write_ahead_log() {
     let pid = rustix::process::Pid::from_raw(daemon.id().unwrap() as i32).unwrap();
     let mut stderr = tokio::io::BufReader::new(daemon.stderr.take().unwrap());
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(30), stderr.read_line(&mut line))
+    tokio::time::timeout(HANG_GUARD, stderr.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
@@ -1415,7 +1415,7 @@ async fn startup_waits_for_the_space_to_replay_a_left_write_ahead_log() {
         "the store opened over a log it could not replay"
     );
     rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(30), daemon.wait())
+    let status = tokio::time::timeout(HANG_GUARD, daemon.wait())
         .await
         .unwrap()
         .unwrap();

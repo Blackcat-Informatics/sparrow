@@ -106,19 +106,20 @@ impl Watched {
     }
 
     /// Read journal lines until one contains `needle`; return the lines read. Fails the test if
-    /// the daemon ends first or none arrives within a minute.
+    /// the daemon ends first, or at [`HANG_GUARD`].
     pub(crate) async fn until(&mut self, needle: &str) -> String {
         use tokio::io::AsyncBufReadExt;
         let mut seen = String::new();
+        // One deadline for all lines: a waiting daemon writes a reminder every minute.
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         loop {
             let mut line = String::new();
-            let length =
-                tokio::time::timeout(Duration::from_secs(60), self.stderr.read_line(&mut line))
-                    .await
-                    .unwrap_or_else(|_| {
-                        panic!("no journal line with {needle:?} within 60 s: {seen}")
-                    })
-                    .unwrap();
+            let length = tokio::time::timeout_at(deadline, self.stderr.read_line(&mut line))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no journal line with {needle:?} within {HANG_GUARD:?}: {seen}")
+                })
+                .unwrap();
             assert!(length > 0, "the daemon ended without {needle:?}: {seen}");
             seen.push_str(&line);
             if line.contains(needle) {
@@ -138,9 +139,9 @@ impl Watched {
     /// The exit status and the journal lines that remain.
     pub(crate) async fn exit(&mut self) -> (std::process::ExitStatus, String) {
         use tokio::io::AsyncReadExt;
-        let status = tokio::time::timeout(Duration::from_secs(30), self.child.wait())
+        let status = tokio::time::timeout(HANG_GUARD, self.child.wait())
             .await
-            .expect("the daemon did not end within 30 s")
+            .expect("the daemon did not end")
             .unwrap();
         let mut rest = String::new();
         self.stderr.read_to_string(&mut rest).await.unwrap();
@@ -1141,15 +1142,10 @@ pub(crate) async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdi
     start_with(config, socket, stderr, &[]).await
 }
 
-/// The longest any test waits for an event it expects: a relay's notification, a flush fence,
-/// a status transition. The guard ends a hang; it never decides
+/// The longest any test waits for an event it expects: a daemon's `READY=1`, a relay's
+/// notification, a flush fence, a status transition. The guard ends a hang; it never decides
 /// whether a healthy run passes, however loaded the host is.
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(900);
-
-/// The longest wait for a daemon's `READY=1`. A daemon reports ready in about nine seconds on a
-/// loaded host, so the bound is sixty: it ends a daemon that never starts and never decides a
-/// healthy start.
-pub(crate) const READY_GUARD: Duration = Duration::from_secs(60);
 
 /// Poll `delivery.stats()` until `condition` holds, and return those stats. A flush that times out
 /// reports only that its fence did not arrive; the producer records the cause on its own thread, so
@@ -1203,9 +1199,9 @@ pub(crate) async fn start_with(
             .unwrap(),
     );
     // The daemon sends `READY=1` once its endpoints are bound and it serves (`session.rs`).
-    // Its start-up holds retry without end on a socket another owner holds, so the guard is
-    // what ends that case.
-    let deadline = Instant::now() + READY_GUARD;
+    // A start that finds its socket held by another owner ends itself after a limit of its own, so
+    // the guard ends only a daemon that hangs.
+    let deadline = Instant::now() + HANG_GUARD;
     let mut buffer = [0_u8; 1024];
     loop {
         if let Ok(received) =
@@ -1224,7 +1220,7 @@ pub(crate) async fn start_with(
         );
         assert!(
             Instant::now() < deadline,
-            "no readiness signal (READY=1) arrived within {READY_GUARD:?}; the daemon never reported ready; socket {}",
+            "no readiness signal (READY=1) arrived within {HANG_GUARD:?}; the daemon never reported ready; socket {}",
             socket.display()
         );
     }
