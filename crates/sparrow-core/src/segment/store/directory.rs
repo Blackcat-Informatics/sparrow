@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     Error,
-    segment::{SegmentSequence, read, recover_pages},
+    segment::{SegmentSequence, recover_pages, scan},
 };
 
 /// The name of the lock file.
@@ -144,7 +144,7 @@ pub(super) fn lock(dir: &Path) -> Result<File, Error> {
     }
 }
 
-/// Read the segment `sequence` with the segment reader. A segment with bytes after
+/// Check the segment `sequence` page by page, holding no decoded page. A segment with bytes after
 /// its last whole page, or with units whose envelope was cut, is recovered by
 /// [`recover_torn_tail`]; any other segment the reader refuses blocks the open.
 ///
@@ -161,19 +161,18 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(u6
             format!("could not read {}: {error}", path.display()),
         )
     })?;
-    match read(&bytes, sequence) {
-        Ok(segment) => {
-            let trailing = segment.end.trailing_bytes;
-            let records = segment.records();
+    match scan::check(&bytes, sequence) {
+        Ok(checked) => {
+            let records = checked.records;
             tracing::info!(
                 sequence = %sequence,
-                pages = segment.pages.len(),
+                pages = checked.pages,
                 records,
-                trailing_bytes = trailing,
-                unnamed_blobs = segment.end.unnamed_blobs,
+                trailing_bytes = checked.trailing_bytes,
+                unnamed_blobs = checked.unnamed_blobs,
                 "the highest segment is read to its last valid frame"
             );
-            if trailing == 0 && segment.end.unnamed_blobs == 0 {
+            if checked.trailing_bytes == 0 && checked.unnamed_blobs == 0 {
                 let length = u64::try_from(bytes.len()).map_err(|_| {
                     Error::new(
                         "STORAGE_FAILURE",

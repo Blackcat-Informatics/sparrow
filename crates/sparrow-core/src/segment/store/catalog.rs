@@ -17,7 +17,7 @@ use std::{
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
 use crate::{
     Error,
-    segment::{SegmentClosed, SegmentSequence, read},
+    segment::{SegmentClosed, SegmentSequence, scan},
 };
 
 /// The first line of the state file. It names the format version.
@@ -193,23 +193,22 @@ impl Catalog {
                 format!("could not read {}: {error}", path.display()),
             )
         })?;
-        let segment = read(&bytes, sequence).map_err(|error| {
+        let checked = scan::check(&bytes, sequence).map_err(|error| {
             Error::from(error).with_context(&format!(
                 "the segment {} is refused and blocks the store until it is moved out of the \
                  directory",
                 path.display()
             ))
         })?;
-        let trailing = segment.end.trailing_bytes;
         if recover {
             tracing::info!(
                 sequence = %sequence,
-                records = segment.records(),
-                trailing_bytes = trailing,
+                records = checked.records,
+                trailing_bytes = checked.trailing_bytes,
                 "a segment the state file does not describe is read to its last valid frame"
             );
         }
-        let length = if recover && (trailing > 0 || segment.end.unnamed_blobs > 0) {
+        let length = if recover && (checked.trailing_bytes > 0 || checked.unnamed_blobs > 0) {
             super::directory::recover_torn_tail(&self.dir, sequence)?
         } else {
             u64::try_from(bytes.len()).map_err(|_| {
@@ -226,9 +225,9 @@ impl Catalog {
             sequence,
             Entry {
                 bytes: length,
-                records: segment.records(),
-                least_received_ms: segment.least_received_ms,
-                greatest_received_ms: segment.greatest_received_ms,
+                records: checked.records,
+                least_received_ms: checked.least_received_ms,
+                greatest_received_ms: checked.greatest_received_ms,
                 pinned: false,
                 durable: durability == Durability::Known,
                 archive: None,
