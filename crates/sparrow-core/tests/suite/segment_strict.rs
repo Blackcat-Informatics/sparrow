@@ -12,7 +12,8 @@ use purrdf_hash::mix::splitmix64_next;
 use sparrow_core::format::Format;
 use sparrow_core::{
     Error, FramingFault, PageFault, RowFault, SegmentBatch, SegmentDamage, SegmentError,
-    SegmentSequence, SegmentSource, SegmentWriter, read_segment,
+    SegmentSequence, SegmentSource, SegmentStore, SegmentWriter, StoreConfig, SystemClock,
+    read_segment,
 };
 
 const SEQUENCE: SegmentSequence = SegmentSequence::new(42);
@@ -598,7 +599,7 @@ fn a_changed_byte_never_reads_as_other_records() {
 }
 
 /// A changed byte in a parity frame fails the stream profile check, and the reader
-/// refuses the file although every record is intact.
+/// refuses the file although every record is intact. So does a search.
 #[test]
 fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -615,8 +616,25 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);
     writer.append(&[batch]).unwrap();
     writer.close().unwrap();
-    let mut bytes = std::fs::read(dir.path().join(SEQUENCE.file_name())).unwrap();
+    let path = dir.path().join(SEQUENCE.file_name());
+    let mut bytes = std::fs::read(&path).unwrap();
     assert!(read_segment(&bytes, SEQUENCE).is_ok());
+    let store = SegmentStore::open(
+        dir.path(),
+        StoreConfig::default(),
+        std::sync::Arc::new(SystemClock),
+    )
+    .unwrap();
+    let search = || {
+        store.scan_located(
+            None,
+            &(0..u64::MAX),
+            |_| false,
+            || Ok(()),
+            |_, _, _| std::ops::ControlFlow::Continue(()),
+        )
+    };
+    search().unwrap();
     // A record over 4 MiB makes the writer emit parity after it; the file's last
     // 100 kB lie inside that parity.
     let position = bytes.len() - 100_000;
@@ -625,4 +643,7 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
         damage_of(&bytes),
         SegmentDamage::ProfileViolations { count: 1 }
     );
+    // A search that selects no page refuses the file too.
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(search().unwrap_err().code, "STORAGE_FAILURE");
 }

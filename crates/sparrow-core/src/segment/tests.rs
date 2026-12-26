@@ -406,6 +406,68 @@ fn a_page_of_repeating_records_is_stored_compressed_and_reads_back() {
     assert_eq!(records_of(&bytes), vec![line.to_owned(); 100]);
 }
 
+/// INVARIANT: pages with the same bytes have the same digest, and each of them reads back whole,
+/// whichever is read last.
+#[test]
+fn pages_that_share_a_blob_each_read_back() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    for (at, lines) in [(1, ["same"]), (2, ["other"]), (3, ["same"])] {
+        append(&mut writer, at, &lines).expect("a healthy flush");
+    }
+    writer.close().expect("a clean close");
+    let bytes = file_bytes(dir.path());
+    let read = read(&bytes, SEQUENCE).expect("the file reads");
+    assert_eq!(read.pages.len(), 3);
+    assert_eq!(read.end.unnamed_blobs, 0);
+    assert_eq!(records_in(dir.path()), ["same", "other", "same"]);
+}
+
+/// INVARIANT: a scan that selects every page answers as the whole read does for a segment with any
+/// one byte changed and for a segment cut at any byte: the same pages, or a refusal by both.
+#[test]
+fn a_scan_of_every_page_agrees_with_the_whole_read_on_any_damage() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["first", "second"]).expect("a healthy flush");
+    append(&mut writer, 2, &["third"]).expect("a healthy flush");
+    writer.close().expect("a clean close");
+    let bytes = file_bytes(dir.path());
+
+    let scanned = |bytes: &[u8]| -> Option<Vec<(u64, Vec<u8>)>> {
+        let (envelopes, blobs) = super::scan::open(bytes, SEQUENCE).ok()?;
+        (0_u64..)
+            .zip(envelopes)
+            .map(|(number, envelope)| {
+                let page = blobs.page(number, envelope).ok()?;
+                Some((page.first.get(), page.bytes().to_vec()))
+            })
+            .collect()
+    };
+    let whole = |bytes: &[u8]| -> Option<Vec<(u64, Vec<u8>)>> {
+        let read = read(bytes, SEQUENCE).ok()?;
+        let pages = read.pages.iter();
+        Some(
+            pages
+                .map(|page| (page.first.get(), page.bytes().to_vec()))
+                .collect(),
+        )
+    };
+    assert_eq!(scanned(&bytes).expect("the segment scans").len(), 2);
+    for at in 0..bytes.len() {
+        assert_eq!(scanned(&bytes[..at]), whole(&bytes[..at]), "cut at {at}");
+        for change in [0x01, 0x80, 0xff] {
+            let mut changed = bytes.clone();
+            changed[at] ^= change;
+            assert_eq!(
+                scanned(&changed),
+                whole(&changed),
+                "byte {at} changed by {change:#x}"
+            );
+        }
+    }
+}
+
 /// The records of the file bytes, as text.
 fn records_of(bytes: &[u8]) -> Vec<String> {
     let read = read(bytes, SEQUENCE).expect("the file reads");

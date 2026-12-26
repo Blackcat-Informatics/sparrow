@@ -177,8 +177,9 @@ is published to crates.io only by this workflow, never by a direct `cargo publis
 The workflow authenticates to crates.io with trusted publishing and holds no
 registry token. Each published crate needs a trusted publisher on crates.io for
 this repository and the workflow file `release.yaml`. Its environment may be
-blank or `crates-io`, the environment the publish job runs in. Add required
-reviewers to that GitHub environment to gate publication.
+blank or `crates-io`, the environment the publish job runs in. That environment
+requires no approval: a pushed release tag publishes as soon as its lanes pass,
+so push one only for an authorized release.
 
 ## Conduct and security
 
