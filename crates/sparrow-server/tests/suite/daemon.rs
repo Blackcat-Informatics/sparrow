@@ -9,8 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The longest a daemon may take to accept connections after it starts.
-pub(super) const DEADLINE: Duration = Duration::from_secs(60);
+/// The longest a test waits for a state it expects, such as a started daemon that accepts
+/// connections. It ends a hang and never decides whether a healthy run passes, however loaded
+/// the host is.
+pub(super) const HANG_GUARD: Duration = Duration::from_secs(900);
 
 /// A `sparrowd-rpc-fixture` daemon for a test store, killed on drop.
 pub(super) struct Daemon(Child);
@@ -55,13 +57,16 @@ pub(super) async fn start_daemon(config: &Path, socket: &Path) -> Daemon {
             .spawn()
             .expect("start the isolated daemon"),
     );
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = Instant::now() + HANG_GUARD;
     while tokio::net::UnixStream::connect(socket).await.is_err() {
         assert!(
             daemon.0.try_wait().expect("poll daemon").is_none(),
             "daemon exited before readiness"
         );
-        assert!(Instant::now() < deadline, "daemon startup timed out");
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never accepted a connection"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     daemon

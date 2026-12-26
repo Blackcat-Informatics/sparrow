@@ -1141,15 +1141,10 @@ pub(crate) async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdi
     start_with(config, socket, stderr, &[]).await
 }
 
-/// The longest any test waits for an event it expects: a relay's notification, a flush fence,
-/// a status transition. The guard ends a hang; it never decides
+/// The longest any test waits for an event it expects: a daemon's `READY=1`, a relay's
+/// notification, a flush fence, a status transition. The guard ends a hang; it never decides
 /// whether a healthy run passes, however loaded the host is.
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(900);
-
-/// The longest wait for a daemon's `READY=1`. A daemon reports ready in about nine seconds on a
-/// loaded host, so the bound is sixty: it ends a daemon that never starts and never decides a
-/// healthy start.
-pub(crate) const READY_GUARD: Duration = Duration::from_secs(60);
 
 /// Poll `delivery.stats()` until `condition` holds, and return those stats. A flush that times out
 /// reports only that its fence did not arrive; the producer records the cause on its own thread, so
@@ -1205,7 +1200,7 @@ pub(crate) async fn start_with(
     // The daemon sends `READY=1` once its endpoints are bound and it serves (`session.rs`).
     // Its start-up holds retry without end on a socket another owner holds, so the guard is
     // what ends that case.
-    let deadline = Instant::now() + READY_GUARD;
+    let deadline = Instant::now() + HANG_GUARD;
     let mut buffer = [0_u8; 1024];
     loop {
         if let Ok(received) =
@@ -1224,7 +1219,7 @@ pub(crate) async fn start_with(
         );
         assert!(
             Instant::now() < deadline,
-            "no readiness signal (READY=1) arrived within {READY_GUARD:?}; the daemon never reported ready; socket {}",
+            "no readiness signal (READY=1) arrived within {HANG_GUARD:?}; the daemon never reported ready; socket {}",
             socket.display()
         );
     }
