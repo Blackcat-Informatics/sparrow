@@ -483,19 +483,29 @@ python3 -I tools/compare-source.py --cli "sudo /usr/local/bin/sparrow" \
     --log /path/to/worker.log --from 2026-01-02T03:04:05Z --max-events 40
 ```
 
-It reads the events received from `--from` on, byte for byte, renders each as the console line and
-compares both sides for whole seconds. The window lasts `--minutes`, by default ten, and must have
-ended one minute before. The command writes nothing to the store.
+It reads the events received from `--from` on, byte for byte, renders each as the client writes it
+to the console and compares both sides for whole seconds. The window lasts `--minutes`, by default
+ten. The command writes nothing to the store.
 
-Each event costs the read of a segment, so the command reads at most `--max-events`. When the
-window holds more, the comparison ends before the second of the last event read. The output names
-the seconds compared, the counts of both sides and the lines that only one side holds. For each
-producer process it gives the range of client sequence numbers and how many are missing between.
+An event must reach the store within `--delay` minutes, by default two, and the command runs only
+when this time after the window has passed. After an outage of the store, give the time that the
+delivery from the spool can take: a later event shows as missing from the store.
 
-The log is read from its last 64 MiB, and its lines carry a UTC time of day without a date. Other
-writers can add lines without a time. The command lists these and does not count them as a
-difference. It exits 0 when both sides hold the same lines and at least one, 1 when they differ or
-the store holds none, and 2 when it cannot compare.
+Each event costs one read of its segment file, so the command reads at most `--max-events`. When
+the store holds more, the comparison ends `--delay` minutes before the receipt of the last event read.
+The output names the seconds compared, the counts of both sides and the lines that only one side
+holds. For each producer process it gives the range of client sequence numbers read and how many
+are missing between.
+
+A log line carries a UTC time of day without a date. The command takes the date from the last write
+to the file, so give it the file the producer writes and not a later copy. The time between two
+event lines, and between the last one and the last write, must be less than 23 hours 59 minutes. At
+most the last 64 MiB are read, and they must start before the window.
+
+Lines that do not have the form of an event line, such as printed text or lines of other writers,
+are counted and not compared. The command exits 0 when both sides hold the
+same event lines and at least one, 1 when they differ or the store holds none, and 2 when it cannot
+compare.
 
 ## Recovery qualification
 
