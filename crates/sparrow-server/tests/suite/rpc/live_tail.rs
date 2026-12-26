@@ -332,7 +332,7 @@ async fn ending_a_follow_with_a_stalled_callback_releases_it() {
 /// when the follow takes its gap, and stay in the total after the follow ends without ever
 /// taking it.
 ///
-/// The callback holds the first delivery and the follow's room is two records, so a burst of
+/// The callback holds the first batch and the follow's room is two records, so a burst of
 /// five is dropped while the forwarder cannot take the gap. The count is at least five: more
 /// when the forwarder had not yet taken a held flush, which only adds to what was dropped.
 #[tokio::test(flavor = "current_thread")]
@@ -346,11 +346,15 @@ async fn a_stalled_follows_losses_reach_status_before_and_after_it_ends() {
                 daemon.ingest(&format!("held-{index}"), "app", line).await;
             }
             // A held flush the forwarder had not taken before the next one landed is dropped and
-            // reported as a gap ahead of the batch; the batch then carries what remained.
+            // reported as a gap ahead of the batch; the batch then carries what remained. The
+            // callback returns from such a gap, so the delivery it holds is the batch.
             let mut gapped = 0;
             loop {
                 match next(&mut deliveries).await {
-                    Seen::Gap { dropped, .. } => gapped += dropped,
+                    Seen::Gap { dropped, .. } => {
+                        gapped += dropped;
+                        hold.add_permits(1);
+                    }
                     Seen::Batch(_) => break,
                     Seen::Ended(error) => panic!("the follow ended before a batch: {error}"),
                 }
