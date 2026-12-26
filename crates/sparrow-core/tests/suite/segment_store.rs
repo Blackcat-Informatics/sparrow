@@ -17,14 +17,16 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
 };
 
 use sparrow_core::{
     Clock, SegmentSequence, SegmentSource, SegmentStore, StoreBatch, StoreConfig, format::Format,
     read_segment,
 };
-use sparrow_test_support::{clock::wall_millis, deadline::try_run_within};
+use sparrow_test_support::{
+    clock::wall_millis,
+    deadline::{HANG_GUARD, try_run_within},
+};
 
 const TEST: &str = "acknowledged_records_survive_a_sigkill";
 const CHILD_DIR: &str = "SPARROW_TEST_STORE_KILL_DIR";
@@ -33,8 +35,6 @@ const REQUEST_RECORDS: u64 = 20;
 /// The child's segments hold three requests each, so the receipts span rolls.
 const SEGMENT_RECORDS: u64 = 60;
 const KILL_AFTER_RECEIPTS: usize = 12;
-/// A hang detector for the wait on the child's receipts, not an expected duration.
-const HANG_DEADLINE: Duration = Duration::from_secs(120);
 
 struct WallClock;
 
@@ -189,7 +189,7 @@ fn acknowledged_records_survive_a_sigkill() {
     let collected = try_run_within(
         TEST,
         "the child to print receipts that span a roll",
-        HANG_DEADLINE,
+        HANG_GUARD,
         move || {
             let mut seen: Vec<Receipt> = Vec::new();
             while let Ok(receipt) = receiver.recv() {

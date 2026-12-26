@@ -19,11 +19,6 @@ const HOUR: u64 = 60 * 60 * 1000;
 /// A syntactically valid future identity outside all allocated writer families.
 const UNKNOWN_WRITER_FORMAT: &[u8] = b"sparrow.store/4294967295";
 
-/// Hang deadline for the two load-sensitive event-driven tests. The slowest measured
-/// run was 44.41 s (sigkill test under load 33-43, .stage/flaky-tests/s1.log), so five
-/// minutes is about seven times that. It fires only on a hang, never on the passing path.
-const HANG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
-
 #[test]
 fn native_log_time_profiles_preserve_byte_ranges_event_order_and_immutable_history() {
     use sparrow_core::{EventInterval, EventTime, LogTimeCapture, RecordQuery, TimeRepresentation};
@@ -5367,7 +5362,7 @@ fn pressure_recovers_real_native_bytes_and_retries_without_ballast_removal() {
     sparrow_test_support::deadline::run_within(
         "pressure_recovers_real_native_bytes_and_retries_without_ballast_removal",
         "native flush, compaction or reclamation to lower physical bytes under pressure",
-        HANG_DEADLINE,
+        sparrow_test_support::deadline::HANG_GUARD,
         pressure_recovers_real_native_bytes_body,
     );
 }
@@ -11376,7 +11371,7 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
     let ready = sparrow_test_support::deadline::try_run_within(
         "streaming_journal_recovers_after_owned_writer_sigkill",
         "the child writer to print SPARROW_IMPORT_READY after Store::open, import_begin and import_append",
-        HANG_DEADLINE,
+        sparrow_test_support::deadline::HANG_GUARD,
         move || receiver.recv(),
     )
     .unwrap_or_else(|hang| {
@@ -11398,7 +11393,7 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
     sparrow_test_support::deadline::run_within(
         "streaming_journal_recovers_after_owned_writer_sigkill",
         "recovery Store::open, import_begin, import_append and import_seal after the writer was killed",
-        HANG_DEADLINE,
+        sparrow_test_support::deadline::HANG_GUARD,
         move || {
             let store = Store::open(dir.path(), config()).unwrap();
             let journal = store

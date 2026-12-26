@@ -3,6 +3,7 @@
 
 //! Bounded coordination of an owned child stopped inside a test-only checkpoint.
 
+use crate::deadline::HANG_GUARD;
 use std::{
     fs,
     io::{self, Write},
@@ -63,12 +64,6 @@ impl Drop for OwnedChild {
         }
     }
 }
-
-/// The longest wait for a checkpoint marker. This is a hang guard, not a condition under
-/// test: it ends only a child that neither writes its marker nor exits, and a child that
-/// is merely slow under host load is never failed by it. Its value matches the daemon
-/// readiness guard of the server RPC tests.
-const HANG_GUARD: Duration = Duration::from_secs(900);
 
 /// Kill and reap this owned child after its complete checkpoint marker appears.
 ///
