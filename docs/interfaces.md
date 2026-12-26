@@ -4912,6 +4912,8 @@ half-open original artifact receipt interval, plus `cursor`, `page_size` and
 `scan_budget`. CLI uses `--source`, `--received-from`, `--received-before`,
 `--cursor`, `--page-size` and `--scan-budget`; MCP uses their snake-case names and
 required `store_id`. RPC requests declare the current discovered schema.
+An instance with a segment store keeps no artifact catalog and refuses the call with
+`UNSUPPORTED`. `sourcesList`, `recordsSearch` and `payloadLookup` answer there.
 
 Pages use the shared `CatalogReadReceipt` with fixed store/snapshot/as-of,
 absolute lease deadline, total items, page position, scan evidence and limits.

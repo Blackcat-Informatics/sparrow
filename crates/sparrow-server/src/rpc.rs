@@ -4301,6 +4301,18 @@ impl wire::sparrow::Server for Rpc {
             );
             return Ok(());
         }
+        if self.store.segment_store().is_some() {
+            // Segment-admitted records have no artifact row, so a page would omit them all.
+            failure(
+                results.get().init_result(),
+                &Error::new(
+                    "UNSUPPORTED",
+                    "a segment store keeps no artifact catalog; list its sources with sourcesList, \
+                     its records with recordsSearch, and find a payload with payloadLookup",
+                ),
+            );
+            return Ok(());
+        }
         for (value, maximum) in [(input.get_source()?, 512), (input.get_cursor()?, 160)] {
             if let wire::optional_text::Value(value) = value.which()?
                 && value?.len() > maximum

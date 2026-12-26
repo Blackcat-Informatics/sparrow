@@ -379,7 +379,8 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
 }
 
 /// INVARIANT: records accepted through the segment route, which leave no database row, are
-/// counted by the source listing and by status, for each source and in total.
+/// counted by the source listing and by status, for each source and in total. The artifact listing
+/// refuses and does not read as an empty store.
 #[tokio::test(flavor = "current_thread")]
 async fn a_segment_store_counts_the_records_it_holds() {
     tokio::task::LocalSet::new()
@@ -431,6 +432,10 @@ async fn a_segment_store_counts_the_records_it_holds() {
             assert_eq!(counts(&next), std::slice::from_ref(&web), "{next:?}");
             let one = cli(&socket, &["sources", store, "--source", "web"]);
             assert_eq!(counts(&one), [web], "{one:?}");
+            // The artifact listing cannot see these records, so it refuses and answers no page.
+            let refusal = cli_failure(socket.to_str().unwrap(), &["artifacts", store]);
+            assert!(refusal.contains("UNSUPPORTED"), "{refusal}");
+            assert!(refusal.contains("recordsSearch"), "{refusal}");
         })
         .await;
 }

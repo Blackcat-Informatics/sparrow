@@ -35,6 +35,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - A whole read of a segment holds each decoded page once. It held a second copy of every
   compressed page, so one 54 MB segment needed 1,976 MB of memory and now needs 1,095 MB.
 - The minimum supported Rust version is 1.101.0.
+- `artifactsList` refuses with `UNSUPPORTED` on an instance with a segment store. It answered an
+  empty page as complete, although the store held records.
 - `deploy/restart.sh` waits until the ingest socket accepts a connection. When the new image does
   not come up, it goes back to the old image of the same schema and exits 3. A daemon that reports
   another store identity is stopped. A daemon that waits for free space, or that can still be
