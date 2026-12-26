@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Checks what deploy/restart.sh leaves behind when the new image does not come up: the old image
-# runs again after a switch within one schema, a refused stop names the state of the unit, the unit is stopped after a crash of a newer schema
-# or when both images fail, a daemon with another store identity is stopped, and a daemon that waits
+# runs again after a switch within one schema, a failed stop names the state of the unit, the unit
+# is stopped after a crash of a newer schema or when both images fail, a daemon with another store identity is stopped, and a daemon that waits
 # for a condition keeps running. It also checks that
 # deploy/check.sh refuses a process that does not run the installed image, and an ingest socket that
 # takes no connection. A stub systemctl and stub images stand in for the service, so it runs
@@ -147,7 +147,7 @@ expect "a unit stopped before" 1 inactive schema7-good schema7-older --rev crash
 begin unclean; expect "an old daemon that does not stop cleanly" 1 inactive schema7-unclean schema7-older --rev next
 [[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that does not stop cleanly: an image was started"
 begin stuck; expect "an old daemon that systemd does not stop" 1 active schema7-stuck schema7-older --rev next
-[[ $(tail -n 1 "$work/out") == *'refused to stop'*'the unit is active' ]] || fail "an old daemon that systemd does not stop: the state is not named"
+[[ $(tail -n 1 "$work/out") == *'could not stop'*'the unit is active' ]] || fail "an old daemon that systemd does not stop: the state is not named"
 [[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that systemd does not stop: an image was started"
 begin good; expect "another store identity" 1 inactive schema7-other schema7-good --rev other
 [[ $(grep -c '^start' "$work/calls") == 2 ]] || fail "another store identity: a further image was started"

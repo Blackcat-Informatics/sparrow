@@ -224,7 +224,7 @@ select_current() {
 # The unit's ActiveState. is-active's exit status is 0 only for "active", so gating on it treats a
 # unit that is starting, stopping or between automatic restarts as stopped.
 unit_state() {
-    "${SYSTEMCTL[@]}" show -p ActiveState --value "$SPARROW_UNIT"
+    "${SYSTEMCTL[@]}" show -p ActiveState --value "$SPARROW_UNIT" || echo unknown
 }
 
 # Refuse unless the unit is settled, active or stopped: switching image links under a unit that is
@@ -306,11 +306,11 @@ wait_ready() {
     die "$SPARROW_UNIT did not answer status within ${READY_SECONDS}s (a full disk makes it wait: see RECOVERY.md)"
 }
 
-# Stop the daemon through its SIGINT drain and report what it still held. When systemd refuses the
-# stop, the last line names the state the unit is left in, and the exit status is 1.
+# Stop the daemon through its SIGINT drain and report what it still held. When the stop
+# fails, the last line names the state the unit is left in, and the exit status is 1.
 drain_stop() {
     local socket main
-    local -r STOP_REFUSED="systemd refused to stop $SPARROW_UNIT, and nothing was started; the unit is"
+    local -r STOP_FAILED="systemctl could not stop $SPARROW_UNIT, and nothing was started; the unit is"
     socket=$(config_value socket_path)
     local state
     state=$("${SYSTEMCTL[@]}" is-active "$SPARROW_UNIT" || true)
@@ -321,7 +321,7 @@ drain_stop() {
             return 0 ;;
         *)
             # Activating covers a restart loop: stopping cancels the pending restart.
-            "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || die "$STOP_REFUSED $(unit_state)"
+            "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || die "$STOP_FAILED $(unit_state)"
             note "$SPARROW_UNIT was $state (no drain: the daemon was not serving); stopped"
             return 0 ;;
     esac
@@ -334,7 +334,7 @@ for w in json.load(open(sys.argv[1]))["consume_watches"]:
         note "status unavailable before stop; stopping anyway"
     fi
     main=$("${SYSTEMCTL[@]}" show -p MainPID --value "$SPARROW_UNIT")
-    "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || die "$STOP_REFUSED $(unit_state)"
+    "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || die "$STOP_FAILED $(unit_state)"
     if [[ $("${SYSTEMCTL[@]}" show -p Result --value "$SPARROW_UNIT") != success ]]; then
         "${SYSTEMCTL[@]}" status --no-pager --lines=20 "$SPARROW_UNIT" >&2 || true
         die "$SPARROW_UNIT did not stop cleanly (pid $main) and is $(unit_state); read RECOVERY.md before starting it"
