@@ -28,6 +28,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- A search of a segment store decodes only the pages of the sources and the receipt interval it
+  selects, one at a time. On four segments that hold 3.8 GB of text its peak memory falls from
+  about 1.7 GB to 157 MB, and a search for one source takes less than half the time. A search need
+  not report damage in the bytes of a page it leaves out.
+- A whole read of a segment holds each decoded page once. It held a second copy of every
+  compressed page, so one 54 MB segment needed 1,976 MB of memory and now needs 1,095 MB.
 - The minimum supported Rust version is 1.101.0.
 - `artifactsList` refuses with `UNSUPPORTED` on an instance with a segment store. It answered an
   empty page as complete, although the store held records.

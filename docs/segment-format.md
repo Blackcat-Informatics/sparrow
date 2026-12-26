@@ -86,7 +86,8 @@ labels in `sparrow_core::format`, which the ingestion path parses through.
   usable parity once a later ordinary frame follows it. A file cut before a cadence
   commit or a parity frame has no later frame that is owed one, so it reads as its
   prefix, including a cut at any byte inside a parity frame. A file with a later
-  frame and the commit or the parity missing or damaged is refused.
+  frame and the commit or the parity missing or damaged is refused. A search need not
+  refuse a file for a missing commit or parity frame.
 - Creating a segment writes the header to the file, syncs the file and then syncs
   the directory. A created segment is never an empty file.
 
@@ -133,13 +134,11 @@ page as one whole `Blob` frame, so a page is one GTS unit at any bound.
 | 262,144 | 25 | 813,497 |
 | 1,048,576 | 7 | 748,435 |
 
-The reader decodes the whole file for any read, so a read's cost follows the file
-and not the page. The cost does not depend on the bound, and the smaller file is
-the gain. A rolled shard is up to 64 MiB, and a whole-file decode of it costs in
-proportion to its size; that scaling is an inference, not a measurement at shard
-size. A tail or substring read therefore decodes the whole shard until the
-`string_index` filter lets a search read only candidate units. The index is what
-bounds that cost.
+A whole read decodes every page, so its cost follows the decoded text of the file and
+does not depend on the bound; the smaller file is the gain. A search reads the file and its
+rows and decodes the pages of the sources and the receipt interval it selects. Within them a
+substring search decodes every page until the `string_index` filter lets it read only
+candidate units.
 
 A flush shorter than the bound writes shorter pages, so the bound caps a page and
 does not fill one. Canonical compaction stores a page longer than 16,384 bytes as

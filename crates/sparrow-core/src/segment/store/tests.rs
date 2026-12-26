@@ -2745,6 +2745,87 @@ fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
     );
 }
 
+/// INVARIANT: a scan decodes only the pages it selects. Damage in the bytes of another page does
+/// not fail it, and damage in a selected page or in the rows that describe the pages does.
+#[test]
+fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
+    let fixture = Fixture::new(config());
+    let of = |label: &str, line: &str| {
+        let bytes = format!("{line}\n").into_bytes();
+        let ends = vec![bytes.len()];
+        let label = SegmentSource::new(label).expect("a valid source");
+        StoreBatch::new(label, Format::Log, bytes, ends)
+    };
+    let receipt = fixture
+        .store
+        .appender()
+        .append(vec![
+            of("source.quiet", "kept"),
+            of("source.loud", "spoiled"),
+            of("source.quiet", "kept too"),
+            of("source.first", "the same"),
+            of("source.second", "the same"),
+        ])
+        .expect("appended");
+    let path = fixture.dir.path().join(seq(&receipt).file_name());
+    let whole = fs::read(&path).expect("the segment");
+    let scan = |selected: Option<&str>| {
+        let mut visited = Vec::new();
+        fixture
+            .store
+            .scan_located(
+                None,
+                &(0..u64::MAX),
+                |held| selected.is_none_or(|selected| selected == held),
+                || Ok(()),
+                |_, record, _| {
+                    visited.push(String::from_utf8(record.bytes.clone()).expect("text"));
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .map(|()| visited)
+            .map_err(|error| error.code)
+    };
+    let copies = |text: &[u8]| -> Vec<usize> {
+        let windows = whole.windows(text.len()).enumerate();
+        windows
+            .filter(|(_, bytes)| *bytes == text)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let spoil_at = |places: &[usize]| {
+        let mut bytes = whole.clone();
+        for at in places {
+            bytes[*at] ^= 1;
+        }
+        fs::write(&path, bytes).expect("the damage");
+    };
+    let spoil = |text: &[u8]| spoil_at(&copies(text)[..1]);
+
+    spoil(b"spoiled");
+    assert_eq!(
+        scan(Some("source.quiet")).expect("the damaged page is not selected"),
+        ["kept\n", "kept too\n"]
+    );
+    assert_eq!(scan(Some("source.loud")), Err("STORAGE_FAILURE"));
+    assert_eq!(scan(None), Err("STORAGE_FAILURE"));
+
+    // Pages with the same bytes are stored once each, and either copy answers for both.
+    let same = copies(b"the same");
+    assert_eq!(same.len(), 2);
+    for one in &same {
+        spoil_at(&[*one]);
+        for source in ["source.first", "source.second"] {
+            assert_eq!(scan(Some(source)).expect("a copy is whole"), ["the same\n"]);
+        }
+    }
+    spoil_at(&same);
+    assert_eq!(scan(Some("source.first")), Err("STORAGE_FAILURE"));
+
+    spoil(b"loud");
+    assert_eq!(scan(Some("source.quiet")), Err("STORAGE_FAILURE"));
+}
+
 /// INVARIANT: a scan whose caller is gone fails with `CANCELLED` and visits no later segment, also
 /// when it has selected no page.
 #[test]
