@@ -67,7 +67,7 @@ jobs:
             exit 1
           fi
           if ! grep -qE "^## ${version//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
-            printf 'error: CHANGELOG.md has no section "## %s - DATE"\n' "$version" >&2
+            printf 'error: CHANGELOG.md has no dated section "## %s - YYYY-MM-DD"\n' "$version" >&2
             exit 1
           fi
           # sparrow-client requires sparrow-limits, so the library comes first. It is published only
