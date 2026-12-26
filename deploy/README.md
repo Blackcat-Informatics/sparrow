@@ -423,8 +423,9 @@ sudo deploy/check.sh
 Run this as the administrator in a new login session, so that the `sparrow` group
 membership from step 3 applies; `sparrow` is on `PATH` through the
 `/usr/local/bin/sparrow` link that `install.sh` made. The first argument after
-`put` is a fresh request ID; keep it if the call must be retried. `check.sh` exits 0 when every check passes: the unit, images,
-socket and store modes, pressure, durability, store identity, each watch's
+`put` is a fresh request ID; keep it if the call must be retried. `check.sh` exits 0 when every
+check passes: the unit, the installed image against the kept one and the running process, a
+connection to the ingest socket, socket and store modes, pressure, durability, store identity, each watch's
 root, the unit's security exposure and AppArmor confinement with no denials.
 Exit 2 means a check needed root.
 
@@ -449,9 +450,26 @@ sudo deploy/restart.sh && sudo deploy/check.sh
 Sparrow keeps no backup of the store, so an upgrade relies on the kept previous image and the
 link swap, and nothing else. `restart.sh` installs and verifies the newest pair while the old
 daemon still runs, records the store identity, stops through the drain, points the links at
-the new pair (the old pair becomes `.previous`), starts, and fails unless the
-store identity is unchanged. `sudo deploy/restart.sh --rev REV` selects another
+the new pair (the old pair becomes `.previous`) and starts. The new daemon must answer
+status within 120 s (`SPARROW_READY_SECONDS`), the ingest socket must accept a connection
+within a further 60 s (`SPARROW_INGEST_SECONDS`), and the store identity must be unchanged.
+`sudo deploy/restart.sh --rev REV` selects another
 kept pair; `sudo deploy/restart.sh --rollback` swaps back to the previous pair.
+
+When the new daemon does not get there, `restart.sh` leaves one of these states and names it in
+its last line. The first row that matches applies:
+
+| Case | State left | Exit |
+| --- | --- | --- |
+| The old daemon does not stop cleanly | The links name the old image, and nothing is started | 1 |
+| The daemon reports another store identity | The unit is stopped, and nothing is started | 1 |
+| The daemon waits for a condition such as free space ([Start waiting](RECOVERY.md#start-waiting)) | The daemon runs, and serves when the condition clears | 1 |
+| `--rollback`, or a restart of the image that already ran | The unit as systemd holds it: the script does not switch again | 1 |
+| The new image has a higher schema, and its daemon runs without serving | The daemon runs: it can still be upgrading the store | 1 |
+| The new image has a higher schema, and its daemon ended | The unit is stopped, and the links name the new image | 1 |
+| The unit was stopped before the restart | The links name the old image, and the unit is stopped | 1 |
+| The old image serves again | The old image runs, and `.previous` names what it named before the switch | 3 |
+| The old image does not come up either | The unit is stopped, and the links name the old image | 1 |
 
 `start.sh` and `restart.sh` require the unit to be active, inactive, or failed
 before installing images. Wait for a transitioning unit to settle before retrying.
