@@ -172,11 +172,27 @@ section headed `## VERSION - DATE` for it. `sparrow-limits` and `sparrow-client`
 are the crates that publish to crates.io; the others set `publish = false`.
 
 To release, merge the version change and the changelog section, then push a tag
-named `vVERSION` on that merge. The `Release` workflow runs the compile and test
-lanes, checks that the tag names the declared version and a changelog section,
-publishes `sparrow-limits` and then `sparrow-client`, and creates the GitHub
-release from the changelog section. The tag is the only publish path: a crate
-is published to crates.io only by this workflow, never by a direct `cargo publish`.
+named `vVERSION` on that merge. The tag is the only publish path: a crate is
+published to crates.io only by the `Release` workflow, never by a direct
+`cargo publish`. The workflow does this in order and stops at the first failure:
+
+1. It requires the tagged commit to be on main, and the tag to name the version
+   `sparrow-client` declares and a changelog section.
+2. It runs the compile and test lanes.
+3. It packages `sparrow-client`, and `sparrow-limits` when the tag names its
+   version too, once, with the Rust version that `Cargo.toml` declares as
+   `rust-version`. It attests the files with build provenance.
+4. It packages again in the publishing job and requires the attested bytes. It
+   uploads each crate that crates.io lacks, `sparrow-limits` first, and stops
+   when crates.io holds the version with other contents.
+5. It requires crates.io to state and serve the attested digests
+   (`tools/release-registry.sh`).
+6. It creates the GitHub release from the changelog section. The release carries
+   no files. An existing release must hold the same text.
+
+After a failure, run the failed jobs again: finished uploads are recognized by
+their digest and left alone. Check a published crate against its attestation with
+`gh attestation verify FILE --repo Blackcat-Informatics/sparrow`.
 
 The workflow authenticates to crates.io with trusted publishing and holds no
 registry token. Each published crate needs a trusted publisher on crates.io for
@@ -184,6 +200,15 @@ this repository and the workflow file `release.yaml`. Its environment may be
 blank or `crates-io`, the environment the publish job runs in. That environment
 requires no approval: a pushed release tag publishes as soon as its lanes pass,
 so push one only for an authorized release.
+
+## Contributor License Agreement
+
+Contributions are accepted under the Blackcat Informatics® Inc. Individual
+Contributor License Agreement:
+https://gist.github.com/paudley/9dc0e45e79ad668b4c74b6c55a93e710
+
+CLA Assistant asks for your signature on your first pull request. One
+signature covers every Blackcat Informatics® repository that refers to it.
 
 ## Conduct and security
 
