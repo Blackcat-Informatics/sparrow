@@ -468,6 +468,96 @@ fn a_scan_of_every_page_agrees_with_the_whole_read_on_any_damage() {
     }
 }
 
+/// INVARIANT: the check of a segment gives what the whole read gives for a segment with any one
+/// byte changed and for a segment cut at any byte: the same pages, records, trailing bytes and
+/// unnamed blobs, or the same refusal. A whole or cut segment is checked page by page, without the
+/// whole read.
+#[test]
+fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    append(&mut writer, 1, &["first", "second"]).expect("a healthy flush");
+    append(&mut writer, 2, &["third"]).expect("a healthy flush");
+    writer.close().expect("a clean close");
+    let bytes = file_bytes(dir.path());
+
+    let header = super::reader::live_header().expect("a header").len();
+    assert_eq!(checked(&bytes).expect("the segment is sound").records, 3);
+    for at in 0..=bytes.len() {
+        let cut = &bytes[..at];
+        assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
+        let mut grown = cut.to_vec();
+        grown.resize(at + 64, 0);
+        assert_eq!(checked(&grown), read_whole(&grown), "zero bytes from {at}");
+        if at >= header {
+            assert!(
+                super::scan::is_paged(cut),
+                "cut at {at} needs the whole read"
+            );
+        }
+    }
+    for at in 0..bytes.len() {
+        for change in [0x01, 0x02, 0x80, 0xff] {
+            let mut changed = bytes.clone();
+            changed[at] ^= change;
+            if at < header {
+                let header = &changed[..header];
+                assert_eq!(checked(header), read_whole(header), "header byte {at}");
+            }
+            assert_eq!(
+                checked(&changed),
+                read_whole(&changed),
+                "byte {at} changed by {change:#x}"
+            );
+        }
+    }
+}
+
+/// INVARIANT: a segment long enough to hold a parity frame is checked page by page, whole and cut.
+#[test]
+fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut writer, _faults) = writer_in(dir.path());
+    // Text that compression cannot bring below the 4 MiB after which the writer emits parity.
+    let mut state = 1_u64;
+    let text = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        format!("{state:016x}")
+    })
+    .take(600_000)
+    .collect::<String>();
+    append(&mut writer, 1, &[&text]).expect("a healthy flush");
+    append(&mut writer, 2, &["last"]).expect("a healthy flush");
+    writer.close().expect("a clean close");
+    let bytes = file_bytes(dir.path());
+    assert!(bytes.len() > 4 << 20, "{} bytes", bytes.len());
+    for part in [&bytes[..], &bytes[..bytes.len() - 5]] {
+        assert!(super::scan::is_paged(part), "{} bytes", part.len());
+        assert_eq!(checked(part), read_whole(part), "{} bytes", part.len());
+    }
+}
+
+/// What the whole read of `bytes` gives, in the form of the paged check.
+fn read_whole(bytes: &[u8]) -> Result<super::scan::Checked, String> {
+    read(bytes, SEQUENCE)
+        .map(|segment| super::scan::Checked {
+            pages: segment.pages.len(),
+            records: segment.records(),
+            least_received_ms: segment.least_received_ms,
+            greatest_received_ms: segment.greatest_received_ms,
+            trailing_bytes: segment.end.trailing_bytes,
+            unnamed_blobs: segment.end.unnamed_blobs,
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// What the paged check of `bytes` gives.
+fn checked(bytes: &[u8]) -> Result<super::scan::Checked, String> {
+    super::scan::check(bytes, SEQUENCE).map_err(|error| error.to_string())
+}
+
 /// The records of the file bytes, as text.
 fn records_of(bytes: &[u8]) -> Vec<String> {
     let read = read(bytes, SEQUENCE).expect("the file reads");

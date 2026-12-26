@@ -3,17 +3,26 @@
 
 //! The reader of one segment file that decodes only the pages its caller asks for.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use purrdf::gts::v2::{
-    DefinitionFindings, FormedBudget, FrameEnvelope, FrameField, FrameType, Header, Item, ItemKind,
-    LinkState, PayloadBudget, PayloadCapacity, PayloadState, RdfFold, ReadCapacity, RowFindings,
-    SegmentDictionary, SegmentVerifier, ValueStore,
+    DefinitionFindings, FileEnd, FormedBudget, FrameEnvelope, FrameField, FrameType, Header, Item,
+    ItemKind, LinkState, PayloadBudget, PayloadCapacity, PayloadState, RdfFold, ReadCapacity,
+    RowFindings, SegmentDictionary, SegmentVerifier, ValueStore,
+    forward::{
+        Event, FrameFindings, FrameFold, FrameFoldChange, FrameFoldResult, PointChange,
+        ResultCursor, Stream, Tail,
+    },
 };
 
 use super::{
     error::{PageFault, SegmentDamage, SegmentError},
-    reader::{Digest, Envelope, SegmentPage, envelopes_of, whole, without_zero_tail},
+    reader::{
+        Digest, Envelope, SegmentPage, envelopes_of, live_header, read, whole, without_zero_tail,
+    },
     types::SegmentSequence,
 };
 
@@ -33,7 +42,20 @@ pub(super) struct Blobs<'a> {
     registry: std::num::NonZeroU64,
 }
 
-impl Blobs<'_> {
+impl<'a> Blobs<'a> {
+    /// The blobs a walk found, still encoded.
+    fn of(stored: Stored<'a>) -> Self {
+        Self {
+            blobs: stored
+                .blobs
+                .into_iter()
+                .map(|(digest, frames)| (digest, Blob::Stored(frames)))
+                .collect(),
+            capacity: ReadCapacity::default().payload,
+            registry: stored.registry,
+        }
+    }
+
     /// Decode the page `number` that `envelope` describes.
     ///
     /// # Errors
@@ -99,7 +121,6 @@ pub(super) fn open(
     bytes: &[u8],
     sequence: SegmentSequence,
 ) -> Result<(Vec<Envelope>, Blobs<'_>), SegmentError> {
-    let capacity = ReadCapacity::default().payload;
     if let Some(stored) = stored(without_zero_tail(bytes)) {
         let envelopes = envelopes_of(&stored.rdf, sequence)?;
         for (number, envelope) in (0_u64..).zip(&envelopes) {
@@ -107,19 +128,7 @@ pub(super) fn open(
                 return Err(no_blob(number));
             }
         }
-        let blobs = stored
-            .blobs
-            .into_iter()
-            .map(|(digest, frames)| (digest, Blob::Stored(frames)))
-            .collect();
-        return Ok((
-            envelopes,
-            Blobs {
-                blobs,
-                capacity,
-                registry: stored.registry,
-            },
-        ));
+        return Ok((envelopes, Blobs::of(stored)));
     }
     let whole = whole(bytes, sequence)?;
     let blobs = whole
@@ -131,10 +140,189 @@ pub(super) fn open(
         whole.envelopes,
         Blobs {
             blobs,
-            capacity,
+            capacity: ReadCapacity::default().payload,
             registry: std::num::NonZeroU64::MIN,
         },
     ))
+}
+
+/// What [`check`] finds in a segment file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Checked {
+    /// The pages of the file.
+    pub(super) pages: usize,
+    /// The records of those pages.
+    pub(super) records: u64,
+    /// The least receipt time of any record in Unix milliseconds, or `None` without a page.
+    pub(super) least_received_ms: Option<u64>,
+    /// The greatest receipt time of any record in Unix milliseconds, or `None` without a page.
+    pub(super) greatest_received_ms: Option<u64>,
+    /// The bytes after the last whole frame, zero bytes at the end of the file included.
+    pub(super) trailing_bytes: usize,
+    /// The blobs that no page names: units whose envelope was cut.
+    pub(super) unnamed_blobs: u64,
+}
+
+/// Check a segment file as [`read`] does and hold no page after it is checked.
+///
+/// The memory this takes follows the length of the file and the number of its records, not the
+/// decoded size of its pages. Only a file that [`paged`] finds sound is checked that way. Any
+/// other is left to [`read`], which holds the decoded pages and names the damage.
+///
+/// # Errors
+/// As [`read`].
+pub(super) fn check(bytes: &[u8], sequence: SegmentSequence) -> Result<Checked, SegmentError> {
+    let Some((body, stored)) = paged(bytes) else {
+        let segment = read(bytes, sequence)?;
+        return Ok(Checked {
+            pages: segment.pages.len(),
+            records: segment.records(),
+            least_received_ms: segment.least_received_ms,
+            greatest_received_ms: segment.greatest_received_ms,
+            trailing_bytes: segment.end.trailing_bytes,
+            unnamed_blobs: segment.end.unnamed_blobs,
+        });
+    };
+    let envelopes = envelopes_of(&stored.rdf, sequence)?;
+    let mut unnamed = stored.blobs.keys().copied().collect::<HashSet<_>>();
+    let blobs = Blobs::of(stored);
+    let pages = envelopes.len();
+    let least_received_ms = envelopes.iter().map(|page| page.received_ms.0).min();
+    let greatest_received_ms = envelopes.iter().map(|page| page.received_ms.1).max();
+    let mut records = 0_u64;
+    for (number, envelope) in (0_u64..).zip(envelopes) {
+        unnamed.remove(&envelope.digest);
+        records = records.saturating_add(blobs.page(number, envelope)?.record_count());
+    }
+    Ok(Checked {
+        pages,
+        records,
+        least_received_ms,
+        greatest_received_ms,
+        trailing_bytes: bytes.len() - body.len(),
+        unnamed_blobs: u64::try_from(unnamed.len()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Whether [`check`] checks `bytes` page by page, without the whole read.
+#[cfg(test)]
+pub(super) fn is_paged(bytes: &[u8]) -> bool {
+    paged(bytes).is_some()
+}
+
+/// The whole frames of a file with the header the writer emits, in which PurRDF's forward reader
+/// finds one segment of verified frames that is at most cut at its end.
+fn paged(bytes: &[u8]) -> Option<(&[u8], Stored<'_>)> {
+    if !bytes.starts_with(&live_header().ok()?) {
+        return None;
+    }
+    let body = without_zero_tail(bytes);
+    let end = frames_end(body)?;
+    let (frames, cut) = body.split_at_checked(end)?;
+    // A damaged length makes a frame claim the frames after it, which reads as a cut. The whole
+    // read finds that by the next parity frame, so a file with a frame in the cut part is its.
+    if holds_frame(cut) {
+        return None;
+    }
+    Some((frames, stored(frames)?))
+}
+
+/// The first bytes of a frame and of an item that reopens a damaged file: the head of an array of
+/// 11 fields and the kind of the item.
+const FRAME_HEADS: [&[u8]; 2] = [&[0x8b, 0x02], &[0x8b, 0x05]];
+
+/// Whether a complete frame, or an item that reopens a file, starts at any byte of `bytes`.
+fn holds_frame(bytes: &[u8]) -> bool {
+    (0..bytes.len())
+        .filter_map(|at| bytes.get(at..))
+        .filter(|rest| FRAME_HEADS.iter().any(|head| rest.starts_with(head)))
+        .any(|rest| matches!(Item::first(rest), Ok(Some(_))))
+}
+
+/// The bytes given to the forward reader at a time.
+const FORWARD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Where the last whole frame of `body` ends, when the forward reader finds one segment of
+/// whole, verified frames that is at most cut at its end, and nothing else to report.
+fn frames_end(body: &[u8]) -> Option<usize> {
+    let mut stream = Stream::new(ReadCapacity::default());
+    let mut sound = true;
+    for chunk in body.chunks(FORWARD_CHUNK_BYTES) {
+        stream
+            .feed(chunk, |event| sound = sound && is_sound(&event))
+            .ok()?;
+        if !sound {
+            return None;
+        }
+    }
+    let end = stream
+        .result_delta(true, &mut ResultCursor::default(), |change| {
+            sound = sound
+                && match change {
+                    FrameFoldChange::Set(frame) => folds(frame),
+                    _ => false,
+                };
+        })
+        .ok()?;
+    if end.items().next().is_some() {
+        return None;
+    }
+    let mut torn = 0;
+    let mut left_out = 0;
+    for change in end.iter() {
+        match change {
+            PointChange::Tail(Some(Tail::Torn { length, .. })) => torn = length,
+            PointChange::LeftOut(count) => left_out = count,
+            PointChange::FileEnd(
+                FileEnd::Torn | FileEnd::NoCommit | FileEnd::AfterCommit | FileEnd::AtValidCommit,
+            )
+            | PointChange::SegmentCount(1)
+            | PointChange::Tail(None)
+            | PointChange::DamageBeforeFailure(None)
+            | PointChange::EndRecovery(None)
+            | PointChange::SegmentRecoveryRefusal(None)
+            | PointChange::End(_)
+            | PointChange::Visibility(_)
+            | PointChange::Position(_)
+            | PointChange::SegmentEnd(_)
+            | PointChange::CommittedFrames(_)
+            | PointChange::UnprotectedTail(_)
+            | PointChange::UncommittedTail { .. }
+            | PointChange::Authentication(_)
+            | PointChange::Storage(_)
+            | PointChange::ProjectedStorage { .. } => {}
+            _ => return None,
+        }
+    }
+    if !sound || left_out != u64::from(torn != 0) {
+        return None;
+    }
+    body.len().checked_sub(usize::try_from(torn).ok()?)
+}
+
+/// Whether `event` belongs to a whole segment of the writer.
+fn is_sound(event: &Event<'_>) -> bool {
+    match event {
+        Event::Frame { link, commit, .. } => {
+            link.state != LinkState::Broken && commit.is_none_or(|commit| commit.valid)
+        }
+        Event::Fold(frame) => folds(frame),
+        Event::Opener(_)
+        | Event::Provisional { .. }
+        | Event::Content { .. }
+        | Event::Arrival(..)
+        | Event::Identifier(..) => true,
+        _ => false,
+    }
+}
+
+/// Whether the frame passed every check and nothing was found in it.
+fn folds(frame: &FrameFoldResult) -> bool {
+    matches!(frame.state, FrameFold::Folded | FrameFold::NotContent)
+        && frame.checks.link != LinkState::Broken
+        && frame.checks.commit.is_none_or(|commit| commit.valid)
+        && frame.findings == FrameFindings::default()
+        && frame.skipped_rebuilds().is_empty()
 }
 
 /// The rows of a segment and the frames of its pages.

@@ -599,23 +599,11 @@ fn a_changed_byte_never_reads_as_other_records() {
 }
 
 /// A changed byte in a parity frame fails the stream profile check, and the reader
-/// refuses the file although every record is intact. So does a search.
+/// refuses the file although every record is intact. So do a search and a start.
 #[test]
 fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     let dir = tempfile::tempdir().unwrap();
-    let mut writer = SegmentWriter::create(dir.path(), SEQUENCE).unwrap();
-    let source = SegmentSource::new("s").unwrap();
-    // Bytes that compression does not shrink, so the record's frame and the parity
-    // after it keep their size.
-    let mut state = 1_u64;
-    let record: Vec<u8> = std::iter::repeat_with(|| splitmix64_next(&mut state).to_le_bytes())
-        .flatten()
-        .take(5_000_000)
-        .collect();
-    let ends = [record.len()];
-    let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);
-    writer.append(&[batch]).unwrap();
-    writer.close().unwrap();
+    write_a_record_and_its_parity(dir.path());
     let path = dir.path().join(SEQUENCE.file_name());
     let mut bytes = std::fs::read(&path).unwrap();
     assert!(read_segment(&bytes, SEQUENCE).is_ok());
@@ -646,4 +634,59 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     // A search that selects no page refuses the file too.
     std::fs::write(&path, &bytes).unwrap();
     assert_eq!(search().unwrap_err().code, "STORAGE_FAILURE");
+    drop(store);
+    refused_start(dir.path(), &bytes, "profile");
+}
+
+/// A frame whose damaged length claims the bytes after it reads as a cut file until the parity
+/// frame behind it is found. A start refuses the file and leaves it as it is; a recovery of a
+/// torn tail would drop the record.
+#[test]
+fn a_damaged_length_before_a_parity_frame_refuses_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    write_a_record_and_its_parity(dir.path());
+    let path = dir.path().join(SEQUENCE.file_name());
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The head of the byte string that holds the record's 5,000,000 bytes.
+    let head = [0x5a, 0x00, 0x4c, 0x4b, 0x40];
+    let at = bytes.windows(5).position(|window| window == head).unwrap();
+    bytes[at + 1] = 0x01;
+    assert_eq!(
+        damage_of(&bytes),
+        SegmentDamage::ParityRecovered { count: 1 }
+    );
+    std::fs::write(&path, &bytes).unwrap();
+    refused_start(dir.path(), &bytes, "parity");
+}
+
+/// Write a segment of one record over 4 MiB, after which the writer emits parity.
+fn write_a_record_and_its_parity(dir: &std::path::Path) {
+    let mut writer = SegmentWriter::create(dir, SEQUENCE).unwrap();
+    let source = SegmentSource::new("s").unwrap();
+    // Bytes that compression does not shrink, so the record's frame and the parity
+    // after it keep their size.
+    let mut state = 1_u64;
+    let record: Vec<u8> = std::iter::repeat_with(|| splitmix64_next(&mut state).to_le_bytes())
+        .flatten()
+        .take(5_000_000)
+        .collect();
+    let ends = [record.len()];
+    let batch = SegmentBatch::new(&source, Format::Opaque, 1, &record, &ends);
+    writer.append(&[batch]).unwrap();
+    writer.close().unwrap();
+}
+
+/// Require that a store does not open on its newest segment `bytes`, for a reason that names
+/// `cause`, and leaves the file as it is.
+fn refused_start(dir: &std::path::Path, bytes: &[u8], cause: &str) {
+    let refused = SegmentStore::open(
+        dir,
+        StoreConfig::default(),
+        std::sync::Arc::new(SystemClock),
+    )
+    .expect_err("the store does not open");
+    assert_eq!(refused.code, "EVIDENCE_UNAVAILABLE");
+    assert!(refused.message.contains(cause), "{}", refused.message);
+    let kept = std::fs::read(dir.join(SEQUENCE.file_name())).unwrap();
+    assert!(kept == bytes, "the file is unchanged");
 }

@@ -209,9 +209,12 @@ sequence still yields a higher sequence.
 
 ## 4. Recovery at open
 
-- `open` reads the segment of the highest sequence with the segment reader. It is the
-  segment that was open when the last store stopped. The next flush creates a new
-  segment of a higher sequence.
+- `open` checks the segment of the highest sequence and decodes its pages one at a
+  time, so the memory it takes does not follow their decoded size. Damage, other than
+  a torn tail, goes to the segment reader, which holds every page and names the damage.
+  A segment that the state file does not describe is read in the same way. The highest
+  segment is the one that was open when the last store stopped. The next flush
+  creates a new segment of a higher sequence.
 - `open` reads each other segment only when the state file does not describe it (section
   4.1). A segment that the state file describes is not read at open.
 - A segment that ends in a torn tail is recovered at open. The tail is a torn frame, a
