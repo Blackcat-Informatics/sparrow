@@ -151,14 +151,20 @@ pub fn bind_failure(error: io::Error) -> Box<dyn Error> {
     }
 }
 
-/// A refused open that no wait clears: `UNSUPPORTED` (format) and `INVALID_ARGUMENT`
-/// (identity, analyzer, lexicon, profile, archive fence, configuration) are permanent. Corruption
-/// and I/O failures (`STORAGE_FAILURE`) are not classified.
+/// A refused open that no wait clears: `UNSUPPORTED` (format), `STORE_MISMATCH` (another store)
+/// and `INVALID_ARGUMENT` (role, analyzer, lexicon, profile, archive fence, configuration) are
+/// permanent. Corruption and I/O failures (`STORAGE_FAILURE`) are not classified, nor is an
+/// expected store that is absent (`NOT_FOUND`), because its mount can still come up.
 #[must_use]
 pub fn open_failure(error: Box<dyn Error>) -> Box<dyn Error> {
     let refused = error
         .downcast_ref::<sparrow_core::Error>()
-        .is_some_and(|error| matches!(error.code, "UNSUPPORTED" | "INVALID_ARGUMENT"));
+        .is_some_and(|error| {
+            matches!(
+                error.code,
+                "UNSUPPORTED" | "STORE_MISMATCH" | "INVALID_ARGUMENT"
+            )
+        });
     if refused { permanent(error) } else { error }
 }
 
@@ -761,6 +767,8 @@ mod tests {
         let core = |code| -> Box<dyn Error> { Box::new(sparrow_core::Error::new(code, "x")) };
         let table: Vec<(&str, Box<dyn Error>, bool)> = vec![
             ("format mismatch", open_failure(core("UNSUPPORTED")), true),
+            ("another store", open_failure(core("STORE_MISMATCH")), true),
+            ("absent store", open_failure(core("NOT_FOUND")), false),
             (
                 "identity, analyzer, lexicon, fence",
                 open_failure(core("INVALID_ARGUMENT")),

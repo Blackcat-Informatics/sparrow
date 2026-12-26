@@ -466,6 +466,7 @@ pub struct OpenOptions {
     free_space: Arc<dyn space::FreeSpace>,
     retirement: eviction::RetirementShare,
     wal: Arc<dyn durability::WalSync>,
+    expected_store: Option<String>,
 }
 
 impl Default for OpenOptions {
@@ -474,11 +475,21 @@ impl Default for OpenOptions {
             free_space: Arc::new(space::Statvfs),
             retirement: eviction::RetirementShare::DEFAULT,
             wal: Arc::new(durability::RocksWal),
+            expected_store: None,
         }
     }
 }
 
 impl OpenOptions {
+    /// Open only the existing store with the identity `id`. A path without a database fails
+    /// with `NOT_FOUND` and stays absent, and another store fails with `STORE_MISMATCH` before
+    /// any of its records changes. Unlike [`Store::reopen`], the open may upgrade the store.
+    #[must_use]
+    pub fn expect_store(mut self, id: &str) -> Self {
+        self.expected_store = Some(id.to_owned());
+        self
+    }
+
     /// Measure the free-space floor with `source`. Every path measures through it.
     #[must_use]
     pub fn free_space(mut self, source: Arc<dyn space::FreeSpace>) -> Self {
@@ -1897,7 +1908,8 @@ impl Store {
                 format!("cannot inspect the database at {}: {error}", path.display()),
             )
         })?;
-        if let Some(expected) = expected_store_id
+        let expected = expected_store_id.or(open.expected_store.as_deref());
+        if let Some(expected) = expected
             && !exists
         {
             return Err(Error::new(
@@ -1920,13 +1932,12 @@ impl Store {
         let mut db = DB::open_cf_descriptors(&options, path, descriptors)?;
         timer.lap("rocksdb");
         let format = writer_format::read(&db)?;
-        let persisted_id =
-            if expected_store_id.is_some() || format.as_deref().is_some_and(is_known_format) {
-                db.get("store_id")?
-            } else {
-                None
-            };
-        if let Some(expected) = expected_store_id
+        let persisted_id = if expected.is_some() || format.as_deref().is_some_and(is_known_format) {
+            db.get("store_id")?
+        } else {
+            None
+        };
+        if let Some(expected) = expected
             && persisted_id.as_deref() != Some(expected.as_bytes())
         {
             let found = persisted_id

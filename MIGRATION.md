@@ -49,6 +49,8 @@ binary cannot perform it. Publication of this guide authorizes no live action.
    [deployment layout](docs/deployment.md#shard-deployment). Restore only
    reviewed configuration and access controls. Start one daemon, verify a
    fresh identity and empty catalogue, and check the CLI and MCP handshake.
+   Set `expected_store_id` in `server.toml` to the fresh identity and restart,
+   so that no later start opens or creates another store.
 4. Establish new collection boundaries at the current journal cursor and
    existing file ends. Exclude already completed files. Start collection at
    those boundaries. Keep unavailable producers disabled until their old

@@ -79,8 +79,17 @@ fn run(
         held_released = pass.held_released,
         files_deleted = pass.files_deleted,
         sources_skipped = pass.sources_skipped,
+        read_failures = pass.read_failures,
         budget_reached = pass.budget_reached,
         "shipping pass finished"
     );
+    if !pass.failed_sources.is_empty() {
+        return Err(format!(
+            "{} read failures in the sources {}; the rest of the pass ran, and the next pass tries them again",
+            pass.read_failures,
+            pass.failed_sources.join(", ")
+        )
+        .into());
+    }
     Ok(())
 }

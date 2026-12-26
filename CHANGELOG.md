@@ -27,9 +27,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   lookup could miss it.
 - `tools/compare-source.py` compares the events of one source in a store with the console log its
   producer wrote, line by line for whole seconds, and exits 1 when they differ.
+- `expected_store_id` in `server.toml` names the one store the daemon opens. A start with an empty
+  `data_dir` or with another store is refused; it creates no store and changes no record. An earlier
+  image refuses a configuration with this key.
 
 ### Changed
 
+- `sparrow-ship-files` goes on with the other files and sources when it cannot read one, and exits
+  nonzero with the names of the sources that failed. It ended the pass there, so the sources after
+  that one were not delivered until the cause was corrected. After a pass that stops at
+  `max_pass_bytes`, the next one starts with the source that is due.
 - A search of a segment store decodes only the pages of the sources and the receipt interval it
   selects, one at a time. On four segments that hold 3.8 GB of text its peak memory falls from
   about 1.7 GB to 157 MB, and a search for one source takes less than half the time. A search need
