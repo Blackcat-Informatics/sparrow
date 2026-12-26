@@ -166,7 +166,9 @@ request identifier, digest or producer attempt, and no index is kept.
   records none, and a lookup by attempt never matches it.
 - **Advisory.** The segment is complete without its sidecar. A flush writes the entries of a
   request before the receipt is returned and issues no sync for them. A sidecar that cannot
-  be created or written is reported in a warning and the request is still accepted. A
+  be created or written is reported in a warning and the request is still accepted. After a
+  failed write the sidecar takes no further entry, because that write can leave part of an
+  entry, and a reader stops there. The counters of section 9 count each batch whose receipt is left out. A
   missing sidecar, a header that is absent or of another version, and a torn final entry
   leave the segment readable. A reader keeps the entries before a torn or failing entry.
 - **Life.** The sidecar is archived next to its segment, by the same partial, sync, rename
@@ -480,8 +482,15 @@ flushes; the pages written; the most records in one flush; the segments closed b
 shutdown by cause (records, bytes, age, exhausted, failure); the roll time, which is
 the time the writer thread spends closing rolled segments, as section 6 states; the syncs and their total time; the requests
 refused for a record over the record bound; the segments
-failed by a write or an encoding; the segments counted as failed syncs; and the records
-of unknown durability.
+failed by a write or an encoding; the segments counted as failed syncs; the records
+of unknown durability; and the batches whose receipt is not known to be in the sidecar of
+their segment, with the segment, the receipt time and the cause of the latest one.
+
+The daemon reports the last count as `Status.receiptFailures`. A batch without an identity,
+or of a flush that holds no record, is not counted, because no receipt is due for it. A failed
+write counts each batch in it, so the count is an upper bound. While it is above zero, a
+complete miss of a lookup does not show that a batch is absent. The count starts at zero with
+each start of the daemon, so a zero says nothing about the segments written before that start.
 
 ## 10. Clock and bounds
 

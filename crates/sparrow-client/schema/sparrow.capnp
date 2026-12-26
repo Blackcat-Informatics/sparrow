@@ -345,6 +345,10 @@ struct Status {
   # Schema 76 additive: the live tail follows. A reader that does not know this field sees no
   # change.
   tailFollow @71 :TailFollowStatus;
+  # Additive: the accepted batches whose receipt is not in the sidecar of their segment, since the
+  # daemon started. Null on an instance without a segment store. A reader that does not know this
+  # field sees no change.
+  receiptFailures @72 :ReceiptFailureStatus;
 }
 # What a store is for, fixed at creation from the `instance_role` configuration key. A sender
 # that must refuse the live store reads it from `Discovery`. `unspecified` is a store with no
@@ -1356,3 +1360,7 @@ struct TailStarted { storeId @0 :Text; follow @1 :TailFollow; }
 # Follows since the daemon started: how many run now, and the records they lost, counted as the
 # store drops them, including those a follow ended without taking as a gap.
 struct TailFollowStatus { active @0 :UInt32; droppedRecords @1 :UInt64; }
+# `unrecorded` is an upper bound: a failed write counts each batch in it. The other fields describe
+# the latest failure and are empty or zero while the count is zero. `lastCause` is `no_sidecar`,
+# `encoding` or `write`; `lastAt` is in Unix milliseconds.
+struct ReceiptFailureStatus { unrecorded @0 :UInt64; lastSegment @1 :Text; lastCause @2 :Text; lastAt @3 :UInt64; }

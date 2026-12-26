@@ -195,6 +195,14 @@ pub(super) async fn execute(client: &wire::sparrow::Client) -> Result<Value> {
         )
         .with("floor_pause", floor_pause(value.get_floor_pause()?))
         .with(
+            "receipt_failures",
+            value
+                .has_receipt_failures()
+                .then(|| receipt_failures(value.get_receipt_failures()?))
+                .transpose()?
+                .unwrap_or(Value::Null),
+        )
+        .with(
             "staging_refusals",
             staging_refusals(value.get_staging_refusals()?)?,
         )
@@ -666,6 +674,16 @@ fn admission(status: wire::admission_status::Reader<'_>) -> capnp::Result<Value>
         .with("rpc_connections", connections)
         .with("public_tcp_connections", tcp)
         .into())
+}
+
+fn receipt_failures(value: wire::receipt_failure_status::Reader<'_>) -> Result<Value> {
+    Ok(Value::from(
+        Object::new()
+            .with("unrecorded", value.get_unrecorded().to_string())
+            .with("last_segment", value.get_last_segment()?.to_str()?)
+            .with("last_cause", value.get_last_cause()?.to_str()?)
+            .with("last_at", value.get_last_at().to_string()),
+    ))
 }
 
 fn connection_lease(limits: Option<sparrow_client::ConnectionLeaseLimits>) -> Value {

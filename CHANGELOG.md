@@ -21,6 +21,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   records. The query and page gain fields after the last existing ordinal; schema 77 is
   unchanged. The CLI `payload` takes `--request-id`, `--attempt`, `--from-ms` and
   `--to-ms`, and the MCP `payload_lookup` tool takes the same fields.
+- `Status.receiptFailures` counts the accepted batches whose receipt could not be written to the
+  sidecar of their segment, and names the latest segment and the cause. `deploy/check.sh` fails
+  while the count is above zero. Such a batch was only logged, or not reported at all, and a
+  lookup could miss it.
 
 ### Changed
 

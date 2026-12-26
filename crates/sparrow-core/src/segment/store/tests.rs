@@ -2775,7 +2775,11 @@ fn a_cancelled_scan_visits_no_later_segment() {
 
 mod receipt_lookup {
     use super::*;
-    use crate::segment::{ArchiveScope, ReceiptAttempt, ReceiptKey, receipts::Identity};
+    use crate::segment::{
+        ArchiveScope, Ordinal, ReceiptAttempt, ReceiptEntry, ReceiptKey,
+        receipts::{self, Identity},
+        store::{ReceiptFailure, ReceiptFailureCause, flush::append_receipts},
+    };
 
     const INSTANCE: [u8; 16] = [7; 16];
 
@@ -3068,6 +3072,94 @@ mod receipt_lookup {
             late.matches.is_empty(),
             "a window after receipt excludes the batch"
         );
+    }
+
+    /// INVARIANT: a segment whose sidecar cannot be created still answers its appends, and each of
+    /// its batches with an identity is counted. A batch without one has no receipt to lose.
+    #[test]
+    fn a_batch_stored_without_a_sidecar_is_counted() {
+        let fixture = Fixture::new(config());
+        let sequence = SegmentSequence::new(T0);
+        fs::write(fixture.dir.path().join(sequence.receipts_name()), b"").expect("the name");
+        let receipt = fixture
+            .store
+            .appender()
+            .append(vec![
+                identified(&["a"], "request-1", None),
+                batch(&["b"]),
+                identified(&["c"], "request-2", None),
+            ])
+            .expect("the append is answered");
+        assert_eq!(seq(&receipt), sequence);
+        let stats = fixture.store.stats();
+        assert_eq!(stats.unrecorded_receipts, 2);
+        assert_eq!(
+            stats.last_receipt_failure,
+            Some(ReceiptFailure {
+                sequence,
+                received_at_ms: T0,
+                cause: ReceiptFailureCause::NoSidecar,
+            })
+        );
+    }
+
+    /// INVARIANT: an entry that cannot be encoded is counted alone, and a failed write counts the
+    /// entries in it and every later one. A reader stops at the part a failed write leaves behind,
+    /// so an entry after it would read as absent although nothing counted it.
+    #[test]
+    fn an_entry_the_sidecar_does_not_take_is_counted_by_cause() {
+        /// A file that takes `room` bytes and then fails.
+        struct Full {
+            taken: Vec<u8>,
+            room: usize,
+        }
+        impl std::io::Write for Full {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let taken = bytes.len().min(self.room - self.taken.len());
+                if taken == 0 {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                self.taken.extend_from_slice(&bytes[..taken]);
+                Ok(taken)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let entry = |request_id: &str| ReceiptEntry {
+            sequence: SegmentSequence::new(T0),
+            received_at_ms: T0,
+            ordinals: Ordinal::new(0)..Ordinal::new(1),
+            request_id: request_id.to_owned(),
+            attempt: None,
+            digest: [0; 32],
+        };
+        let long = "x".repeat(usize::from(u16::MAX) + 1);
+        let sequence = SegmentSequence::new(T0);
+        let one = receipts::encode(&entry("a")).expect("it fits").len();
+        let mut sidecar = Some(Full {
+            taken: Vec::new(),
+            room: one + 1,
+        });
+
+        let left = append_receipts(
+            sequence,
+            &mut sidecar,
+            [entry("a"), entry(&long)].into_iter(),
+        );
+        assert_eq!(left, [(ReceiptFailureCause::Encoding, 1)]);
+        assert_eq!(sidecar.as_ref().map(|file| file.taken.len()), Some(one));
+
+        let left = append_receipts(sequence, &mut sidecar, [entry("b"), entry("c")].into_iter());
+        assert_eq!(
+            left,
+            [
+                (ReceiptFailureCause::Encoding, 0),
+                (ReceiptFailureCause::Write, 2)
+            ]
+        );
+        let left = append_receipts(sequence, &mut sidecar, [entry("d")].into_iter());
+        assert_eq!(left, [(ReceiptFailureCause::NoSidecar, 1)]);
     }
 
     #[test]
