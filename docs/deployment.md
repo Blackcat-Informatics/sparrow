@@ -800,10 +800,11 @@ also carry the vault fields. Two programs, or two instances, that spool the same
 Each unit has its own spool directory and cursor file, so a stop or a restart of one spool changes neither the
 records nor the cursor of another.
 
-For a new store, remove the unit's spool files and its cursor file while the spool is stopped, and set
+For a new store, remove the unit's spool files, its cursor file and the checkpoints of its source in the shipper's
+`state_dir` while the spool and the shipper are stopped, and set
 `SPARROW_UNIT_SPOOL_SINCE` to the time of the reset for the first start. The spool then holds only lines from that
-time on, also when that start is interrupted and runs again. `deploy/tests/unit-spool-isolation.sh` checks both
-properties with two units.
+time on, also when that start is interrupted and runs again. `deploy/tests/unit-spool-isolation.sh` checks that
+two units stay apart and that a spool started at a reset holds no earlier line.
 
 The commands in this section use placeholders: `UNIT` is the unit's name without `.service`, `REPO` the checkout,
 `NAME` the source name, `SOURCE` the name of an existing source whose files are appended to after they settle. A
