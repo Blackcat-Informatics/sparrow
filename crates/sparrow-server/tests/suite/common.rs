@@ -110,9 +110,11 @@ impl Watched {
     pub(crate) async fn until(&mut self, needle: &str) -> String {
         use tokio::io::AsyncBufReadExt;
         let mut seen = String::new();
+        // One deadline for all lines: a waiting daemon writes a reminder every minute.
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         loop {
             let mut line = String::new();
-            let length = tokio::time::timeout(HANG_GUARD, self.stderr.read_line(&mut line))
+            let length = tokio::time::timeout_at(deadline, self.stderr.read_line(&mut line))
                 .await
                 .unwrap_or_else(|_| {
                     panic!("no journal line with {needle:?} within {HANG_GUARD:?}: {seen}")
