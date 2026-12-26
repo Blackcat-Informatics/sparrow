@@ -138,29 +138,46 @@ impl Console {
         Ok(console)
     }
 
-    /// Start the console with the process's stdout and stderr. ANSI styling follows stderr's
-    /// terminal capability and a nonempty `NO_COLOR` environment variable disables it.
+    /// Start the console with the process's stdout and stderr. On a terminal, a log line starts
+    /// with the time of day and is styled; a nonempty `NO_COLOR` environment variable disables
+    /// the styling. On a redirected stderr it starts with date and time and is plain. Both are
+    /// in UTC.
     pub fn start(delivery: Option<Delivery>) -> io::Result<Self> {
         let stderr = io::stderr();
-        let color =
-            stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-        Self::with_writers(delivery, io::stdout(), stderr, color)
+        let terminal = stderr.is_terminal();
+        let form = render::Form {
+            color: terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
+            dated: !terminal,
+        };
+        Self::with_form(delivery, io::stdout(), stderr, form)
     }
 
     /// Supply the local destinations and select styling explicitly. Normal log events go to
     /// stderr; explicit writers and pipes send their original bytes to the matching stream.
+    /// With `color`, a log line has the form for a terminal; without it, the form for a file,
+    /// which starts with date and time.
     pub fn with_writers(
         delivery: Option<Delivery>,
         stdout: impl Write + Send + 'static,
         stderr: impl Write + Send + 'static,
         color: bool,
     ) -> io::Result<Self> {
+        let dated = !color;
+        Self::with_form(delivery, stdout, stderr, render::Form { color, dated })
+    }
+
+    fn with_form(
+        delivery: Option<Delivery>,
+        stdout: impl Write + Send + 'static,
+        stderr: impl Write + Send + 'static,
+        form: render::Form,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let counts = Arc::new(Counts::default());
         let worker_counts = counts.clone();
         std::thread::Builder::new()
             .name("sparrow-console".into())
-            .spawn(move || run(stdout, stderr, color, rx, &worker_counts))?;
+            .spawn(move || run(stdout, stderr, form, rx, &worker_counts))?;
         Ok(Self {
             tx,
             counts,
@@ -284,7 +301,7 @@ fn worker_closed() -> io::Error {
 fn run(
     mut stdout: impl Write,
     mut stderr: impl Write,
-    color: bool,
+    form: render::Form,
     mut rx: mpsc::Receiver<Command>,
     counts: &Counts,
 ) {
@@ -295,7 +312,7 @@ fn run(
         let result = match command {
             Command::Event(event) => {
                 buffer.clear();
-                render::line(&mut buffer, &event, color).and_then(|()| stderr.write_all(&buffer))
+                render::line(&mut buffer, &event, form).and_then(|()| stderr.write_all(&buffer))
             }
             Command::Raw(stream, data) => {
                 let output: &mut dyn Write = match stream {

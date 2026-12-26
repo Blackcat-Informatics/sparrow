@@ -78,5 +78,11 @@ async fn install_reports_a_recovery_that_ended_before_the_console_started() {
         .collect();
     assert_eq!(reports.len(), 1, "{stderr}");
     assert!(reports[0].contains("finished before the console started"));
+    // The child's stderr is a pipe, so its lines carry the date: `YYYY-MM-DDTHH:MM:SSZ`.
+    let (time, _) = reports[0].split_once("  ").unwrap();
+    assert!(
+        time.len() == 20 && time.as_bytes()[10] == b'T' && time.ends_with('Z'),
+        "{stderr}"
+    );
     assert!(stderr.contains("replayed_events=2"), "{stderr}");
 }

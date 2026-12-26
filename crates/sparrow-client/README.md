@@ -75,11 +75,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The second event appears on stderr with a UTC timestamp, aligned severity,
-typed fields and the active span. Redirected diagnostics use plain text.
+The second event appears on stderr with its time in UTC, aligned severity,
+typed fields and the active span. A terminal shows the time of day:
 
 ```text
 13:41:09  INFO   compiler  Build complete  files=12  bytes=847216  in build
+```
+
+A redirected stderr, such as a log file, gets plain text that starts with date and time:
+
+```text
+2026-12-25T13:41:09Z  INFO   compiler  Build complete  files=12  bytes=847216  in build
 ```
 
 The installer sets the global tracing subscriber. To compose several layers
