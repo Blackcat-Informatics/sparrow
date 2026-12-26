@@ -15,8 +15,9 @@ permissions:
 jobs:
   verify:
     name: ${{ inputs.lane == 'compile' && 'Compile and census checks' || 'Release tests' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    # About twice the time with a cold cache: 18 minutes to compile, 24 to test.
+    timeout-minutes: ${{ inputs.lane == 'compile' && 35 || 50 }}
     steps:
       # The gate expects PurRDF beside the Sparrow checkout at ../purrdf: the
       # tests archive its text lexicons and the census archives its source.
@@ -61,6 +62,7 @@ jobs:
         with:
           workspaces: sparrow
           shared-key: ${{ inputs.lane == 'compile' && 'check' || 'release-tests' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Run the selected checks
         working-directory: sparrow

@@ -95,8 +95,12 @@ what ships. The debug-profile test suite is not a gate. A test that passes in
 release and fails in debug shows a timing dependence; file it and fix it
 instead of ignoring it.
 
-GitHub CI runs the compile and census checks alongside the release tests on
-separate runners. The `make check` status passes only when both jobs succeed.
+GitHub CI first reads the changed paths with `tools/ci-plan.sh`. When documents
+alone changed, meaning Markdown files and the images in `docs/`, it builds nothing
+and the `make check` status passes. Otherwise it runs the compile and census
+checks and then, when they pass, the release tests, and `make check` passes only
+when both succeed. When a build or a test starts to read a document, remove that
+path from the documents in `tools/ci-plan.sh`.
 
 The helper ledger, `helpers-ledger.ttl`, uses canonical RDF 1.2 Turtle. Its
 `BASE` line is a digest of the ledger content, so editing a row by hand makes
