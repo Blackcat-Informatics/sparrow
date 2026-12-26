@@ -37,7 +37,7 @@ jobs:
     needs: [compile, test]
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # The environment lets the repository require an approval before publishing.
+    # The environment requires no approval, so a pushed release tag publishes when its lanes pass.
     environment: crates-io
     permissions:
       contents: read
