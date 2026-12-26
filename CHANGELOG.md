@@ -35,6 +35,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   not come up, it goes back to the old image of the same schema and exits 3. A daemon that reports
   another store identity is stopped. A daemon that waits for free space, or that can still be
   upgrading the store to a higher schema, keeps running.
+- `deploy/restart.sh` and `deploy/stop.sh` end with status 1 and name the state of the unit when
+  systemd refuses to stop it. They ended with the status of `systemctl` and no message.
 - `deploy/check.sh` compares the installed image with the kept one and with the running process,
   and checks the mode, the group and a connection of the ingest socket.
 - The census gate uses `cargo-raf-census` 0.10.1.
