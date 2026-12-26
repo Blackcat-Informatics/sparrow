@@ -8,6 +8,9 @@
 
 socket_path = "/mnt/xfs-2/sparrow/store-live/rpc.sock"
 data_dir = "/mnt/xfs-2/sparrow/store-live"
+# After the first start, set the store_id that `sparrow SOCK status` reports. The daemon then opens
+# only this store: it creates none in an empty directory and refuses another.
+#expected_store_id = "store:..."
 # Intake appends to the segment store here instead of the database. It lies inside data_dir,
 # which the unit and the AppArmor profile grant; deploy/install.sh refuses any other path.
 segment_store_path = "/mnt/xfs-2/sparrow/store-live/segments"

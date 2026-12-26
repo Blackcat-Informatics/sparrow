@@ -16,9 +16,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// What one pass did. Every field counts events the operator reads from the log, so a loss or
+/// What one pass did. Every field counts events that the log line shows, so a loss or
 /// a retry is visible rather than silent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pass {
     /// Chunks intake accepted during this pass.
     pub chunks_sent: u64,
@@ -40,9 +40,31 @@ pub struct Pass {
     pub files_deleted: u64,
     /// Sources skipped because their directory does not exist. Each skip logs a warning.
     pub sources_skipped: u64,
+    /// Source directories, listed files and set-aside files that could not be read, renamed or
+    /// deleted. Each logs a warning with its path, and the next pass tries it again.
+    pub read_failures: u64,
+    /// The sources with a read failure, each once, in the order the pass met them.
+    pub failed_sources: Vec<String>,
     /// The pass stopped at `max_pass_bytes` with work left. The next pass continues from the
-    /// checkpoints.
+    /// checkpoints, with the source whose turn it is.
     pub budget_reached: bool,
+}
+
+impl Pass {
+    /// Count a failure confined to `source` and go on. A failure of the checkpoints is returned,
+    /// because a pass must not send what it cannot record.
+    fn confine(&mut self, source: &Source, result: Result<(), Error>) -> Result<(), Error> {
+        let error = match result {
+            Err(error @ Error::Io { .. }) => error,
+            other => return other,
+        };
+        self.read_failures += 1;
+        if !self.failed_sources.contains(&source.name) {
+            self.failed_sources.push(source.name.clone());
+        }
+        tracing::warn!(source = %source.name, %error, "a source could not be read; the pass goes on with the rest");
+        Ok(())
+    }
 }
 
 /// Whether the pass has shipped its byte budget.
@@ -59,12 +81,17 @@ pub(crate) fn is_line_format(format: &str) -> bool {
 /// Run one pass over every source at Unix time `now` (seconds).
 ///
 /// A source whose directory does not exist is skipped with a warning and counted in
-/// [`Pass::sources_skipped`]; the other sources still run.
+/// [`Pass::sources_skipped`]. A directory or a file that cannot be read is counted in
+/// [`Pass::read_failures`] and its source named in [`Pass::failed_sources`]. In both cases the
+/// other files and the other sources still run.
+///
+/// The sources run in the order of the configuration. After a pass that stopped at its byte
+/// budget, the next one starts with the source that was due and wraps around, so a source that
+/// always has more than the budget to ship does not keep the others waiting.
 ///
 /// # Errors
-/// [`Error::Io`] when an existing source directory or a source file cannot be read, and the
-/// errors of [`Checkpoints::save`]. A chunk intake refuses is not an error: it is counted in the
-/// returned [`Pass`].
+/// The errors of [`Checkpoints::save`], which end the pass. A chunk intake refuses is not an
+/// error: it is counted in the returned [`Pass`].
 pub fn run_pass(
     config: &Config,
     intake: &dyn Intake,
@@ -72,65 +99,133 @@ pub fn run_pass(
     now: u64,
 ) -> Result<Pass, Error> {
     let mut pass = Pass::default();
-    for source in &config.sources {
-        match fs::metadata(&source.dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                pass.sources_skipped += 1;
-                tracing::warn!(source = %source.name, dir = %source.dir.display(), "the source directory does not exist; the source is skipped");
-                continue;
-            }
-            _ => {}
-        }
-        if source.delete_acknowledged {
-            settle_asides(config, source, intake, checkpoints, now, &mut pass)?;
-        }
-        for (path, meta) in candidates(source)? {
-            if budget_spent(config, &pass) {
-                pass.budget_reached = true;
-                return Ok(pass);
-            }
-            if !finished(source, &file_name(&path), &meta, now) {
-                continue;
-            }
-            ship_file(config, source, intake, checkpoints, &path, &meta, &mut pass)?;
-            if source.delete_acknowledged {
-                reap(source, &path, checkpoints)?;
-            }
+    let count = config.sources.len();
+    let first = checkpoints
+        .next_source()
+        .and_then(|due| config.sources.iter().position(|source| source.name == due))
+        .unwrap_or_default();
+    for turn in 0..count {
+        let index = (first + turn) % count;
+        let source = &config.sources[index];
+        ship_source(config, source, intake, checkpoints, now, &mut pass)?;
+        if pass.budget_reached {
+            // The source that started the pass had the whole budget. One that met what others
+            // left of it is due first.
+            let due = if turn == 0 {
+                (index + 1) % count
+            } else {
+                index
+            };
+            checkpoints.start_next_with(Some(&config.sources[due].name))?;
+            return Ok(pass);
         }
     }
+    checkpoints.start_next_with(None)?;
     Ok(pass)
 }
 
-/// The regular, visible files of `source` that its pattern and exclusions admit, by name.
-fn candidates(source: &Source) -> Result<Vec<(PathBuf, Metadata)>, Error> {
-    let entries = fs::read_dir(&source.dir).map_err(|error| Error::Io {
-        path: source.dir.clone(),
-        source: error,
-    })?;
-    let mut files = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| Error::Io {
+/// Run one source: settle its set-aside files, then ship its due files.
+fn ship_source(
+    config: &Config,
+    source: &Source,
+    intake: &dyn Intake,
+    checkpoints: &mut Checkpoints,
+    now: u64,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    match fs::metadata(&source.dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            pass.sources_skipped += 1;
+            tracing::warn!(source = %source.name, dir = %source.dir.display(), "the source directory does not exist; the source is skipped");
+            return Ok(());
+        }
+        _ => {}
+    }
+    if source.delete_acknowledged {
+        let paths = match list(source) {
+            Ok(paths) => paths,
+            Err(error) => return pass.confine(source, Err(error)),
+        };
+        for path in paths {
+            let settled = settle_aside(config, source, intake, checkpoints, &path, now, pass);
+            pass.confine(source, settled)?;
+        }
+    }
+    let paths = match list(source) {
+        Ok(paths) => paths,
+        Err(error) => return pass.confine(source, Err(error)),
+    };
+    for path in paths.iter().filter(|path| admitted(source, path)) {
+        if budget_spent(config, pass) {
+            pass.budget_reached = true;
+            return Ok(());
+        }
+        let shipped = ship_candidate(config, source, intake, checkpoints, path, now, pass);
+        pass.confine(source, shipped)?;
+    }
+    Ok(())
+}
+
+/// Every entry of the directory of `source`, by name.
+fn list(source: &Source) -> Result<Vec<PathBuf>, Error> {
+    let mut paths = fs::read_dir(&source.dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(|error| Error::Io {
             path: source.dir.clone(),
             source: error,
         })?;
-        let path = entry.path();
-        let name = file_name(&path);
-        if name.starts_with('.')
-            || source.exclude.contains(&name)
-            || !pattern::matches(&source.pattern, &name)
-        {
-            continue;
+    paths.sort();
+    Ok(paths)
+}
+
+/// Whether the name of `path` is visible and admitted by the pattern and exclusions of `source`.
+fn admitted(source: &Source, path: &Path) -> bool {
+    let name = file_name(path);
+    !name.starts_with('.')
+        && !source.exclude.contains(&name)
+        && pattern::matches(&source.pattern, &name)
+}
+
+/// Ship one admitted entry when it is a regular file and finished, and set it aside once the
+/// intake has acknowledged all of it. An entry that is gone since the listing is no failure:
+/// its producer can delete it while the pass ships others.
+fn ship_candidate(
+    config: &Config,
+    source: &Source,
+    intake: &dyn Intake,
+    checkpoints: &mut Checkpoints,
+    path: &Path,
+    now: u64,
+    pass: &mut Pass,
+) -> Result<(), Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let offset = checkpoints
+                .cursor(&source.name, &file_name(path))
+                .map_or(0, |cursor| cursor.offset);
+            tracing::warn!(source = %source.name, file = %file_name(path), offset, "a file was deleted during the pass; its bytes past the last checkpoint of its name were not shipped");
+            return Ok(());
         }
-        let meta = fs::symlink_metadata(&path).map_err(|error| Error::Io {
-            path: path.clone(),
-            source: error,
-        })?;
-        if meta.is_file() {
-            files.push((path, meta));
+        Err(error) => {
+            return Err(Error::Io {
+                path: path.to_path_buf(),
+                source: error,
+            });
         }
+    };
+    if !meta.is_file() || !finished(source, &file_name(path), &meta, now) {
+        return Ok(());
     }
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(files)
+    ship_file(config, source, intake, checkpoints, path, &meta, pass)?;
+    if source.delete_acknowledged {
+        reap(source, path, checkpoints)?;
+    }
+    Ok(())
 }
 
 /// Whether the file of `source` named `name`, with metadata `meta`, is finished at `now`. A
@@ -479,7 +574,7 @@ const ASIDE_PREFIX: &str = ".reaping-";
 /// Set `path` aside when the intake has acknowledged every byte of it: its checkpoint names this
 /// file identity and its offset equals the file's size now. An empty file needs no checkpoint.
 /// The file is renamed to a dotted name and its checkpoint moves with it, so a later pass deletes
-/// it only if nothing was appended in between ([`settle_asides`]). No file is deleted on the pass
+/// it only if nothing was appended in between ([`settle_aside`]). No file is deleted on the pass
 /// that sets it aside. A file that has grown since its chunks were read keeps its unacknowledged
 /// bytes, and the next pass ships them. While an earlier set-aside file of the same name remains,
 /// the file waits.
@@ -516,7 +611,7 @@ fn reap(source: &Source, path: &Path, checkpoints: &mut Checkpoints) -> Result<(
     checkpoints.save()
 }
 
-/// Settle the files set aside by [`reap`] on an earlier pass.
+/// Settle the entry `aside_path` when [`reap`] set it aside on an earlier pass.
 ///
 /// - One whose identity and size still match its checkpoint is deleted with its checkpoint.
 /// - One that grew ships its bytes past the checkpoint through [`ship_file`] once it is finished,
@@ -524,60 +619,41 @@ fn reap(source: &Source, path: &Path, checkpoints: &mut Checkpoints) -> Result<(
 /// - One with no checkpoint, left by a stop between the rename and the checkpoint's save, gets
 ///   its name back so it ships and is set aside again. If that name is taken by another file, it
 ///   is kept and a warning names it.
-fn settle_asides(
+fn settle_aside(
     config: &Config,
     source: &Source,
     intake: &dyn Intake,
     checkpoints: &mut Checkpoints,
+    aside_path: &Path,
     now: u64,
     pass: &mut Pass,
 ) -> Result<(), Error> {
-    let entries = fs::read_dir(&source.dir).map_err(|error| Error::Io {
-        path: source.dir.clone(),
+    let aside = file_name(aside_path);
+    let Some(name) = aside.strip_prefix(ASIDE_PREFIX) else {
+        return Ok(());
+    };
+    let io_error = |error| Error::Io {
+        path: aside_path.to_path_buf(),
         source: error,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| Error::Io {
-            path: source.dir.clone(),
-            source: error,
-        })?;
-        let aside_path = entry.path();
-        let aside = file_name(&aside_path);
-        let Some(name) = aside.strip_prefix(ASIDE_PREFIX) else {
-            continue;
-        };
-        let io_error = |error| Error::Io {
-            path: aside_path.clone(),
-            source: error,
-        };
-        let meta = fs::symlink_metadata(&aside_path).map_err(io_error)?;
-        if !meta.is_file() {
-            continue;
-        }
-        let Some(cursor) = checkpoints.cursor(&source.name, &aside) else {
-            restore(source, &aside_path, &meta, name)?;
-            continue;
-        };
-        if cursor.dev != meta.dev() || cursor.ino != meta.ino() {
-            tracing::warn!(source = %source.name, file = %aside, "a set-aside file changed identity; it is kept");
-            continue;
-        }
-        if meta.len() == cursor.offset && checkpoints.held(&source.name, &aside).is_empty() {
-            fs::remove_file(&aside_path).map_err(io_error)?;
-            checkpoints.remove(&source.name, &aside);
-            checkpoints.save()?;
-            pass.files_deleted += 1;
-        } else if finished(source, name, &meta, now) {
-            ship_file(
-                config,
-                source,
-                intake,
-                checkpoints,
-                &aside_path,
-                &meta,
-                pass,
-            )?;
-        }
+    };
+    let meta = fs::symlink_metadata(aside_path).map_err(io_error)?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let Some(cursor) = checkpoints.cursor(&source.name, &aside) else {
+        return restore(source, aside_path, &meta, name);
+    };
+    if cursor.dev != meta.dev() || cursor.ino != meta.ino() {
+        tracing::warn!(source = %source.name, file = %aside, "a set-aside file changed identity; it is kept");
+        return Ok(());
+    }
+    if meta.len() == cursor.offset && checkpoints.held(&source.name, &aside).is_empty() {
+        fs::remove_file(aside_path).map_err(io_error)?;
+        checkpoints.remove(&source.name, &aside);
+        checkpoints.save()?;
+        pass.files_deleted += 1;
+    } else if finished(source, name, &meta, now) {
+        ship_file(config, source, intake, checkpoints, aside_path, &meta, pass)?;
     }
     Ok(())
 }
@@ -633,6 +709,7 @@ mod tests {
     use crate::sink::{Intake, Refusal};
     use std::cell::RefCell;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// Records every chunk offered, and refuses the chunks whose request ends in `refuse`.
@@ -1021,6 +1098,121 @@ mod tests {
         let mut checkpoints = Checkpoints::load(&state).unwrap();
         let done = pass(&config, &intake, &mut checkpoints, 1);
         assert_eq!((done.sources_skipped, done.chunks_sent), (1, 1));
+    }
+
+    /// Daily `jsonl` sources over `dirs`, named `s0`, `s1` and so on, with a pass budget.
+    fn sources_config(state: &Path, budget: u64, dirs: &[&Path]) -> Config {
+        let mut text = format!(
+            "socket = \"/unused.sock\"\nstate_dir = {state:?}\nmax_chunk_bytes = 1024\nmax_chunk_lines = 1\nmax_pass_bytes = {budget}\n"
+        );
+        for (index, dir) in dirs.iter().enumerate() {
+            text.push_str(&format!(
+                "[[source]]\nname = \"s{index}\"\ndir = {dir:?}\npattern = \"*\"\nrule = \"daily\"\nformat = \"jsonl\"\n"
+            ));
+        }
+        Config::parse(&text).unwrap()
+    }
+
+    /// INVARIANT: a source that cannot be read, or one file of it, is named and counted, and
+    /// every other file and source still ships in the same pass.
+    #[test]
+    fn an_unreadable_source_is_named_and_the_others_still_ship() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        // A file in place of a directory fails the listing for every user, also for root.
+        let unlistable = dir.path().join("unlistable");
+        std::fs::write(&unlistable, b"").unwrap();
+        let (partly, whole) = (dir.path().join("partly"), dir.path().join("whole"));
+        std::fs::create_dir(&partly).unwrap();
+        std::fs::create_dir(&whole).unwrap();
+        // An ordinary user cannot open a file of mode 000; root can, and fails this test.
+        let closed = partly.join("a.jsonl");
+        std::fs::write(&closed, b"a\n").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(partly.join("b.jsonl"), b"b\n").unwrap();
+        std::fs::write(whole.join("c.jsonl"), b"c\n").unwrap();
+        let config = sources_config(&state, 1024, &[&unlistable, &partly, &whole]);
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let intake = Recorder::default();
+        let done = pass(&config, &intake, &mut checkpoints, 1);
+        assert_eq!((done.read_failures, done.chunks_sent), (2, 2));
+        assert_eq!(done.failed_sources, ["s0", "s1"]);
+    }
+
+    /// Deletes `path` when it is offered its first chunk, as a producer's retention can.
+    struct Deleting<'a> {
+        path: &'a Path,
+    }
+
+    impl Intake for Deleting<'_> {
+        fn ingest(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), Refusal> {
+            std::fs::remove_file(self.path).map_err(|error| Refusal(error.to_string()))
+        }
+    }
+
+    /// INVARIANT: a file its producer deletes while the pass ships another one is no failure.
+    #[test]
+    fn a_file_deleted_during_the_pass_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, state) = (dir.path().join("src"), dir.path().join("state"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.jsonl"), b"a\n").unwrap();
+        let later = source.join("b.jsonl");
+        std::fs::write(&later, b"b\n").unwrap();
+        let config = sources_config(&state, 1024, &[&source]);
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        let done = run_pass(&config, &Deleting { path: &later }, &mut checkpoints, 1).unwrap();
+        assert_eq!((done.chunks_sent, done.read_failures), (1, 0));
+    }
+
+    /// INVARIANT: a pass that cannot save its checkpoints ends with the error and offers nothing
+    /// more, because it could not record what intake accepted.
+    #[test]
+    fn a_pass_that_cannot_save_its_checkpoints_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        std::fs::write(one.join("a.jsonl"), b"a\n").unwrap();
+        std::fs::write(two.join("b.jsonl"), b"b\n").unwrap();
+        let state = dir.path().join("state");
+        let config = sources_config(&state, 1024, &[&one, &two]);
+        let mut checkpoints = Checkpoints::load(&state).unwrap();
+        std::fs::write(&state, b"not a directory").unwrap();
+        let intake = Recorder::default();
+        let error = run_pass(&config, &intake, &mut checkpoints, 1).unwrap_err();
+        assert!(matches!(error, crate::Error::State { .. }), "{error}");
+        assert_eq!(intake.offered.borrow().len(), 1);
+    }
+
+    /// INVARIANT: a source that always has more than the pass budget does not keep the others
+    /// waiting: the next pass starts with the source that was due, also after a restart.
+    #[test]
+    fn a_source_above_the_budget_leaves_the_next_pass_to_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let (busy, quiet) = (dir.path().join("busy"), dir.path().join("quiet"));
+        std::fs::create_dir(&busy).unwrap();
+        std::fs::create_dir(&quiet).unwrap();
+        std::fs::write(busy.join("a.jsonl"), b"1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+        std::fs::write(quiet.join("b.jsonl"), b"q\n").unwrap();
+        let mut config = sources_config(&state, 2, &[&busy, &quiet]);
+        config.max_chunk_bytes = 2;
+        let intake = Recorder::default();
+        let shipped = |intake: &Recorder| {
+            let offered = intake.offered.take();
+            offered
+                .iter()
+                .map(|(_, bytes)| bytes[0])
+                .collect::<Vec<_>>()
+        };
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            let mut checkpoints = Checkpoints::load(&state).unwrap();
+            assert!(pass(&config, &intake, &mut checkpoints, 1).budget_reached);
+            passes.push(shipped(&intake));
+        }
+        assert_eq!(passes, [b"1".to_vec(), b"q".to_vec(), b"2".to_vec()]);
     }
 
     #[test]

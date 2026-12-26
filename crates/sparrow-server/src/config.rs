@@ -96,6 +96,11 @@ pub struct ServerConfig {
     /// `production` or `scratch`. Absent records nothing and accepts any store.
     #[serde(default, deserialize_with = "deserialize_instance_role")]
     pub instance_role: Option<sparrow_core::InstanceRole>,
+    /// Identity the store in `data_dir` must have, as `status` reports it. With it the daemon
+    /// opens only that store: it creates none and refuses another. Absent, an empty `data_dir`
+    /// gives a new store and any store is accepted.
+    #[serde(default)]
+    pub expected_store_id: Option<String>,
     /// Directory of the segment store that intake appends to. When set, every intake of the
     /// daemon, whatever its role, appends there instead of the database.
     #[serde(default)]
@@ -738,8 +743,11 @@ impl ServerConfig {
     fn open_database(
         &self,
         expected_id: Option<&str>,
-        options: sparrow_core::OpenOptions,
+        mut options: sparrow_core::OpenOptions,
     ) -> Result<Store, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(id) = &self.expected_store_id {
+            options = options.expect_store(id);
+        }
         let config = Config {
             buffered_flush_interval_ms: self.buffered_flush_interval_ms,
             disk_budget: self.disk_budget,
@@ -1048,6 +1056,44 @@ mod tests {
         let unconfigured = with("").unwrap();
         let held = unconfigured.open_store().unwrap();
         assert!(held.archive_state().unwrap().is_some());
+    }
+
+    /// With `expected_store_id`, a start never makes a new store in a wrong directory and never
+    /// opens another store. Without this, a missing mount gives an empty store that takes intake.
+    #[test]
+    fn expected_store_id_opens_only_that_store_and_creates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str, id: Option<&str>| {
+            let data = dir.path().join(name);
+            let path = sparrow_test_support::write_server_config(
+                dir.path(),
+                &data,
+                &data.join("rpc.sock"),
+            );
+            if let Some(id) = id {
+                let base = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, format!("expected_store_id = \"{id}\"\n{base}")).unwrap();
+            }
+            ServerConfig::read(&path).unwrap().open_store()
+        };
+        let id = open("store", None).unwrap().store_id().unwrap();
+        assert_eq!(open("store", Some(&id)).unwrap().store_id().unwrap(), id);
+
+        let code = |error: Box<dyn std::error::Error>| {
+            error.downcast_ref::<sparrow_core::Error>().unwrap().code
+        };
+        drop(open("other", None).unwrap());
+        let refused = open("other", Some(&id)).err().unwrap();
+        assert_eq!(code(refused), "STORE_MISMATCH");
+        let refused = open("absent", Some(&id)).err().unwrap();
+        assert_eq!(code(refused), "NOT_FOUND");
+        assert!(!dir.path().join("absent").exists());
+        // The directory below a missing mount exists and is empty.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let refused = open("empty", Some(&id)).err().unwrap();
+        assert_eq!(code(refused), "NOT_FOUND");
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
     }
 
     /// INVARIANT: a daemon of any role with `segment_store_path` takes intake through its

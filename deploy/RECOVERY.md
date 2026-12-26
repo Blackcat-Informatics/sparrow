@@ -138,9 +138,10 @@ for buffered occurrence IDs reported missing or still unverified.
   would kill a wait that is meant to last as long as the condition.
 - Not a wait: a condition named as deterministic, which cannot pass without a
   change of configuration, image or store: a bad argument,
-  configuration key or secret file; a store format (`UNSUPPORTED`) or
-  identity, analyzer, lexicon, profile or archive policy refusal
-  (`INVALID_ARGUMENT`); a normal daemon without an `[archive]` table; a watch
+  configuration key or secret file; a store format (`UNSUPPORTED`), a
+  store other than `expected_store_id`, or a segment directory of another store
+  or role (`STORE_MISMATCH`); a role, analyzer, lexicon, profile or archive
+  policy refusal (`INVALID_ARGUMENT`); a normal daemon without an `[archive]` table; a watch
   configuration that contradicts a pending claim; a socket name that is not a socket, an ingest socket
   directory or socket with the wrong owner or mode. The daemon journals
   `sparrowd: refused to start: <reason>` and exits with status 78, which the

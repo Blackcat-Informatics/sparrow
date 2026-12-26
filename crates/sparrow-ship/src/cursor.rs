@@ -46,13 +46,16 @@ pub struct Checkpoints {
     sources: BTreeMap<String, BTreeMap<String, Cursor>>,
     #[serde(default)]
     held: BTreeMap<String, BTreeMap<String, Vec<HeldLine>>>,
+    /// The source the next pass starts with, after a pass that stopped at its byte budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_source: Option<String>,
 }
 
 impl Checkpoints {
     /// Load the checkpoints in `state_dir`, or start empty when there are none.
     ///
     /// # Errors
-    /// [`Error::Io`] when the file cannot be read; [`Error::Checkpoint`] when it does not
+    /// [`Error::State`] when the file cannot be read; [`Error::Checkpoint`] when it does not
     /// parse. A checkpoint that does not parse is never overwritten.
     pub fn load(state_dir: &Path) -> Result<Self, Error> {
         let path = state_dir.join(FILE);
@@ -64,7 +67,7 @@ impl Checkpoints {
                     ..Self::default()
                 });
             }
-            Err(source) => return Err(Error::Io { path, source }),
+            Err(source) => return Err(Error::State { path, source }),
         };
         let mut loaded: Self = toml::from_str(&text).map_err(|error| Error::Checkpoint {
             path: path.clone(),
@@ -72,6 +75,24 @@ impl Checkpoints {
         })?;
         loaded.state_dir = state_dir.to_path_buf();
         Ok(loaded)
+    }
+
+    /// The source the next pass starts with, when the last one stopped at its byte budget.
+    #[must_use]
+    pub fn next_source(&self) -> Option<&str> {
+        self.next_source.as_deref()
+    }
+
+    /// Save the source the next pass starts with; `None` starts it with the first one.
+    ///
+    /// # Errors
+    /// The errors of [`Checkpoints::save`], which runs only when the value changes.
+    pub fn start_next_with(&mut self, source: Option<&str>) -> Result<(), Error> {
+        if self.next_source.as_deref() == source {
+            return Ok(());
+        }
+        self.next_source = source.map(str::to_owned);
+        self.save()
     }
 
     /// The checkpoint for `file` in `source`, if one exists.
@@ -129,19 +150,19 @@ impl Checkpoints {
     /// Persist every checkpoint, replacing the file atomically.
     ///
     /// # Errors
-    /// [`Error::Io`] when the state directory or the file cannot be written.
+    /// [`Error::State`] when the state directory or the file cannot be written.
     pub fn save(&self) -> Result<(), Error> {
-        std::fs::create_dir_all(&self.state_dir).map_err(|source| Error::Io {
+        std::fs::create_dir_all(&self.state_dir).map_err(|source| Error::State {
             path: self.state_dir.clone(),
             source,
         })?;
         let path = self.state_dir.join(FILE);
         let temporary = self.state_dir.join(format!("{FILE}.tmp"));
         let text = toml::to_string(self).map_err(|error| Error::Config(error.to_string()))?;
-        std::fs::write(&temporary, text).map_err(|source| Error::Io {
+        std::fs::write(&temporary, text).map_err(|source| Error::State {
             path: temporary.clone(),
             source,
         })?;
-        std::fs::rename(&temporary, &path).map_err(|source| Error::Io { path, source })
+        std::fs::rename(&temporary, &path).map_err(|source| Error::State { path, source })
     }
 }

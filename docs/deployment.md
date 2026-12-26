@@ -135,6 +135,16 @@ the store as a separate administrative step (see [Stamp the role](#stamp-the-rol
 role never changes after creation, and the daemon does not stamp an existing store.
 Leave the key out of a configuration for a store that has no role row.
 
+`expected_store_id` (an identity such as `status` reports in `store_id`, optional) names the one
+store the daemon opens. A `data_dir` without a store then stops the start with `NOT_FOUND`, and
+one that holds another store with `STORE_MISMATCH`. The daemon creates no store and changes no record
+in either case, and it checks at every start, also after a boot or a failure. The service manager
+tries the first case again, because a mount can still come up, and not the second (exit status 78). Without the key, an empty
+`data_dir`, such as the directory below a missing mount, gives a new store that takes intake. For a
+new installation, start once without the key, read the identity with `sparrow SOCK status`, add the
+key and restart. An image built before the key exists refuses a configuration that has it, so remove
+the key before a rollback to such an image.
+
 `segment_store_path` (a directory, optional) names the segment store that a
 daemon of any role appends its intake to instead of the database: the SDK, the journal
 forwarders, the syslog listeners and the tail watches. The daemon creates the directory
@@ -669,7 +679,9 @@ not one.
 
 `max_pass_bytes` is required. A pass stops before the next window or document once it has shipped that
 many bytes, sets `budget_reached` in its log line, and leaves the rest to the next pass. A pass can exceed
-the budget by one window or one document.
+the budget by one window or one document. Sources run in the order of the configuration. After a pass that
+stopped at the budget, the next one starts with the source that is due and wraps around, so a source that always
+has more than the budget to ship does not keep the others waiting. `state_dir` keeps the name of that source.
 
 The shipper keeps one checkpoint per file in `state_dir`: the
 file's device, inode and the first byte the intake has not accepted. The checkpoint moves past a
@@ -701,6 +713,13 @@ At the start of each source on a later pass, the shipper settles every set-aside
 A source whose directory does not exist is skipped with a warning naming it, and counted in the
 pass's `sources_skipped`; the other sources still run.
 
+A directory or a file that cannot be read, renamed or deleted is logged with its source and path and counted in
+`read_failures`. The other files and the other sources still run. The pass then exits nonzero and names each source
+with a failure, so the unit shows it, and the next pass tries them again. A file that its producer deletes after
+the listing and before its turn is no failure: a warning gives the offset of the last checkpoint of
+that name, and bytes past it are lost. A pass that cannot save its checkpoints
+ends at once, because a record that intake accepts without a saved checkpoint is sent again.
+
 Two losses remain. A writer that holds the old inode open across both passes can append after the
 second check to a file that is then deleted; nothing counts that loss, since `files_deleted` counts
 deletes, not appends. A writer that reopens its file by name after the rename creates a new file,
@@ -712,12 +731,14 @@ the daemon's count of records of unknown durability is the only account of that 
 so no record reaches the store twice. `sparrow-ship-files --check CONFIG` validates a configuration
 and exits nonzero on any refusal, before anything ships. Each pass logs one `shipping pass finished`
 line with `chunks_sent`, `bytes_sent`, `chunks_refused`, `truncations`,
-`lines_held`, `files_deleted` and `sources_skipped`. The shipper also delivers its log to the store, as the source
+`lines_held`, `files_deleted`, `sources_skipped` and `read_failures`. The shipper also delivers its log to the store, as the source
 `sparrow.ship`. It waits up to five seconds at its end for that delivery. Lines that are not delivered then stay in its
 spool for the next run, and do not change the exit status.
 
 The shipper runs as the user unit `sparrow-ship-files.service`, started by
-`sparrow-ship-files.timer` five minutes after boot and five minutes after each run.
+`sparrow-ship-files.timer` five minutes after boot and five minutes after each run. A run that exits nonzero leaves
+the unit in the state `failed`, and the timer starts the next run in the same way. The unit has no `Restart=` and no
+`OnFailure=`.
 `deploy/install-ship-files.sh` installs the binary. The unit sets `XDG_STATE_HOME` to the account's state root, so
 the spool of the shipper's own log is there and not in the home directory. Shipped data arrives when its producer finishes
 a file, or for a `daily` source at the next pass.
