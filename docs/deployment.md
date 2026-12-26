@@ -472,6 +472,31 @@ The Unix classes use the connecting account's kernel-reported UID.
 Unbound sources keep their endpoint's ordinary access. See
 [producer source admission](interfaces.md#producer-source-admission).
 
+## Comparing a source with its producer's log
+
+A producer that logs through `sparrow-client` and also writes a console log holds the same events
+twice. `tools/compare-source.py` shows whether the store holds what the producer wrote:
+
+```sh
+python3 -I tools/compare-source.py --cli "sudo /usr/local/bin/sparrow" \
+    --socket /var/lib/sparrow/rpc.sock --source worker.log \
+    --log /path/to/worker.log --from 2026-01-02T03:04:05Z --max-events 40
+```
+
+It reads the events received from `--from` on, byte for byte, renders each as the console line and
+compares both sides for whole seconds. The window lasts `--minutes`, by default ten, and must have
+ended one minute before. The command writes nothing to the store.
+
+Each event costs the read of a segment, so the command reads at most `--max-events`. When the
+window holds more, the comparison ends before the second of the last event read. The output names
+the seconds compared, the counts of both sides and the lines that only one side holds. For each
+producer process it gives the range of client sequence numbers and how many are missing between.
+
+The log is read from its last 64 MiB, and its lines carry a UTC time of day without a date. Other
+writers can add lines without a time. The command lists these and does not count them as a
+difference. It exits 0 when both sides hold the same lines and at least one, 1 when they differ or
+the store holds none, and 2 when it cannot compare.
+
 ## Recovery qualification
 
 For isolated recovery qualification, work on a disposable copy of a store, made while its

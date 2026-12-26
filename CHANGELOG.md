@@ -25,6 +25,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   sidecar of their segment, and names the latest segment and the cause. `deploy/check.sh` fails
   while the count is above zero. Such a batch was only logged, or not reported at all, and a
   lookup could miss it.
+- `tools/compare-source.py` compares the events of one source in a store with the console log its
+  producer wrote, line by line for whole seconds, and exits 1 when they differ.
 
 ### Changed
 
