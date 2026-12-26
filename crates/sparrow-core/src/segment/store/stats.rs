@@ -5,6 +5,8 @@
 
 use std::{sync::Mutex, sync::PoisonError, time::Duration};
 
+use crate::segment::SegmentSequence;
+
 /// Why the writer thread closed a segment before shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RollCause {
@@ -49,6 +51,41 @@ impl RollCounts {
     }
 }
 
+/// Why the receipt of an accepted batch is not in its segment's sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptFailureCause {
+    /// The segment has no sidecar that takes entries: it could not be created, or an earlier
+    /// write to it failed.
+    NoSidecar,
+    /// The batch's identity could not be encoded.
+    Encoding,
+    /// The write to the sidecar failed.
+    Write,
+}
+
+impl ReceiptFailureCause {
+    /// The cause as the daemon's status names it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoSidecar => "no_sidecar",
+            Self::Encoding => "encoding",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// The latest flush that left a receipt out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiptFailure {
+    /// The segment that holds the batch.
+    pub sequence: SegmentSequence,
+    /// The receipt time of the flush, in Unix milliseconds.
+    pub received_at_ms: u64,
+    /// Why the receipt was left out.
+    pub cause: ReceiptFailureCause,
+}
+
 /// A snapshot of the store's counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -87,6 +124,12 @@ pub struct StoreStats {
     /// Records acknowledged and not covered by a successful sync of a segment
     /// that failed. A segment is counted once, when it closes.
     pub unknown_durability_records: u64,
+    /// Accepted batches with an identity whose receipt is not known to be in the sidecar of
+    /// their segment. A lookup can miss such a batch although its records are stored. A failed
+    /// write counts every batch in it, so the number is an upper bound.
+    pub unrecorded_receipts: u64,
+    /// The latest failure counted in `unrecorded_receipts`.
+    pub last_receipt_failure: Option<ReceiptFailure>,
 }
 
 /// The counters the store's threads update and the store reads.

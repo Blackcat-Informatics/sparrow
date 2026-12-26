@@ -1233,6 +1233,22 @@ operator step, the offline `sparrow-stamp` tool
 ([deployment](deployment.md#stamp-the-role)); the daemon never performs it. A daemon without the key accepts
 any store.
 
+### Receipts that were not recorded
+
+`Status.receiptFailures` (field 72, additive; a reader that does not know it sees no change)
+reports the accepted batches whose receipt is not in the sidecar of their segment
+([Counters](segment-store.md#9-counters)). It is null on an instance without a segment store.
+
+| Field | Meaning |
+| --- | --- |
+| `unrecorded` | The number of such batches since the daemon started, as an upper bound |
+| `lastSegment` | The file name of the segment that holds the latest one |
+| `lastCause` | `no_sidecar`: the segment has no sidecar that takes entries. `encoding`: the identity could not be encoded. `write`: the write failed. |
+| `lastAt` | The receipt time of the latest one, in Unix milliseconds |
+
+CLI and MCP status render it as `receipt_failures`, and `deploy/check.sh` fails while the count is
+above zero.
+
 ### Archive prepare halvings and the daemon's library warnings
 
 `Status.archiveHalvings` (field 63, additive; a reader that does not know it sees no
@@ -3617,8 +3633,9 @@ records of one segment whose ordinals lie in `firstOrdinal..endOrdinal` (end exc
 ordinal order, with their bytes. A sequence the store does not hold answers `NOT_FOUND`. A
 read serves only the records the segment file holds as complete pages; a segment still being
 written returns its complete pages. `payloadLookup` on an instance with a segment store
-answers `UNSUPPORTED`, because the payload index is written only by the database route; its
-`segmentReceipts` field (schema 76, field 5) is empty on every other instance.
+answers from the receipt sidecars in its `segmentReceipts` field (schema 76, field 5), which
+is empty on every other instance. A lookup that matches nothing while part of its scope was
+not read answers `LOOKUP_INCOMPLETE`, as [the segment store](segment-store.md) states.
 `SCHEMA_VERSION` is 77; a client on an earlier schema is refused by a daemon on 77, as for
 every additive schema change.
 Rollback to a binary before schema 76 is possible only if the store is discarded,

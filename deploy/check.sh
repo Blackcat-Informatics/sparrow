@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Post-deploy verification of a running Sparrow: the unit, the images, the socket's and store's
-# permissions, the daemon's typed status (pressure, durability, store identity, watches), the
-# unit's systemd-analyze exposure, and AppArmor confinement and denials.
+# permissions, the daemon's typed status (pressure, durability, recorded receipts, store identity,
+# watches), the unit's systemd-analyze exposure, and AppArmor confinement and denials.
 # Exit 0: every check passed. 1: a check failed. 2: nothing failed, but a check needs root.
 set -euo pipefail
 umask 022
@@ -70,6 +70,15 @@ if status=$(status_json 2>&1); then
     store=$(status_field store_id <<<"$status")
     if [[ $phase == ready ]]; then pass "pressure phase ready"; else fail "pressure phase $phase"; fi
     if [[ $durability == None ]]; then pass "no durability failure"; else fail "durability failure: $durability"; fi
+    # An image without this counter, such as a rollback, reports nothing to check.
+    receipts=$(python3 -I -c 'import json,sys
+v = json.load(sys.stdin).get("receipt_failures")
+print("none" if v is None else v["unrecorded"] + " " + v["last_segment"] + " " + v["last_cause"])' <<<"$status")
+    case $receipts in
+        none) ;;
+        0\ *) pass "no batch stored without its receipt since the daemon started" ;;
+        *) fail "batches stored without their receipt (count, latest segment, cause): $receipts" ;;
+    esac
     if [[ -z $EXPECTED_STORE ]]; then
         schema=$(status_field schema_version <<<"$status")
         pass "store $store, schema $schema"

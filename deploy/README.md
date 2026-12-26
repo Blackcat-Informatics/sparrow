@@ -424,8 +424,9 @@ Run this as the administrator in a new login session, so that the `sparrow` grou
 membership from step 3 applies; `sparrow` is on `PATH` through the
 `/usr/local/bin/sparrow` link that `install.sh` made. The first argument after
 `put` is a fresh request ID; keep it if the call must be retried. `check.sh` exits 0 when every check passes: the unit, images,
-socket and store modes, pressure, durability, store identity, each watch's
-root, the unit's security exposure and AppArmor confinement with no denials.
+socket and store modes, pressure, durability, no batch stored without its receipt since the
+daemon started, store identity, each watch's root, the unit's security exposure and AppArmor
+confinement with no denials.
 Exit 2 means a check needed root.
 
 ### 8. Remote agents
