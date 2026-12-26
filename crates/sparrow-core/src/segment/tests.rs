@@ -915,8 +915,8 @@ mod recovery {
     use std::path::PathBuf;
 
     use super::{
-        super::{RecoverError, SegmentRecovery, recover_pages},
-        SEQUENCE, append, file_bytes, read, writer_in,
+        super::{RecoverError, SegmentRecovery, recover::inspect, recover_pages},
+        Format, SEQUENCE, SegmentBatch, SegmentSource, append, file_bytes, read, writer_in,
     };
 
     /// A file of two flushes, and the length after the first.
@@ -1012,6 +1012,92 @@ mod recovery {
             (first, 5, 5)
         );
         assert_eq!(recovery.units_lost, 0);
+    }
+
+    /// INVARIANT: no change of one byte before the last frame drops anything. A changed length can
+    /// claim the bytes that follow, which looks like a cut end; the file is refused then.
+    #[test]
+    fn a_changed_byte_before_the_last_frame_never_drops_anything() {
+        let (full, _) = two_flushes();
+        // The last frame is the commit of the second flush.
+        let last = full
+            .windows(2)
+            .rposition(|window| window == [0x8b, 0x02])
+            .expect("a frame");
+        for at in 0..last {
+            for change in [0x01, 0x80, 0xff] {
+                let mut changed = full.clone();
+                changed[at] ^= change;
+                if let Ok(recovery) = inspect(&changed) {
+                    assert!(
+                        recovery.is_whole(),
+                        "byte {at} by {change:#x}: {recovery:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// INVARIANT: a file cut at any byte after its header recovers, also with zero bytes after
+    /// the cut and when a record holds a whole frame. What it keeps does not depend on the zero
+    /// bytes.
+    #[test]
+    fn a_cut_at_any_byte_with_any_zero_tail_recovers() {
+        let (full, _) = two_flushes();
+        let header = super::super::reader::live_header().expect("a header").len();
+        // A record of one frame between bytes that compression does not shrink.
+        let frame = full.get(header..).expect("a flush");
+        let frame = purrdf::gts::v2::Item::first(frame)
+            .expect("a frame")
+            .expect("a frame")
+            .bytes();
+        let mut state = 1_u64;
+        let noise =
+            std::iter::repeat_with(|| purrdf_hash::mix::splitmix64_next(&mut state).to_le_bytes())
+                .flatten()
+                .take(600)
+                .collect::<Vec<u8>>();
+        let (before, after) = noise.split_at(300);
+        let record = [before, frame, after].concat();
+        let dir = tempfile::tempdir().expect("a directory");
+        let (mut writer, _faults) = writer_in(dir.path());
+        let source = SegmentSource::new("unit").expect("a valid source");
+        let ends = [record.len()];
+        writer
+            .append(&[SegmentBatch::new(
+                &source,
+                Format::Opaque,
+                1,
+                &record,
+                &ends,
+            )])
+            .expect("a flush");
+        writer.close().expect("the segment closes");
+        let framed = file_bytes(dir.path());
+        assert!(
+            framed.windows(frame.len()).any(|window| window == frame),
+            "the record is stored as it is"
+        );
+        for file in [&full, &framed] {
+            for cut in header..=file.len() {
+                let kept = inspect(&file[..cut]).expect("a cut file recovers");
+                for zeros in [1, 16, 1024, 8192] {
+                    let mut grown = file[..cut].to_vec();
+                    grown.resize(cut + zeros, 0);
+                    let recovery = inspect(&grown).expect("a cut file with zero bytes recovers");
+                    let zeros = zeros as u64;
+                    assert_eq!(
+                        (
+                            recovery.kept_bytes,
+                            recovery.units_lost,
+                            recovery.torn_bytes
+                        ),
+                        (kept.kept_bytes, kept.units_lost, kept.torn_bytes + zeros),
+                        "cut at {cut}, {zeros} zero bytes"
+                    );
+                }
+            }
+        }
     }
 
     /// INVARIANT: an empty file is a segment whose creation was cut and loses
