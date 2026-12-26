@@ -39,6 +39,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - A start checks the newest segment one page at a time and keeps no decoded page. For a segment of
   64 MB that holds 991 MB of text, the check takes 10 MB beyond the file itself instead of 1,000 MB,
   and 2.3 seconds instead of 1.3. It refuses the same damage and recovers the same torn tails.
+- `sparrow-ship-files` ships a new file that was given the inode of a deleted one from its first byte.
+  Under the same name it skipped the bytes below the old checkpoint. The request identity of a chunk
+  now carries the creation time of its file. The checkpoints are on disk
+  before they replace the earlier ones, so a host crash no longer leaves an empty file that sends every
+  kept file again.
 - `sparrow-ship-files` goes on with the other files and sources when it cannot read one, and exits
   nonzero with the names of the sources that failed. It ended the pass there, so the sources after
   that one were not delivered until the cause was corrected. After a pass that stops at
