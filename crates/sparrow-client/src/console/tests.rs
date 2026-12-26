@@ -42,13 +42,53 @@ async fn standalone_child_and_partial_writer_keep_exact_output() {
     assert!(errors.starts_with("two\nlast"));
     assert!(
         errors.contains(
-            "WARN   app  Retry deferred  retries=2\n                  │ I/O failure\\u{1b}"
+            "WARN   app  Retry deferred  retries=2\n                              │ I/O failure\\u{1b}"
         ),
         "{errors:?}"
     );
     assert!(!errors.contains('\x1b'));
     assert_eq!(stats.displayed, 7);
     assert_eq!(stats.invalid + stats.refused + stats.write_errors, 0);
+}
+
+/// A line in a file names its day, on both sides of midnight and on a leap day. The same event
+/// on a terminal shows the time of day only, styled or not.
+#[test]
+fn a_line_in_a_file_starts_with_the_date_and_a_terminal_shows_the_time() {
+    let shown = |event_time, color, dated| {
+        let mut event = crate::ProducerEvent {
+            sequence: 1,
+            event_time,
+            kind: crate::EventKind::Log,
+            level: crate::EventLevel::Info,
+            name: "Built\nDetail".into(),
+            target: "app".into(),
+            fields: vec![],
+            context: vec![],
+            span: None,
+            follows_from: None,
+        };
+        let line = render::Line::capture(&mut event, false);
+        let mut out = Vec::new();
+        render::line(&mut out, &line, render::Form { color, dated }).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    const MIDNIGHT: u64 = 1_798_243_200_000;
+    for (event_time, day, time) in [
+        (MIDNIGHT - 1, "2026-12-25", "23:59:59"),
+        (MIDNIGHT, "2026-12-26", "00:00:00"),
+        (1_835_440_496_000, "2028-02-29", "12:34:56"),
+    ] {
+        assert_eq!(
+            shown(event_time, false, true),
+            format!("{day}T{time}Z  INFO   app  Built\n{:30}│ Detail\n", "")
+        );
+        assert_eq!(
+            shown(event_time, false, false),
+            format!("{time}  INFO   app  Built\n{:18}│ Detail\n", "")
+        );
+        assert!(shown(event_time, true, false).starts_with(&format!("\x1b[2m{time}\x1b[0m  ")));
+    }
 }
 
 /// A stalled terminal cannot stall tracing callers. Overflow stays visible and the next

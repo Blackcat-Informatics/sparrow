@@ -1250,6 +1250,7 @@ dependencies = [
  "purrdf-lex",
  "purrdf-rdf",
  "purrdf-toml",
+ "purrdf-xsd",
  "rustix",
  "serde",
  "sparrow-limits",

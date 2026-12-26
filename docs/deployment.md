@@ -507,10 +507,11 @@ The output names the seconds compared, the counts of both sides and the lines th
 holds. For each producer process it gives the range of client sequence numbers read and how many
 are missing between.
 
-A log line carries a UTC time of day without a date. The command takes the date from the last write
-to the file, so give it the file the producer writes and not a later copy. The time between two
-event lines, and between the last one and the last write, must be less than 23 hours 59 minutes. At
-most the last 64 MiB are read, and they must start before the window.
+A log line starts with date and time in UTC. A line of an earlier `sparrow-client` starts
+with the time of day only, and one file can hold both forms. The command takes the date of such a
+line from the next event line, or from the last write to the file, so give it the file the producer
+writes and not a later copy. The time from the line to that one must be less than 23 hours 59
+minutes. At most the last 64 MiB are read, and they must start before the window.
 
 Lines that do not have the form of an event line, such as printed text or lines of other writers,
 are counted and not compared. The command exits 0 when both sides hold the

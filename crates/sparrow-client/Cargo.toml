@@ -29,6 +29,7 @@ purrdf-lex.workspace = true
 purrdf-core.workspace = true
 purrdf-rdf.workspace = true
 purrdf-toml.workspace = true
+purrdf-xsd.workspace = true
 rustix.workspace = true
 serde.workspace = true
 getrandom.workspace = true

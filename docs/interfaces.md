@@ -6087,10 +6087,13 @@ Both installation methods set the application's global tracing subscriber.
 An existing subscriber returns `AlreadyExists`. Compose `console.layer()` with
 an existing subscriber during application setup. The process logger is a separate choice.
 
-Terminal output on stderr shows UTC time, aligned severity, target, message,
-ordered fields and the current span name. Multiline messages indent their
-continuations. Redirected diagnostics use plain text. A nonempty `NO_COLOR`
-disables terminal styling. Control characters in formatted fields are escaped.
+Each log line on stderr shows its time in UTC, aligned severity, target, message,
+ordered fields and the current span name. On a terminal it starts with the time
+of day, such as `13:41:09`. On a redirected stderr it is plain text and starts
+with date and time, such as `2026-12-25T13:41:09Z`. `Console::with_writers`
+writes the first form with `color` and the second without. Multiline messages
+indent their continuations below the target. A nonempty `NO_COLOR` disables
+terminal styling and keeps the time of day. Control characters in formatted fields are escaped.
 The formatter runs after capture and its styling is local. The namespaced
 `sparrow_eprintln!` macro emits an INFO event with a `stream` field of
 `stderr` and accepts Rust format strings with captured identifiers.

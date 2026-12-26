@@ -4,16 +4,17 @@
 """Compare the events of one source in a store with the console log its producer wrote.
 
 The producer logs through sparrow-client, which stores each event and writes it to the console as
-`HH:MM:SS  LEVEL  target  message  name=value ...` in UTC. The command reads the events received
+`YYYY-MM-DDTHH:MM:SSZ  LEVEL  target  message  name=value ...`. The command reads the events received
 from --from on, byte for byte, renders each as the client does and compares both sides for whole
 seconds. It only reads.
 
 Lines that do not have this form, such as printed text or lines of other writers, are counted and
 not compared.
 
-A log line has no date. The date comes from the time of the last write to the file, so give the
-file the producer writes and not a later copy. The time between two event lines, and between the
-last one and the last write, must be less than 23 hours 59 minutes.
+A line of an earlier sparrow-client starts with the time of day in UTC only. A file can hold both
+forms. The date of such a line comes from the next event line, or from the last write to the file,
+so give the file the producer writes and not a later copy. The time from the line to that one must
+be less than 23 hours 59 minutes.
 
 An event must reach the store within --delay minutes. After an outage of the store, give the time
 its delivery can take: a later event shows as missing from the store.
@@ -44,9 +45,12 @@ DAY = 86400
 LOG_TAIL_BYTES = 64 * 1024 * 1024
 # Lines can be written out of the order of their times by less than this many seconds.
 DISORDER = 60
-STAMPED = re.compile(r"(\d\d):(\d\d):(\d\d)  (?:TRACE|DEBUG|INFO |WARN |ERROR)  ")
-# What sparrow-client writes before each further line of a message (console/render.rs).
-CONTINUATION = "\n" + " " * 18 + "\u2502 "
+STAMPED = re.compile(r"(?:(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)Z|(\d\d:\d\d:\d\d))  "
+                     r"(?=(?:TRACE|DEBUG|INFO |WARN |ERROR)  )")
+# What sparrow-client writes before each further line of a message (console/render.rs), after a
+# time of day and after a date and time.
+FURTHER = re.compile(r"(?: {18}| {30})\u2502 ")
+CONTINUATION = "\n\u2502 "
 
 
 class Cannot(Exception):
@@ -144,8 +148,7 @@ def value(field):
 
 
 def render(event):
-    """The event as `line` in sparrow-client/src/console/render.rs writes it, without colour."""
-    at = dt.datetime.fromtimestamp(event["event_time"] // 1000, UTC)
+    """The event's second, and its text as sparrow-client/src/console/render.rs writes it."""
     fields = event["fields"]
     place = next((n for n, field in enumerate(fields) if field["name"] == "message"), None)
     message = {"kind": "text", "value": event["name"]} if place is None else fields[place]
@@ -156,7 +159,7 @@ def render(event):
         further = rest if broken else None
     else:
         shown = value(message)
-    line = f"{at:%H:%M:%S}  {event['level'].upper():<5}  {visible(event['target'])}  {shown}"
+    line = f"{event['level'].upper():<5}  {visible(event['target'])}  {shown}"
     for n, field in enumerate(fields):
         if n != place:
             line += f"  {visible(field['name'])}={value(field)}"
@@ -164,7 +167,7 @@ def render(event):
         line += f"  in {visible(event['context'][-1]['name'])}"
     if further is not None:
         line += CONTINUATION + visible(further, breaks=True)
-    return line
+    return event["event_time"] // 1000, line
 
 
 def before(later, clock):
@@ -186,18 +189,24 @@ def log_lines(path, start, end):
     stamped, untimed = [], []
     for line in lines:
         if match := STAMPED.match(line):
-            hour, minute, second = map(int, match.groups())
-            stamped.append([hour * 3600 + minute * 60 + second, line])
-        elif stamped and ("\n" + line).startswith(CONTINUATION):
-            stamped[-1][1] += "\n" + line
+            date, time_then, time_only = match.groups()
+            try:
+                clock = dt.time.fromisoformat(time_then or time_only)
+                midnight = int(instant(f"{date}T00:00:00Z").timestamp()) if date else None
+            except ValueError as error:
+                cannot(f"{path} holds a line with an impossible time: {line[:120]!r}: {error}")
+            stamped.append([midnight, clock.hour * 3600 + clock.minute * 60 + clock.second, line[match.end():]])
+        elif stamped and (match := FURTHER.match(line)):
+            stamped[-1][2] += CONTINUATION + line[match.end():]
         elif stamped and line:
             # It takes the time of the line before it.
             untimed.append((len(stamped) - 1, line))
     if not stamped:
         cannot(f"{path} holds no event line")
     at = written
-    for entry in reversed(stamped):
-        at = entry[0] = before(at, entry[0])
+    for n, (midnight, clock, line) in reversed(list(enumerate(stamped))):
+        at = before(at, clock) if midnight is None else midnight + clock
+        stamped[n] = (at, line)
     if stamped[0][0] >= start.timestamp():
         cannot(f"the part of {path} read starts at {stamp(dt.datetime.fromtimestamp(stamped[0][0], UTC))}, "
                f"not before {stamp(start)}; it is at most the last {LOG_TAIL_BYTES >> 20} MiB")
@@ -205,7 +214,7 @@ def log_lines(path, start, end):
     def within(at):
         return start.timestamp() <= at < end.timestamp()
 
-    return (collections.Counter(line for at, line in stamped if within(at)),
+    return (collections.Counter(entry for entry in stamped if within(entry[0])),
             collections.Counter(line for place, line in untimed if within(stamped[place][0])))
 
 
@@ -257,8 +266,8 @@ def compare():
     for title, difference in (("only in the log", local - stored), ("only in the store", stored - local)):
         if difference:
             print(f"{title}: {difference.total()}")
-            for line in list(difference)[:5]:
-                print("  ", line[:240])
+            for at, line in list(difference)[:5]:
+                print("  ", f"{stamp(dt.datetime.fromtimestamp(at, UTC))}  {line}"[:240])
     same = bool(stored) and stored == local
     print("SAME" if same else "DIFFERENT")
     return 0 if same else 1

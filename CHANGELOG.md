@@ -46,6 +46,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   report damage in the bytes of another page.
 - A whole read of a segment holds each decoded page once. It held a second copy of every
   compressed page, so one 54 MB segment needed 1,976 MB of memory and now needs 1,095 MB.
+- The console of `sparrow-client` starts a line of a redirected stderr with date and time in UTC,
+  such as `2026-12-25T13:41:09Z`, in place of the time of day `13:41:09`. The further lines of a
+  message are indented to match. A program that reads these lines by position must read the new
+  form. A terminal keeps the time of day, and the record delivered to the store is unchanged.
+  `Console::with_writers` without `color` writes the new form.
 - The minimum supported Rust version is 1.101.0.
 - `artifactsList` refuses with `UNSUPPORTED` on an instance with a segment store. It answered an
   empty page as complete, although the store held records.

@@ -7,15 +7,35 @@ use std::{
     io::{self, Write},
 };
 
-struct Visible<'a>(&'a str, bool);
-const CONTINUATION: &str = "\n                  │ ";
+/// The parts of a line's form that depend on where it is written.
+#[derive(Clone, Copy)]
+pub(super) struct Form {
+    /// Style the parts of the line with ANSI sequences.
+    pub(super) color: bool,
+    /// Start the line with date and time. A terminal shows the time of day only.
+    pub(super) dated: bool,
+}
+
+impl Form {
+    /// What starts each further line of a message: a bar under the target.
+    fn continuation(self) -> &'static str {
+        if self.dated {
+            "\n                              │ "
+        } else {
+            "\n                  │ "
+        }
+    }
+}
+
+/// Text with its control characters escaped. Line breaks become the given continuation.
+struct Visible<'a>(&'a str, Option<&'static str>);
 
 impl fmt::Display for Visible<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         use fmt::Write as _;
         for ch in self.0.chars() {
             match ch {
-                '\n' if self.1 => out.write_str(CONTINUATION)?,
+                '\n' if let Some(continuation) = self.1 => out.write_str(continuation)?,
                 ch if ch.is_control() => write!(out, "{}", ch.escape_default())?,
                 ch => out.write_char(ch)?,
             }
@@ -27,7 +47,7 @@ impl fmt::Display for Visible<'_> {
 fn value(out: &mut Vec<u8>, field: &FieldValue) -> io::Result<()> {
     match field {
         FieldValue::Text(s) | FieldValue::Debug(s) | FieldValue::Error(s) => {
-            write!(out, "{}", Visible(s, false))
+            write!(out, "{}", Visible(s, None))
         }
         FieldValue::Signed(n) => write!(out, "{n}"),
         FieldValue::Unsigned(n) => write!(out, "{n}"),
@@ -77,7 +97,8 @@ impl Line {
     }
 }
 
-pub(super) fn line(out: &mut Vec<u8>, event: &Line, color: bool) -> io::Result<()> {
+pub(super) fn line(out: &mut Vec<u8>, event: &Line, form: Form) -> io::Result<()> {
+    let Form { color, dated } = form;
     let sec = event.event_time / 1000;
     let (label, style) = match event.level {
         EventLevel::Trace => ("TRACE", "\x1b[2m"),
@@ -89,13 +110,15 @@ pub(super) fn line(out: &mut Vec<u8>, event: &Line, color: bool) -> io::Result<(
     let dim = if color { "\x1b[2m" } else { "" };
     let reset = if color { "\x1b[0m" } else { "" };
     let style = if color { style } else { "" };
+    let instant = i64::try_from(sec)
+        .map_err(io::Error::other)
+        .and_then(|sec| purrdf_xsd::rfc3339::format(sec, 0).map_err(io::Error::other))?;
+    // `YYYY-MM-DDTHH:MM:SSZ`, or its time of day.
+    let time = if dated { &instant } else { &instant[11..19] };
     write!(
         out,
-        "{dim}{:02}:{:02}:{:02}{reset}  {style}{label:<5}{reset}  {dim}{}{reset}  ",
-        sec / 3600 % 24,
-        sec / 60 % 60,
-        sec % 60,
-        Visible(&event.target, false)
+        "{dim}{time}{reset}  {style}{label:<5}{reset}  {dim}{}{reset}  ",
+        Visible(&event.target, None)
     )?;
     let message = event.fields.iter().position(|f| f.name == "message");
     let text = match message.map(|i| &event.fields[i].value) {
@@ -111,20 +134,25 @@ pub(super) fn line(out: &mut Vec<u8>, event: &Line, color: bool) -> io::Result<(
         let (first, detail) = text
             .split_once('\n')
             .map_or((text, None), |(a, b)| (a, Some(b)));
-        write!(out, "{}", Visible(first, false))?;
+        write!(out, "{}", Visible(first, None))?;
         continuation = detail;
     }
     for (idx, field) in event.fields.iter().enumerate() {
         if Some(idx) != message {
-            write!(out, "  {dim}{}={reset}", Visible(&field.name, false))?;
+            write!(out, "  {dim}{}={reset}", Visible(&field.name, None))?;
             value(out, &field.value)?;
         }
     }
     if let Some(span) = &event.span {
-        write!(out, "  {dim}in {}{reset}", Visible(span, false))?;
+        write!(out, "  {dim}in {}{reset}", Visible(span, None))?;
     }
     if let Some(details) = continuation {
-        write!(out, "{CONTINUATION}{}", Visible(details, true))?;
+        let continuation = form.continuation();
+        write!(
+            out,
+            "{continuation}{}",
+            Visible(details, Some(continuation))
+        )?;
     }
     writeln!(out)
 }
