@@ -29,6 +29,8 @@ STORE_DIR=/mnt/xfs-2/sparrow/store-live
 INTAKE_DIR=/mnt/xfs-2/sparrow/intake-live
 # The daemon takes up to TimeoutStopSec (120 s) to drain; startup can wait longer for disk space.
 READY_SECONDS=${SPARROW_READY_SECONDS:-120}
+INGEST_SECONDS=${SPARROW_INGEST_SECONDS:-60}
+STATUS_SECONDS=${SPARROW_STATUS_SECONDS:-30}
 
 case $SPARROW_SCOPE in
     system) SYSTEMCTL=(systemctl) ;;
@@ -240,11 +242,39 @@ unit_active() {
     "${SYSTEMCTL[@]}" is-active --quiet "$SPARROW_UNIT"
 }
 
-# The daemon's typed status over its private socket, as JSON on stdout.
+# The daemon's typed status over its private socket, as JSON on stdout. A daemon that accepts the
+# connection and does not answer within STATUS_SECONDS counts as a failure.
 status_json() {
     local socket
     socket=$(config_value socket_path) || exit 1
-    "$LIBEXEC/sparrow" "$socket" status
+    timeout "$STATUS_SECONDS" "$LIBEXEC/sparrow" "$socket" status
+}
+
+# The producers' socket from the configuration; empty when it sets none.
+ingest_socket_path() {
+    [[ -r $SPARROW_CONFIG ]] || die "cannot read $SPARROW_CONFIG"
+    if grep -q '^[[:space:]]*ingest_socket_path[[:space:]]*=' "$SPARROW_CONFIG"; then
+        config_value ingest_socket_path
+    fi
+}
+
+# Whether the Unix socket at $1 accepts a connection.
+socket_accepts() {
+    python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5)
+try: s.connect(sys.argv[1])
+except OSError as e: sys.exit(f"{sys.argv[1]}: {e}")' "$1"
+}
+
+# Wait until the producers' socket accepts a connection, when the configuration sets one.
+wait_ingest() {
+    local socket deadline=$((SECONDS + INGEST_SECONDS)) reason
+    socket=$(ingest_socket_path) || exit 1
+    [[ -n $socket ]] || return 0
+    while ! reason=$(socket_accepts "$socket" 2>&1); do
+        ((SECONDS < deadline)) || die "the ingest socket accepts no connection within ${INGEST_SECONDS}s: $reason"
+        sleep 1
+    done
 }
 
 # One field of status_json's output.
