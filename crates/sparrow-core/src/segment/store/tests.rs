@@ -3002,8 +3002,8 @@ mod receipt_lookup {
         );
     }
 
-    /// INVARIANT: an archive directory that does not exist yet holds no retired segment, so a
-    /// miss over the fully read local segments is complete.
+    /// INVARIANT: an archive directory that does not exist is not read, so a miss over the fully
+    /// read local segments is not complete, and the answer names the reason.
     #[test]
     fn a_missing_archive_directory_is_not_read_and_names_the_reason() {
         let fixture = Fixture::new(config());
