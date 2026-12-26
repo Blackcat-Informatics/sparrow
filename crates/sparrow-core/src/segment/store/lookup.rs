@@ -93,7 +93,9 @@ pub struct Lookup {
 impl Lookup {
     /// Whether every segment in scope was read in full, so that an empty `matches` means the
     /// identity was not accepted in the window. An archive that was not read leaves retired
-    /// segments unread, so it is not complete.
+    /// segments unread, so it is not complete. A batch counted in
+    /// [`StoreStats::unrecorded_receipts`](super::StoreStats::unrecorded_receipts) is the
+    /// exception: its sidecar reads in full without it.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.archive_read && self.without_receipts.is_empty() && self.torn.is_empty()

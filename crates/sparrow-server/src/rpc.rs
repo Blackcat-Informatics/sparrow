@@ -57,6 +57,18 @@ fn instance_role(role: Option<sparrow_core::InstanceRole>) -> wire::InstanceRole
     }
 }
 
+fn encode_receipt_failures(
+    mut out: wire::receipt_failure_status::Builder<'_>,
+    stats: &sparrow_core::StoreStats,
+) {
+    out.set_unrecorded(stats.unrecorded_receipts);
+    if let Some(last) = stats.last_receipt_failure {
+        out.set_last_segment(last.sequence.file_name());
+        out.set_last_cause(last.cause.label());
+        out.set_last_at(last.received_at_ms);
+    }
+}
+
 fn encode_durability(
     mut state: wire::durability_status::Builder<'_>,
     durability: &sparrow_core::DurabilityStatus,
@@ -3965,6 +3977,12 @@ impl wire::sparrow::Server for Rpc {
                 crate::transport::encode_lease_limits(out.reborrow().init_connection_lease());
                 self.pause.encode(out.reborrow().init_floor_pause());
                 self.tail.encode(out.reborrow().init_tail_follow());
+                if let Some(segments) = self.store.segment_store() {
+                    encode_receipt_failures(
+                        out.reborrow().init_receipt_failures(),
+                        &segments.stats(),
+                    );
+                }
                 match &self.ingest_socket {
                     Some(socket) => socket.encode(out.reborrow().init_ingest_socket().init_value()),
                     None => out.reborrow().init_ingest_socket().set_absent(()),
@@ -5561,6 +5579,78 @@ mod tests {
         query.set_schema_version(sparrow_client::SCHEMA_VERSION);
         query.init_request_id().set_value("request-1");
         assert_eq!(refusal!(lookup), "CANCELLED", "payload_lookup");
+    }
+
+    /// INVARIANT: a batch that is stored without its receipt is answered, and status reports it.
+    /// Without the count, a lookup would miss the batch and nothing would say why.
+    #[tokio::test]
+    async fn status_reports_a_batch_stored_without_its_receipt() {
+        /// A clock ahead of the daemon's, so the next segment's sequence is known.
+        struct Ahead(u64);
+        impl sparrow_core::Clock for Ahead {
+            fn now_ms(&self) -> u64 {
+                self.0
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("store");
+        let config =
+            sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let mut store = crate::ServerConfig::read(&config)
+            .unwrap()
+            .open_store()
+            .unwrap();
+        let segments = tempfile::tempdir().unwrap();
+        let ahead = 4_000_000_000_000;
+        let first = sparrow_core::SegmentStore::open(
+            segments.path(),
+            Default::default(),
+            Arc::new(Ahead(ahead)),
+        )
+        .unwrap();
+        first
+            .appender()
+            .append(vec![sparrow_core::StoreBatch::new(
+                sparrow_core::SegmentSource::new("unit").unwrap(),
+                sparrow_core::format::Format::Log,
+                b"a\n".to_vec(),
+                vec![2],
+            )])
+            .unwrap();
+        first.shutdown().unwrap();
+        store
+            .open_segment_store(segments.path(), Default::default())
+            .unwrap();
+        // The sidecar of the next segment is taken, so the store cannot create it.
+        let taken = segments.path().join(format!("{:020}.receipts", ahead + 1));
+        std::fs::write(&taken, b"").unwrap();
+        let client = Rpc::new(store, Arc::new(Semaphore::new(4)), 100).into_client();
+
+        let mut ingest = client.ingest_request();
+        let mut input = ingest.get().init_request();
+        input.set_request_id("request-1");
+        input.set_source("unit");
+        input.set_format(wire::Format::Log);
+        input.set_bytes(b"b\n");
+        let response = ingest.send().promise.await.unwrap();
+        let result = response.get().unwrap().get_result().unwrap();
+        assert!(matches!(result.which().unwrap(), wire::result::Ok(_)));
+
+        let response = client.status_request().send().promise.await.unwrap();
+        let result = response.get().unwrap().get_result().unwrap();
+        let wire::result::Ok(status) = result.which().unwrap() else {
+            panic!("status was refused");
+        };
+        let failures = status.unwrap().get_receipt_failures().unwrap();
+        assert_eq!(failures.get_unrecorded(), 1);
+        assert_eq!(
+            failures.get_last_segment().unwrap().to_str().unwrap(),
+            format!("{:020}.gts", ahead + 1)
+        );
+        assert_eq!(
+            failures.get_last_cause().unwrap().to_str().unwrap(),
+            "no_sidecar"
+        );
     }
 
     /// Watch list remains available under saturation and refuses fresh private requests

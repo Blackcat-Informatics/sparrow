@@ -40,7 +40,7 @@ use std::{
 
 pub use self::lookup::{ArchiveScope, Lookup, ReceiptKey, ReceiptMatch};
 pub use self::neighbors::{Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood};
-pub use self::stats::{RollCounts, StoreStats};
+pub use self::stats::{ReceiptFailure, ReceiptFailureCause, RollCounts, StoreStats};
 pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};
 use self::{
     catalog::Catalog,

@@ -18,7 +18,7 @@ use super::{
     catalog::{Catalog, Counts},
     queue::{Control, Queue, Request, Wake},
     seal::{finish, finish_panicked},
-    stats::{RollCause, SharedStats},
+    stats::{ReceiptFailure, ReceiptFailureCause, RollCause, SharedStats},
     syncer::SyncCommand,
     tail::{self, Tail, TailFlush},
 };
@@ -53,8 +53,8 @@ pub(super) type CloseResult = Result<SegmentClosed, Box<SegmentCloseFailure>>;
 /// The open segment.
 struct Open {
     writer: SegmentWriter,
-    /// The segment's receipt sidecar, or `None` when it could not be created. The sidecar is
-    /// advisory: its absence never fails a flush.
+    /// The segment's receipt sidecar, or `None` when it could not be created or a write to it
+    /// failed. The sidecar is advisory: its absence never fails a flush.
     sidecar: Option<File>,
     /// The receipt time of the segment's first flush; the age of the segment runs
     /// from it. `None` while the segment holds no record.
@@ -399,40 +399,37 @@ impl Core {
     }
 
     /// Write the sidecar entries of the flush just appended: one per batch that carries an
-    /// identity, in the flush's order. The sidecar is advisory: a failure is logged and the
-    /// flush is still answered.
+    /// identity, in the flush's order. The sidecar is advisory: the flush is still answered when
+    /// an entry is not written, and each such batch is counted in the store's counters.
     fn record_receipts(&mut self, requests: &[Request], placed: &Placed, now: u64) {
-        let Some(file) = self.open.as_mut().and_then(|open| open.sidecar.as_mut()) else {
-            return;
+        let entries = requests
+            .iter()
+            .flat_map(|request| &request.batches)
+            .zip(&placed.ranges)
+            .filter_map(|(batch, range)| {
+                batch.identity().map(|identity| receipts::Entry {
+                    sequence: placed.sequence,
+                    received_at_ms: now,
+                    ordinals: range.clone(),
+                    request_id: identity.request_id.clone(),
+                    attempt: identity.attempt.clone(),
+                    digest: identity.digest,
+                })
+            });
+        let sidecar = self.open.as_mut().map(|open| &mut open.sidecar);
+        let unrecorded = match sidecar {
+            Some(sidecar) => append_receipts(placed.sequence, sidecar, entries),
+            None => vec![(ReceiptFailureCause::NoSidecar, entries.map(|_| 1).sum())],
         };
-        let mut ranges = placed.ranges.iter();
-        let mut bytes = Vec::new();
-        for batch in requests.iter().flat_map(|request| &request.batches) {
-            let Some(range) = ranges.next() else {
-                break;
-            };
-            let Some(identity) = batch.identity() else {
-                continue;
-            };
-            let entry = receipts::Entry {
-                sequence: placed.sequence,
-                received_at_ms: now,
-                ordinals: range.clone(),
-                request_id: identity.request_id.clone(),
-                attempt: identity.attempt.clone(),
-                digest: identity.digest,
-            };
-            match receipts::encode(&entry) {
-                Ok(encoded) => bytes.extend(encoded),
-                Err(reason) => {
-                    tracing::warn!(sequence = %placed.sequence, reason, "a batch's receipt was not recorded");
-                }
-            }
-        }
-        if !bytes.is_empty()
-            && let Err(error) = file.write_all(&bytes)
-        {
-            tracing::warn!(sequence = %placed.sequence, %error, "a segment's receipt sidecar could not be written");
+        for (cause, batches) in unrecorded.into_iter().filter(|(_, batches)| *batches > 0) {
+            self.stats.update(|stats| {
+                stats.unrecorded_receipts += batches;
+                stats.last_receipt_failure = Some(ReceiptFailure {
+                    sequence: placed.sequence,
+                    received_at_ms: now,
+                    cause,
+                });
+            });
         }
     }
 
@@ -644,6 +641,42 @@ impl Core {
             first_received_ms: None,
         })
     }
+}
+
+/// Append `entries` to the `sidecar` of `sequence` in one write, and return how many were left out, by cause.
+///
+/// A failed write can leave part of an entry behind, and a reader stops there. The sidecar then
+/// takes no further entry, so every later batch of its segment is counted too.
+pub(super) fn append_receipts(
+    sequence: SegmentSequence,
+    sidecar: &mut Option<impl Write>,
+    entries: impl Iterator<Item = receipts::Entry>,
+) -> Vec<(ReceiptFailureCause, u64)> {
+    let Some(file) = sidecar.as_mut() else {
+        return vec![(ReceiptFailureCause::NoSidecar, entries.map(|_| 1).sum())];
+    };
+    let (mut bytes, mut written, mut refused) = (Vec::new(), 0, 0);
+    for entry in entries {
+        match receipts::encode(&entry) {
+            Ok(encoded) => {
+                bytes.extend(encoded);
+                written += 1;
+            }
+            Err(reason) => {
+                refused += 1;
+                tracing::warn!(%sequence, reason, "a batch's receipt was not recorded");
+            }
+        }
+    }
+    let mut unrecorded = vec![(ReceiptFailureCause::Encoding, refused)];
+    if !bytes.is_empty()
+        && let Err(error) = file.write_all(&bytes)
+    {
+        tracing::warn!(%sequence, %error, batches = written, "a segment's receipt sidecar could not be written and takes no further entry");
+        *sidecar = None;
+        unrecorded.push((ReceiptFailureCause::Write, written));
+    }
+    unrecorded
 }
 
 /// Create the sidecar of `sequence` in `dir` and write its header. The file is new: an existing
