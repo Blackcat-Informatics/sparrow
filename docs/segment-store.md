@@ -230,6 +230,11 @@ sequence still yields a higher sequence.
   on the records lost, and the records in a cut frame are not counted.
 - A frame before the cut that fails its payload, link, commit or unit-digest check
   refuses the recovery, and `open` fails with the file's path. The file is unchanged.
+- A damaged length can make a frame claim the bytes behind it, which looks like a torn
+  tail. A whole frame behind the place of the cut that links to the frame before it
+  shows that damage, and `open` refuses the segment in the same way. Without such a
+  frame the damage cannot be told from a torn tail, and the tail is dropped. A cut inside
+  a stored record that itself holds linked GTS frames is refused too.
 - The highest segment is recovered whether or not the state file describes it; its
   catalogued length becomes its length after the truncate. A segment that the state file
   describes and that is not the highest is not read at open, so its tail is not

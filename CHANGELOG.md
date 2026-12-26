@@ -39,6 +39,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - A start checks the newest segment one page at a time and keeps no decoded page. For a segment of
   64 MB that holds 991 MB of text, the check takes 10 MB beyond the file itself instead of 1,000 MB,
   and 2.3 seconds instead of 1.3. It refuses the same damage and recovers the same torn tails.
+- A start refuses a segment in which a damaged length looks like a cut end and whole frames follow.
+  It took the damage for a cut and dropped the accepted records behind it, usually up to about 4 MiB
+  of the file. The file now stays as it is, and the message names it.
+  A cut segment with many zero bytes at its end is recovered; more than 4,096 of them could stop
+  the start.
 - `sparrow-ship-files` goes on with the other files and sources when it cannot read one, and exits
   nonzero with the names of the sources that failed. It ended the pass there, so the sources after
   that one were not delivered until the cause was corrected. After a pass that stops at

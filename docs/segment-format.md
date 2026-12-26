@@ -32,14 +32,16 @@ changes only the cost of [search](query-streaming.md#shard-search). Select
 sizes and compression from the [replay](../PLAN.md#measurement-contract).
 
 A shard cut at any byte by a crash recovers to its whole pages. `recover_pages`
-reads the file once through PurRDF's forward reader in 64 KiB chunks, keeps every
+reads the file through PurRDF's forward reader, keeps every
 page whose envelope frame is whole and ends its row group, and the commit that directly follows it. PurRDF splits a row group into `Quads` frames of at most 4,095 rows, so a frame of 4,095 rows ends its group only when a frame that is not a `Quads` frame follows it, and
 truncates and syncs the file after them. It reports the bytes kept and dropped, the
 units written whole whose envelope was cut, and the bytes after the last whole
 frame. An envelope carries the record count of its page, so the records in a
 dropped unit cannot be counted: the report states a lower bound of one record per
 unit. A frame before the cut that fails its payload, link, commit or unit-digest
-check refuses recovery and leaves the file unchanged.
+check refuses recovery and leaves the file unchanged. So does a whole frame behind
+the place of the cut that links to the frame before it: a damaged length can claim
+the frames that follow it.
 
 The scratch format below describes the experimental writer in the current build.
 

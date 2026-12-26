@@ -20,11 +20,11 @@ use purrdf::gts::v2::{
 
 use super::{
     error::{Cause, SegmentDamage, SegmentError},
-    reader::{ReadFailure, live_header},
+    reader::{ReadFailure, live_header, without_zero_tail},
+    scan::holds_linked_frame,
 };
 
-/// The bytes read from the file at a time, and so the most the recovery holds of
-/// the file beyond PurRDF's own state.
+/// The bytes given to PurRDF's forward reader at a time.
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
 /// What a recovery kept and what it dropped.
@@ -177,22 +177,25 @@ impl Scan {
 
 /// Recover the segment file at `path` to its last complete page.
 ///
-/// The file is read once in chunks of 64 KiB, so the recovery holds no more of it
-/// than PurRDF's forward reader does. A page is complete when the row group that
-/// carries its envelope is whole: the recovery keeps every page whose envelope
-/// frame is whole, where a frame of 4,095 rows counts only when a
-/// frame other than a `Quads` frame follows it, and drops every byte after the last one, including units whose
-/// envelope was cut. When bytes are dropped the file is truncated and synced; a
+/// A page is complete when the row group that carries its envelope is whole: the recovery
+/// keeps every page whose envelope frame is whole, where a frame of 4,095 rows counts only
+/// when a frame other than a `Quads` frame follows it, and drops every byte after the last
+/// one, including units whose envelope was cut. When bytes are dropped the file is truncated and synced; a
 /// whole file is not written.
 ///
 /// A file shorter than the segment header that is a prefix of it holds no page and
 /// is truncated to nothing, so its bytes are all dropped.
 ///
+/// A frame whose length is damaged can claim the bytes behind it, which looks like a cut. So a
+/// file is refused when a whole frame that links to the one before it follows the place of the
+/// cut. A cut write leaves such a frame only when the cut record itself holds linked GTS frames.
+///
 /// # Errors
 /// Returns [`RecoverError::Io`] when the file cannot be read, truncated or
 /// synced, [`RecoverError::Damaged`] when the file does not begin with the header
-/// the writer emits or a frame before the cut failed its payload, link, commit or
-/// unit-digest check, and [`RecoverError::Unreadable`] when PurRDF stops reading.
+/// the writer emits, a frame before the cut failed its payload, link, commit or
+/// unit-digest check, or a whole, linked frame follows the cut, and
+/// [`RecoverError::Unreadable`] when PurRDF stops reading.
 /// The file is unchanged in the last two cases.
 pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
     let io_error = |operation: &'static str| {
@@ -208,23 +211,33 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
         .write(true)
         .open(path)
         .map_err(io_error("open"))?;
-    let length = file.metadata().map_err(io_error("measure"))?.len();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_error("read"))?;
+    let recovery = inspect(&bytes)?;
+    if !recovery.is_whole() {
+        truncate(&file, recovery.kept_bytes).map_err(io_error("truncate"))?;
+    }
+    Ok(recovery)
+}
+
+/// What a recovery of a file that holds `bytes` keeps and drops.
+///
+/// # Errors
+/// As [`recover_pages`], without the failures of the file.
+pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
     let header = live_header().map_err(|error| match error {
         SegmentError::Unreadable { source } => RecoverError::Unreadable { source },
         other => RecoverError::Unreadable {
             source: Arc::new(other),
         },
     })?;
-    let header_length = u64::try_from(header.len()).unwrap_or(u64::MAX);
-    if length < header_length {
-        let mut held = Vec::new();
-        file.read_to_end(&mut held).map_err(io_error("read"))?;
-        if !header.starts_with(&held) {
+    let length = as_u64(bytes.len());
+    if bytes.len() < header.len() {
+        if !header.starts_with(bytes) {
             return Err(RecoverError::Damaged(SegmentDamage::ShortFile {
-                length: held.len(),
+                length: bytes.len(),
             }));
         }
-        truncate(&file, 0).map_err(io_error("truncate"))?;
         return Ok(SegmentRecovery {
             kept_bytes: 0,
             dropped_bytes: length,
@@ -232,6 +245,10 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
             torn_bytes: length,
         });
     }
+    if !bytes.starts_with(&header) {
+        return Err(RecoverError::Damaged(SegmentDamage::NotGenerationTwo));
+    }
+    let header_length = as_u64(header.len());
     let mut scan = Scan {
         open_quads: None,
         keep: header_length,
@@ -239,20 +256,12 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
         units_lost: 0,
         unclean_frames: 0,
     };
+    // Zero bytes can complete a cut frame, so PurRDF does not get the ones at the end.
+    let body = without_zero_tail(bytes);
     let mut stream = Stream::new(ReadCapacity::default());
-    let mut chunk = vec![0_u8; SCAN_CHUNK_BYTES];
-    let mut read_so_far = 0_u64;
-    loop {
-        let count = file.read(&mut chunk).map_err(io_error("read"))?;
-        let Some(bytes) = chunk.get(..count).filter(|bytes| !bytes.is_empty()) else {
-            break;
-        };
-        if read_so_far == 0 && !bytes.starts_with(&header) {
-            return Err(RecoverError::Damaged(SegmentDamage::NotGenerationTwo));
-        }
-        read_so_far += u64::try_from(count).unwrap_or(u64::MAX);
+    for chunk in body.chunks(SCAN_CHUNK_BYTES) {
         stream
-            .feed(bytes, |event| observe(&mut scan, event))
+            .feed(chunk, |event| observe(&mut scan, event))
             .map_err(|error| RecoverError::Unreadable {
                 source: Arc::new(ReadFailure(format!("{error:?}"))),
             })?;
@@ -263,17 +272,23 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
             count: scan.unclean_frames,
         }));
     }
-    let kept = scan.keep.min(read_so_far);
-    let dropped = read_so_far - kept;
-    if dropped != 0 {
-        truncate(&file, kept).map_err(io_error("truncate"))?;
+    let frames_end = usize::try_from(scan.frames_end).unwrap_or(usize::MAX);
+    if holds_linked_frame(body, frames_end) {
+        return Err(RecoverError::Damaged(SegmentDamage::FrameAfterCut {
+            at: scan.frames_end,
+        }));
     }
+    let kept = scan.keep.min(length);
     Ok(SegmentRecovery {
         kept_bytes: kept,
-        dropped_bytes: dropped,
+        dropped_bytes: length - kept,
         units_lost: scan.units_lost,
-        torn_bytes: read_so_far.saturating_sub(scan.frames_end),
+        torn_bytes: length.saturating_sub(scan.frames_end),
     })
+}
+
+fn as_u64(length: usize) -> u64 {
+    u64::try_from(length).unwrap_or(u64::MAX)
 }
 
 /// Set the file's length and make the new length durable.

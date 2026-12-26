@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     Error,
-    segment::{SegmentSequence, recover_pages, scan},
+    segment::{RecoverError, SegmentSequence, recover_pages, scan},
 };
 
 /// The name of the lock file.
@@ -203,17 +203,22 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(u6
 ///
 /// # Errors
 /// Returns `STORAGE_FAILURE` naming the file when it cannot be read, truncated or
-/// synced, or when a frame before the cut fails its checks; the file is unchanged in
-/// the second case.
+/// synced, or when the file is damaged: a frame before the cut fails its checks, or a whole
+/// frame follows the cut. A damaged file is unchanged.
 pub(super) fn recover_torn_tail(dir: &Path, sequence: SegmentSequence) -> Result<u64, Error> {
     let path = dir.join(sequence.file_name());
     let recovery = recover_pages(&path).map_err(|error| {
         let cause =
             std::error::Error::source(&error).map_or_else(String::new, |s| format!(": {s}"));
+        let remedy = if matches!(error, RecoverError::Damaged(_)) {
+            "; the file is unchanged; move it out of the directory to open the store"
+        } else {
+            ""
+        };
         Error::new(
             "STORAGE_FAILURE",
             format!(
-                "could not recover the torn tail of {}: {error}{cause}",
+                "could not recover the torn tail of {}: {error}{cause}{remedy}",
                 path.display()
             ),
         )

@@ -229,7 +229,8 @@ fn paged(bytes: &[u8]) -> Option<(&[u8], Stored<'_>)> {
 
 /// The first bytes of a frame and of an item that reopens a damaged file: the head of an array of
 /// 11 fields and the kind of the item.
-const FRAME_HEADS: [&[u8]; 2] = [&[0x8b, 0x02], &[0x8b, 0x05]];
+const FRAME_HEADS: [&[u8]; 2] = [FRAME_HEAD, &[0x8b, 0x05]];
+const FRAME_HEAD: &[u8] = &[0x8b, 0x02];
 
 /// Whether a complete frame, or an item that reopens a file, starts at any byte of `bytes`.
 fn holds_frame(bytes: &[u8]) -> bool {
@@ -237,6 +238,34 @@ fn holds_frame(bytes: &[u8]) -> bool {
         .filter_map(|at| bytes.get(at..))
         .filter(|rest| FRAME_HEADS.iter().any(|head| rest.starts_with(head)))
         .any(|rest| matches!(Item::first(rest), Ok(Some(_))))
+}
+
+/// Whether a complete frame starts in `body` behind the byte `from`, where a frame that is cut or
+/// damaged starts, and links to the frame directly before it or to the last frame before `from`.
+///
+/// Bytes of a record or of compressed data can look like a frame. The link is a digest over the
+/// identifier of the frame before, so they do not pass for one, unless a record holds linked
+/// frames.
+pub(super) fn holds_linked_frame(body: &[u8], from: usize) -> bool {
+    let last = identifier_before(body, from);
+    (from.saturating_add(1)..body.len())
+        .filter_map(|at| Some((at, body.get(at..)?)))
+        .filter(|(_, rest)| rest.starts_with(FRAME_HEAD))
+        .filter_map(|(at, rest)| Some((at, Item::first(rest).ok()??.frame().ok()??)))
+        .any(|(at, frame)| {
+            [identifier_before(body, at), last]
+                .into_iter()
+                .flatten()
+                .any(|identifier| frame.check_link(identifier, None).state == LinkState::Linked)
+        })
+}
+
+/// The identifier of a frame of the writer that ends at the byte `end`: its last 32 bytes but one.
+/// The last byte states that the frame has no signature.
+fn identifier_before(body: &[u8], end: usize) -> Option<&Digest> {
+    let last = end.checked_sub(1)?;
+    body.get(last.checked_sub(size_of::<Digest>())?..last)?
+        .first_chunk()
 }
 
 /// The bytes given to the forward reader at a time.
