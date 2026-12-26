@@ -30,6 +30,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - `expected_store_id` in `server.toml` names the one store the daemon opens. A start with an empty
   `data_dir` or with another store is refused; it creates no store and changes no record. An earlier
   image refuses a configuration with this key.
+- `deploy/activate-sources.sh` enables the producers of a group one after the other and waits for a
+  record of each source in the store. It stops at the first source that has none, names it, and starts
+  no later unit.
 
 ### Changed
 

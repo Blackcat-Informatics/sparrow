@@ -126,6 +126,7 @@ lives.
 | `uninstall.sh` | Removes what `install.sh` installed and gives the store and intake to the account that runs a user unit. |
 | `user-unit-upgrade.sh` | The image switch of a host that runs Sparrow as user units ([User-unit hosts](#user-unit-hosts)). |
 | `check.sh` | Post-deploy verification. |
+| `activate-sources.sh` | Activation of producers, one source after the other, each proven by a record in the store. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
 | `lib.sh` | Code shared by the scripts above. |
 | `systemd/` | `sparrow.service`, `sparrow-journal@.service`. |
@@ -430,7 +431,30 @@ without its receipt since the daemon started, store identity, each watch's root,
 security exposure and AppArmor confinement with no denials.
 Exit 2 means a check needed root.
 
-### 8. Remote agents
+### 8. Activate the sources
+
+Activate the producers in groups, the first one small. Name each source with the unit that delivers it:
+
+```bash
+sudo deploy/activate-sources.sh journal.system=sparrow-journal@system.service
+deploy/activate-sources.sh --user --socket /run/sparrow-query/query.sock \
+    app-events=sparrow-ship-files.timer app-reports=sparrow-ship-files.timer
+```
+
+For each source in turn it enables and starts the unit, then waits until the store holds a record of
+that source received since that start. A unit that runs is no proof, because a producer can run
+and deliver nothing. At the first source without a record it stops and exits 1: it names the source and
+the state of its unit, which it leaves as it is, and the sources it did not activate. Correct the cause and run
+the command again for that source and the ones after it. It tries each search before it starts the
+first unit, so a wrong socket or unit name exits 2 with nothing started. A record does not name the unit
+that sent it: when a second producer writes under the same source name, its record passes too.
+
+A source must write a record within `--wait` seconds, by default 600. For a quiet one, make its program
+write a line. The shipper sends a `daily` file as it grows and any other file only when its rule says it is
+finished, so give such a source a finished file it has not sent yet, or a `--wait` longer than its settle
+time and one pass of the timer.
+
+### 9. Remote agents
 
 Copy `/etc/sparrow/tcp.secret` privately to each agent host (mode 0600) and
 verify from there:
