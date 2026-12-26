@@ -103,9 +103,9 @@ Contributions to Sparrow are accepted under **MIT OR Apache-2.0 OR
 MulanPSL-2.0**. For the commercial reservation above to extend to
 contributed material, contributors agree to license their contributions to
 Blackcat Informatics® Inc. under terms that permit relicensing, including
-under proprietary terms. A Contributor License Agreement may be required
-before substantial contributions are merged. See
-[`CONTRIBUTING.md`](./CONTRIBUTING.md).
+under proprietary terms. The Contributor License Agreement named in
+[`CONTRIBUTING.md`](./CONTRIBUTING.md) is required before a contribution is
+merged.
 
 ## Copyright notice
 

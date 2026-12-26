@@ -1,10 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+# Policy: release 1
 name: Release
 
 # A tag named vMAJOR.MINOR.PATCH publishes the crates that publish to crates.io
-# and creates the GitHub release. The tag must name the version every workspace
-# crate declares and the version of a changelog section.
+# and creates the GitHub release. The tagged commit is on main, and the tag names
+# the version sparrow-client declares and the version of a changelog section.
+#
+# Each crate is packaged once and attested with build provenance. `cargo publish`
+# packages again and takes no finished file, so the publish job first requires a
+# rebuild with the attested bytes and afterwards requires crates.io to serve them.
+# A repeated run uploads only what is missing and stops at other contents.
 #
 # Publishing uses crates.io trusted publishing, so the repository holds no
 # registry token. Enable trusted publishing on each published crate with this
@@ -19,34 +25,34 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  compile:
+  source:
+    name: Check the release source
     if: github.server_url == 'https://github.com'
-    uses: ./.github/workflows/ci-lane.yaml
-    with:
-      lane: compile
-
-  test:
-    if: github.server_url == 'https://github.com'
-    uses: ./.github/workflows/ci-lane.yaml
-    with:
-      lane: test
-
-  publish:
-    name: Publish to crates.io
-    needs: [compile, test]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    # The environment requires no approval, so a pushed release tag publishes when its lanes pass.
-    environment: crates-io
-    permissions:
-      contents: read
-      id-token: write
+    timeout-minutes: 5
+    outputs:
+      crates: ${{ steps.versions.outputs.crates }}
+      files: ${{ steps.versions.outputs.files }}
+      toolchain: ${{ steps.versions.outputs.toolchain }}
     steps:
-      - name: Checkout Sparrow
+      - name: Checkout Sparrow with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Require the tagged commit to be on main
+        run: |
+          commit="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            printf 'error: the tagged commit %s is not on main\n' "$commit" >&2
+            exit 1
+          fi
 
       - name: Require the tag to name the published versions and a changelog section
         id: versions
@@ -60,44 +66,195 @@ jobs:
             printf 'error: tag %s does not match sparrow-client %s\n' "$TAG" "$client" >&2
             exit 1
           fi
-          # sparrow-limits is published only when this tag moves it; an unchanged library is
-          # already on crates.io at its declared version.
-          if [ "$limits" = "$version" ]; then
-            echo "publish_limits=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish_limits=false" >> "$GITHUB_OUTPUT"
-          fi
-          if ! grep -q "^## $version - " CHANGELOG.md; then
-            printf 'error: CHANGELOG.md has no section "## %s - DATE"\n' "$version" >&2
+          if ! grep -qE "^## ${version//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
+            printf 'error: CHANGELOG.md has no dated section "## %s - YYYY-MM-DD"\n' "$version" >&2
             exit 1
           fi
+          # sparrow-client requires sparrow-limits, so the library comes first. It is published only
+          # when this tag moves it; an unchanged library is already on crates.io at its version.
+          crates=sparrow-client
+          files="sparrow-client-$version.crate"
+          if [ "$limits" = "$version" ]; then
+            crates="sparrow-limits $crates"
+            files="sparrow-limits-$version.crate $files"
+          fi
+          # Cargo writes part of each crate file, so a repeated run needs the same Cargo. The packaged
+          # lock file also names the newest sparrow-limits on crates.io that fits; when that changes
+          # between two runs, the comparison of the files stops the second one.
+          toolchain="$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)"
+          if ! [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'error: Cargo.toml names no single rust-version MAJOR.MINOR.PATCH\n' >&2
+            exit 1
+          fi
+          printf '%s\n' "crates=$crates" "files=$files" "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
 
-      - name: Install build dependencies
+  compile:
+    needs: [source]
+    uses: ./.github/workflows/ci-lane.yaml
+    with:
+      lane: compile
+
+  test:
+    needs: [compile]
+    uses: ./.github/workflows/ci-lane.yaml
+    with:
+      lane: test
+
+  package:
+    name: Package each crate once
+    needs: [source, compile, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Sparrow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - &dependencies
+        name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends capnproto libclang-dev clang
 
-      - name: Install Rust
+      - &rust
+        name: Install the Rust version that packages the crates
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
         with:
-          toolchain: stable
+          toolchain: ${{ needs.source.outputs.toolchain }}
+
+      - name: Package the crates and require exactly the expected files
+        env:
+          CRATES: ${{ needs.source.outputs.crates }}
+          FILES: ${{ needs.source.outputs.files }}
+        run: |
+          read -ra crates <<< "$CRATES"
+          read -ra files <<< "$FILES"
+          cargo package --locked "${crates[@]/#/--package=}"
+          built="$(cd target/package && printf '%s\n' *.crate)"
+          if [ "$built" != "$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)" ]; then
+            printf 'error: expected the files %s, found:\n%s\n' "$FILES" "$built" >&2
+            exit 1
+          fi
+          mkdir dist
+          cp target/package/*.crate dist/
+          cd dist
+          sha256sum -- "${files[@]}" | tee SHA256SUMS
+
+      - name: Keep the packaged files for the jobs that attest and publish them
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crates
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  attest:
+    name: Attest the packaged crates
+    needs: [package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - &download
+        name: Download the packaged files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crates
+          path: dist
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.crate
+
+  publish:
+    name: Publish to crates.io
+    needs: [source, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The environment requires no approval, so a pushed release tag publishes when its lanes pass.
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    steps:
+      - name: Checkout Sparrow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *download
+
+      - name: Require the attestation of each file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ needs.source.outputs.files }}
+        run: |
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          for file in $FILES; do
+            gh attestation verify "dist/$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yaml" \
+              --source-ref "$GITHUB_REF"
+          done
+
+      - *dependencies
+
+      - *rust
+
+      - name: Require a rebuild with the attested bytes
+        env:
+          CRATES: ${{ needs.source.outputs.crates }}
+          FILES: ${{ needs.source.outputs.files }}
+        run: |
+          read -ra crates <<< "$CRATES"
+          cargo package --locked "${crates[@]/#/--package=}"
+          for file in $FILES; do
+            cmp "dist/$file" "target/package/$file"
+          done
+
+      - name: Find the crates that crates.io lacks
+        id: registry
+        env:
+          FILES: ${{ needs.source.outputs.files }}
+        run: |
+          missing=''
+          for file in $FILES; do
+            pending="$(tools/release-registry.sh pending "dist/$file")"
+            printf '%s is missing on crates.io: %s\n' "$file" "$pending"
+            if [ "$pending" = true ]; then
+              missing="$missing $file"
+            fi
+          done
+          echo "missing=${missing# }" >> "$GITHUB_OUTPUT"
 
       - name: Request a short-lived crates.io token
         id: auth
+        if: steps.registry.outputs.missing != ''
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # sparrow-client requires sparrow-limits, so the library publishes first when this tag
-      # moves it. Each publish waits until the crate is available in the registry index.
-      - name: Publish sparrow-limits
-        if: steps.versions.outputs.publish_limits == 'true'
+      # Each publish waits until the crate is available in the registry index.
+      - name: Publish the missing crates
+        if: steps.registry.outputs.missing != ''
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked -p sparrow-limits
+          MISSING: ${{ steps.registry.outputs.missing }}
+        run: |
+          for file in $MISSING; do
+            cargo publish --locked --package "${file%-*}"
+          done
 
-      - name: Publish sparrow-client
+      - name: Require crates.io to serve the attested files
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked -p sparrow-client
+          FILES: ${{ needs.source.outputs.files }}
+        run: |
+          for file in $FILES; do
+            tools/release-registry.sh verify "dist/$file"
+          done
 
   release:
     name: Create the GitHub release
@@ -112,7 +269,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Create the release from the changelog section
+      # The release holds the changelog section and no file: crates.io serves the crates.
+      - name: Create the release from the changelog section, or require the same text
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -123,8 +281,22 @@ jobs:
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
+          if ! grep -q '[^[:space:]]' release-notes.md; then
             printf 'error: the changelog section for %s is empty\n' "$version" >&2
             exit 1
           fi
-          gh release create "$TAG" --title "Sparrow $version" --notes-file release-notes.md --verify-tag
+          # The list tells an absent release from a failed request; `gh release view` does not.
+          state="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | "draft=\(.draft)"')"
+          if [ -z "$state" ]; then
+            gh release create "$TAG" --title "Sparrow $version" --notes-file release-notes.md --verify-tag
+          elif [ "$state" != draft=false ]; then
+            printf 'error: the release %s exists as a draft; delete the draft and run this job again\n' "$TAG" >&2
+            exit 1
+          fi
+          # Command substitution drops the line ends that GitHub adds or removes at the end.
+          held="$(gh release view "$TAG" --json body --jq .body | tr -d '\r')"
+          if [ "$(sed '/./,$!d' <<< "$held")" != "$(sed '/./,$!d' release-notes.md)" ]; then
+            printf 'error: the release %s holds other text than the changelog section\n' "$TAG" >&2
+            exit 1
+          fi
