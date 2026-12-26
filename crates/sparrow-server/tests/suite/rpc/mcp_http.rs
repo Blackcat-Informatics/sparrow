@@ -43,6 +43,7 @@ async fn loopback_http_mcp_discovers_and_searches_logs() {
             .await
             .expect("the HTTP MCP adapter never named its address")
             .unwrap();
+            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
             let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
                 .strip_suffix("/mcp").unwrap().parse().unwrap();
 
@@ -194,6 +195,7 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
             .await
             .expect("the HTTP MCP adapter never named its address")
             .unwrap();
+            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
             let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
                 .strip_suffix("/mcp").unwrap().parse().unwrap();
             let host = address.to_string();
@@ -448,6 +450,7 @@ async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_t
             .await
             .expect("the HTTP MCP adapter never named its address")
             .unwrap();
+            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
             let address: SocketAddr = ready
                 .trim()
                 .strip_prefix("http://")
