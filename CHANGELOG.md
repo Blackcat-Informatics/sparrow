@@ -44,6 +44,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   selects, one at a time. On four segments that hold 3.8 GB of text its peak memory falls from
   about 1.7 GB to 157 MB, and a search for one source takes less than half the time. A search need
   not report damage in the bytes of a page it leaves out.
+- A segment search that goes on from a cursor does not decode the pages before it. It decoded every
+  selected page of the cursor's segment again: a walk of 28 answers over 648 pages decoded 3,433
+  pages and now decodes 675.
 - `bytesRead` of a segment record, `sequenceRead` and `payloadLookup` on a segment store decode only
   the pages that hold the records. They decoded the whole segment for each read. They need not
   report damage in the bytes of another page.
