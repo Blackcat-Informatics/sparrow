@@ -768,9 +768,8 @@ impl SegmentStore {
         checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
     ) -> Result<(), Error> {
-        let from = resume.map(|(sequence, _)| sequence);
         self.scan_pages(
-            from,
+            resume,
             Some(received),
             selects,
             checkpoint,
@@ -825,15 +824,16 @@ impl SegmentStore {
     /// the listing is skipped.
     ///
     /// Only the pages received within `received`, when it is given, and whose source `selects`
-    /// accepts are decoded and visited, one at a time. A closed segment whose catalogued receipt
-    /// range misses `received` is not read. Damage in the bytes of a page that is not visited
-    /// need not be reported.
+    /// accepts are decoded and visited, one at a time. With `resume`, segments below its sequence
+    /// are not read, and the pages of its segment that end before its ordinal are not decoded. A
+    /// closed segment whose catalogued receipt range misses `received` is not read. Damage in the
+    /// bytes of a page that is not visited need not be reported.
     ///
     /// `checkpoint` runs before each segment is read and before each page, visited or not; its
     /// error ends the scan and is returned.
     fn scan_pages(
         &self,
-        from: Option<SegmentSequence>,
+        resume: Option<(SegmentSequence, Ordinal)>,
         received: Option<&Range<u64>>,
         selects: impl Fn(&str) -> bool,
         mut checkpoint: impl FnMut() -> Result<(), Error>,
@@ -841,7 +841,7 @@ impl SegmentStore {
     ) -> Result<(), Error> {
         let mut snapshot = Vec::new();
         for sequence in directory::segment_sequences(&self.dir)? {
-            if from.is_some_and(|from| sequence < from)
+            if resume.is_some_and(|(from, _)| sequence < from)
                 || received.is_some_and(|received| self.misses(sequence, received))
             {
                 continue;
@@ -881,9 +881,13 @@ impl SegmentStore {
                 )
             };
             let (envelopes, blobs) = scan::open(&bytes, sequence).map_err(unparsed)?;
+            let first = resume
+                .filter(|(from, _)| *from == sequence)
+                .map_or(0, |(_, ordinal)| ordinal.get());
             for (number, envelope) in (0_u64..).zip(envelopes) {
                 checkpoint()?;
                 if received.is_some_and(|received| !received.contains(&envelope.received_ms.0))
+                    || !envelope.holds_any_of(&(first..u64::MAX))
                     || !selects(envelope.source.as_str())
                 {
                     continue;

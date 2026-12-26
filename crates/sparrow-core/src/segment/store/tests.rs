@@ -2771,12 +2771,12 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
         .expect("appended");
     let path = fixture.dir.path().join(seq(&receipt).file_name());
     let whole = fs::read(&path).expect("the segment");
-    let scan = |selected: Option<&str>| {
+    let scan_from = |resume: Option<u64>, selected: Option<&str>| {
         let mut visited = Vec::new();
         fixture
             .store
             .scan_located(
-                None,
+                resume.map(|ordinal| (seq(&receipt), crate::Ordinal::new(ordinal))),
                 &(0..u64::MAX),
                 |held| selected.is_none_or(|selected| selected == held),
                 || Ok(()),
@@ -2788,6 +2788,7 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
             .map(|()| visited)
             .map_err(|error| error.code)
     };
+    let scan = |selected: Option<&str>| scan_from(None, selected);
     // The batches of one source share a page, in the order in which the sources first appear:
     // "quiet" holds the ordinals 0 and 1, and "loud" 2 and 3.
     let between = |first: u64, end: u64| {
@@ -2832,6 +2833,11 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
     );
     assert_eq!(scan(Some("source.loud")), Err("STORAGE_FAILURE"));
     assert_eq!(scan(None), Err("STORAGE_FAILURE"));
+    assert_eq!(
+        scan_from(Some(4), None).expect("the damaged page ends before the cursor"),
+        ["the same\n", "the same\n"]
+    );
+    assert_eq!(scan_from(Some(3), None), Err("STORAGE_FAILURE"));
     assert_eq!(between(1, 2), Ok(vec![record(1, "kept too")]));
     assert_eq!(between(3, 3), Ok(vec![]), "an empty range reads no page");
     assert_eq!(between(3, 4), Err("STORAGE_FAILURE"));
