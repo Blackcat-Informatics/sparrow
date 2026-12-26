@@ -2745,14 +2745,16 @@ fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
     );
 }
 
-/// INVARIANT: a scan decodes only the pages it selects. Damage in the bytes of another page does
-/// not fail it, and damage in a selected page or in the rows that describe the pages does.
+/// INVARIANT: a scan and a read by ordinal decode only the pages they select. Damage in the bytes
+/// of another page does not fail them, and damage in a selected page or in the rows that describe
+/// the pages does.
 #[test]
-fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
+fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
     let fixture = Fixture::new(config());
     let of = |label: &str, line: &str| {
         let bytes = format!("{line}\n").into_bytes();
-        let ends = vec![bytes.len()];
+        let lines = (1..).zip(&bytes).filter(|(_, byte)| **byte == b'\n');
+        let ends = lines.map(|(end, _)| end).collect();
         let label = SegmentSource::new(label).expect("a valid source");
         StoreBatch::new(label, Format::Log, bytes, ends)
     };
@@ -2761,7 +2763,7 @@ fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
         .appender()
         .append(vec![
             of("source.quiet", "kept"),
-            of("source.loud", "spoiled"),
+            of("source.loud", "spoiled\nafter"),
             of("source.quiet", "kept too"),
             of("source.first", "the same"),
             of("source.second", "the same"),
@@ -2786,6 +2788,21 @@ fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
             .map(|()| visited)
             .map_err(|error| error.code)
     };
+    // The batches of one source share a page, in the order in which the sources first appear:
+    // "quiet" holds the ordinals 0 and 1, and "loud" 2 and 3.
+    let between = |first: u64, end: u64| {
+        fixture
+            .store
+            .records_between(seq(&receipt), first, end)
+            .map(|records| {
+                let text = |bytes| String::from_utf8(bytes).expect("text");
+                let records = records.into_iter();
+                records
+                    .map(|(ordinal, bytes)| (ordinal.get(), text(bytes)))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.code)
+    };
     let copies = |text: &[u8]| -> Vec<usize> {
         let windows = whole.windows(text.len()).enumerate();
         windows
@@ -2802,6 +2819,12 @@ fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
     };
     let spoil = |text: &[u8]| spoil_at(&copies(text)[..1]);
 
+    let record = |ordinal: u64, text: &str| (ordinal, format!("{text}\n"));
+    assert_eq!(
+        between(1, 3),
+        Ok(vec![record(1, "kept too"), record(2, "spoiled")])
+    );
+
     spoil(b"spoiled");
     assert_eq!(
         scan(Some("source.quiet")).expect("the damaged page is not selected"),
@@ -2809,6 +2832,10 @@ fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
     );
     assert_eq!(scan(Some("source.loud")), Err("STORAGE_FAILURE"));
     assert_eq!(scan(None), Err("STORAGE_FAILURE"));
+    assert_eq!(between(1, 2), Ok(vec![record(1, "kept too")]));
+    assert_eq!(between(3, 3), Ok(vec![]), "an empty range reads no page");
+    assert_eq!(between(3, 4), Err("STORAGE_FAILURE"));
+    assert_eq!(between(1, 3), Err("STORAGE_FAILURE"));
 
     // Pages with the same bytes are stored once each, and either copy answers for both.
     let same = copies(b"the same");
@@ -2824,6 +2851,7 @@ fn a_scan_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
 
     spoil(b"loud");
     assert_eq!(scan(Some("source.quiet")), Err("STORAGE_FAILURE"));
+    assert_eq!(between(0, 1), Err("STORAGE_FAILURE"));
 }
 
 /// INVARIANT: a scan whose caller is gone fails with `CANCELLED` and visits no later segment, also

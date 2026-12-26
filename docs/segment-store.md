@@ -106,7 +106,9 @@ repeating or skipping a record; the cursor does not bind the query, and a cursor
 a record identity is refused with `INVALID_ARGUMENT`. The text section names the match:
 profile `literal`, analyzer `byte-literal`. `bytesRead` of an artifact identity of the form
 `segment:<sequence>:<ordinal>` returns a range of that record's bytes; the range must lie
-within the record. The answer's `archiveCoverage` names the origin (`local`) and the configured retention floor
+within the record. That read, `sequenceRead` and the records of a `payloadLookup` decode the
+pages that hold the records under the same rules as a search: they need not report the same damage,
+and they take the whole read for the same files. The answer's `archiveCoverage` names the origin (`local`) and the configured retention floor
 `segment_retention_floor_ms`; a scope that starts before the floor reports the interval before
 it as a gap that no search covered, and the answer is incomplete. No archive is read.
 A daemon without a segment store answers from the database.

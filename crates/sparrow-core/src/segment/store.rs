@@ -615,13 +615,15 @@ impl SegmentStore {
     }
 
     /// The records of one segment whose ordinals lie in `first..end`, each with its ordinal,
-    /// in ordinal order. The segment is read as a whole through the segment reader, which
-    /// returns only complete pages, so a segment still being written is read up to its last
-    /// complete page.
+    /// in ordinal order. Only the pages that hold these records are decoded, except in a file
+    /// that ends inside a frame, was compacted or fails a check of its frames, where every page
+    /// is. A segment still being written is read up to its last complete page.
     ///
     /// # Errors
     /// Fails with `NOT_FOUND` when the store holds no file for `sequence`, and with
-    /// `STORAGE_FAILURE` when the file cannot be read or does not parse as a segment.
+    /// `STORAGE_FAILURE` when the file cannot be read, does not parse as a segment or holds no
+    /// whole copy of a page that these records are in. Damage in the bytes of another page or of
+    /// a second copy, and a missing commit or parity frame, need not be reported.
     pub fn records_between(
         &self,
         sequence: SegmentSequence,
@@ -636,8 +638,8 @@ impl SegmentStore {
     /// which is a byte-identical copy under the same name.
     ///
     /// # Errors
-    /// Fails with `NOT_FOUND` when `path` does not exist, and with `STORAGE_FAILURE` when it
-    /// cannot be read or does not parse as a segment.
+    /// Fails with `NOT_FOUND` when `path` does not exist, and otherwise as
+    /// [`SegmentStore::records_between`].
     pub(crate) fn read_records_at(
         path: &Path,
         sequence: SegmentSequence,
@@ -654,14 +656,19 @@ impl SegmentStore {
                 )
             }
         })?;
-        let read = crate::segment::read(&bytes, sequence).map_err(|error| {
+        let unparsed = |error| {
             Error::new(
                 "STORAGE_FAILURE",
                 format!("segment {sequence} does not parse: {error}"),
             )
-        })?;
+        };
+        let (envelopes, blobs) = scan::open(&bytes, sequence).map_err(unparsed)?;
         let mut records = Vec::new();
-        for page in &read.pages {
+        for (number, envelope) in (0_u64..).zip(envelopes) {
+            if !envelope.holds_any_of(&(first..end)) {
+                continue;
+            }
+            let page = blobs.page(number, envelope).map_err(unparsed)?;
             for (index, record) in page.records().enumerate() {
                 let ordinal = page.first.get() + index as u64;
                 if (first..end).contains(&ordinal) {
