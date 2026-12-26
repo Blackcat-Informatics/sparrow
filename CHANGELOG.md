@@ -32,6 +32,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   selects, one at a time. On four segments that hold 3.8 GB of text its peak memory falls from
   about 1.7 GB to 157 MB, and a search for one source takes less than half the time. A search need
   not report damage in the bytes of a page it leaves out.
+- `bytesRead` of a segment record, `sequenceRead` and `payloadLookup` on a segment store decode only
+  the pages that hold the records. They decoded the whole segment for each read. They need not
+  report damage in the bytes of another page.
 - A whole read of a segment holds each decoded page once. It held a second copy of every
   compressed page, so one 54 MB segment needed 1,976 MB of memory and now needs 1,095 MB.
 - The minimum supported Rust version is 1.101.0.
