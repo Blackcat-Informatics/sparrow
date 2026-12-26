@@ -167,9 +167,11 @@ compatibility, wildcard dependencies and unapproved sources.
 
 ## Releases
 
-Every workspace crate declares the same version, and `CHANGELOG.md` has a
-section headed `## VERSION - DATE` for it. `sparrow-limits` and `sparrow-client`
-are the crates that publish to crates.io; the others set `publish = false`.
+`sparrow-limits` and `sparrow-client` are the crates that publish to crates.io;
+the others set `publish = false`. A release has the version that `sparrow-client`
+declares. `sparrow-limits` moves to that version only when it changes.
+`CHANGELOG.md` has a section headed `## VERSION - DATE` for the release, with the
+date as `YYYY-MM-DD`.
 
 To release, merge the version change and the changelog section, then push a tag
 named `vVERSION` on that merge. The tag is the only publish path: a crate is

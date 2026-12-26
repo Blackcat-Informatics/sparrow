@@ -66,7 +66,7 @@ jobs:
             printf 'error: tag %s does not match sparrow-client %s\n' "$TAG" "$client" >&2
             exit 1
           fi
-          if ! grep -q "^## ${version//./\\.} - " CHANGELOG.md; then
+          if ! grep -qE "^## ${version//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
             printf 'error: CHANGELOG.md has no section "## %s - DATE"\n' "$version" >&2
             exit 1
           fi
@@ -78,7 +78,9 @@ jobs:
             crates="sparrow-limits $crates"
             files="sparrow-limits-$version.crate $files"
           fi
-          # Cargo writes part of each crate file, so a repeated run needs the same Cargo.
+          # Cargo writes part of each crate file, so a repeated run needs the same Cargo. The packaged
+          # lock file also names the newest sparrow-limits on crates.io that fits; when that changes
+          # between two runs, the comparison of the files stops the second one.
           toolchain="$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)"
           if ! [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             printf 'error: Cargo.toml names no single rust-version MAJOR.MINOR.PATCH\n' >&2
