@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+# SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+#
+# Checks what deploy/restart.sh leaves behind when the new image does not come up: the old image
+# runs again after a switch within one schema, the unit is stopped after a crash of a newer schema
+# or when both images fail, a daemon with another store identity is stopped, and a daemon that waits
+# for a condition keeps running. It also checks that
+# deploy/check.sh refuses a process that does not run the installed image, and an ingest socket that
+# takes no connection. A stub systemctl and stub images stand in for the service, so it runs
+# as an unprivileged user and touches no host state. Prints PASS, or names the failed check and exits 1.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+deploy=$here/..
+work=$(mktemp -d "${TMPDIR:-/tmp}/restart-test.XXXXXX")
+stop_stub() { if [[ -f $work/pid ]]; then kill "$(<"$work/pid")" 2>/dev/null || true; rm -f -- "$work/pid"; fi; }
+trap 'stop_stub; rm -rf -- "$work"' EXIT
+fail() { printf 'restart: FAIL: %s\n' "$*" >&2; [[ ! -f $work/out ]] || cat -- "$work/out" >&2; exit 1; }
+
+mkdir -p "$work/stub" "$work/bin" "$work/store"
+export WORK_STUB=$work PATH=$work/stub:$PATH
+export SPARROW_SCOPE=user SPARROW_UNIT=restart-test.service SPARROW_PREFIX=$work/prefix SPARROW_CONFIG=$work/server.toml
+export SPARROW_BIN=$work/bin SPARROW_READY_SECONDS=2 SPARROW_INGEST_SECONDS=3 SPARROW_STATUS_SECONDS=1
+libexec=$work/prefix/libexec/sparrow
+# restart.sh refuses a store with copy-on-write on btrfs; other filesystems lack the attribute.
+chattr +C "$work/store" 2>/dev/null || true
+
+cat > "$work/server.toml" <<TOML
+socket_path = "$work/store/rpc.sock"
+data_dir = "$work/store"
+ingest_socket_path = "$work/ingest.sock"
+ingest_socket_gid = $(id -g)
+TOML
+
+# A listener for the ingest socket. It is the unit's main process.
+cat > "$work/stub/listen.py" <<'PY'
+import os, signal, socket, sys
+path = sys.argv[1]
+if len(sys.argv) > 2:
+    s = socket.socket(socket.AF_UNIX); s.bind(path); os.chmod(path, 0o660); s.listen(64)
+signal.pause()
+PY
+
+# KIND names a fault: crash and deaf (no ingest socket), mute (no status), late (answers status once
+# and then hangs), wait (runs and waits for space), other (another store), once (one start only).
+# The stub reads the kind of the selected image from its last word and keeps the unit's state in files.
+cat > "$work/stub/systemctl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 != --user ]] || shift
+state() { cat "$WORK_STUB/state"; }
+image=$(readlink "$SPARROW_PREFIX/libexec/sparrow/sparrowd")
+kind=${image##*-}
+case $1 in
+    start)
+        printf 'start %s\n' "$image" >> "$WORK_STUB/calls"
+        # The image `once` comes up at its first start only.
+        [[ $kind != once || $(grep -c 'once$' "$WORK_STUB/calls") == 1 ]] || kind=crash
+        case $kind in
+            crash*) echo failed > "$WORK_STUB/state"; exit 0 ;;
+            deaf* | wait*) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" > /dev/null 2>&1 & ;;
+            *) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" bind > /dev/null 2>&1 & ;;
+        esac
+        echo $! > "$WORK_STUB/pid"; echo active > "$WORK_STUB/state" ;;
+    stop)
+        printf 'stop\n' >> "$WORK_STUB/calls"
+        [[ ! -f $WORK_STUB/pid ]] || { kill "$(<"$WORK_STUB/pid")"; rm -f "$WORK_STUB/pid"; }
+        rm -f "$WORK_STUB/ingest.sock"; echo inactive > "$WORK_STUB/state" ;;
+    is-active) [[ ${2:-} == --quiet ]] || state; [[ $(state) == active ]] ;;
+    show)
+        case $* in
+            *ActiveState*) state ;;
+            *MainPID*) cat "$WORK_STUB/pid" 2>/dev/null || echo 0 ;;
+            *Result*) if [[ $kind == unclean ]]; then echo timeout; else echo success; fi ;;
+            *StatusText*) if [[ $kind == wait* ]]; then echo 'waiting to open the store: only 5 bytes free'; else echo starting; fi ;;
+            *) echo 0 ;;
+        esac ;;
+    status | reset-failed) ;;
+    *) printf 'stub systemctl: %s\n' "$*" >&2; exit 2 ;;
+esac
+STUB
+chmod +x "$work/stub/systemctl"
+
+# image SCHEMA KIND: a daemon and a CLI. The CLI of a mute image never answers, and the CLI of an
+# other-store image names another store.
+image() {
+    local store=store:one mute=''
+    [[ $2 != other* ]] || store=store:two
+    [[ $2 != mute* && $2 != wait* ]] || mute='sleep 30'
+    # shellcheck disable=SC2016  # the CLI expands it
+    [[ $2 != late* ]] || mute='if [ -e "$WORK_STUB/answered" ]; then sleep 30; fi; : > "$WORK_STUB/answered"'
+    printf '#!/bin/sh\necho "usage: sparrowd --config %s"\n' "$2" > "$work/bin/sparrowd-schema$1-$2"
+    cat > "$work/bin/sparrow-schema$1-$2" <<CLI
+#!/bin/sh
+[ \$# -gt 0 ] || { echo "usage: sparrow $2"; exit 0; }
+$mute
+echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"durability":{"failure":null},"consume_watches":[]}'
+CLI
+    chmod +x "$work/bin/"*"-schema$1-$2"
+}
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "8 crash8" "8 mute8" "8 wait8"; do
+    read -r schema kind <<<"$spec"
+    image "$schema" "$kind"
+done
+
+# begin KIND: the unit runs schema 7 image KIND, and `older` is its rollback.
+begin() {
+    stop_stub
+    rm -rf -- "$work/prefix" "$work/calls" "$work/ingest.sock" "$work/answered"
+    mkdir -p "$libexec"
+    cp -- "$work"/bin/* "$libexec/"
+    ln -s "sparrowd-schema7-$1" "$libexec/sparrowd"
+    ln -s "sparrow-schema7-$1" "$libexec/sparrow"
+    ln -s sparrowd-schema7-older "$libexec/sparrowd.previous"
+    ln -s sparrow-schema7-older "$libexec/sparrow.previous"
+    systemctl --user start "$SPARROW_UNIT"
+    # shellcheck source-path=SCRIPTDIR source=../lib.sh
+    (source "$deploy/lib.sh"; wait_ingest)
+}
+# expect NAME STATUS STATE CURRENT PREVIOUS ARGS...: run restart.sh and compare what it leaves.
+expect() {
+    local name=$1 want=$2 state=$3 current=$4 previous=$5 got=0
+    shift 5
+    bash "$deploy/restart.sh" "$@" > "$work/out" 2>&1 || got=$?
+    [[ $got == "$want" ]] || fail "$name: exit $got, not $want"
+    [[ $(<"$work/state") == "$state" ]] || fail "$name: the unit is $(<"$work/state"), not $state"
+    [[ $(readlink "$libexec/sparrowd") == "sparrowd-$current" && $(readlink "$libexec/sparrow") == "sparrow-$current" ]] \
+        || fail "$name: the links name $(readlink "$libexec/sparrowd"), not $current"
+    [[ $(readlink "$libexec/sparrowd.previous") == "sparrowd-$previous" && $(readlink "$libexec/sparrow.previous") == "sparrow-$previous" ]] \
+        || fail "$name: the rollback is $(readlink "$libexec/sparrowd.previous"), not $previous"
+}
+
+begin good; expect "a good image" 0 active schema7-next schema7-good --rev next
+for kind in crash deaf mute late; do
+    begin good; expect "a $kind image" 3 active schema7-good schema7-older --rev "$kind"
+done
+begin good; expect "a failed image of a newer schema" 1 inactive schema8-crash8 schema7-good --rev crash8
+begin good; expect "a newer schema that still opens" 1 active schema8-mute8 schema7-good --rev mute8
+begin good; expect "a newer schema that waits" 1 active schema8-wait8 schema7-good --rev wait8
+begin good; expect "an image that waits" 1 active schema7-wait schema7-good --rev wait
+grep -q 'waiting to open the store: only 5 bytes free' "$work/out" || fail "an image that waits: the reason is not named"
+begin good
+# shellcheck disable=SC2031  # only the subshell of begin sources lib.sh
+systemctl --user stop "$SPARROW_UNIT"
+expect "a unit stopped before" 1 inactive schema7-good schema7-older --rev crash
+begin unclean; expect "an old daemon that does not stop cleanly" 1 inactive schema7-unclean schema7-older --rev next
+[[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that does not stop cleanly: an image was started"
+begin good; expect "another store identity" 1 inactive schema7-other schema7-good --rev other
+[[ $(grep -c '^start' "$work/calls") == 2 ]] || fail "another store identity: a further image was started"
+begin once; expect "two images that fail" 1 inactive schema7-once schema7-older --rev crash
+
+# A configuration the script cannot read is refused while the old daemon still runs.
+begin good
+sed -i "s/^\(ingest_socket_path = \)\"\(.*\)\"/\1'\2'/" "$work/server.toml"
+expect "an unreadable ingest path" 1 active schema7-good schema7-older --rev next
+grep -qx stop "$work/calls" && fail "an unreadable ingest path: the old daemon was stopped"
+sed -i "s/^\(ingest_socket_path = \)'\(.*\)'/\1\"\2\"/" "$work/server.toml"
+
+# check.sh reads the process behind the unit, so a stub process is never the installed image.
+begin good
+bash "$deploy/check.sh" > "$work/out" 2>&1 && fail "check.sh passes a process that runs another image"
+grep -q '^FAIL  process .* runs an image with SHA-256' "$work/out" || fail "check.sh does not name the image that runs"
+grep -q '^PASS  installed image equals the kept' "$work/out" || fail "check.sh does not compare the kept image"
+grep -q '^PASS  ingest socket' "$work/out" || fail "check.sh does not accept a serving ingest socket"
+kill "$(<"$work/pid")"
+bash "$deploy/check.sh" > "$work/out" 2>&1 || true
+grep -q '^FAIL  ingest socket .*refused' "$work/out" || fail "check.sh passes an ingest socket that takes no connection"
+printf 'changed\n' >> "$libexec/sparrowd-schema7-good"
+bash "$deploy/check.sh" > "$work/out" 2>&1 || true
+grep -q '^FAIL  installed image .* differs from the kept' "$work/out" || fail "check.sh passes a changed image"
+printf 'restart: PASS\n'

@@ -130,6 +130,8 @@ for buffered occurrence IDs reported missing or still unverified.
   daemon serves). Nothing answers during a wait: the Unix socket needs the
   store's lock, which the open takes, and the sockets a later bind wait holds
   accept nothing until the daemon serves.
+- During a switch: `restart.sh` gives up after 120 s, reads the same `StatusText` and leaves the
+  waiting daemon running. Run `sudo deploy/check.sh` when the condition has cleared.
 - Stop: `systemctl stop` sends SIGINT, which ends the wait at once. The
   unit stays `active (running)` through a wait because it is `Type=exec`: a
   readiness gate would hold the unit in `activating` and its start timeout
@@ -235,7 +237,14 @@ operator diagnoses it and resets the unit.
 Before rolling back to an image that predates expanded import admission,
 complete the [journal drain](#roll-back-expanded-import-journal-admission).
 
-- When: a new image misbehaves after `restart.sh`.
+- When: a new image misbehaves after `restart.sh`. A new image that does not come up is handled
+  by `restart.sh` itself, which goes back to the old image within one schema. Its last line names
+  the state it leaves (`deploy/README.md`, "Upgrades and rollback").
+- If neither image came up, the links name the old image and `.previous` names an older one. When the
+  new image has changed the store, `--rollback` moves further back. Go forward with
+  `sudo deploy/restart.sh --rev REV` and the revision of the new image.
+- If a daemon reports another store identity, `restart.sh` stops it. Compare `data_dir` in the
+  configuration and its mount with the store that is expected before any start.
 - If the unit is between automatic retries, stop it with `sudo deploy/stop.sh`.
   See [Crash recovery](#crash-recovery).
 - Do: `sudo deploy/restart.sh --rollback`. It verifies the previous pair runs,

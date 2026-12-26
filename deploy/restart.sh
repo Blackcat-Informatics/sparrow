@@ -4,10 +4,15 @@
 #
 # Replace the running image with a kept one, or roll back to the previous image. The candidate is
 # installed and verified while the old daemon still runs; the stop goes through the drain; the
-# image the links named becomes the rollback (.previous). After the start the store identity must
-# be the one the old daemon reported. There is no automatic rollback: an image may upgrade the
-# store's format, and an older image cannot read it (RECOVERY.md, "Rollback"). Copy-on-write
-# conversion stages a sibling before stopping, then reconciles it against the closed store.
+# image the links named becomes the rollback (.previous). After the start the daemon must answer
+# status, the ingest socket must accept a connection and the store identity must be the one the old
+# daemon reported. When the new image does not get there, the script goes back to the old image if
+# both have the same schema. An image of a higher schema may have upgraded the store's format, which
+# the old image cannot read, so that switch is never undone here (RECOVERY.md, "Rollback"). A daemon
+# that reports another store identity is stopped and nothing is started. A daemon that waits for a
+# condition such as free space keeps running (RECOVERY.md, "Start waiting").
+# Exit 0: the requested image runs. 3: the switch failed and the old image runs again. 1: refused
+# before the stop, or the outcome is in the last line and needs the operator.
 set -euo pipefail
 umask 022
 
@@ -18,6 +23,9 @@ Usage: deploy/restart.sh [--rev REV]
 
 Without --rollback, restart sparrow.service on the image pair for REV (default: the newest pair in
 ./bin), keeping the current pair as the rollback. With --rollback, swap back to the previous pair.
+
+Exit 0: the requested image runs. 3: the switch failed and the old image runs again. 1: refused
+before the stop, or the last line states what is left and needs the operator.
 USAGE
     exit 0
 fi
@@ -48,6 +56,8 @@ require_settled
 data=$(config_value data_dir)
 data=$(realpath -e -- "$data") || die "configured store directory does not exist"
 require_store_layout "$data"
+# Read now, so a path that cannot be read is refused here and not taken for a failed image later.
+ingest_socket_path >/dev/null || exit 1
 # The checks run on the kept images before anything is installed, so a refusal changes nothing.
 verify_image "$daemon" 'usage: sparrowd --config'
 verify_image "$cli" 'usage: sparrow'
@@ -65,13 +75,108 @@ if unit_active; then
     store=$(status_json | status_field store_id)
     [[ $(readlink -- "$LIBEXEC/sparrowd") != "${daemon##*/}" ]] || note "already on ${daemon##*/}; restarting it"
 fi
+old_daemon=$(readlink -- "$LIBEXEC/sparrowd" 2>/dev/null || true)
+old_cli=$(readlink -- "$LIBEXEC/sparrow" 2>/dev/null || true)
+old_previous_daemon=$(readlink -- "$LIBEXEC/sparrowd.previous" 2>/dev/null || true)
+old_previous_cli=$(readlink -- "$LIBEXEC/sparrow.previous" 2>/dev/null || true)
+
+# Run a function in a subshell that stops at its first error, and set `status` to its exit status.
+# As the condition of an `if`, the function would run on past an error.
+attempt() {
+    set +e
+    (set -e; "$@")
+    status=$?
+    set -e
+}
+
+# The exit status of bring_up for a daemon that reports another store.
+readonly OTHER_STORE=42
+
+# Start the selected image, wait until it serves both sockets, compare the store and print the
+# receipt. A daemon that stops answering on the way has not come up.
+# shellcheck disable=SC2329  # attempt runs it
+bring_up() {
+    local now
+    note "starting $SPARROW_UNIT on $(readlink -- "$LIBEXEC/sparrowd")"
+    "${SYSTEMCTL[@]}" start "$SPARROW_UNIT"
+    wait_ready
+    wait_ingest
+    if [[ -n $store ]]; then
+        now=$(status_json | status_field store_id)
+        if [[ $now != "$store" ]]; then
+            note "store identity changed from $store to $now"
+            exit "$OTHER_STORE"
+        fi
+    fi
+    receipt
+}
+
+# Stop the unit whatever its state. A daemon that does not drain in time is killed by systemd.
+stop_unit() {
+    "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || true
+    case $(unit_state) in
+        inactive | failed) ;;
+        *) die "$SPARROW_UNIT did not stop and is $(unit_state); stop it before anything else (RECOVERY.md, \"Rollback\")" ;;
+    esac
+}
+
+# End the script for the outcomes that no other image can improve: another store, and a daemon that
+# waits for a condition such as free space, which clears while it runs. IMAGE is the one that ran.
+end_without_switch() {
+    local image=$1 text
+    if ((status == OTHER_STORE)); then
+        stop_unit
+        die "$image reports another store than $store; $SPARROW_UNIT is stopped (RECOVERY.md, \"Rollback\")"
+    fi
+    [[ $(unit_state) == active ]] || return 0
+    text=$("${SYSTEMCTL[@]}" show -p StatusText --value "$SPARROW_UNIT")
+    [[ $text != 'waiting to '* ]] \
+        || die "$image runs and is $text; it proceeds by itself when that clears (RECOVERY.md, \"Start waiting\")"
+}
+
+# Point the links at the old pair and at the rollback it had.
+# shellcheck disable=SC2329  # attempt runs it
+restore_links() {
+    swap_link "$LIBEXEC/sparrowd" "$old_daemon"
+    swap_link "$LIBEXEC/sparrow" "$old_cli"
+    if [[ -n $old_previous_daemon && -n $old_previous_cli ]]; then
+        swap_link "$LIBEXEC/sparrowd.previous" "$old_previous_daemon"
+        swap_link "$LIBEXEC/sparrow.previous" "$old_previous_cli"
+    else
+        rm -f -- "$LIBEXEC/sparrowd.previous" "$LIBEXEC/sparrow.previous"
+    fi
+}
+
+readonly LINKS_FAILED="the image links could not be switched, and $SPARROW_UNIT is stopped; correct the cause, then name the image with deploy/start.sh --rev"
+new=${daemon##*/}
 drain_stop
-select_current "$daemon" "$cli"
-note "starting $SPARROW_UNIT on ${daemon##*/}"
-"${SYSTEMCTL[@]}" start "$SPARROW_UNIT"
-wait_ready
-if [[ -n $store ]]; then
-    now=$(status_json | status_field store_id)
-    [[ $now == "$store" ]] || die "store identity changed from $store to $now; stop and read RECOVERY.md"
+attempt select_current "$daemon" "$cli"
+((status == 0)) || die "$LINKS_FAILED"
+attempt bring_up
+((status != 0)) || exit 0
+end_without_switch "$new"
+if [[ $MODE == rollback || -z $old_daemon || -z $old_cli || $old_daemon == "$new" ]]; then
+    die "$new did not come up, and this restart does not switch again; $SPARROW_UNIT is $(unit_state) (RECOVERY.md, \"Rollback\")"
 fi
-receipt
+if [[ $(image_schema "$new") != "$(image_schema "$old_daemon")" ]]; then
+    [[ $(unit_state) != active ]] \
+        || die "$new runs and does not serve yet; it can still be upgrading the store, which $old_daemon cannot open afterwards (RECOVERY.md, \"Rollback\")"
+    stop_unit
+    die "$new did not come up; $SPARROW_UNIT is stopped, because $old_daemon cannot open a store of a newer schema (RECOVERY.md, \"Rollback\")"
+fi
+
+# Within one schema the old image can take over.
+stop_unit
+attempt restore_links
+((status == 0)) || die "$LINKS_FAILED"
+[[ -n $store ]] || die "$new did not come up; the links name $old_daemon again, and $SPARROW_UNIT stays stopped as before"
+# The start limit counts the starts of the image that failed, not of the one started here.
+"${SYSTEMCTL[@]}" reset-failed "$SPARROW_UNIT" || true
+attempt bring_up
+if ((status != 0)); then
+    end_without_switch "$old_daemon"
+    stop_unit
+    die "neither $new nor $old_daemon came up; $SPARROW_UNIT is stopped. If $new changed the store, only deploy/restart.sh --rev with that image goes forward (RECOVERY.md, \"Rollback\")"
+fi
+note "$new did not come up; $old_daemon runs again"
+exit 3
