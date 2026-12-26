@@ -231,7 +231,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
             source: Arc::new(other),
         },
     })?;
-    let length = as_u64(bytes.len());
+    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if bytes.len() < header.len() {
         if !header.starts_with(bytes) {
             return Err(RecoverError::Damaged(SegmentDamage::ShortFile {
@@ -248,7 +248,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
     if !bytes.starts_with(&header) {
         return Err(RecoverError::Damaged(SegmentDamage::NotGenerationTwo));
     }
-    let header_length = as_u64(header.len());
+    let header_length = u64::try_from(header.len()).unwrap_or(u64::MAX);
     let mut scan = Scan {
         open_quads: None,
         keep: header_length,
@@ -285,10 +285,6 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
         units_lost: scan.units_lost,
         torn_bytes: length.saturating_sub(scan.frames_end),
     })
-}
-
-fn as_u64(length: usize) -> u64 {
-    u64::try_from(length).unwrap_or(u64::MAX)
 }
 
 /// Set the file's length and make the new length durable.

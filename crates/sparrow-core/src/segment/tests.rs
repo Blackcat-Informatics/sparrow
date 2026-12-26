@@ -1051,10 +1051,12 @@ mod recovery {
             .expect("a frame")
             .expect("a frame")
             .bytes();
-        let noise = (0_u64..)
-            .flat_map(|at| (at.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (at << 7)).to_le_bytes())
-            .take(600)
-            .collect::<Vec<u8>>();
+        let mut state = 1_u64;
+        let noise =
+            std::iter::repeat_with(|| purrdf_hash::mix::splitmix64_next(&mut state).to_le_bytes())
+                .flatten()
+                .take(600)
+                .collect::<Vec<u8>>();
         let (before, after) = noise.split_at(300);
         let record = [before, frame, after].concat();
         let dir = tempfile::tempdir().expect("a directory");
