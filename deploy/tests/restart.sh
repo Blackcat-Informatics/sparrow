@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Checks what deploy/restart.sh leaves behind when the new image does not come up: the old image
-# runs again after a switch within one schema, the unit is stopped after a crash of a newer schema
-# or when both images fail, a daemon with another store identity is stopped, and a daemon that waits
+# runs again after a switch within one schema, a failed stop names the state of the unit, the unit
+# is stopped after a crash of a newer schema or when both images fail, a daemon with another store identity is stopped, and a daemon that waits
 # for a condition keeps running. It also checks that
 # deploy/check.sh refuses a process that does not run the installed image, and an ingest socket that
 # takes no connection. A stub systemctl and stub images stand in for the service, so it runs
@@ -64,6 +64,7 @@ case $1 in
         echo $! > "$WORK_STUB/pid"; echo active > "$WORK_STUB/state" ;;
     stop)
         printf 'stop\n' >> "$WORK_STUB/calls"
+        [[ $kind != stuck ]] || exit 4
         [[ ! -f $WORK_STUB/pid ]] || { kill "$(<"$WORK_STUB/pid")"; rm -f "$WORK_STUB/pid"; }
         rm -f "$WORK_STUB/ingest.sock"; echo inactive > "$WORK_STUB/state" ;;
     is-active) [[ ${2:-} == --quiet ]] || state; [[ $(state) == active ]] ;;
@@ -98,7 +99,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 stuck" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -145,6 +146,9 @@ systemctl --user stop "$SPARROW_UNIT"
 expect "a unit stopped before" 1 inactive schema7-good schema7-older --rev crash
 begin unclean; expect "an old daemon that does not stop cleanly" 1 inactive schema7-unclean schema7-older --rev next
 [[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that does not stop cleanly: an image was started"
+begin stuck; expect "an old daemon that systemd does not stop" 1 active schema7-stuck schema7-older --rev next
+[[ $(tail -n 1 "$work/out") == *'could not stop'*'the unit is active' ]] || fail "an old daemon that systemd does not stop: the state is not named"
+[[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that systemd does not stop: an image was started"
 begin good; expect "another store identity" 1 inactive schema7-other schema7-good --rev other
 [[ $(grep -c '^start' "$work/calls") == 2 ]] || fail "another store identity: a further image was started"
 begin once; expect "two images that fail" 1 inactive schema7-once schema7-older --rev crash
