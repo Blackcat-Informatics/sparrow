@@ -16,6 +16,7 @@ mod layout;
 mod reader;
 pub(crate) mod receipts;
 mod recover;
+mod scan;
 mod sink;
 mod store;
 pub(crate) use layout::RECORD_BYTES_MAX;

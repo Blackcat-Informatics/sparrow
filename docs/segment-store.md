@@ -73,10 +73,13 @@ a restart, so a restart does not report these duplicates.
 
 A scratch daemon answers `recordsSearch` by a scan of its segment store, one
 segment at a time, with no content index. The scan leaves out each closed segment whose
-catalogued receipt range (section 4.1) misses the receipt interval, and reads each segment it
-visits whole. The cost of a query is therefore at most the size of the segments that its receipt
-interval meets and of the open segment, and a damaged segment fails only the queries that read
-it. The scan checks before each segment and each page whether its caller is still there, and ends
+catalogued receipt range (section 4.1) misses the receipt interval. Of each segment it visits,
+it reads the file, verifies the links, commits and parity frames, and decodes the rows that
+describe its pages. It decodes only the pages whose source and receipt time the query selects.
+A search need not report damage in the bytes of a page it leaves out, a damaged page whose
+bytes another page of the segment also stores, or a missing commit or parity frame. Any other
+damage that the whole read refuses fails the queries that read it. The scan checks before each segment and each
+page whether its caller is still there, and ends
 with `CANCELLED` when it is not, so an abandoned search gives its reader place back. A record's
 identity is `segment:<sequence>:<ordinal>`, the
 sequence as 20 decimal digits. The query text is an exact byte literal verified within each
@@ -108,21 +111,24 @@ within the record. The answer's `archiveCoverage` names the origin (`local`) and
 it as a gap that no search covered, and the answer is incomplete. No archive is read.
 A daemon without a segment store answers from the database.
 
-The scan holds one segment at a time: it reads the file whole, visits its records and
-releases it before the next. On a store of one default-size segment (256 MiB, 3.1 million
-records of about 96 bytes) and a second 55 MiB segment, a release build scanning every record
-for a literal that matches none reached a peak resident size of 306 MiB in 1.3 seconds, which
-is about 1.2 times the largest segment file. The peak grows with the largest segment, not with
-the number of segments or the result.
+The scan holds one segment file at a time, with its rows and one decoded page, and releases
+them before the next. The peak grows with the largest segment file and its rows, not with the
+decoded text, the number of segments or the result. A file that ends inside a frame, that
+PurRDF compacted or that is damaged outside the bytes of its pages takes the whole read
+instead, which decodes every page.
+On four segments of 24 to 64 MB that hold 3.8 GB of text, a release build reached a peak of
+157 MB, both for one source and for every record. A whole read of the same files reached
+1,707 MB. The search for one source took between a third and a half of the time of the whole
+read.
 
-A context read walks outward from the anchor's segment in each direction, one whole segment
-file at a time. The anchor's segment is read once for both directions. Every record of a page
-shares its source and receipt time, so the walk selects whole pages and copies only the
+A context read decodes whole segments. It walks outward from the anchor's segment in each
+direction, one whole segment file at a time. The anchor's segment is read once for both
+directions. Every record of a page shares its source and receipt time, so the walk selects whole pages and copies only the
 records it returns. A closed segment whose catalogued receipt range misses the scope's interval
 is not read. Each direction reads at most the scope's scan budget of segment files and stops at
 the retention floor. The anchor's segment stays in memory while one other segment is read, so
-its memory is bounded by two of the largest segments and the returned records, and its reads by
-the budget, not by the size of the store.
+its memory is bounded by two of the largest decoded segments and the returned records, and
+its reads by the budget, not by the size of the store.
 
 The segment route's wire contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76). The

@@ -5,12 +5,12 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
 };
 
 use purrdf::{
     gts::v2::{
-        FileEnd, FramingDamage, Line, LiteralValue, RdfGraph, ReadCapacity, ReadGraph,
+        FileEnd, FramingDamage, Line, LiteralValue, RdfFold, RdfGraph, ReadCapacity, ReadGraph,
         RebuildState, SegmentWriter as Encoder, Term, TermId, read as read_gts,
     },
     xsd::datatype::XSD_STRING,
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::format::Format;
 
-type Digest = [u8; 32];
+pub(super) type Digest = [u8; 32];
 
 /// How a page's blob divides into records.
 #[derive(Clone, Debug)]
@@ -232,6 +232,65 @@ fn page_damaged(page: u64, fact: PageFault) -> SegmentError {
 /// commit. Returns [`SegmentError::Unreadable`]
 /// when PurRDF cannot read the file.
 pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, SegmentError> {
+    let Whole {
+        envelopes,
+        mut blobs,
+        state,
+        trailing_bytes,
+    } = whole(bytes, sequence)?;
+    // The pages that still need each blob. Pages with the same bytes share one.
+    let mut uses = HashMap::<Digest, usize>::with_capacity(envelopes.len());
+    for envelope in &envelopes {
+        *uses.entry(envelope.digest).or_default() += 1;
+    }
+    let unnamed_blobs = blobs
+        .keys()
+        .filter(|digest| !uses.contains_key(*digest))
+        .count();
+    let mut pages = Vec::with_capacity(envelopes.len());
+    for (number, envelope) in (0_u64..).zip(envelopes) {
+        let left = uses.entry(envelope.digest).or_default();
+        *left = left.saturating_sub(1);
+        // The last page of a blob takes it, so a decoded page is held once.
+        let page = if *left == 0 {
+            blobs.remove(&envelope.digest)
+        } else {
+            blobs.get(&envelope.digest).cloned()
+        };
+        let page = page.ok_or_else(|| page_damaged(number, PageFault::NoBlob))?;
+        pages.push(envelope.page(number, page)?);
+    }
+    Ok(SegmentRead {
+        least_received_ms: pages.iter().map(|page| page.received_from_ms).min(),
+        greatest_received_ms: pages.iter().map(|page| page.received_to_ms).max(),
+        end: SegmentEnd {
+            state,
+            trailing_bytes,
+            unnamed_blobs: u64::try_from(unnamed_blobs).unwrap_or(u64::MAX),
+        },
+        pages,
+    })
+}
+
+/// What a whole read of a segment file finds, before pages are paired with their bytes.
+pub(super) struct Whole<'a> {
+    /// The envelope of each page, in page-number order.
+    pub(super) envelopes: Vec<Envelope>,
+    /// The decoded blobs, by digest.
+    pub(super) blobs: HashMap<Digest, Cow<'a, [u8]>>,
+    state: SegmentEndState,
+    trailing_bytes: usize,
+}
+
+/// The file bytes without the zero bytes at their end. A file grown before its data reached
+/// disk ends in zero bytes that are no frame.
+pub(super) fn without_zero_tail(bytes: &[u8]) -> &[u8] {
+    let zero_tail = bytes.iter().rev().take_while(|byte| **byte == 0).count();
+    &bytes[..bytes.len() - zero_tail]
+}
+
+/// Read and verify every frame of the file, as [`read`] does.
+pub(super) fn whole(bytes: &[u8], sequence: SegmentSequence) -> Result<Whole<'_>, SegmentError> {
     let header = live_header()?;
     if bytes.len() < header.len() {
         if !header.starts_with(bytes) {
@@ -239,27 +298,21 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
                 length: bytes.len(),
             }));
         }
-        return Ok(SegmentRead {
-            pages: Vec::new(),
-            least_received_ms: None,
-            greatest_received_ms: None,
-            end: SegmentEnd {
-                state: if bytes.is_empty() {
-                    SegmentEndState::NoCommit
-                } else {
-                    SegmentEndState::Torn
-                },
-                trailing_bytes: bytes.len(),
-                unnamed_blobs: 0,
+        return Ok(Whole {
+            envelopes: Vec::new(),
+            blobs: HashMap::new(),
+            state: if bytes.is_empty() {
+                SegmentEndState::NoCommit
+            } else {
+                SegmentEndState::Torn
             },
+            trailing_bytes: bytes.len(),
         });
     }
-    // A file grown before its data reached disk ends in zero bytes that are no frame.
-    // They are stripped here, so PurRDF never counts them, and the rest must read
+    // The zero bytes are stripped here, so PurRDF never counts them, and the rest must read
     // whole.
-    let zero_tail = bytes.iter().rev().take_while(|byte| **byte == 0).count();
-    let body = &bytes[..bytes.len() - zero_tail];
-    let graph = match read_gts(body, ReadCapacity::default()) {
+    let body = without_zero_tail(bytes);
+    let mut graph = match read_gts(body, ReadCapacity::default()) {
         Ok(ReadGraph::Second(graph)) => graph,
         Ok(_) => return Err(damaged(SegmentDamage::NotGenerationTwo)),
         Err(error) => {
@@ -269,25 +322,15 @@ pub fn read(bytes: &[u8], sequence: SegmentSequence) -> Result<SegmentRead<'_>, 
         }
     };
     let (state, trailing) = check_graph(&graph)?;
-    let trailing_bytes = trailing + zero_tail;
-    let pages = pages_of(&graph, sequence)?;
-    let named: HashSet<Digest> = pages.iter().map(|(digest, _)| *digest).collect();
-    let unnamed: HashSet<Digest> = graph
-        .blobs
-        .iter()
-        .map(|blob| blob.name.digest)
-        .filter(|digest| !named.contains(digest))
+    let blobs = std::mem::take(&mut graph.blobs)
+        .into_iter()
+        .map(|blob| (blob.name.digest, blob.bytes))
         .collect();
-    let pages: Vec<SegmentPage<'_>> = pages.into_iter().map(|(_, page)| page).collect();
-    Ok(SegmentRead {
-        least_received_ms: pages.iter().map(|page| page.received_from_ms).min(),
-        greatest_received_ms: pages.iter().map(|page| page.received_to_ms).max(),
-        end: SegmentEnd {
-            state,
-            trailing_bytes,
-            unnamed_blobs: u64::try_from(unnamed.len()).unwrap_or(u64::MAX),
-        },
-        pages,
+    Ok(Whole {
+        envelopes: envelopes_of(&graph.rdf, sequence)?,
+        blobs,
+        state,
+        trailing_bytes: trailing + bytes.len() - body.len(),
     })
 }
 
@@ -395,20 +438,20 @@ fn slot(predicate: Predicate) -> usize {
 
 /// The rows of the graph grouped by page number.
 fn collect_rows(
-    graph: &RdfGraph<'_>,
+    rdf: &RdfFold,
     sequence: SegmentSequence,
 ) -> Result<BTreeMap<u64, PageRows>, SegmentError> {
     let mut pages = BTreeMap::<u64, PageRows>::new();
-    for line in graph.rdf.lines() {
+    for line in rdf.lines() {
         let Line::Quad([subject, predicate, object], None) = line else {
             return Err(damaged(SegmentDamage::Row(RowFault::NotDefaultGraphQuad)));
         };
-        let Some(Term::Iri(predicate)) = graph.rdf.term(predicate) else {
+        let Some(Term::Iri(predicate)) = rdf.term(predicate) else {
             return Err(damaged(SegmentDamage::Row(RowFault::UnknownPredicate)));
         };
         let predicate = Predicate::from_iri(predicate)
             .ok_or_else(|| damaged(SegmentDamage::Row(RowFault::UnknownPredicate)))?;
-        let (found, page) = match graph.rdf.term(subject) {
+        let (found, page) = match rdf.term(subject) {
             Some(Term::Iri(text)) => parse_subject(text),
             _ => None,
         }
@@ -428,25 +471,52 @@ fn collect_rows(
 }
 
 /// The decoded rows of one page.
-struct Envelope<'g> {
-    digest: Digest,
-    source: SegmentSource,
+pub(super) struct Envelope {
+    /// The digest of the blob that holds the page's bytes.
+    pub(super) digest: Digest,
+    /// The source of every record in the page.
+    pub(super) source: SegmentSource,
     format: Format,
-    received_ms: (u64, u64),
+    /// The least and greatest receipt time of the page's records in Unix milliseconds.
+    pub(super) received_ms: (u64, u64),
     event_ms: Option<(u64, u64)>,
     first: u64,
     records: u64,
-    lengths: Option<&'g [u8]>,
+    lengths: Option<Vec<u8>>,
     source_times: Option<Vec<i64>>,
 }
 
+impl Envelope {
+    /// The page `number` with this envelope and the bytes of its blob.
+    pub(super) fn page(
+        self,
+        number: u64,
+        bytes: Cow<'_, [u8]>,
+    ) -> Result<SegmentPage<'_>, SegmentError> {
+        let framing = frame(self.lengths.as_deref(), self.records, &bytes)
+            .map_err(|fault| page_damaged(number, PageFault::Framing(fault)))?;
+        Ok(SegmentPage {
+            source: self.source,
+            format: self.format,
+            received_from_ms: self.received_ms.0,
+            received_to_ms: self.received_ms.1,
+            event_ms: self.event_ms,
+            first: Ordinal::new(self.first),
+            records: self.records,
+            bytes,
+            framing,
+            source_times: self.source_times,
+        })
+    }
+}
+
 /// What the graph says an object is.
-struct Objects<'g, 'a> {
-    graph: &'g RdfGraph<'a>,
+struct Objects<'g> {
+    rdf: &'g RdfFold,
     values: HashMap<TermId, &'g LiteralValue>,
 }
 
-impl<'g> Objects<'g, '_> {
+impl<'g> Objects<'g> {
     fn value(&self, object: Option<TermId>) -> Option<&'g LiteralValue> {
         self.values.get(&object?).copied()
     }
@@ -466,17 +536,17 @@ impl<'g> Objects<'g, '_> {
     }
 
     fn source(&self, object: Option<TermId>) -> Option<SegmentSource> {
-        let Term::Typed { lexical, datatype } = self.graph.rdf.term(object?)? else {
+        let Term::Typed { lexical, datatype } = self.rdf.term(object?)? else {
             return None;
         };
-        match self.graph.rdf.term(*datatype)? {
+        match self.rdf.term(*datatype)? {
             Term::Iri(iri) if iri == XSD_STRING => SegmentSource::new(lexical).ok(),
             _ => None,
         }
     }
 
     fn format(&self, object: Option<TermId>) -> Option<Format> {
-        match self.graph.rdf.term(object?)? {
+        match self.rdf.term(object?)? {
             Term::Iri(iri) => parse_format_iri(iri),
             _ => None,
         }
@@ -496,7 +566,7 @@ impl<'g> Objects<'g, '_> {
     }
 
     /// The decoded rows of a page, naming the first fact that is false.
-    fn envelope(&self, rows: &PageRows) -> Result<Envelope<'g>, PageFault> {
+    fn envelope(&self, rows: &PageRows) -> Result<Envelope, PageFault> {
         let object = |predicate: Predicate| rows.objects.get(slot(predicate)).copied().flatten();
         let required = |predicate: Predicate| {
             object(predicate)
@@ -576,7 +646,8 @@ impl<'g> Objects<'g, '_> {
             None => None,
             Some(id) => Some(
                 self.octets(Some(id))
-                    .ok_or_else(|| wrong(Predicate::Lengths))?,
+                    .ok_or_else(|| wrong(Predicate::Lengths))?
+                    .to_vec(),
             ),
         };
         Ok(Envelope {
@@ -616,27 +687,22 @@ fn frame(lengths: Option<&[u8]>, records: u64, blob: &[u8]) -> Result<Framing, F
     Ok(Framing::Lines)
 }
 
-/// The pages of the graph in page-number order, each with its blob's digest.
-fn pages_of<'a>(
-    graph: &RdfGraph<'a>,
+/// The envelopes of the graph in page-number order. The numbers are contiguous from zero, and
+/// the ordinals are too.
+pub(super) fn envelopes_of(
+    rdf: &RdfFold,
     sequence: SegmentSequence,
-) -> Result<Vec<(Digest, SegmentPage<'a>)>, SegmentError> {
-    let rows = collect_rows(graph, sequence)?;
+) -> Result<Vec<Envelope>, SegmentError> {
+    let rows = collect_rows(rdf, sequence)?;
     let objects = Objects {
-        graph,
-        values: graph
-            .rdf
+        rdf,
+        values: rdf
             .values()
             .iter()
             .map(|(id, value)| (*id, value))
             .collect(),
     };
-    let blobs: HashMap<Digest, &Cow<'a, [u8]>> = graph
-        .blobs
-        .iter()
-        .map(|blob| (blob.name.digest, &blob.bytes))
-        .collect();
-    let mut pages = Vec::with_capacity(rows.len());
+    let mut envelopes = Vec::with_capacity(rows.len());
     let mut next_ordinal = 0_u64;
     for (expected, (number, rows)) in (0_u64..).zip(rows) {
         if number != expected {
@@ -660,27 +726,7 @@ fn pages_of<'a>(
         next_ordinal = next_ordinal
             .checked_add(envelope.records)
             .ok_or_else(|| page_damaged(number, PageFault::WrongObject("records")))?;
-        let bytes = (*blobs
-            .get(&envelope.digest)
-            .ok_or_else(|| page_damaged(number, PageFault::NoBlob))?)
-        .clone();
-        let framing = frame(envelope.lengths, envelope.records, &bytes)
-            .map_err(|fault| page_damaged(number, PageFault::Framing(fault)))?;
-        pages.push((
-            envelope.digest,
-            SegmentPage {
-                source: envelope.source,
-                format: envelope.format,
-                received_from_ms: envelope.received_ms.0,
-                received_to_ms: envelope.received_ms.1,
-                event_ms: envelope.event_ms,
-                first: Ordinal::new(envelope.first),
-                records: envelope.records,
-                bytes,
-                framing,
-                source_times: envelope.source_times,
-            },
-        ));
+        envelopes.push(envelope);
     }
-    Ok(pages)
+    Ok(envelopes)
 }
