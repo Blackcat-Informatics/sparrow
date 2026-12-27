@@ -2644,7 +2644,11 @@ remain admitted and failures remain sticky across the native read fence.
 
 `Store::sparql_query` passes typed substitutions and governors to PurRDF's native
 SELECT, ASK, CONSTRUCT and DESCRIBE implementation. Complete, certified partial
-and diagnostic/failure outcomes retain native ownership and certainty. UPDATE is
+and diagnostic/failure outcomes retain native ownership and certainty. A query that a
+governor, a deadline or a cancellation stops is never returned as complete: `outcome`
+is then the error `BudgetExhausted`, which names what stopped the query and carries the
+partial answer with its certainty and the receipts. The wire page shows it as `certain`,
+`atMost` or `unknown` and never as `complete`. UPDATE is
 refused by native read preparation; federation is disabled. These are core
 integration surfaces. Schema 51 exposes the same native read through typed
 `Sparrow.sparqlQuery`, CLI `sparrow ENDPOINT sparql REQUEST.json`, and MCP

@@ -21,7 +21,8 @@ use purrdf::gts::v2::{
 use super::{
     error::{PageFault, SegmentDamage, SegmentError},
     reader::{
-        Digest, Envelope, SegmentPage, envelopes_of, live_header, read, whole, without_zero_tail,
+        Digest, Envelope, Opening, SegmentPage, envelopes_of, opening, read, whole,
+        without_zero_tail,
     },
     types::SegmentSequence,
 };
@@ -210,12 +211,12 @@ pub(super) fn is_paged(bytes: &[u8]) -> bool {
     paged(bytes).is_some()
 }
 
-/// The whole frames of a file with the header the writer emits, in which PurRDF's forward reader
+/// The whole frames of a file with the header of a segment writer, in which PurRDF's forward reader
 /// finds one segment of verified frames that is at most cut at its end.
 fn paged(bytes: &[u8]) -> Option<(&[u8], Stored<'_>)> {
-    if !bytes.starts_with(&live_header().ok()?) {
+    let Opening::Header(_) = opening(bytes) else {
         return None;
-    }
+    };
     let body = without_zero_tail(bytes);
     let end = frames_end(body)?;
     let (frames, cut) = body.split_at_checked(end)?;
@@ -245,8 +246,12 @@ fn holds_frame(bytes: &[u8]) -> bool {
 ///
 /// Bytes of a record or of compressed data can look like a frame. The link is a digest over the
 /// identifier of the frame before, so they do not pass for one, unless a record holds linked
-/// frames.
+/// frames. A body without a header holds no such frame.
 pub(super) fn holds_linked_frame(body: &[u8], from: usize) -> bool {
+    let Some(header) = header_of(body) else {
+        return false;
+    };
+    let registry = header.registry_version();
     let last = identifier_before(body, from);
     (from.saturating_add(1)..body.len())
         .filter_map(|at| Some((at, body.get(at..)?)))
@@ -256,8 +261,15 @@ pub(super) fn holds_linked_frame(body: &[u8], from: usize) -> bool {
             [identifier_before(body, at), last]
                 .into_iter()
                 .flatten()
-                .any(|identifier| frame.check_link(identifier, None).state == LinkState::Linked)
+                .any(|identifier| {
+                    frame.check_link(identifier, None, registry).state == LinkState::Linked
+                })
         })
+}
+
+/// The header of the segment that starts at the first byte of `body`.
+fn header_of(body: &[u8]) -> Option<Header<'_>> {
+    Header::decode(Item::first(body).ok()??).ok()
 }
 
 /// The identifier of a frame of the writer that ends at the byte `end`: its last 32 bytes but one.

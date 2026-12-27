@@ -20,7 +20,7 @@ use purrdf::gts::v2::{
 
 use super::{
     error::{Cause, SegmentDamage, SegmentError},
-    reader::{ReadFailure, live_header, without_zero_tail},
+    reader::{Opening, ReadFailure, opening, without_zero_tail},
     scan::holds_linked_frame,
 };
 
@@ -225,30 +225,25 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
 /// # Errors
 /// As [`recover_pages`], without the failures of the file.
 pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
-    let header = live_header().map_err(|error| match error {
-        SegmentError::Unreadable { source } => RecoverError::Unreadable { source },
-        other => RecoverError::Unreadable {
-            source: Arc::new(other),
-        },
-    })?;
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if bytes.len() < header.len() {
-        if !header.starts_with(bytes) {
+    let header = match opening(bytes) {
+        Opening::Header(header) => header,
+        Opening::CutHeader => {
+            return Ok(SegmentRecovery {
+                kept_bytes: 0,
+                dropped_bytes: length,
+                units_lost: 0,
+                torn_bytes: length,
+            });
+        }
+        Opening::ShortFile => {
             return Err(RecoverError::Damaged(SegmentDamage::ShortFile {
                 length: bytes.len(),
             }));
         }
-        return Ok(SegmentRecovery {
-            kept_bytes: 0,
-            dropped_bytes: length,
-            units_lost: 0,
-            torn_bytes: length,
-        });
-    }
-    if !bytes.starts_with(&header) {
-        return Err(RecoverError::Damaged(SegmentDamage::NotGenerationTwo));
-    }
-    let header_length = u64::try_from(header.len()).unwrap_or(u64::MAX);
+        Opening::Foreign => return Err(RecoverError::Damaged(SegmentDamage::NotGenerationTwo)),
+    };
+    let header_length = u64::try_from(header).unwrap_or(u64::MAX);
     let mut scan = Scan {
         open_quads: None,
         keep: header_length,

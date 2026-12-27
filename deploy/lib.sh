@@ -203,6 +203,41 @@ refuse_schema_downgrade() {
 cannot open a store that image upgraded. Fix forward (RECOVERY.md, \"Rollback\")"
 }
 
+# The registry versions of the segment files that IMAGE does not name as read, or nothing. DIR holds the files.
+# The fourth byte of a segment file is its version. The usage line of an image names the versions it
+# reads, and an image that names none reads version 1 only.
+unread_segments() {
+    local image=$1 dir=$2 usage reads=1
+    usage=$("$image" 2>&1 || true)
+    [[ ! $usage =~ reads\ segment\ registry\ versions\ ([0-9\ ]+) ]] || reads=${BASH_REMATCH[1]}
+    # shellcheck disable=SC2086  # each version is an argument
+    python3 -I - "$dir" $reads <<'PY'
+import pathlib, sys
+reads, found = {int(v) for v in sys.argv[2:]}, set()
+for path in pathlib.Path(sys.argv[1]).glob("*.gts"):
+    try:
+        with path.open("rb") as file:
+            head = file.read(4)
+    except FileNotFoundError:
+        continue  # the running daemon retired it
+    if len(head) == 4:
+        found.add(head[3])
+print(*sorted(found - reads))
+PY
+}
+
+# Refuse an image that does not name the version of a segment file of the configured store: its daemon
+# refuses to start when a crash has cut the newest file. The schema number does not show this. A store without segments has nothing to refuse.
+refuse_unread_segments() {
+    local image=$1 dir unread
+    [[ -r $SPARROW_CONFIG ]] || die "cannot read $SPARROW_CONFIG"
+    grep -q '^[[:space:]]*segment_store_path[[:space:]]*=' "$SPARROW_CONFIG" || return 0
+    dir=$(config_value segment_store_path) || exit 1
+    unread=$(unread_segments "$image" "$dir") || die "cannot read the segment files in $dir"
+    [[ -z $unread ]] || die "${image##*/} does not support the segment files of registry version $unread in \
+$dir, and refuses to start when a crash has cut the newest one. Fix forward (RECOVERY.md, \"Rollback\")"
+}
+
 # Point the stable names at an image pair, keeping the pair they named as .previous.
 select_current() {
     local daemon=$1 cli=$2 old
