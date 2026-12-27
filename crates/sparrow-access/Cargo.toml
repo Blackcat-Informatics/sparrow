@@ -18,6 +18,8 @@ license.workspace = true
 [[bin]]
 name = "sparrow"
 path = "src/main.rs"
+# It holds no unit test; tests of its code belong in the library.
+test = false
 
 [dependencies]
 capnp.workspace = true

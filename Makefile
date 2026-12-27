@@ -59,13 +59,16 @@ fmt-check:
 lint:
 	cargo clippy --locked --release --workspace --all-targets -- -D warnings
 
+# The examples are not built here: they hold no test, and the lint stage checks them. --tests leaves the
+# documentation tests out, so they run in a second step.
 test:
-	cargo test --locked --release --workspace
+	cargo test --locked --release --workspace --tests
+	cargo test --locked --release --workspace --doc
 
-# The gate's test run with each test's duration printed on its result line. Requires a nightly
-# toolchain as the default (libtest's -Z unstable-options --report-time).
+# The gate's test run without its documentation tests, with each test's duration printed on its
+# result line. Requires a nightly toolchain as the default (libtest's -Z unstable-options --report-time).
 test-timed:
-	cargo test --locked --release --workspace -- -Zunstable-options --report-time
+	cargo test --locked --release --workspace --tests -- -Zunstable-options --report-time
 
 # Tests excluded from make check for their run time. Each runs by its exact name, once per
 # change to its behaviour; make test-long runs them all.
