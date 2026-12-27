@@ -1142,10 +1142,7 @@ pub(crate) async fn start_with_stderr(config: &Path, socket: &Path, stderr: Stdi
     start_with(config, socket, stderr, &[]).await
 }
 
-/// The longest any test waits for an event it expects: a daemon's `READY=1`, a relay's
-/// notification, a flush fence, a status transition. The guard ends a hang; it never decides
-/// whether a healthy run passes, however loaded the host is.
-pub(crate) const HANG_GUARD: Duration = Duration::from_secs(900);
+pub(crate) use sparrow_test_support::deadline::HANG_GUARD;
 
 /// Poll `delivery.stats()` until `condition` holds, and return those stats. A flush that times out
 /// reports only that its fence did not arrive; the producer records the cause on its own thread, so

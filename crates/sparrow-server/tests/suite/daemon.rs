@@ -9,10 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The longest a test waits for a state it expects, such as a started daemon that accepts
-/// connections. It ends a hang and never decides whether a healthy run passes, however loaded
-/// the host is.
-pub(super) const HANG_GUARD: Duration = Duration::from_secs(900);
+pub(super) use sparrow_test_support::deadline::HANG_GUARD;
 
 /// A `sparrowd-rpc-fixture` daemon for a test store, killed on drop.
 pub(super) struct Daemon(Child);

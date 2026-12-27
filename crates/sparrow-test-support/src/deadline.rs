@@ -9,12 +9,16 @@
 //! hold the gate until the CI job limit. This guard runs the body on a worker thread
 //! and waits for its result with a deadline. The deadline is a hang detector only: a
 //! passing body returns the moment it finishes, so the passing path adds no wall-clock
-//! wait. Choose the limit as a multiple of the slowest measured run, never as the
-//! expected duration.
+//! wait. A wait takes [`HANG_GUARD`] as its limit, never an expected duration.
 
 use std::fmt;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
+
+/// The longest any test waits for an event it expects: a child's ready line, a daemon's
+/// `READY=1`, a flush. The guard ends a hang; it never decides whether a healthy run passes,
+/// however loaded the host is.
+pub const HANG_GUARD: Duration = Duration::from_secs(900);
 
 /// A body that did not finish before its deadline.
 #[derive(Debug)]
