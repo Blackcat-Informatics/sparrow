@@ -749,6 +749,56 @@ fn a_damaged_frame_before_a_torn_tail_refuses_the_open_and_leaves_the_file_uncha
     assert_eq!(fs::read(&path).expect("the segment"), damaged);
 }
 
+/// INVARIANT: a damaged length that claims the flushes after it refuses the open and leaves the
+/// file unchanged.
+#[test]
+fn a_damaged_length_before_whole_flushes_refuses_the_open_and_leaves_the_file_unchanged() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let sequence = SegmentSequence::new(T0 - 5);
+    let mut writer = SegmentWriter::create(dir.path(), sequence).expect("a segment");
+    let source = source();
+    // Bytes that compression does not shrink, so the first page is stored as it is.
+    let mut state = 1_u64;
+    let first = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(125)
+    .flatten()
+    .collect::<Vec<u8>>();
+    for bytes in [&first[..], b"second", b"third"] {
+        let ends = [bytes.len()];
+        let batch = crate::segment::SegmentBatch::new(&source, Format::Opaque, T0, bytes, &ends);
+        writer.append(&[batch]).expect("a flush");
+    }
+    writer.close().expect("closes");
+    let path = dir.path().join(sequence.file_name());
+    let mut damaged = fs::read(&path).expect("the file");
+    // The head of the byte string that holds the first record's 1,000 bytes.
+    let head = [0x59, 0x03, 0xe8];
+    let at = damaged
+        .windows(head.len())
+        .position(|window| window == head)
+        .expect("the first record is stored as it is");
+    damaged[at + 1] = 0x7f;
+    fs::write(&path, &damaged).expect("the damaged file");
+
+    let opened = SegmentStore::open(dir.path(), config(), TestClock::at(T0));
+    assert!(
+        fs::read(&path).expect("the segment") == damaged,
+        "the open dropped bytes"
+    );
+    let error = opened.expect_err("the open refuses the damage");
+    assert!(
+        error.message.contains(&path.display().to_string())
+            && error.message.contains("whole frames follow"),
+        "{}",
+        error.message
+    );
+}
+
 /// INVARIANT: a segment the state file does not describe is read at open with the same
 /// tail recovery as the highest segment, and its catalogued size is its size after the
 /// truncate.

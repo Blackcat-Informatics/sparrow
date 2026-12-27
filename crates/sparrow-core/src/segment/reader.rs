@@ -11,7 +11,7 @@ use std::{
 use purrdf::{
     gts::v2::{
         FileEnd, FramingDamage, Line, LiteralValue, RdfFold, RdfGraph, ReadCapacity, ReadGraph,
-        RebuildState, SegmentWriter as Encoder, Term, TermId, read as read_gts,
+        RebuildState, Term, TermId, read as read_gts,
     },
     xsd::datatype::XSD_STRING,
 };
@@ -186,13 +186,45 @@ impl SegmentRead<'_> {
     }
 }
 
-/// The header the writer emits.
-pub(super) fn live_header() -> Result<Vec<u8>, SegmentError> {
-    let mut header = Vec::new();
-    Encoder::new_live(&mut header).map_err(|source| SegmentError::Unreadable {
-        source: std::sync::Arc::new(source),
-    })?;
-    Ok(header)
+/// The headers of the segment files that Sparrow reads, oldest first. They differ in the registry
+/// version, the fourth byte. PurRDF writes version 1 up to 5.1.2 and version 3 from 5.1.3, and the
+/// last header here is the one the writer emits.
+///
+/// The usage line of `sparrowd` names these versions for the deploy scripts, which refuse an image
+/// that does not name the version of a segment in the store.
+pub(super) const HEADERS: [[u8; 12]; 2] = [
+    [
+        0x87, 0x01, 0x02, 0x01, 0x01, 0x82, 0x02, 0x03, 0x81, 0x01, 0x81, 0x01,
+    ],
+    [
+        0x87, 0x01, 0x02, 0x03, 0x01, 0x82, 0x02, 0x03, 0x81, 0x01, 0x81, 0x01,
+    ],
+];
+
+/// What the first bytes of a file are.
+pub(super) enum Opening {
+    /// The header of a segment writer, with its length.
+    Header(usize),
+    /// The start of such a header, and the file ends there.
+    CutHeader,
+    /// Other bytes, and fewer than a header has.
+    ShortFile,
+    /// Other bytes.
+    Foreign,
+}
+
+/// Compare the first bytes of a file with the headers that Sparrow reads.
+pub(super) fn opening(bytes: &[u8]) -> Opening {
+    let [first, _] = &HEADERS;
+    if let Some(header) = HEADERS.iter().find(|header| bytes.starts_with(*header)) {
+        Opening::Header(header.len())
+    } else if HEADERS.iter().any(|header| header.starts_with(bytes)) {
+        Opening::CutHeader
+    } else if bytes.len() < first.len() {
+        Opening::ShortFile
+    } else {
+        Opening::Foreign
+    }
 }
 
 fn damaged(damage: SegmentDamage) -> SegmentError {
@@ -291,23 +323,26 @@ pub(super) fn without_zero_tail(bytes: &[u8]) -> &[u8] {
 
 /// Read and verify every frame of the file, as [`read`] does.
 pub(super) fn whole(bytes: &[u8], sequence: SegmentSequence) -> Result<Whole<'_>, SegmentError> {
-    let header = live_header()?;
-    if bytes.len() < header.len() {
-        if !header.starts_with(bytes) {
+    match opening(bytes) {
+        Opening::ShortFile => {
             return Err(damaged(SegmentDamage::ShortFile {
                 length: bytes.len(),
             }));
         }
-        return Ok(Whole {
-            envelopes: Vec::new(),
-            blobs: HashMap::new(),
-            state: if bytes.is_empty() {
-                SegmentEndState::NoCommit
-            } else {
-                SegmentEndState::Torn
-            },
-            trailing_bytes: bytes.len(),
-        });
+        Opening::CutHeader => {
+            return Ok(Whole {
+                envelopes: Vec::new(),
+                blobs: HashMap::new(),
+                state: if bytes.is_empty() {
+                    SegmentEndState::NoCommit
+                } else {
+                    SegmentEndState::Torn
+                },
+                trailing_bytes: bytes.len(),
+            });
+        }
+        // PurRDF names what is wrong with foreign bytes.
+        Opening::Header(_) | Opening::Foreign => {}
     }
     // The zero bytes are stripped here, so PurRDF never counts them, and the rest must read
     // whole.
@@ -324,7 +359,7 @@ pub(super) fn whole(bytes: &[u8], sequence: SegmentSequence) -> Result<Whole<'_>
     let (state, trailing) = check_graph(&graph)?;
     let blobs = std::mem::take(&mut graph.blobs)
         .into_iter()
-        .map(|blob| (blob.name.digest, blob.bytes))
+        .map(|mut blob| (blob.name.digest, std::mem::take(&mut blob.bytes)))
         .collect();
     Ok(Whole {
         envelopes: envelopes_of(&graph.rdf, sequence)?,

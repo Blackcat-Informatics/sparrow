@@ -57,6 +57,7 @@ check_config
 verify_image "$daemon" 'usage: sparrowd --config'
 verify_image "$cli" 'usage: sparrow'
 refuse_schema_downgrade "$daemon"
+refuse_unread_segments "$daemon"
 refuse_start_limit
 daemon=$(install_image "$daemon")
 cli=$(install_image "$cli")

@@ -279,6 +279,8 @@ fn stored_text_relations_keep_the_original_snapshot_after_live_retirement() {
                         &governors,
                     )
                     .unwrap()
+                    .into_complete()
+                    .unwrap()
             },
         )
         .unwrap();

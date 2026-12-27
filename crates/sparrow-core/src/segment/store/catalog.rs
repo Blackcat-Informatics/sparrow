@@ -193,6 +193,7 @@ impl Catalog {
                 format!("could not read {}: {error}", path.display()),
             )
         })?;
+        let length = bytes.len();
         let checked = scan::check(&bytes, sequence).map_err(|error| {
             Error::from(error).with_context(&format!(
                 "the segment {} is refused and blocks the store until it is moved out of the \
@@ -208,10 +209,11 @@ impl Catalog {
                 "a segment the state file does not describe is read to its last valid frame"
             );
         }
+        drop(bytes);
         let length = if recover && (checked.trailing_bytes > 0 || checked.unnamed_blobs > 0) {
             super::directory::recover_torn_tail(&self.dir, sequence)?
         } else {
-            u64::try_from(bytes.len()).map_err(|_| {
+            u64::try_from(length).map_err(|_| {
                 Error::new(
                     "STORAGE_FAILURE",
                     format!(

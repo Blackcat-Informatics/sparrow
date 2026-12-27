@@ -8,7 +8,8 @@
 # status, the ingest socket must accept a connection and the store identity must be the one the old
 # daemon reported. When the new image does not get there, the script goes back to the old image if
 # both have the same schema. An image of a higher schema may have upgraded the store's format, which
-# the old image cannot read, so that switch is never undone here (RECOVERY.md, "Rollback"). A daemon
+# the old image cannot read, so that switch is never undone here (RECOVERY.md, "Rollback"). An image
+# that does not support the store's segment files is never started, by --rollback either. A daemon
 # that reports another store identity is stopped and nothing is started. A daemon that waits for a
 # condition such as free space keeps running (RECOVERY.md, "Start waiting").
 # Exit 0: the requested image runs. 3: the switch failed and the old image runs again. 1: refused
@@ -62,6 +63,7 @@ ingest_socket_path >/dev/null || exit 1
 verify_image "$daemon" 'usage: sparrowd --config'
 verify_image "$cli" 'usage: sparrow'
 refuse_schema_downgrade "$daemon"
+refuse_unread_segments "$daemon"
 refuse_start_limit
 if [[ $MODE != rollback ]]; then
     daemon=$(install_image "$daemon") || exit 1
@@ -150,6 +152,14 @@ restore_links() {
 readonly LINKS_FAILED="the image links could not be switched, and $SPARROW_UNIT is stopped; correct the cause, then name the image with deploy/start.sh --rev"
 new=${daemon##*/}
 drain_stop
+# The old daemon can have written its first segment of a newer version after the check above.
+attempt refuse_unread_segments "$daemon"
+if ((status != 0)); then
+    [[ -n $store ]] || die "$new was not started, and $SPARROW_UNIT stays stopped as before"
+    attempt bring_up
+    ((status == 0)) || die "$old_daemon did not come up again; $SPARROW_UNIT is $(unit_state)"
+    die "$new was not started; $old_daemon runs again"
+fi
 attempt select_current "$daemon" "$cli"
 ((status == 0)) || die "$LINKS_FAILED"
 attempt bring_up
@@ -165,8 +175,19 @@ if [[ $(image_schema "$new") != "$(image_schema "$old_daemon")" ]]; then
     die "$new did not come up; $SPARROW_UNIT is stopped, because $old_daemon cannot open a store of a newer schema (RECOVERY.md, \"Rollback\")"
 fi
 
-# Within one schema the old image can take over.
+# Within one schema the old image can take over, if it supports the segment files that the new one
+# wrote. A new daemon that runs without serving stays up when no other image can replace it.
+ran=$(unit_state)
+attempt refuse_unread_segments "$LIBEXEC/$old_daemon"
+[[ $status == 0 || $ran != active ]] \
+    || die "$new runs and does not serve yet; it stays, because $old_daemon does not support the segment files that $new wrote (RECOVERY.md, \"Rollback\")"
 stop_unit
+# The new daemon can have written its first segment until it stopped.
+((status != 0)) || attempt refuse_unread_segments "$LIBEXEC/$old_daemon"
+if ((status != 0)); then
+    [[ $ran != active ]] || "${SYSTEMCTL[@]}" start "$SPARROW_UNIT" || true
+    die "$new did not come up, and $old_daemon does not support the segment files that $new wrote; $SPARROW_UNIT is $(unit_state) on $new (RECOVERY.md, \"Rollback\")"
+fi
 attempt restore_links
 ((status == 0)) || die "$LINKS_FAILED"
 [[ -n $store ]] || die "$new did not come up; the links name $old_daemon again, and $SPARROW_UNIT stays stopped as before"

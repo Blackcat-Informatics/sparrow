@@ -36,9 +36,22 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- Sparrow compiles with PurRDF 5.1.4, and its lock holds that version. From 5.1.3 a query that a ceiling
+  stops comes back from PurRDF as an incomplete answer and no longer as an error. Sparrow gives it
+  the same stopped form as before, never a complete one.
+- **Stored format:** new segment files have the GTS header of registry version 3, which PurRDF writes
+  from 5.1.3. Sparrow reads, checks and recovers files of version 1 and of version 3. An image with
+  PurRDF 5.1.2 or earlier does not support version 3: it refuses to start when a crash has cut the
+  newest file. `start.sh` and `restart.sh` therefore refuse such an image once the store holds a
+  file of version 3. Copy the closed store before the first start.
 - A start checks the newest segment one page at a time and keeps no decoded page. For a segment of
   64 MB that holds 991 MB of text, the check takes 10 MB beyond the file itself instead of 1,000 MB,
   and 2.3 seconds instead of 1.3. It refuses the same damage and recovers the same torn tails.
+- A start refuses a segment in which a damaged length looks like a cut end and whole frames follow.
+  It took the damage for a cut and dropped the accepted records behind it, usually up to about 4 MiB
+  of the file. The file now stays as it is, and the message names it.
+  A cut segment with many zero bytes at its end is recovered; more than 4,096 of them could stop
+  the start.
 - `sparrow-ship-files` ships a new file that was given the inode of a deleted one from its first byte.
   Under the same name it skipped the bytes below the old checkpoint. The request identity of a chunk
   now carries the creation time of its file. The checkpoints are on disk

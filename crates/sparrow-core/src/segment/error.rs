@@ -172,6 +172,12 @@ pub enum SegmentDamage {
         /// The failures.
         count: usize,
     },
+    /// A whole frame that links to the one before it follows the place where the file seems cut,
+    /// so the frame there is damaged.
+    FrameAfterCut {
+        /// The byte at which the file seems cut.
+        at: u64,
+    },
     /// An item could not be classified.
     OpaqueItems {
         /// The items.
@@ -332,6 +338,12 @@ impl fmt::Display for SegmentDamage {
             }
             Self::RebuildNotVerified => f.write_str("a blob rebuild was not verified"),
             Self::FrameFailures { count } => write!(f, "{count} frames failed"),
+            Self::FrameAfterCut { at } => {
+                write!(
+                    f,
+                    "the frame at byte {at} is damaged and whole frames follow it"
+                )
+            }
             Self::OpaqueItems { count } => write!(f, "{count} items are opaque"),
             Self::ProfileViolations { count } => {
                 write!(f, "{count} stream profile checks failed")

@@ -7,8 +7,10 @@ use sparrow_server::{Mode, serving_started, start_wait};
 use std::path::Path;
 
 /// Also the contract the deploy scripts read to tell an image with query-only mode and, for
-/// migration measurements, an image with `--no-intake` or `--private-intake`.
-const USAGE: &str = "usage: sparrowd --config FILE.toml [--query-only | --no-intake | --private-intake DIR] | sparrowd --check-config FILE.toml";
+/// migration measurements, an image with `--no-intake` or `--private-intake`. Its last part names
+/// the segment files the image reads (`HEADERS` in `sparrow-core`); an image that does not say so
+/// reads registry version 1 only.
+const USAGE: &str = "usage: sparrowd --config FILE.toml [--query-only | --no-intake | --private-intake DIR] | sparrowd --check-config FILE.toml; reads segment registry versions 1 3";
 
 /// Parse `--config FILE` and at most one mode, in either order.
 fn arguments(args: &[String]) -> Result<(&str, Mode), Box<dyn std::error::Error>> {

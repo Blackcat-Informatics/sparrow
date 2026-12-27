@@ -481,7 +481,7 @@ fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
     writer.close().expect("a clean close");
     let bytes = file_bytes(dir.path());
 
-    let header = super::reader::live_header().expect("a header").len();
+    let header = super::reader::HEADERS[1].len();
     assert_eq!(checked(&bytes).expect("the segment is sound").records, 3);
     for at in 0..=bytes.len() {
         let cut = &bytes[..at];
@@ -915,8 +915,8 @@ mod recovery {
     use std::path::PathBuf;
 
     use super::{
-        super::{RecoverError, SegmentRecovery, recover_pages},
-        SEQUENCE, append, file_bytes, read, writer_in,
+        super::{RecoverError, SegmentRecovery, recover::inspect, recover_pages},
+        Format, SEQUENCE, SegmentBatch, SegmentSource, append, file_bytes, read, writer_in,
     };
 
     /// A file of two flushes, and the length after the first.
@@ -1014,6 +1014,92 @@ mod recovery {
         assert_eq!(recovery.units_lost, 0);
     }
 
+    /// INVARIANT: no change of one byte before the last frame drops anything. A changed length can
+    /// claim the bytes that follow, which looks like a cut end; the file is refused then.
+    #[test]
+    fn a_changed_byte_before_the_last_frame_never_drops_anything() {
+        let (full, _) = two_flushes();
+        // The last frame is the commit of the second flush.
+        let last = full
+            .windows(2)
+            .rposition(|window| window == [0x8b, 0x02])
+            .expect("a frame");
+        for at in 0..last {
+            for change in [0x01, 0x80, 0xff] {
+                let mut changed = full.clone();
+                changed[at] ^= change;
+                if let Ok(recovery) = inspect(&changed) {
+                    assert!(
+                        recovery.is_whole(),
+                        "byte {at} by {change:#x}: {recovery:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// INVARIANT: a file cut at any byte after its header recovers, also with zero bytes after
+    /// the cut and when a record holds a whole frame. What it keeps does not depend on the zero
+    /// bytes.
+    #[test]
+    fn a_cut_at_any_byte_with_any_zero_tail_recovers() {
+        let (full, _) = two_flushes();
+        let header = super::super::reader::HEADERS[1].len();
+        // A record of one frame between bytes that compression does not shrink.
+        let frame = full.get(header..).expect("a flush");
+        let frame = purrdf::gts::v2::Item::first(frame)
+            .expect("a frame")
+            .expect("a frame")
+            .bytes();
+        let mut state = 1_u64;
+        let noise =
+            std::iter::repeat_with(|| purrdf_hash::mix::splitmix64_next(&mut state).to_le_bytes())
+                .flatten()
+                .take(600)
+                .collect::<Vec<u8>>();
+        let (before, after) = noise.split_at(300);
+        let record = [before, frame, after].concat();
+        let dir = tempfile::tempdir().expect("a directory");
+        let (mut writer, _faults) = writer_in(dir.path());
+        let source = SegmentSource::new("unit").expect("a valid source");
+        let ends = [record.len()];
+        writer
+            .append(&[SegmentBatch::new(
+                &source,
+                Format::Opaque,
+                1,
+                &record,
+                &ends,
+            )])
+            .expect("a flush");
+        writer.close().expect("the segment closes");
+        let framed = file_bytes(dir.path());
+        assert!(
+            framed.windows(frame.len()).any(|window| window == frame),
+            "the record is stored as it is"
+        );
+        for file in [&full, &framed] {
+            for cut in header..=file.len() {
+                let kept = inspect(&file[..cut]).expect("a cut file recovers");
+                for zeros in [1, 16, 1024, 8192] {
+                    let mut grown = file[..cut].to_vec();
+                    grown.resize(cut + zeros, 0);
+                    let recovery = inspect(&grown).expect("a cut file with zero bytes recovers");
+                    let zeros = zeros as u64;
+                    assert_eq!(
+                        (
+                            recovery.kept_bytes,
+                            recovery.units_lost,
+                            recovery.torn_bytes
+                        ),
+                        (kept.kept_bytes, kept.units_lost, kept.torn_bytes + zeros),
+                        "cut at {cut}, {zeros} zero bytes"
+                    );
+                }
+            }
+        }
+    }
+
     /// INVARIANT: an empty file is a segment whose creation was cut and loses
     /// nothing; a prefix of the header is dropped whole, and bytes that are not
     /// the header are refused and left in place.
@@ -1035,6 +1121,18 @@ mod recovery {
         );
         assert_eq!(after, foreign);
     }
+}
+
+/// INVARIANT: the header the writer emits is the last one the reader knows. A PurRDF release with
+/// another header needs an entry of its own, and the usage line of `sparrowd` names its version.
+#[test]
+fn the_writer_emits_the_newest_header_the_reader_knows() {
+    let mut header = Vec::new();
+    purrdf::gts::v2::SegmentWriter::new_live(&mut header).expect("a header");
+    assert_eq!(
+        Some(header.as_slice()),
+        super::reader::HEADERS.last().map(<[u8; 12]>::as_slice)
+    );
 }
 
 /// INVARIANT: a file written by an earlier PurRDF release reads to the pages and
@@ -1069,6 +1167,31 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     std::fs::write(&path, bytes).expect("the fixture is copied");
     let recovery = super::recover_pages(&path).expect("the fixture recovers");
     assert!(recovery.is_whole(), "{recovery:?}");
+
+    // A cut file of the earlier header is checked page by page, and recovery keeps its whole
+    // flushes. A flush whose link does not hold is not taken for a cut.
+    let ends = quads_frame_ends(bytes);
+    for at in 0..bytes.len() {
+        let cut = &bytes[..at];
+        assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
+        let recovery = super::recover::inspect(cut).expect("a cut file recovers");
+        assert_eq!(
+            recovery.kept_bytes + recovery.dropped_bytes,
+            u64::try_from(at).expect("a length"),
+            "cut at {at}"
+        );
+    }
+    assert!(super::scan::is_paged(bytes));
+    let first = usize::try_from(ends[0]).expect("an offset");
+    let mut damaged = bytes.to_vec();
+    damaged[first - 40] ^= 0xff;
+    std::fs::write(&path, &damaged).expect("the damaged file is written");
+    super::recover_pages(&path).expect_err("damage in the middle is refused");
+    assert_eq!(
+        std::fs::read(&path).expect("the file stays"),
+        damaged,
+        "a refused file is not changed"
+    );
 }
 
 /// The end offset of each `Quads` frame of the file bytes.
