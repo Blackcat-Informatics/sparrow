@@ -138,7 +138,10 @@ page as one whole `Blob` frame, so a page is one GTS unit at any bound.
 
 A whole read decodes every page, so its cost follows the decoded text of the file and
 does not depend on the bound; the smaller file is the gain. A search reads the file and its
-rows and decodes the pages of the sources and the receipt interval it selects. Within them a
+rows and decodes the pages of the sources and the receipt interval it selects. The store keeps
+the rows of the segments read last, in at most 64 MiB of memory. The next answer of the search,
+and a read of single records, then read only the frames of the pages they need. [The segment store](segment-store.md#kept-rows) states
+when kept rows serve a file. Within the selected pages a
 substring search decodes every page until the `string_index` filter lets it read only
 candidate units.
 

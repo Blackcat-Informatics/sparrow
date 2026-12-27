@@ -2910,6 +2910,146 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
     assert_eq!(between(0, 1), Err("STORAGE_FAILURE"));
 }
 
+/// Set the modification time of the file at `path` to a fixed time in the past.
+fn settle(path: &Path) {
+    fs::File::options()
+        .append(true)
+        .open(path)
+        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+        .expect("the modification time is set");
+}
+
+/// INVARIANT: a search answered from kept rows returns the segment as it is now: with the records
+/// appended since, refused when the file changed or a page it needs is damaged, and without a
+/// segment that is gone.
+#[test]
+fn kept_rows_answer_only_for_the_file_they_were_read_from() {
+    let fixture = Fixture::new(config());
+    let lines = || {
+        let mut lines = Vec::new();
+        fixture
+            .store
+            .scan_located(
+                None,
+                &(0..u64::MAX),
+                |_| true,
+                || Ok(()),
+                |_, record, _| {
+                    lines.push(String::from_utf8(record.bytes.clone()).expect("text"));
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .map(|()| lines)
+            .map_err(|error| error.code)
+    };
+    let text = |lines: &[&str]| Ok(lines.iter().map(|line| format!("{line}\n")).collect());
+    let receipt = fixture.append(&["one", "two"]).expect("appended");
+    let path = fixture.dir.path().join(seq(&receipt).file_name());
+    let is_kept = || {
+        let file = fs::File::open(&path).expect("the segment");
+        let length = file.metadata().expect("its length").len();
+        let content = super::opened::Content::of(&file, seq(&receipt), length).expect("its state");
+        fixture.store.opened.get(content).is_some()
+    };
+    assert_eq!(lines(), text(&["one", "two"]));
+    assert!(!is_kept(), "the file was written a moment ago");
+    settle(&path);
+    assert_eq!(lines(), text(&["one", "two"]));
+    assert!(is_kept());
+    assert_eq!(lines(), text(&["one", "two"]));
+
+    fixture.append(&["three"]).expect("appended");
+    assert_eq!(lines(), text(&["one", "two", "three"]));
+    settle(&path);
+    assert_eq!(lines(), text(&["one", "two", "three"]));
+    assert!(is_kept());
+
+    let whole = fs::read(&path).expect("the segment");
+    let at = whole
+        .windows(5)
+        .position(|window| window == b"three")
+        .expect("the record");
+    let mut spoiled = whole.clone();
+    spoiled[at] ^= 1;
+    fs::write(&path, &spoiled).expect("changed");
+    assert!(!is_kept());
+    // Damage that leaves the modification time alone, as a fault of the disk does.
+    settle(&path);
+    assert!(is_kept());
+    assert_eq!(lines(), Err("STORAGE_FAILURE"));
+
+    // Another payload with its own digest, in the frame of this page: the bytes of a page differ
+    // and match the digest beside them.
+    let other = Fixture::new(config());
+    let written = other.append(&["one", "two"]).expect("appended");
+    other.append(&["threw"]).expect("appended");
+    let bytes = fs::read(other.dir.path().join(seq(&written).file_name())).expect("the segment");
+    assert_eq!(bytes.get(at..at + 6), Some(&b"threw\n"[..]));
+    let mut forged = whole.clone();
+    // Before the payload stand its digest (a two-byte head and 32 bytes), the storage field of two
+    // bytes and the one-byte head of the payload.
+    let digest = at - 35..at - 3;
+    assert_eq!(whole[at - 37..at - 35], [0x58, 0x20]);
+    forged[at - 35..at + 6].copy_from_slice(&bytes[at - 35..at + 6]);
+    assert_ne!(forged[digest.clone()], whole[digest]);
+    fs::write(&path, &forged).expect("changed");
+    settle(&path);
+    assert_eq!(lines(), Err("STORAGE_FAILURE"));
+
+    // Damage in the last frame, which no page needs, is found by a read of the whole file only.
+    let mut spoiled = whole.clone();
+    let last = spoiled.len() - 10;
+    spoiled[last] ^= 1;
+    fs::write(&path, &spoiled).expect("changed");
+    let whole_read = || SegmentStore::read_records_at(&path, seq(&receipt), 0, 1);
+    assert_eq!(whole_read().expect_err("damaged").code, "STORAGE_FAILURE");
+    settle(&path);
+    assert_eq!(lines(), text(&["one", "two", "three"]));
+
+    fs::write(&path, &whole).expect("restored");
+    settle(&path);
+    assert_eq!(lines(), text(&["one", "two", "three"]));
+    fs::remove_file(&path).expect("deleted");
+    assert_eq!(lines(), text(&[]));
+    let gone = fixture.store.records_between(seq(&receipt), 0, 1);
+    assert_eq!(gone.expect_err("no file").code, "NOT_FOUND");
+}
+
+/// INVARIANT: the kept rows stay under their limit, and the ones unused for longest go first.
+#[test]
+fn kept_rows_stay_under_their_limit() {
+    let fixture = Fixture::new(config());
+    let receipt = fixture.append(&["one"]).expect("appended");
+    let path = fixture.dir.path().join(seq(&receipt).file_name());
+    let file = fs::File::open(&path).expect("the segment");
+    let bytes = fs::read(&path).expect("the segment");
+    let index = || {
+        let (envelopes, blobs) = super::scan::open(&bytes, seq(&receipt)).expect("a segment");
+        blobs.index(&envelopes).expect("its frames are known")
+    };
+    let of = |sequence, length| {
+        super::opened::Content::of(&file, SegmentSequence::new(sequence), length)
+            .expect("the state of the file")
+    };
+    let opened = super::opened::Opened::with_limit(index().held_bytes() * 2);
+    opened.keep(of(1, 9), index());
+    opened.keep(of(2, 9), index());
+    assert!(opened.get(of(1, 9)).is_some());
+    assert!(
+        opened.get(of(1, 8)).is_none(),
+        "another length is other content"
+    );
+    opened.keep(of(3, 9), index());
+    let kept = [1, 2, 3].map(|sequence| opened.get(of(sequence, 9)).is_some());
+    assert_eq!(kept, [true, false, true]);
+    let small = super::opened::Opened::with_limit(1);
+    small.keep(of(1, 9), index());
+    assert!(
+        small.get(of(1, 9)).is_none(),
+        "one over the limit is not kept"
+    );
+}
+
 /// INVARIANT: a scan whose caller is gone fails with `CANCELLED` and visits no later segment, also
 /// when it has selected no page.
 #[test]

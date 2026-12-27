@@ -8,7 +8,7 @@
 //! could not read. It consults no index, so its answer is the reference that any narrower
 //! search is checked against.
 
-use super::{ArchiveScope, SegmentStore, directory, find, read_prefix};
+use super::{ArchiveScope, SegmentStore, directory, find, prefix_of};
 use crate::{
     Error,
     format::Format,
@@ -473,7 +473,7 @@ fn gap(answer: &mut Search, unit: &Unit, origin: Origin, reason: String) {
 /// A local segment up to the length it had when the scan began, or an archived file whole.
 fn read_bytes(path: &Path, length: Option<u64>) -> std::io::Result<Vec<u8>> {
     match length {
-        Some(length) => read_prefix(path, length),
+        Some(length) => prefix_of(&fs::File::open(path)?, length),
         None => fs::read(path),
     }
 }
