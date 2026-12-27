@@ -149,7 +149,11 @@ a change cannot pass, do not commit it; say so in the pull request instead.
 Sparrow is licensed under **MIT OR Apache-2.0 OR MulanPSL-2.0**, at your
 option. Unless you explicitly state otherwise, any contribution you submit
 for inclusion is licensed under the same three-way choice, without any
-additional terms or conditions. New source files carry the SPDX header:
+additional terms or conditions.
+
+Contributors are responsible for the provenance and licensing of everything they submit, regardless of the tools, methods or assistance used in its creation.
+
+New source files carry the SPDX header:
 
 ```text
 SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>

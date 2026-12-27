@@ -26,7 +26,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   while the count is above zero. Such a batch was only logged, or not reported at all, and a
   lookup could miss it.
 - `tools/compare-source.py` compares the events of one source in a store with the console log its
-  producer wrote, line by line for whole seconds, and exits 1 when they differ.
+  producer wrote, line by line for whole seconds, and exits 1 when they differ. With `--unit` it
+  compares the entries of a system unit with the journal. It also searches for one of the events and
+  checks that the newest one is stored.
 - `expected_store_id` in `server.toml` names the one store the daemon opens. A start with an empty
   `data_dir` or with another store is refused; it creates no store and changes no record. An earlier
   image refuses a configuration with this key.
