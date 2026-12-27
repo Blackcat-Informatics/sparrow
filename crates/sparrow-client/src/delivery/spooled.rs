@@ -809,7 +809,10 @@ pub(super) async fn deliver(shared: &Shared) -> Result<(), Error> {
             certified = Some((prepared, receipt));
             Ok::<_, Error>(())
         };
-        let result = tokio::select! { _=shared.abort_wake.notified()=>return Ok(()), result=tokio::time::timeout(shared.config.rpc_timeout,attempt)=> result.unwrap_or_else(|_| Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut,"sealed event RPC timed out")))) };
+        let result = tokio::select! { _=shared.abort_wake.notified()=>return Ok(()), result=tokio::time::timeout(backoff.answer_limit,attempt)=> result.unwrap_or_else(|_| {
+            backoff.unanswered();
+            Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut,"sealed event RPC timed out")))
+        }) };
         match result {
             Ok(()) => {
                 ready_since = None;

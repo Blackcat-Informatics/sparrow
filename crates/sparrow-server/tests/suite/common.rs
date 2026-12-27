@@ -572,6 +572,8 @@ pub(crate) struct EventRelayState {
     pub(crate) calls: std::cell::RefCell<Vec<sparrow_client::EventBatch>>,
     pub(crate) accepted: std::cell::RefCell<Option<sparrow_client::ArtifactReceipt>>,
     pub(crate) drop_first: std::cell::Cell<bool>,
+    /// The time from the daemon's durable acceptance of an event batch to the relay's answer.
+    pub(crate) reply_delay: std::cell::Cell<Duration>,
     pub(crate) corrupt_receipt: std::cell::Cell<bool>,
     pub(crate) corrupt_publication: std::cell::Cell<bool>,
     pub(crate) withhold_publication: std::cell::Cell<Option<usize>>,
@@ -637,6 +639,7 @@ impl EventRelayState {
                 self.refusals.borrow_mut().push_back(refusal);
                 *self.accepted.borrow_mut() = Some(receipt.clone());
             }
+            tokio::time::sleep(self.reply_delay.get()).await;
             if self.drop_first.replace(false) {
                 *self.accepted.borrow_mut() = Some(receipt);
                 self.first_accepted.notify_one();
@@ -1023,6 +1026,7 @@ pub(crate) fn relay(
         calls: std::cell::RefCell::new(Vec::new()),
         accepted: std::cell::RefCell::new(None),
         drop_first: std::cell::Cell::new(true),
+        reply_delay: std::cell::Cell::new(Duration::ZERO),
         corrupt_receipt: std::cell::Cell::new(false),
         corrupt_publication: std::cell::Cell::new(false),
         withhold_publication: std::cell::Cell::new(None),

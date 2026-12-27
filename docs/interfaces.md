@@ -5618,6 +5618,14 @@ and uses the same private-file rules as the CLI. Other optional keys are
 from `DeliveryConfig`. `max_concurrent_adoptions` (default 4, 1 to 16) caps the orphaned
 spool drains that the start path runs at once.
 
+`rpc_timeout_ms` (default 5,000, at most 60,000) limits one attempt, from the connection to the
+durable answer. The daemon can store a batch and answer later than that, for example while its disk
+is busy; an instance with a segment store then holds one copy for each attempt it stored. After an
+attempt that ran out of time, the next one gets twice the time, at most 60 seconds. An accepted
+batch restores the configured limit. A connection that died without a close can therefore hold one
+attempt for up to 60 seconds. A flush or a shutdown does not end a running attempt early; its own
+deadline still applies.
+
 ### Startup destination discovery
 
 `DeliveryConfig::discover(source).await?` returns an optional configuration.
