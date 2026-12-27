@@ -235,7 +235,8 @@ refuse_unread_segments() {
     dir=$(config_value segment_store_path) || exit 1
     unread=$(unread_segments "$image" "$dir") || die "cannot read the segment files in $dir"
     [[ -z $unread ]] || die "${image##*/} does not support the segment files of registry version $unread in \
-$dir, and refuses to start when a crash has cut the newest one. Fix forward (RECOVERY.md, \"Rollback\")"
+$dir, and refuses to start when a crash has cut the newest one. Do not move such a file away, \
+which takes its records out of the store: an image that supports the version reads it. Fix forward (RECOVERY.md, \"Rollback\")"
 }
 
 # Point the stable names at an image pair, keeping the pair they named as .previous.
