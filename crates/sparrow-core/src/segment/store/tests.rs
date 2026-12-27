@@ -2986,9 +2986,12 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
     let bytes = fs::read(other.dir.path().join(seq(&written).file_name())).expect("the segment");
     assert_eq!(bytes.get(at..at + 6), Some(&b"threw\n"[..]));
     let mut forged = whole.clone();
-    // The digest of 32 bytes and the one-byte head of the payload stand before the payload.
-    forged[at - 33..at + 6].copy_from_slice(&bytes[at - 33..at + 6]);
-    assert_ne!(forged[at - 33..at - 1], whole[at - 33..at - 1]);
+    // Before the payload stand its digest (a two-byte head and 32 bytes), the storage field of two
+    // bytes and the one-byte head of the payload.
+    let digest = at - 35..at - 3;
+    assert_eq!(whole[at - 37..at - 35], [0x58, 0x20]);
+    forged[at - 35..at + 6].copy_from_slice(&bytes[at - 35..at + 6]);
+    assert_ne!(forged[digest.clone()], whole[digest]);
     fs::write(&path, &forged).expect("changed");
     settle(&path);
     assert_eq!(lines(), Err("STORAGE_FAILURE"));
