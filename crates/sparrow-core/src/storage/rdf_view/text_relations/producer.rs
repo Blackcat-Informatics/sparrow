@@ -501,7 +501,7 @@ impl PfCursor for Cursor<'_, '_> {
             .transpose()
     }
     fn next_metered(&mut self, context: &NativeFnContext<'_>) -> Result<Option<PfRow>, EvalError> {
-        self.pull(Some(context))?
+        self.next_admitted_metered(context)?
             .map(AdmittedPfRow::try_into_resident)
             .transpose()
     }

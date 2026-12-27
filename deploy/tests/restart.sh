@@ -28,6 +28,7 @@ chattr +C "$work/store" 2>/dev/null || true
 cat > "$work/server.toml" <<TOML
 socket_path = "$work/store/rpc.sock"
 data_dir = "$work/store"
+segment_store_path = "$work/segments"
 ingest_socket_path = "$work/ingest.sock"
 ingest_socket_gid = $(id -g)
 TOML
@@ -42,7 +43,9 @@ signal.pause()
 PY
 
 # KIND names a fault: crash and deaf (no ingest socket), mute (no status), late (answers status once
-# and then hangs), wait (runs and waits for space), other (another store), once (one start only).
+# and then hangs), wait (runs and waits for space), other (another store), once (one start only),
+# readerwrites, readerfails and readerdeaf (a segment of version 3 at the stop, at a start that
+# fails, or from a daemon that then takes no connection).
 # The stub reads the kind of the selected image from its last word and keeps the unit's state in files.
 cat > "$work/stub/systemctl" <<'STUB'
 #!/usr/bin/env bash
@@ -57,6 +60,8 @@ case $1 in
         # The image `once` comes up at its first start only.
         [[ $kind != once || $(grep -c 'once$' "$WORK_STUB/calls") == 1 ]] || kind=crash
         case $kind in
+            readerfails) cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"; echo failed > "$WORK_STUB/state"; exit 0 ;;
+            readerdeaf) cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"; python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" > /dev/null 2>&1 & ;;
             crash*) echo failed > "$WORK_STUB/state"; exit 0 ;;
             deaf* | wait*) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" > /dev/null 2>&1 & ;;
             *) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" bind > /dev/null 2>&1 & ;;
@@ -65,6 +70,7 @@ case $1 in
     stop)
         printf 'stop\n' >> "$WORK_STUB/calls"
         [[ $kind != stuck ]] || exit 4
+        [[ $kind != readerwrites ]] || cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"
         [[ ! -f $WORK_STUB/pid ]] || { kill "$(<"$WORK_STUB/pid")"; rm -f "$WORK_STUB/pid"; }
         rm -f "$WORK_STUB/ingest.sock"; echo inactive > "$WORK_STUB/state" ;;
     is-active) [[ ${2:-} == --quiet ]] || state; [[ $(state) == active ]] ;;
@@ -85,12 +91,13 @@ chmod +x "$work/stub/systemctl"
 # image SCHEMA KIND: a daemon and a CLI. The CLI of a mute image never answers, and the CLI of an
 # other-store image names another store.
 image() {
-    local store=store:one mute=''
+    local store=store:one mute='' reads=''
     [[ $2 != other* ]] || store=store:two
     [[ $2 != mute* && $2 != wait* ]] || mute='sleep 30'
     # shellcheck disable=SC2016  # the CLI expands it
     [[ $2 != late* ]] || mute='if [ -e "$WORK_STUB/answered" ]; then sleep 30; fi; : > "$WORK_STUB/answered"'
-    printf '#!/bin/sh\necho "usage: sparrowd --config %s"\n' "$2" > "$work/bin/sparrowd-schema$1-$2"
+    [[ $2 != reader* ]] || reads='; reads segment registry versions 1 3'
+    printf '#!/bin/sh\necho "usage: sparrowd --config %s%s"\n' "$2" "$reads" > "$work/bin/sparrowd-schema$1-$2"
     cat > "$work/bin/sparrow-schema$1-$2" <<CLI
 #!/bin/sh
 [ \$# -gt 0 ] || { echo "usage: sparrow $2"; exit 0; }
@@ -99,7 +106,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 stuck" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -138,6 +145,26 @@ done
 begin good; expect "a failed image of a newer schema" 1 inactive schema8-crash8 schema7-good --rev crash8
 begin good; expect "a newer schema that still opens" 1 active schema8-mute8 schema7-good --rev mute8
 begin good; expect "a newer schema that waits" 1 active schema8-wait8 schema7-good --rev wait8
+# Segment files: version 3 is read by the reader images only.
+segment() { mkdir -p "$work/segments"; printf '\x87\x01\x02%b\x01' "\\x0$2" > "$work/segments/$1.gts"; }
+segment newer 3; mv -- "$work/segments/newer.gts" "$work/newer.gts"
+segment 1 1
+begin good; expect "an image that reads the old segments" 0 active schema7-reader schema7-good --rev reader
+expect "a rollback before a newer segment" 0 active schema7-good schema7-reader --rollback
+begin good; expect "a switch before a newer segment" 0 active schema7-reader schema7-good --rev reader
+segment 2 3
+expect "a rollback to an image that cannot read a segment" 1 active schema7-reader schema7-good --rollback
+[[ $(grep -c '^stop' "$work/calls") == 1 ]] || fail "a rollback to an image that cannot read a segment: the daemon was stopped"
+[[ $(tail -n 1 "$work/out") == *'registry version 3'* ]] || fail "a rollback to an image that cannot read a segment: the version is not named"
+rm -- "$work/segments/2.gts"
+begin readerwrites; expect "a newer segment written at the stop" 1 active schema7-readerwrites schema7-older --rollback
+[[ $(tail -n 1 "$work/out") == *'runs again'* ]] || fail "a newer segment written at the stop: the result is not named"
+rm -- "$work/segments/2.gts"
+begin good; expect "a failed image that left a newer segment" 1 inactive schema7-readerfails schema7-good --rev readerfails
+rm -- "$work/segments/2.gts"
+begin good; expect "a deaf image that left a newer segment" 1 active schema7-readerdeaf schema7-good --rev readerdeaf
+[[ $(grep -c '^stop' "$work/calls") == 1 ]] || fail "a deaf image that left a newer segment: the daemon was stopped"
+rm -r -- "$work/segments"
 begin good; expect "an image that waits" 1 active schema7-wait schema7-good --rev wait
 grep -q 'waiting to open the store: only 5 bytes free' "$work/out" || fail "an image that waits: the reason is not named"
 begin good
