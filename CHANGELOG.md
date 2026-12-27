@@ -69,6 +69,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   of the file. The file now stays as it is, and the message names it.
   A cut segment with many zero bytes at its end is recovered; more than 4,096 of them could stop
   the start.
+- A producer gives a batch more time after an attempt that timed out: twice the limit before, up to
+  60 seconds. While the daemon's disk was slower than `rpc_timeout`, each attempt was stored and none was
+  confirmed, so later events waited and a segment store took a copy with each attempt.
 - `sparrow-ship-files` ships a new file that was given the inode of a deleted one from its first byte.
   Under the same name it skipped the bytes below the old checkpoint. The request identity of a chunk
   now carries the creation time of its file. The checkpoints are on disk

@@ -1878,6 +1878,61 @@ async fn producer_delivery_recovers_a_lost_durable_reply_with_the_same_batch() {
         .await;
 }
 
+/// INVARIANT: a daemon that stores a batch and answers later than `rpc_timeout` still
+/// confirms it, because each attempt that ran out of time gives the next one longer. The later
+/// events follow, and every attempt is the same batch.
+#[tokio::test(flavor = "current_thread")]
+async fn a_batch_answered_later_than_the_limit_is_confirmed_and_later_events_follow() {
+    use sparrow_client::{Delivery, DeliveryConfig, DeliveryMode, SpoolConfig};
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store");
+        let socket = store_path.join("rpc.sock");
+        let config = write_server_config(dir.path(), &store_path, &socket);
+        let _daemon = start(&config, &socket).await;
+        let backend = connect(&socket).await.unwrap();
+        for (name, mode) in [
+            ("lossy", DeliveryMode::LossyAspirational),
+            (
+                "spooled",
+                DeliveryMode::LosslessConfirmed(SpoolConfig::new(dir.path().join("spool"))),
+            ),
+        ] {
+            let proxy_socket = dir.path().join(name);
+            let (state, proxy) = relay(&proxy_socket, backend.client.clone());
+            state.drop_first.set(false);
+            state.reply_delay.set(Duration::from_millis(500));
+            let mut config = DeliveryConfig::new(&proxy_socket, name)
+                .with_quarantine_dir(dir.path().join("quarantine"));
+            config.mode = mode;
+            config.batch_events = 1;
+            config.rpc_timeout = Duration::from_millis(100);
+            let config = config.with_test_timing(
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+            );
+            let delivery = Delivery::start_async(config).await.unwrap();
+            delivery.ready().await.unwrap();
+            admit(&delivery, delivery_event("answered late"));
+            let first = delivery.flush_async(HANG_GUARD).await.unwrap();
+            assert_eq!(first.durable_events, 1, "{name}");
+            {
+                let calls = state.calls.borrow();
+                assert!(calls.len() > 1, "{name}: the first answer was in time");
+                assert!(calls.iter().all(|call| *call == calls[0]), "{name}");
+            }
+            state.calls.borrow_mut().clear();
+            state.reply_delay.set(Duration::ZERO);
+            admit(&delivery, delivery_event("after it"));
+            let last = delivery.shutdown_async(HANG_GUARD).await.unwrap();
+            assert_eq!(last.durable_events, 2, "{name}");
+            proxy.abort();
+        }
+    };
+    tokio::task::LocalSet::new().run_until(test).await;
+}
+
 /// INVARIANT: a daemon answer is not a broken connection. A busy refusal (retryable
 /// `RESOURCE_LIMIT`) keeps retrying the same pending batch, and every retry reuses the one
 /// healthy connection: before, each retry reconnected and so spent a slot of the daemon's

@@ -40,7 +40,9 @@ pub struct DeliveryConfig {
     pub batch_bytes: usize,
     /// Maximum intended batching delay before starting delivery.
     pub flush_interval: Duration,
-    /// Deadline for one connection/discovery or ingestion attempt.
+    /// Deadline for one attempt, from the connection to the durable answer. After an attempt
+    /// that ran out of time, the next one gets twice the time, at most 60 s. An accepted batch
+    /// restarts it here.
     pub rpc_timeout: Duration,
     /// Delay before the first retry of the same immutable pending batch. Each further
     /// failed attempt doubles the delay up to [`Self::retry_max_interval`]; an accepted
@@ -198,7 +200,7 @@ impl DeliveryConfig {
                 "quarantine_dir must be an absolute directory: set DeliveryConfig::quarantine_dir, or provide an absolute XDG_STATE_HOME, STATE_DIRECTORY or HOME for the default",
             ));
         }
-        let upper = Duration::from_secs(60);
+        let upper = MAX_ANSWER_LIMIT;
         for (valid, diagnostic) in [
             (
                 (1..=512).contains(&self.source.len()),
@@ -2144,13 +2146,20 @@ fn hold_remedy(error: &Error) -> &'static str {
     }
 }
 
+/// The longest time a batch gets for its answer, and the largest `rpc_timeout`.
+const MAX_ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
 /// Delay before the next attempt of an unchanged pending batch: it starts at the configured
 /// retry interval and doubles after every use up to the configured maximum, so an outage costs
 /// one attempt per second at first and one per `retry_max_interval` at most, per client.
+/// It also holds the time an attempt gets for its answer, which follows the same rule.
 struct Backoff {
     initial: Duration,
     max: Duration,
     next: Duration,
+    initial_answer_limit: Duration,
+    /// The time the next attempt gets, from its connection to the answer.
+    answer_limit: Duration,
 }
 impl Backoff {
     fn new(config: &DeliveryConfig) -> Self {
@@ -2158,7 +2167,15 @@ impl Backoff {
             initial: config.retry_interval,
             max: config.retry_max_interval,
             next: config.retry_interval,
+            initial_answer_limit: config.rpc_timeout,
+            answer_limit: config.rpc_timeout,
         }
+    }
+    /// An attempt ran out of time: the next one gets twice the time.
+    /// The daemon can store each attempt and still answer too late, so repeats with the same limit
+    /// would add copies and never be confirmed.
+    fn unanswered(&mut self) {
+        self.answer_limit = self.answer_limit.saturating_mul(2).min(MAX_ANSWER_LIMIT);
     }
     /// The delay to wait now; the following one is doubled and capped.
     fn take(&mut self) -> Duration {
@@ -2168,6 +2185,7 @@ impl Backoff {
     }
     fn reset(&mut self) {
         self.next = self.initial;
+        self.answer_limit = self.initial_answer_limit;
     }
 }
 
@@ -2307,9 +2325,12 @@ async fn run(shared: &Shared) -> Result<(), Error> {
                 };
                 let result = tokio::select! {
                     _ = shared.abort_wake.notified() => return Ok(()),
-                    result = tokio::time::timeout(shared.config.rpc_timeout, attempt) => match result {
+                    result = tokio::time::timeout(backoff.answer_limit, attempt) => match result {
                         Ok(result) => result,
-                        Err(_) => Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "producer RPC deadline elapsed; delivery unknown; retry immutable pending batch"))),
+                        Err(_) => {
+                            backoff.unanswered();
+                            Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "producer RPC deadline elapsed; delivery unknown; retry immutable pending batch")))
+                        }
                     },
                 };
                 match result {
@@ -3028,7 +3049,7 @@ mod tests {
     /// INVARIANT: retries back off from the configured interval, double up to the maximum
     /// and never exceed it, and an accepted batch restarts the sequence, so an outage does
     /// not hold a client at a fast retry rate and a recovered daemon is not met with a stale
-    /// long delay.
+    /// long delay. The time an unanswered batch gets follows the same rule, up to 60 s.
     #[test]
     fn retry_backoff_doubles_to_its_maximum_and_restarts_after_acceptance() {
         let mut config =
@@ -3038,8 +3059,16 @@ mod tests {
         let mut backoff = Backoff::new(&config);
         let seen: Vec<_> = (0..5).map(|_| backoff.take().as_secs()).collect();
         assert_eq!(seen, [1, 2, 4, 5, 5]);
+        let limits: Vec<_> = (0..6)
+            .map(|_| {
+                backoff.unanswered();
+                backoff.answer_limit.as_secs()
+            })
+            .collect();
+        assert_eq!(limits, [10, 20, 40, 60, 60, 60]);
         backoff.reset();
         assert_eq!(backoff.take(), Duration::from_secs(1));
+        assert_eq!(backoff.answer_limit, config.rpc_timeout);
     }
 
     /// INVARIANT: a maximum shorter than the first delay is refused rather than silently
