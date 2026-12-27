@@ -75,7 +75,7 @@ labels in `sparrow_core::format`, which the ingestion path parses through.
   subject. The writer requires only that no file of that name exists. Uniqueness of
   sequences and their order belong to the caller.
 - The writer is PurRDF's stream-profile writer, `SegmentWriter::new_live`: GTS v2,
-  registry version 1, stream profile. It writes the segment header, the frames of
+  registry version 3, stream profile. It writes the segment header, the frames of
   each flush and a commit that ends each flush. PurRDF also writes a commit after
   every 200 non-commit frames and a parity frame after each 4 MiB span.
 - The writer compresses frame payloads at zstd level 3, through PurRDF's
@@ -105,7 +105,7 @@ exactly those pages' rows. A page has at most 11 rows: `digest`, `source`, `form
 and `sourceTimes`. A fold therefore holds at most 372 x 11 = 4,092 rows, and PurRDF
 writes it as one `Quads` frame. PurRDF starts a second `Quads` frame for a fold of
 more than 4,095 rows. That is observed behaviour, measured on purrdf-gts 5.1.1 and
-confirmed on 5.1.2 by the test that writes 372 pages of 11 rows as one frame and 373
+confirmed on 5.1.4 by the test that writes 372 pages of 11 rows as one frame and 373
 as two; no constant in PurRDF states it. A file cut inside a flush therefore never
 holds a page with some of its rows.
 
@@ -341,15 +341,25 @@ the page key.
 
 ## 13. Compatibility, migration and rollback
 
-- Compatibility: PurRDF GTS v2, registry version 1, stream profile.
+- Compatibility: PurRDF GTS v2, stream profile. The writer emits registry version 3, which
+  PurRDF emits from 5.1.3. The reader, the check at start and recovery accept a file of
+  registry version 3 and one of version 1, which PurRDF emits up to 5.1.2. Recovery
+  accepts no other header. A store can hold files of both versions, and an old file keeps its
+  header.
+- An image that is compiled with PurRDF 5.1.2 or earlier does not support version 3. Observed on
+  an image with 5.1.2: it opens a store with whole files of version 3 and reads their records. When
+  the newest file is cut inside a write, it refuses to start, because its recovery accepts the
+  header of version 1 only. The refusal changes nothing in the file, and an image that supports
+  version 3 recovers it.
 - A file written before the `sourceTimes` predicate reads under the current reader with
   every source time absent. A reader built before the predicate refuses a file that has
   the row, by the rule of section 14.
 - The reader does not check the page byte bound, so a file written at an earlier
   bound reads under the current reader.
 - Migration: none. Scratch segments are disposable and are not migrated.
-- Rollback: remove the `segment` module. No stored data depends on it. The
-  `format` module stays as the home of the label set.
+- Rollback: the way back to an image of the earlier header ends with the first segment of
+  version 3, and the deploy scripts refuse it. The way back is a copy of the closed store, taken before the first start of the newer
+  image. See "Rollback" in [Recovery](../deploy/RECOVERY.md#rollback).
 
 ## 14. Rule for change
 

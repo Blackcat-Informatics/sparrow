@@ -6,8 +6,9 @@
 use super::*;
 use crate::{QueryCancellation, QueryScope};
 use purrdf::sparql::{
-    FallibleScopedResult, FallibleSparqlResult, GovernedEvidence, NativeSparqlEngine,
-    QueryGovernors, QueryOptions, RetainedQueryExplanation,
+    FallibleScopedResult, FallibleSparqlError, FallibleSparqlResult, GovernedEvidence,
+    GovernedFallibleOutcome, NativeSparqlEngine, QueryGovernors, QueryOptions,
+    RetainedQueryExplanation,
 };
 
 /// Borrowed query inputs; native PurRDF owns parsing, substitutions and governors.
@@ -162,12 +163,27 @@ impl Store {
             now,
             cancellation,
             |engine, view, governors, environment| {
-                engine.query_governed_fallible_view(
+                let outcome = engine.query_governed_fallible_view(
                     view,
                     query.0.request,
                     &QueryOptions::new().with_env(environment),
                     governors,
-                )
+                )?;
+                // An answer cut short by a ceiling is not a success here. It takes the same
+                // stopped form as a host stop, with its trip, partial answer and receipts, so
+                // `Ok` always holds a complete answer.
+                match outcome {
+                    GovernedFallibleOutcome::Complete(complete) => Ok(complete),
+                    GovernedFallibleOutcome::Incomplete {
+                        tripped,
+                        partial,
+                        evidence,
+                    } => Err(FallibleSparqlError::BudgetExhausted {
+                        tripped,
+                        partial,
+                        evidence,
+                    }),
+                }
             },
             publish,
         )

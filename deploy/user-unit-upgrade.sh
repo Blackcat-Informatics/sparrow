@@ -107,7 +107,8 @@ Recovery depends on where it failed; the FAILED line names the unit and timer st
   forward first: wait for "sparrow SOCKET status" to answer (a slow open passes 600 s without
   failing), confirm its store_id and the TO schema, then start sparrow-ship-files.timer.
   Roll back by pointing the links at FROM only if TO did not change the store's format (the FROM
-  image refuses a store TO upgraded: the store fence). After a format change there is no undo:
+  image refuses a store TO upgraded: the store fence) and FROM supports the segment files that
+  TO wrote (README.md, "Upgrades and rollback"). After a format change there is no undo:
   fix forward on TO.
 USAGE
 }
@@ -214,6 +215,7 @@ done
 for image in "$TO" "$TO_CLI"; do
     cmp -s -- "$SPARROW_BIN/$image" "$LIBEXEC/$image" || die "$LIBEXEC/$image differs from $SPARROW_BIN/$image"
 done
+refuse_unread_segments "$LIBEXEC/$TO"
 # The unit's descriptor limit. A user unit that sets none inherits the user manager's soft limit
 # of 1024, under which table reads failed with EMFILE; the store refuses to open below 2048.
 # The stopped window installs this drop-in. Any other drop-in in the unit's
@@ -482,6 +484,8 @@ if [[ -n $remaining ]]; then
     die "a sparrowd process for $SPARROW_CONFIG remains"
 fi
 log "daemon stopped"
+# FROM can have written its first segment of a newer version after the check above.
+refuse_unread_segments "$LIBEXEC/$TO"
 if [[ -n $KEEP_COPY ]]; then
     log "copy the closed store to $KEEP_COPY"
     keep_store_copy "$STORE" "$KEEP_COPY"

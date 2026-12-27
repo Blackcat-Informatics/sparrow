@@ -263,6 +263,13 @@ complete the [journal drain](#roll-back-expanded-import-journal-admission).
   built before it then refuses with `RDF profile changed`, and the schema
   check does not catch this, so `--rollback` stops the service. Run
   `--rollback` again to swap forward.
+  The same holds for the segment files: an image with PurRDF 5.1.3 or later writes a header
+  that an image with 5.1.2 or earlier does not support. Such an image refuses to start when a
+  crash has cut the newest file, where the newer image repairs it
+  ([Segment format](../docs/segment-format.md#13-compatibility-migration-and-rollback)).
+  `start.sh` and `restart.sh` read the versions of the files and refuse such a rollback, with
+  the running daemon unchanged. Take the copy of the closed store before the first start of the
+  newer image.
 - Reversible: yes; `--rollback` again swaps forward.
 
 ### Roll back expanded import journal admission

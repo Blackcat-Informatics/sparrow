@@ -481,7 +481,7 @@ fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
     writer.close().expect("a clean close");
     let bytes = file_bytes(dir.path());
 
-    let header = super::reader::live_header().expect("a header").len();
+    let header = super::reader::HEADERS[1].len();
     assert_eq!(checked(&bytes).expect("the segment is sound").records, 3);
     for at in 0..=bytes.len() {
         let cut = &bytes[..at];
@@ -1044,7 +1044,7 @@ mod recovery {
     #[test]
     fn a_cut_at_any_byte_with_any_zero_tail_recovers() {
         let (full, _) = two_flushes();
-        let header = super::super::reader::live_header().expect("a header").len();
+        let header = super::super::reader::HEADERS[1].len();
         // A record of one frame between bytes that compression does not shrink.
         let frame = full.get(header..).expect("a flush");
         let frame = purrdf::gts::v2::Item::first(frame)
@@ -1123,6 +1123,18 @@ mod recovery {
     }
 }
 
+/// INVARIANT: the header the writer emits is the last one the reader knows. A PurRDF release with
+/// another header needs an entry of its own, and the usage line of `sparrowd` names its version.
+#[test]
+fn the_writer_emits_the_newest_header_the_reader_knows() {
+    let mut header = Vec::new();
+    purrdf::gts::v2::SegmentWriter::new_live(&mut header).expect("a header");
+    assert_eq!(
+        Some(header.as_slice()),
+        super::reader::HEADERS.last().map(<[u8; 12]>::as_slice)
+    );
+}
+
 /// INVARIANT: a file written by an earlier PurRDF release reads to the pages and
 /// records it was written with, and recovery leaves it whole. The fixture
 /// `fixtures/written_5_1_1.gts` was written by this module's writer over purrdf-gts
@@ -1155,6 +1167,31 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     std::fs::write(&path, bytes).expect("the fixture is copied");
     let recovery = super::recover_pages(&path).expect("the fixture recovers");
     assert!(recovery.is_whole(), "{recovery:?}");
+
+    // A cut file of the earlier header is checked page by page, and recovery keeps its whole
+    // flushes. A flush whose link does not hold is not taken for a cut.
+    let ends = quads_frame_ends(bytes);
+    for at in 0..bytes.len() {
+        let cut = &bytes[..at];
+        assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
+        let recovery = super::recover::inspect(cut).expect("a cut file recovers");
+        assert_eq!(
+            recovery.kept_bytes + recovery.dropped_bytes,
+            u64::try_from(at).expect("a length"),
+            "cut at {at}"
+        );
+    }
+    assert!(super::scan::is_paged(bytes));
+    let first = usize::try_from(ends[0]).expect("an offset");
+    let mut damaged = bytes.to_vec();
+    damaged[first - 40] ^= 0xff;
+    std::fs::write(&path, &damaged).expect("the damaged file is written");
+    super::recover_pages(&path).expect_err("damage in the middle is refused");
+    assert_eq!(
+        std::fs::read(&path).expect("the file stays"),
+        damaged,
+        "a refused file is not changed"
+    );
 }
 
 /// The end offset of each `Quads` frame of the file bytes.

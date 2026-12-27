@@ -225,10 +225,19 @@ fn governors(
 ) -> Result<(), Error> {
     use purrdf::sparql::{StopCause, TrippedGovernor};
     out.set_profile(purrdf::sparql::GOVERNOR_PROFILE_ID);
-    let mut resources = out
-        .reborrow()
-        .init_resources(ResourceDimension::COUNT as u32);
-    for (index, d) in ResourceDimension::ALL.iter().copied().enumerate() {
+    // The read budget bounds live bytes, and its evidence states them. The native dimension has no
+    // ceiling then and counts nothing. With either, it has no name here and is refused.
+    let named = ResourceDimension::ALL
+        .iter()
+        .copied()
+        .filter(|d| {
+            *d != ResourceDimension::LiveBytes
+                || value.limits.is_bounded(*d)
+                || value.consumed.get(*d) != 0
+        })
+        .collect::<Vec<_>>();
+    let mut resources = out.reborrow().init_resources(named.len() as u32);
+    for (index, d) in named.into_iter().enumerate() {
         let mut use_ = resources.reborrow().get(index as u32);
         use_.set_dimension(dimension(d)?);
         use_.set_consumed(value.consumed.get(d));

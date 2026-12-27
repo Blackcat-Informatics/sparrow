@@ -594,7 +594,7 @@ fn tracing_relationships_keep_instance_and_occurrence_evidence_through_backfill_
                     },
                     &purrdf::sparql::QueryOptions::default(),
                     &governors,
-                )
+                ).map(|outcome| outcome.into_complete().unwrap())
                 .map_err(Box::new)
         })
         .unwrap()
@@ -635,7 +635,7 @@ fn tracing_relationships_keep_instance_and_occurrence_evidence_through_backfill_
                     },
                     &purrdf::sparql::QueryOptions::default(),
                     &governors,
-                )
+                ).map(|outcome| outcome.into_complete().unwrap())
                 .map_err(Box::new)
         })
         .unwrap()
@@ -1532,7 +1532,7 @@ fn receiver_observations_commit_with_packets_and_keep_their_position_under_pins(
     store.with_rdf_record_layers(&[first.record_ids[0].clone(), second.record_ids[0].clone()], sparrow_core::RdfGraphLayers { metadata: true, diagnostic: false, content: false }, 11, sparrow_core::RdfReadLimits::default(), |view| {
         let result = purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
             purrdf::SparqlRequest { query: "PREFIX sp: <urn:sparrow:vocab:> SELECT ?record ?window ?sequence WHERE { ?record sp:receiverWindow ?window ; sp:stream ?window ; sp:receiverSequence ?sequence . ?window a sp:Stream ; sp:streamKind \"receiver-window\" ; sp:source ?source . ?source a sp:Source }", base_iri: None, substitutions: &[] },
-            &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(100000).with_max_answers(10).with_max_intermediate_cells(1000).with_max_scratch_bytes(1024*1024).with_max_remote_requests(0)).unwrap().result;
+            &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(100000).with_max_answers(10).with_max_intermediate_cells(1000).with_max_scratch_bytes(1024*1024).with_max_remote_requests(0)).map(|outcome| outcome.into_complete().unwrap()).unwrap().result;
         let (_, rows) = result.solutions().expect("receiver metadata did not produce solutions");
         assert_eq!(rows.len(), 2);
     }).unwrap();
@@ -2706,7 +2706,7 @@ fn tail_checkpoints_commit_exact_prefixes_and_retries_without_reimporting_or_fin
     store.with_rdf_records(&artifact.record_ids, 4, Default::default(), |view| {
         let run = purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
             purrdf::SparqlRequest { query: "PREFIX sp: <urn:sparrow:vocab:> SELECT ?generation WHERE { ?record sp:fileGeneration ?generation ; sp:stream ?generation . ?generation a sp:Stream ; sp:streamKind \"file-generation\" ; sp:source ?source . ?source a sp:Source }", base_iri: None, substitutions: &[] },
-            &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(100_000)).unwrap();
+            &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(100_000)).map(|outcome| outcome.into_complete().unwrap()).unwrap();
         let rows = run.result.solutions().unwrap().1;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], Some(purrdf::TermValue::iri(format!("urn:sparrow:{}", generation.id))));
@@ -3188,7 +3188,7 @@ fn producer_positions_retries_and_retention_share_atomic_publication() {
         purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
             purrdf::SparqlRequest { query: "PREFIX sp: <urn:sparrow:vocab:> SELECT ?record ?stream ?sequence WHERE { ?record sp:stream ?stream ; sp:producerSequence ?sequence . ?stream a sp:Stream ; sp:streamKind \"producer\" ; sp:source ?source . ?source a sp:Source }", base_iri: None, substitutions: &[] },
             &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(1000000)
-                .with_max_answers(100).with_max_intermediate_cells(10000).with_max_scratch_bytes(1024 * 1024).with_max_remote_requests(0))
+                .with_max_answers(100).with_max_intermediate_cells(10000).with_max_scratch_bytes(1024 * 1024).with_max_remote_requests(0)).map(|outcome| outcome.into_complete().unwrap())
             .map_err(Box::new)
     }).unwrap().unwrap();
     let (_, rows) = native.result.solutions().expect("native SELECT result");
@@ -12341,6 +12341,7 @@ fn stored_native_queries_preserve_occurrences_scope_and_pinned_evidence() {
                     &QueryOptions::default(),
                     &governors,
                 )
+                .map(|outcome| outcome.into_complete().unwrap())
                 .map_err(Box::new)
         })
         .unwrap()
@@ -12368,8 +12369,8 @@ fn stored_native_queries_preserve_occurrences_scope_and_pinned_evidence() {
         })
         .unwrap();
     assert!(matches!(
-        *stopped.unwrap_err(),
-        purrdf::sparql::FallibleSparqlError::BudgetExhausted { .. }
+        stopped.unwrap(),
+        purrdf::sparql::GovernedFallibleOutcome::Incomplete { .. }
     ));
     let resident = store
         .with_rdf_records(&ids, 3, Default::default(), |view| {
@@ -12399,6 +12400,7 @@ fn stored_native_queries_preserve_occurrences_scope_and_pinned_evidence() {
                         &QueryOptions::default(),
                         &governors,
                     )
+                    .map(|outcome| outcome.into_complete().unwrap())
                     .map_err(Box::new)
             })
             .unwrap();
@@ -13350,7 +13352,7 @@ fn stored_rdf_layers_select_native_graph_owners_and_keep_failure_and_retention_b
             ].map(|query| purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
                 purrdf::SparqlRequest { query, base_iri: None, substitutions: &[] },
                 &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(1000000)
-                    .with_max_answers(100).with_max_intermediate_cells(10000).with_max_scratch_bytes(1024 * 1024).with_max_remote_requests(0)).unwrap().result);
+                    .with_max_answers(100).with_max_intermediate_cells(10000).with_max_scratch_bytes(1024 * 1024).with_max_remote_requests(0)).map(|outcome| outcome.into_complete().unwrap()).unwrap().result);
             (graphs, results)
         }).unwrap();
         assert_eq!(
@@ -16262,7 +16264,7 @@ fn source_time_profiles_are_durable_immutable_and_do_not_reinterpret_old_records
             purrdf::sparql::NativeSparqlEngine::new().query_governed_fallible_view(view,
                 purrdf::SparqlRequest { query: "SELECT ?record ?time ?profile WHERE { ?record <urn:sparrow:vocab:eventTime> ?time . ?record <urn:sparrow:vocab:sourceTimeProfile> ?profile }", base_iri: None, substitutions: &[] },
                 &purrdf::sparql::QueryOptions::default(), &purrdf::sparql::QueryGovernors::METERED.with_fuel(1000000)
-                    .with_max_answers(100).with_max_intermediate_cells(10000).with_max_scratch_bytes(1024 * 1024).with_max_remote_requests(0))
+                    .with_max_answers(100).with_max_intermediate_cells(10000).with_max_scratch_bytes(1024 * 1024).with_max_remote_requests(0)).map(|outcome| outcome.into_complete().unwrap())
                     .map_err(Box::new)
         }).unwrap().unwrap();
     let (_, rows) = native.result.solutions().expect("native SELECT result");
@@ -16621,6 +16623,7 @@ fn sparql_distinguishes_fallback_time() {
                                 .with_max_scratch_bytes(1024 * 1024)
                                 .with_max_remote_requests(0),
                         )
+                        .map(|outcome| outcome.into_complete().unwrap())
                         .map_err(Box::new)
                 },
             )

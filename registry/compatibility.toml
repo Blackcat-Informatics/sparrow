@@ -7,8 +7,8 @@ manifest_version = 2
 recorded = "2026-11-21"
 
 [supplier.purrdf]
-version = "5.1.2"
-git_revision = "0192b0254d3ca6cac61b27516cff85705c2275d4"
+version = "5.1.4"
+git_revision = "37586908e186bc5cf301f154eaab86ed8110124d"
 repository = "../purrdf"
 role = "Reference tree for structural helper discovery and PurRDF-owned ledger jobs."
 
@@ -77,3 +77,9 @@ date = "2026-12-17"
 supplier = "purrdf"
 revision = "0192b0254d3ca6cac61b27516cff85705c2275d4"
 reason = "Align the runtime lock, text lexicon bundle and helper census with the released PurRDF 5.1.2 source. The streaming segment writer compresses frame payloads at a chosen zstd level. Cargo.lock resolves 5.1.2 from crates.io with no git, path or patch source."
+
+[[event]]
+date = "2026-12-26"
+supplier = "purrdf"
+revision = "37586908e186bc5cf301f154eaab86ed8110124d"
+reason = "Align the runtime lock, text lexicon bundle and helper census with the released PurRDF 5.1.4 source. A query that a ceiling stops returns an incomplete outcome and no error. The lexicon artifacts are the bytes of 5.1.2. Cargo.lock resolves 5.1.4 from crates.io with no git, path or patch source."
