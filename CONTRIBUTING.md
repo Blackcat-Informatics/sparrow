@@ -88,6 +88,11 @@ target and each shipped crate with warnings denied, and runs the release test
 suite. `make all` runs the same gate. Release builds of RocksDB are slow the
 first time. Later runs reuse the target directory.
 
+The test step builds the libraries, the test programs and the binaries they start, and runs the
+documentation tests. It builds no example: Clippy checks the examples, and `make install-bin` links the ones
+that are installed. A binary has `test = false`, so a unit test in its `main.rs` would not run. Put the
+code and its tests in the library.
+
 Tests whose run time exceeds the gate budget carry `#[ignore]` and are excluded from `make check`. `make test-long` runs every one of them by exact name in release; run it when a change touches their behaviour.
 
 The gate builds and tests the release profile because the release profile is
