@@ -3650,12 +3650,12 @@ Rollback to a binary before schema 76 is possible only if the store is discarded
 because the older catalogue scanner rejects the `segment` member of an artifact row.
 
 Schema 77 adds `archiveCoverage` (field 11) to `RecordsResults`, set by the segment route and
-absent from the database route's answer. `origin` is `local`: the search reads only the
-segment store and no archive. `floor` is the daemon's `segment_retention_floor_ms`,
-the receipt time before which segment records were retired to the archive. When the scope's
-receipt interval starts before the floor, `gap` is true and `[gapFrom, gapBefore)` is the part
-of the request that no search covered, and the receipt's certainty and the event coverage
-report the answer as incomplete. A request that starts at or after the floor has no gap.
+absent from the database route's answer. `origin` is `local+archive` when the search also covered
+the segments that retention deleted, from their archived copies, and `local` when it read the
+segment store only. `floor` is the daemon's `segment_retention_floor_ms`. When records can be
+missing from a part of the scope's receipt interval, `gap` is true and `[gapFrom, gapBefore)` is that
+part, and the receipt's certainty and the event coverage report the answer as incomplete.
+[The segment store](segment-store.md#segments-in-the-archive) states when there is a gap.
 The agent's `records_search` output (CLI and MCP) renders it as `archive_coverage` with
 `origin`, `floor` and `gap` (`null`, or `from` and `before`); the database route renders `null`.
 A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
@@ -3722,8 +3722,8 @@ is on that ladder at the floor or more severe, and a severity off the ladder doe
 `text` is analyzed by the store's analyzer and a record passes when it holds every token,
 in its raw text or a decoded JSON string; an opaque record holds no text and no term
 selects it, as for a search. `field` is one JSON field equality, a
-`JsonPredicate` with a path and a lexical or decoded value, over the record's native
-occurrences. Host and severity come from the record's source as for a search: the
+`JsonPredicate` with a lexical or decoded value, over the record's native
+occurrences; without a path it holds when any value of the record equals it. Host and severity come from the record's source as for a search: the
 source's diagnostic profile over a JSON record, read once per source for the follow, and
 the header of a syslog record. A record that cannot show a value the filter names, such as
 a record that is not JSON, does not pass. A malformed filter is refused when the follow

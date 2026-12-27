@@ -84,7 +84,8 @@ page whether its caller is still there, and ends
 with `CANCELLED` when it is not, so an abandoned search gives its reader place back. A record's
 identity is `segment:<sequence>:<ordinal>`, the
 sequence as 20 decimal digits. The query text is an exact byte literal verified within each
-record; at most one field constraint without a parent binding applies; the receipt interval
+record; every field constraint must hold on the same record, and one without a path holds when any
+JSON value of the record equals it ([Finding an identifier](#finding-an-identifier)); the receipt interval
 and sources select records; an event interval selects by the record's source time, half-open
 in milliseconds. A record with no source time never matches an event interval and is never placed
 by its receipt time: the answer counts it as unknown in the event coverage and is incomplete
@@ -92,7 +93,7 @@ while any is in scope. Intake takes a record's source time from the time profile
 source when it arrives; a source without a profile, a record the profile cannot read and every
 segment written before this field have none. Equal source times are ordered by record identity. A matched row with a source time reports it as a known event time with the profile's
 identity; its `occurrence`, `sourceStart` and `sourceEnd` are unset, not observed, because the
-segment keeps the time and not the evidence span, so zero there is not a span. A second field, a parent binding, a selection
+segment keeps the time and not the evidence span, so zero there is not a span. A parent binding, a selection
 other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
 grouping are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
 caps the rows; a result over it is cut at the limit, and the page's next cursor is then the
@@ -109,10 +110,69 @@ profile `literal`, analyzer `byte-literal`. `bytesRead` of an artifact identity 
 `segment:<sequence>:<ordinal>` returns a range of that record's bytes; the range must lie
 within the record. That read, `sequenceRead` and the records of a `payloadLookup` decode the
 pages that hold the records under the same rules as a search: they need not report the same damage,
-and they take the whole read for the same files. The answer's `archiveCoverage` names the origin (`local`) and the configured retention floor
-`segment_retention_floor_ms`; a scope that starts before the floor reports the interval before
-it as a gap that no search covered, and the answer is incomplete. No archive is read.
+and they take the whole read for the same files.
 A daemon without a segment store answers from the database.
+
+#### Segments in the archive
+
+A segment that retention deleted is read from its archived copy, at its place in the order. This
+holds for `recordsSearch`, `bytesRead` and `sequenceRead`, so a record identity, a cursor and an
+answer stay the same when a segment moves. Retention can delete a segment while a search runs; the
+search then reads the copy. `recordsContext` reads local segments only and ends a direction at the
+oldest one.
+
+A search leaves out an archived segment that cannot hold a record of the requested receipt times.
+The store takes a sequence and the receipt times from one clock, so the times of a segment lie
+between its sequence and the next one, unless the clock was set back. The search therefore reads
+each segment less than an hour outside the requested times, and each one whose sequence is adjacent
+to another, which shows a clock that was behind. A record is missed only when the clock was set back
+by more than an hour while its segment was open. The receipt sidecar is not used, because it can
+lack a batch.
+
+Each archived segment that a search opens is read whole from the share the first time. Give a search
+of old records a narrow time window.
+
+The answer's `archiveCoverage` states what was searched:
+
+| Archive | `origin` | Gap |
+| --- | --- | --- |
+| Configured and read | `local+archive` | None. |
+| Configured and not read | `local` | From the start of the request to the beginning of the newest local segment, or to the retention floor when that is later. Without a local segment it ends at the present. |
+| Not configured | `local` | From the start of the request to the retention floor `segment_retention_floor_ms`. |
+
+An archive is not read when its directory does not exist, is not on its own mount or does not answer
+within 5 s; the daemon logs the reason. The store keeps no record of the segments it deleted, and can
+delete a segment while it keeps an older one. The gap therefore ends where the newest local segment
+begins, also when nothing was deleted, and the local segments in it were searched. A deleted record
+is outside the gap only when the clock was set back before the next segment began. An
+answer with a gap is incomplete. A search fails when an archived segment that it needs cannot be read
+or is gone.
+
+`keysList`, `valuesSearch`, `textSearch`, `sparqlQuery`, `sparqlExplain` and `correlate` read the
+database, which holds no record of a segment store. On an instance with a segment store they are
+refused with `UNSUPPORTED`, so that no empty answer reads as a store without records.
+
+#### Finding an identifier
+
+To find every record that carries a request or attempt identifier, search for the exact value in a
+time window. Put the value in a file and give no path, because a producer event holds its fields as
+a list, where the place of a field differs from event to event:
+
+```sh
+printf '[{"kind": "string", "decoded": "%s"}]' "$REQUEST_ID" > wanted.json
+sparrow SOCKET records --where-file wanted.json --received-from FROM --received-before BEFORE
+```
+
+- The value matches a whole JSON string, in every source. Only a record that is JSON can match; for
+  other text use `--text`. A longer identifier that contains it does
+  not match. Add `--source` for one producer.
+- A second entry in the file must hold on the same record, such as the attempt identifier.
+- `--received-from` and `--received-before` select by the time the store received the record, so a
+  late record needs a later end. `--event-from` and `--event-before` select by the time the producer
+  wrote; the answer counts the records without such a time in `event_coverage`.
+- Repeat the search with `--cursor` and the value of `page.next_cursor` while `page.has_more` is true.
+- An older record is found in the archive. `archive_coverage.gap` names an interval in which
+  records can be missing, and is `null` when there is none.
 
 The scan holds one segment file at a time, with its rows and one decoded page, and releases
 the file and the page before the next. The peak grows with the largest segment file and its rows,

@@ -127,16 +127,6 @@ pub fn now() -> Result<u64, Error> {
     sparrow_client::unix_millis_now().map_err(invalid)
 }
 
-/// How a segment lookup reaches the archive, decided before the lookup runs on the store.
-enum ArchiveAccess {
-    /// No archive directory is configured on this instance.
-    NotConfigured,
-    /// The archive directory of the store, which is mounted.
-    Directory(std::path::PathBuf),
-    /// The archive is configured but not mounted; the reason is the mount check's.
-    Unreadable(String),
-}
-
 /// Shared storage owner exposed through the generated RPC capability.
 #[derive(Clone)]
 pub struct Rpc {
@@ -166,8 +156,6 @@ pub struct Rpc {
     pause: crate::floor_pause::FloorPause,
     /// The archive worker's published state (#365); `notConfigured` without a worker.
     archive: crate::archive::ArchiveStatus,
-    /// The archive directory that holds the segment archive, when one is configured.
-    segment_archive_dir: Option<std::path::PathBuf>,
     /// The live tail follows, shared by every connection and reported by `status`.
     tail: crate::live_tail::Follows,
 }
@@ -322,7 +310,6 @@ impl Rpc {
             syslog: crate::syslog_listener::SyslogRegistry::default(),
             pause: crate::floor_pause::FloorPause::new(store.space_floor()),
             archive: crate::archive::ArchiveStatus::new(),
-            segment_archive_dir: None,
             store,
             admission: crate::admission::Admission::new(requests),
             connections: None,
@@ -351,12 +338,19 @@ impl Rpc {
         &self.pause
     }
 
-    /// Name the archive directory a segment-store lookup reads archived receipts from, under
-    /// `segments/<store id>`.
-    #[must_use]
-    pub fn with_segment_archive_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.segment_archive_dir = Some(dir);
-        self
+    /// Refuse `method` on an instance with a segment store. It reads the database, which holds none
+    /// of the records that such an instance accepts, so its empty answer would read as complete.
+    fn database_records(&self, method: &str) -> Result<(), Error> {
+        if self.store.segment_store().is_none() {
+            return Ok(());
+        }
+        Err(Error::new(
+            "UNSUPPORTED",
+            format!(
+                "{method} does not read the records of a segment store; search them with \
+                 recordsSearch, by an exact text or by exact field values"
+            ),
+        ))
     }
 
     /// Answer a payload lookup on an instance with a segment store, from the receipt sidecars.
@@ -408,21 +402,6 @@ impl Rpc {
                 return Ok(());
             }
         };
-        let archive = match self.segment_archive_dir.as_ref() {
-            None => ArchiveAccess::NotConfigured,
-            // A configured archive directory that does not exist yet is passed on unread: the
-            // lookup reports the scope incomplete, and a miss refuses.
-            Some(dir) if matches!(dir.try_exists(), Ok(false)) => {
-                ArchiveAccess::Directory(dir.join("segments").join(store_id))
-            }
-            Some(dir) => match crate::archive::check_mount(dir) {
-                Ok(()) => ArchiveAccess::Directory(dir.join("segments").join(store_id)),
-                Err(cause) => {
-                    tracing::warn!(%cause, "a segment lookup did not read the archive: it is not mounted");
-                    ArchiveAccess::Unreadable(cause)
-                }
-            },
-        };
         let limit = page_size.clamp(1, 32);
         let found = self
             .read_work(move |store, _, cancellation| {
@@ -432,14 +411,11 @@ impl Rpc {
                         "no segment store is open on this instance",
                     )
                 })?;
-                let scope = match &archive {
-                    ArchiveAccess::NotConfigured => sparrow_core::ArchiveScope::NotConfigured,
-                    ArchiveAccess::Directory(path) => sparrow_core::ArchiveScope::Directory(path),
-                    ArchiveAccess::Unreadable(cause) => {
-                        sparrow_core::ArchiveScope::Unreadable(cause)
-                    }
-                };
-                segments.find_receipts_cancellable(&key, window, scope, &cancellation)
+                let archive = segments.archive_access();
+                if let sparrow_core::ArchiveAccess::Unreadable(cause) = &archive {
+                    tracing::warn!(%cause, "a segment lookup did not read the archive");
+                }
+                segments.find_receipts_cancellable(&key, window, archive.scope(), &cancellation)
             })
             .await;
         let found = match found {
@@ -3740,6 +3716,10 @@ impl wire::sparrow::Server for Rpc {
         params: wire::sparrow::TextSearchParams,
         mut results: wire::sparrow::TextSearchResults,
     ) -> capnp::Result<()> {
+        if let Err(error) = self.database_records("textSearch") {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         let input = params.get()?.get_query()?;
         let scope = scope(input.get_scope()?, &self)?;
         if input.get_text()?.len() > sparrow_core::RECORD_QUERY_TEXT_BYTES {
@@ -4846,6 +4826,10 @@ impl wire::sparrow::Server for Rpc {
         params: wire::sparrow::SparqlQueryParams,
         mut results: wire::sparrow::SparqlQueryResults,
     ) -> capnp::Result<()> {
+        if let Err(error) = self.database_records("sparqlQuery") {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         sparql::query(
             &self,
             params.get()?.get_query()?,
@@ -4860,6 +4844,10 @@ impl wire::sparrow::Server for Rpc {
         params: wire::sparrow::SparqlExplainParams,
         mut results: wire::sparrow::SparqlExplainResults,
     ) -> capnp::Result<()> {
+        if let Err(error) = self.database_records("sparqlExplain") {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         sparql::query(
             &self,
             params.get()?.get_query()?,
@@ -4874,6 +4862,10 @@ impl wire::sparrow::Server for Rpc {
         params: wire::sparrow::CorrelateParams,
         mut results: wire::sparrow::CorrelateResults,
     ) -> capnp::Result<()> {
+        if let Err(error) = self.database_records("correlate") {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         correlation::query(&self, params, &mut results).await
     }
 
@@ -4882,6 +4874,10 @@ impl wire::sparrow::Server for Rpc {
         params: wire::sparrow::KeysListParams,
         mut results: wire::sparrow::KeysListResults,
     ) -> capnp::Result<()> {
+        if let Err(error) = self.database_records("keysList") {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         let input = params.get()?;
         let scope = scope(input.get_scope()?, &self)?;
         let cursor = query_text(input.get_cursor()?, 160, "query cursor exceeds 160 bytes");
@@ -4926,6 +4922,10 @@ impl wire::sparrow::Server for Rpc {
         params: wire::sparrow::ValuesSearchParams,
         mut results: wire::sparrow::ValuesSearchResults,
     ) -> capnp::Result<()> {
+        if let Err(error) = self.database_records("valuesSearch") {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         let input = params.get()?.get_query()?;
         let scope = scope(input.get_scope()?, &self)?;
         let cursor = query_text(input.get_cursor()?, 160, "query cursor exceeds 160 bytes");

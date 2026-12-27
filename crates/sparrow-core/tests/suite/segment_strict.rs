@@ -617,6 +617,7 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
         store.scan_located(
             None,
             &(0..u64::MAX),
+            &sparrow_core::ArchiveAccess::NotConfigured,
             |_| false,
             || Ok(()),
             |_, _, _| std::ops::ControlFlow::Continue(()),

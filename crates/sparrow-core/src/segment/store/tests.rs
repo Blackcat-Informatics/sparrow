@@ -2765,6 +2765,7 @@ fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
             .scan_located(
                 None,
                 &received,
+                &crate::segment::ArchiveAccess::NotConfigured,
                 |_| selected,
                 || Ok(()),
                 |_, record, _| {
@@ -2772,7 +2773,7 @@ fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
                     std::ops::ControlFlow::Continue(())
                 },
             )
-            .map(|()| visited)
+            .map(|_| visited)
     };
     assert_eq!(
         scan(T0 + 10..T0 + 20, true).expect("the damaged segment is outside"),
@@ -2828,6 +2829,7 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
             .scan_located(
                 resume.map(|ordinal| (seq(&receipt), crate::Ordinal::new(ordinal))),
                 &(0..u64::MAX),
+                &crate::segment::ArchiveAccess::NotConfigured,
                 |held| selected.is_none_or(|selected| selected == held),
                 || Ok(()),
                 |_, record, _| {
@@ -2835,7 +2837,7 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
                     std::ops::ControlFlow::Continue(())
                 },
             )
-            .map(|()| visited)
+            .map(|_| visited)
             .map_err(|error| error.code)
     };
     let scan = |selected: Option<&str>| scan_from(None, selected);
@@ -2932,6 +2934,7 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
             .scan_located(
                 None,
                 &(0..u64::MAX),
+                &crate::segment::ArchiveAccess::NotConfigured,
                 |_| true,
                 || Ok(()),
                 |_, record, _| {
@@ -2939,7 +2942,7 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
                     std::ops::ControlFlow::Continue(())
                 },
             )
-            .map(|()| lines)
+            .map(|_| lines)
             .map_err(|error| error.code)
     };
     let text = |lines: &[&str]| Ok(lines.iter().map(|line| format!("{line}\n")).collect());
@@ -3065,6 +3068,7 @@ fn a_cancelled_scan_visits_no_later_segment() {
         .scan_located(
             None,
             &(0..u64::MAX),
+            &crate::segment::ArchiveAccess::NotConfigured,
             |_| {
                 selections.set(selections.get() + 1);
                 cancellation.cancel();
@@ -3166,6 +3170,114 @@ mod receipt_lookup {
         assert_eq!(found.matches[0].entry.request_id, "request-1");
         assert_eq!(found.matches[0].records, local.matches[0].records);
         store.shutdown().expect("the store shuts down");
+    }
+
+    /// INVARIANT: a scan that is given the archive visits the segments that retention deleted, in
+    /// their place among the local ones, as it visited them before, also when a segment is deleted
+    /// while the scan runs. It leaves out an archived segment only by its sequence, it fails when a
+    /// listed copy is gone, and it reports an archive that it could not read.
+    #[test]
+    fn a_scan_reads_the_segments_that_retention_deleted_from_the_archive() {
+        use crate::segment::{ArchiveAccess, ArchiveCoverage};
+        const HOUR: u64 = 60 * 60 * 1000;
+
+        let fixture = Fixture::new(retention_config());
+        let mut sequences = Vec::new();
+        // The clock is set back before the last line, so it is received before its own segment's
+        // sequence.
+        for (line, hours) in [("a", 0), ("b", 10), ("c", 20), ("d", 5)] {
+            fixture.clock.set(T0 + hours * HOUR);
+            sequences.push(seq(&fixture.append(&[line]).expect("appended")));
+        }
+        let [a, b, c, d] = sequences[..] else {
+            panic!("a segment for each line: {sequences:?}");
+        };
+        assert!(a < b && b < c && c < d, "{sequences:?}");
+        let archive = tempfile::tempdir().expect("a directory");
+        let archived = |sequence: SegmentSequence| archive.path().join(sequence.file_name());
+        let retire = |sequence: SegmentSequence| {
+            let local = fixture.dir.path().join(sequence.file_name());
+            fs::copy(&local, archived(sequence)).expect("archived");
+            fs::remove_file(&local).expect("deleted");
+        };
+        // A scan that runs `during` at the first record it visits.
+        let scan =
+            |access: &ArchiveAccess, resume, received: std::ops::Range<u64>, during: &dyn Fn()| {
+                let mut visited = Vec::new();
+                let coverage = fixture.store.scan_located(
+                    resume,
+                    &received,
+                    access,
+                    |_| true,
+                    || Ok(()),
+                    |sequence, record, _| {
+                        if visited.is_empty() {
+                            during();
+                        }
+                        visited.push((sequence, record.bytes.clone()));
+                        std::ops::ControlFlow::Continue(())
+                    },
+                );
+                coverage.map(|coverage| (visited, coverage))
+            };
+        let nothing = || ();
+        let every = 0..u64::MAX;
+        let (before, _) =
+            scan(&ArchiveAccess::NotConfigured, None, every.clone(), &nothing).expect("a scan");
+        assert_eq!(before.len(), 4);
+
+        // "a" is still local and older than deleted segments, so the time before it is not all that
+        // is unread.
+        retire(b);
+        retire(d);
+        let unread = ArchiveAccess::Unreadable("not mounted".to_owned());
+        let (local, coverage) = scan(&unread, None, every.clone(), &nothing).expect("a scan");
+        assert_eq!(local, [before[0].clone(), before[2].clone()]);
+        assert_eq!(
+            coverage,
+            ArchiveCoverage::Unread {
+                before_ms: c.get() + 1,
+                reason: "not mounted".to_owned()
+            }
+        );
+        retire(a);
+        let read = ArchiveAccess::Directory(archive.path().to_owned());
+        assert_eq!(
+            scan(&read, None, every.clone(), &|| retire(c)).expect("a scan"),
+            (before.clone(), ArchiveCoverage::Read)
+        );
+        let second = Some((b, Ordinal::new(0)));
+        let (resumed, _) = scan(&read, second, every.clone(), &nothing).expect("a scan");
+        assert_eq!(resumed, before[1..]);
+        let at = T0 + 5 * HOUR;
+        let (set_back, _) = scan(&read, None, at..at + 1, &nothing).expect("a scan");
+        assert_eq!(set_back, before[3..]);
+
+        let copy = fs::read(archived(b)).expect("the copy");
+        let lose = || fs::remove_file(archived(b)).expect("the copy is gone");
+        let lost = scan(&read, None, every, &lose).expect_err("a listed copy is gone");
+        assert_eq!(lost.code, "STORAGE_FAILURE", "{lost}");
+        fs::write(archived(b), copy).expect("the copy is back");
+
+        // The copy of "a" is damaged, so a scan that opens it fails. The segment ended ten hours
+        // after it began, and is left out of a scan that starts more than an hour later.
+        fs::write(archived(a), b"damaged").expect("damaged");
+        let late = |minutes: u64| {
+            let from = T0 + 10 * HOUR + minutes * 60 * 1000;
+            scan(&read, None, from..u64::MAX, &nothing)
+        };
+        assert_eq!(
+            late(61).expect("the damaged copy is not opened").0,
+            before[2..3]
+        );
+        assert_eq!(late(59).expect_err("it is opened").code, "STORAGE_FAILURE");
+
+        fixture
+            .store
+            .read_archive(archive.path().to_owned(), || Ok(()))
+            .expect("the archive is named once");
+        let held = fixture.store.records_between(d, 0, 1).expect("archived");
+        assert_eq!(held, [(Ordinal::new(0), b"d\n".to_vec())]);
     }
 
     /// INVARIANT: an archived sidecar that cannot be decoded, or that was never archived with its

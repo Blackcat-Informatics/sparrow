@@ -169,7 +169,7 @@ pub(crate) fn decode(query: wire::tail_query::Reader<'_>) -> Result<Request, Err
             host,
             severity_floor,
             text: optional(filter.get_text().map_err(invalid)?).map_err(invalid)?,
-            field,
+            fields: field.into_iter().collect(),
         },
         capacity,
     })

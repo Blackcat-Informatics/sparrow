@@ -166,7 +166,7 @@ first settled bucket.
 - Leaves: nothing.
 
 Optional: a unit's own lines. The constraints form is a JSON array on a path the account owns. A store that keeps its
-records in segment files accepts one constraint, and `--source` already selects the source:
+records in segment files applies every constraint to one record, and `--source` already selects the source:
 
       [{"path":"/unit","decoded":"UNIT.service"}]
 

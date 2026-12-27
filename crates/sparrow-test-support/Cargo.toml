@@ -16,13 +16,13 @@ sparrow-core = { path = "../sparrow-core", features = ["test-support"] }
 rocksdb.workspace = true
 purrdf-lex.workspace = true
 purrdf.workspace = true
+tempfile.workspace = true
 
 [build-dependencies]
 purrdf-hash.workspace = true
 
 [dev-dependencies]
 rustix.workspace = true
-tempfile = "3"
 
 [lints]
 workspace = true

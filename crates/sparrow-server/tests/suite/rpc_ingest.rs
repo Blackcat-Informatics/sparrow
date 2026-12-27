@@ -2513,13 +2513,7 @@ fn a_retained_source_adds_only_new_records_and_an_uncertain_chunk_is_two_receipt
     let socket = data.join("rpc.sock");
     let (config, _segments) =
         sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
-    let archive = tempfile::tempdir_in("/dev/shm").unwrap();
-    let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        format!("archive = {{ dir = {:?} }}\n{text}", archive.path()),
-    )
-    .unwrap();
+    let _archive = sparrow_test_support::add_mounted_archive(&config);
     let (_daemon, client) = local.block_on(&runtime, async {
         let daemon = start(&config, &socket).await;
         let client = sparrow_client::Client::connect_producer(&sparrow_client::Endpoint::Unix(

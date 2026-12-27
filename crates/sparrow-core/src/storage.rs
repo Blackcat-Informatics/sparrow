@@ -2260,8 +2260,8 @@ impl Store {
     }
 
     /// Set the receipt time, in Unix milliseconds, before which segment records were retired
-    /// to the archive. The segment search reports a request that starts before it as having
-    /// an unsearched gap. Zero, the default, states that nothing was retired.
+    /// to the archive. A segment search that does not read the archive reports a request that
+    /// starts before it as having an unsearched gap. Zero, the default, states that nothing was retired.
     pub fn set_segment_retention_floor(&mut self, floor_ms: u64) {
         self.segment_floor_ms = floor_ms;
     }

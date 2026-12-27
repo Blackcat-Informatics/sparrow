@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/1015eeb19c27c82232b6bed3842c88cc7e2eb1e154899e5ccb8f9e4c5b05fba3>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6cad966110df13fbd2e3ee370193336e67c73b2151765c129c62>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/1> .
@@ -3561,8 +3561,9 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/1015eeb19c27c8
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_wire.rs" .
 <#job/segment-daemon-test-fixture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::add_mounted_archive" .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::write_segment_server_config" .
-<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(write_segment_server_config|stored_segment_records)$" .
+<#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#forbiddenName> "^(write_segment_server_config|add_mounted_archive|stored_segment_records)$" .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_test_support::segments::stored_records" .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#jobId> "segment-daemon-test-fixture" .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/segment-store.md: intake contracts; docs/segment-format.md: shard pages." .

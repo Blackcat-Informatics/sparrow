@@ -627,6 +627,65 @@ pub fn check_mount(dir: &Path) -> Result<(), String> {
     require_own_mount(dir, place(dir)?, root, place(root)?).map_err(|error| error.to_string())
 }
 
+/// How long a read waits for the archive to answer before it takes the archive as unreadable.
+const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`check_mount`] of `dir`, with the time limit that [`answers_within`] states. A read of a network
+/// share that is gone can wait without end, and cannot be cancelled.
+pub(crate) fn mount_check(dir: PathBuf) -> impl Fn() -> Result<(), String> + Send + Sync + 'static {
+    answers_within(ANSWER_LIMIT, move || {
+        // A directory that does not exist is no unmounted share. The read finds no segments there
+        // and reports the archive as unread.
+        if matches!(dir.try_exists(), Ok(false)) {
+            return Ok(());
+        }
+        check_mount(&dir)
+    })
+}
+
+/// `check` on a thread of its own, refused when it takes longer than `limit`. While one check has
+/// not answered, the next call waits for that one and starts no second thread. An answer that came
+/// after its caller stopped waiting is dropped, because the archive can have changed since.
+fn answers_within(
+    limit: std::time::Duration,
+    check: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+) -> impl Fn() -> Result<(), String> + Send + Sync + 'static {
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
+    let check = Arc::new(check);
+    let pending: Mutex<Option<mpsc::Receiver<Result<(), String>>>> = Mutex::new(None);
+    move || {
+        let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let unanswered = pending
+            .take()
+            .filter(|answer| matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let answer = match unanswered {
+            Some(answer) => answer,
+            None => {
+                let (send, answer) = mpsc::channel();
+                let check = Arc::clone(&check);
+                std::thread::Builder::new()
+                    .name("archive-check".into())
+                    .spawn(move || {
+                        // The caller may have stopped waiting for good.
+                        let _ = send.send(check());
+                    })
+                    .map_err(|error| format!("the archive check could not start: {error}"))?;
+                answer
+            }
+        };
+        match answer.recv_timeout(limit) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *pending = Some(answer);
+                Err(format!("the archive did not answer within {limit:?}"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the archive check ended without an answer".into())
+            }
+        }
+    }
+}
+
 /// Read the two placements and apply [`require_own_mount`]. Read only.
 fn require_mounted(flight: &Flight, dir: &Path) -> Result<(), ArchiveError> {
     use std::os::unix::fs::MetadataExt;
@@ -1410,6 +1469,51 @@ mod tests {
     use super::*;
     use sparrow_core::Config;
     use std::os::unix::fs::MetadataExt;
+
+    /// INVARIANT: a share that does not answer refuses a read within the limit and holds one thread,
+    /// however many reads ask. An answer that comes after its read gave up decides no later read.
+    #[test]
+    fn an_archive_that_does_not_answer_is_refused_and_asked_once() {
+        use std::sync::{Mutex, mpsc};
+        /// Sends when it is dropped.
+        struct Ended(mpsc::Sender<()>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local! {
+            // Dropped when the thread of a check ends, which is after it has handed over its answer.
+            static ENDED: std::cell::RefCell<Option<Ended>> = const { std::cell::RefCell::new(None) };
+        }
+
+        let (answer, answers) = mpsc::channel::<Result<(), String>>();
+        let answers = Mutex::new(answers);
+        let (begin, begun) = mpsc::channel();
+        let (end, ended) = mpsc::channel();
+        let check = answers_within(Duration::from_millis(5), move || {
+            ENDED.set(Some(Ended(end.clone())));
+            begin.send(()).unwrap();
+            // Without a sender left, the share is not mounted.
+            let answer = answers.lock().unwrap().recv();
+            answer.unwrap_or_else(|_| Err("not mounted".into()))
+        });
+        assert!(check().unwrap_err().contains("did not answer"));
+        begun.recv().unwrap();
+        for _ in 0..3 {
+            assert!(check().unwrap_err().contains("did not answer"));
+        }
+        assert!(begun.try_recv().is_err(), "a second check began");
+
+        // The first check answers that the share is there, and then the share is gone.
+        answer.send(Ok(())).unwrap();
+        drop(answer);
+        ended.recv().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while check().expect_err("an old answer decided a later read") != "not mounted" {
+            assert!(std::time::Instant::now() < deadline, "it never answered");
+        }
+    }
 
     /// INVARIANT (#447): a pass that panics no longer ends the archive thread unnoticed. The
     /// worker keeps running and runs the next pass; status reports the panic as the standing

@@ -9,6 +9,7 @@
 //! timer. The writer thread closes each rolled segment itself. The contract is in
 //! `docs/segment-store.md`.
 
+mod archived;
 mod catalog;
 mod directory;
 mod flush;
@@ -39,6 +40,7 @@ use std::{
     time::Duration,
 };
 
+pub use self::archived::{ArchiveAccess, ArchiveCoverage};
 pub use self::lookup::{ArchiveScope, Lookup, ReceiptKey, ReceiptMatch};
 pub use self::neighbors::{Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood};
 pub use self::stats::{ReceiptFailure, ReceiptFailureCause, RollCounts, StoreStats};
@@ -377,6 +379,8 @@ pub struct SegmentStore {
     counting: Mutex<()>,
     /// The rows of the segments read last.
     opened: Opened,
+    /// The archive that holds the segments retention deleted.
+    archived: archived::Archived,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
     byte_budget: u64,
@@ -515,6 +519,7 @@ impl SegmentStore {
             counts,
             counting: Mutex::new(()),
             opened: Opened::default(),
+            archived: archived::Archived::default(),
             clock,
             retention_ms,
             byte_budget: config.byte_budget,
@@ -622,12 +627,14 @@ impl SegmentStore {
     /// The records of one segment whose ordinals lie in `first..end`, each with its ordinal,
     /// in ordinal order. Only the pages that hold these records are decoded, except in a file
     /// that ends inside a frame, was compacted or fails a check of its frames, where every page
-    /// is. A segment still being written is read up to its last complete page.
+    /// is. A segment still being written is read up to its last complete page. One that retention
+    /// deleted is read from its archived copy.
     ///
     /// # Errors
-    /// Fails with `NOT_FOUND` when the store holds no file for `sequence`, and with
-    /// `STORAGE_FAILURE` when the file cannot be read, does not parse as a segment or holds no
-    /// whole copy of a page that these records are in. Damage in the bytes of another page or of
+    /// Fails with `NOT_FOUND` when neither the store nor its archive holds a file for `sequence`,
+    /// and with `STORAGE_FAILURE` when the archive is needed and cannot be read, or the file cannot
+    /// be read, does not parse as a segment or holds no whole copy of a page that these records
+    /// are in. Damage in the bytes of another page or of
     /// a second copy, and a missing commit or parity frame, need not be reported.
     pub fn records_between(
         &self,
@@ -636,14 +643,13 @@ impl SegmentStore {
         end: u64,
     ) -> Result<Vec<(Ordinal, Vec<u8>)>, Error> {
         let missing = || Error::new("NOT_FOUND", format!("no segment {sequence} in this store"));
-        let length = match std::fs::metadata(self.dir.join(sequence.file_name())) {
-            Ok(meta) => meta.len(),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
-            Err(source) => return Err(unread(sequence, &source)),
-        };
-        self.with_segment(sequence, length, true, |envelopes, page| {
-            records_of(sequence, envelopes, page, first, end)
-        })?
+        self.with_held(
+            sequence,
+            None,
+            true,
+            || self.archive_access(),
+            |envelopes, page| records_of(sequence, envelopes, page, first, end),
+        )?
         .ok_or_else(missing)?
     }
 
@@ -681,20 +687,45 @@ impl SegmentStore {
         )
     }
 
-    /// Give `visit` the rows of the segment `sequence` up to `length`, and a way to decode a page
-    /// of it. `None` when retention has deleted the file.
+    /// As [`SegmentStore::with_segment`], from the local file, or from the archived copy that
+    /// `access` gives when retention has deleted it, also while this read opens it. `length` is the
+    /// file's own when it is not given. `None` when there is neither.
+    fn with_held<R>(
+        &self,
+        sequence: SegmentSequence,
+        length: Option<u64>,
+        keep: bool,
+        access: impl Fn() -> ArchiveAccess,
+        mut visit: impl for<'a> FnMut(&'a [Envelope], &'a PageOf<'a>) -> R,
+    ) -> Result<Option<R>, Error> {
+        while let Some((path, held)) = self.segment_file(sequence, &access)? {
+            let length = length.unwrap_or(held);
+            let read = self.with_segment(&path, sequence, length, keep, |rows, page| {
+                visit(rows, page)
+            })?;
+            // A file that is gone after it was found is a local one that retention deleted. It does
+            // not come back, so the next turn finds the archived copy.
+            if read.is_some() || !path.starts_with(&self.dir) {
+                return Ok(read);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Give `visit` the rows of the segment `sequence` in the file `path` up to `length`, and a way
+    /// to decode a page of it. `None` when there is no such file.
     ///
     /// The rows of a file read before, and not changed since, can be kept in memory. Then only the
     /// frames of the pages that `visit` asks for are read. With `keep`, the rows read here are kept.
     fn with_segment<R>(
         &self,
+        path: &Path,
         sequence: SegmentSequence,
         length: u64,
         keep: bool,
         visit: impl for<'a> FnOnce(&'a [Envelope], &'a PageOf<'a>) -> R,
     ) -> Result<Option<R>, Error> {
-        let path = self.dir.join(sequence.file_name());
-        let file = match File::open(&path) {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(unread(sequence, &source)),
@@ -748,6 +779,7 @@ impl SegmentStore {
         self.scan_pages(
             None,
             Some(&received),
+            &ArchiveAccess::NotConfigured,
             |_| true,
             || Ok(()),
             |sequence, page| {
@@ -777,6 +809,7 @@ impl SegmentStore {
         self.scan_pages(
             None,
             None,
+            &ArchiveAccess::NotConfigured,
             |_| true,
             || Ok(()),
             |_, page| {
@@ -793,6 +826,7 @@ impl SegmentStore {
                 ControlFlow::Continue(())
             },
         )
+        .map(|_| ())
     }
 
     /// Visit the records received within `received` whose source `selects` accepts, in the order
@@ -805,6 +839,11 @@ impl SegmentStore {
     /// before its ordinal are not visited. A `resume` whose segment is no longer held starts
     /// at the next segment held.
     ///
+    /// With `archive`, the segments that retention deleted are read from their archived copies, in
+    /// the same order, and the result states whether they were. One whose sequence shows that it
+    /// misses `received` is not read. A listed segment whose copy is gone when it is read fails the
+    /// scan.
+    ///
     /// `checkpoint` runs before each segment is read and before each page, selected or not, so
     /// a scan whose caller is gone ends within one segment read.
     ///
@@ -814,13 +853,15 @@ impl SegmentStore {
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
         received: &Range<u64>,
+        archive: &ArchiveAccess,
         selects: impl Fn(&str) -> bool,
         checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
-    ) -> Result<(), Error> {
+    ) -> Result<ArchiveCoverage, Error> {
         self.scan_pages(
             resume,
             Some(received),
+            archive,
             selects,
             checkpoint,
             |sequence, page| {
@@ -871,7 +912,10 @@ impl SegmentStore {
     /// Visit the complete pages of every segment the directory held when the scan began, in
     /// segment order. Each segment is read only up to the length it had at that moment, so a
     /// record that intake appends later is not visited, and a segment retention deletes after
-    /// the listing is skipped.
+    /// the listing is read from its archived copy, or skipped when `archive` names none.
+    ///
+    /// The segments that `archive` holds and the directory does not are visited too, each at its
+    /// place in the order.
     ///
     /// Only the pages received within `received`, when it is given, and whose source `selects`
     /// accepts are decoded and visited, one at a time. With `resume`, segments below its sequence
@@ -885,12 +929,18 @@ impl SegmentStore {
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
         received: Option<&Range<u64>>,
+        archive: &ArchiveAccess,
         selects: impl Fn(&str) -> bool,
         mut checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
-    ) -> Result<(), Error> {
+    ) -> Result<ArchiveCoverage, Error> {
         let mut snapshot = Vec::new();
-        for sequence in directory::segment_sequences(&self.dir)? {
+        // Listed before the archive, so that a segment retired in between is in one of the lists.
+        let mut local = directory::segment_sequences(&self.dir)?;
+        local.sort_unstable();
+        let (archived, coverage) =
+            self.archived_segments(archive, &local, received, &mut checkpoint)?;
+        for sequence in local {
             if resume.is_some_and(|(from, _)| sequence < from)
                 || received.is_some_and(|received| self.misses(sequence, received))
             {
@@ -898,9 +948,11 @@ impl SegmentStore {
             }
             let path = self.dir.join(sequence.file_name());
             match std::fs::metadata(&path) {
-                Ok(meta) => snapshot.push((sequence, meta.len())),
+                Ok(meta) => snapshot.push((sequence, Some(meta.len()))),
                 // Retention deleted the segment after the listing.
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    snapshot.push((sequence, None));
+                }
                 Err(source) => {
                     return Err(Error::new(
                         "STORAGE_FAILURE",
@@ -909,6 +961,13 @@ impl SegmentStore {
                 }
             }
         }
+        snapshot.extend(
+            archived
+                .into_iter()
+                .filter(|sequence| resume.is_none_or(|(from, _)| *sequence >= from))
+                .map(|sequence| (sequence, None)),
+        );
+        snapshot.sort_unstable_by_key(|(sequence, _)| *sequence);
         for (sequence, length) in snapshot {
             checkpoint()?;
             let first = resume
@@ -917,9 +976,8 @@ impl SegmentStore {
             // A count of all sources reads every segment, and would only displace the rows that
             // the next answer of a search needs.
             let keep = received.is_some();
-            // Retention can delete the segment after the snapshot. A scan started a moment later
-            // would not list it, so the scan skips it like any retired segment.
-            let flow = self.with_segment(sequence, length, keep, |envelopes, page_of| {
+            let access = || archive.clone();
+            let flow = self.with_held(sequence, length, keep, access, |envelopes, page_of| {
                 for (number, envelope) in (0_u64..).zip(envelopes) {
                     checkpoint()?;
                     if received.is_some_and(|received| !received.contains(&envelope.received_ms.0))
@@ -936,11 +994,23 @@ impl SegmentStore {
                 }
                 Ok::<_, Error>(ControlFlow::Continue(()))
             })?;
-            if flow.transpose()?.is_some_and(|flow| flow.is_break()) {
-                return Ok(());
+            match flow {
+                Some(flow) => {
+                    if flow?.is_break() {
+                        return Ok(coverage);
+                    }
+                }
+                // Without an archive, a segment that retention deletes is gone.
+                None if *archive == ArchiveAccess::NotConfigured => {}
+                None => {
+                    return Err(Error::new(
+                        "STORAGE_FAILURE",
+                        format!("segment {sequence} is not local, and its archived copy is gone"),
+                    ));
+                }
             }
         }
-        Ok(())
+        Ok(coverage)
     }
 
     /// The records of every segment the store holds, the open one included. It reads the
@@ -989,7 +1059,8 @@ impl SegmentStore {
         let mut sources = BTreeMap::<String, SourceCounts>::new();
         let mut stopped = Ok(());
         let selects = |held: &str| source.is_none_or(|source| source == held);
-        self.scan_pages(None, None, selects, checkpoint, |_, page| {
+        let local = &ArchiveAccess::NotConfigured;
+        self.scan_pages(None, None, local, selects, checkpoint, |_, page| {
             let held = page.source.as_str();
             if !sources.contains_key(held) {
                 if sources.len() == limit {

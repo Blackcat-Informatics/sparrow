@@ -77,8 +77,9 @@ pub struct TailFilter {
     pub severity_floor: Option<TailSeverity>,
     /// A text term every analyzed token of which the record holds.
     pub text: Option<String>,
-    /// One JSON field equality: a path with an exact lexical or decoded value.
-    pub field: Option<JsonPredicate>,
+    /// JSON field equalities, each with an exact lexical or decoded value. One without a path
+    /// holds when any value of the record equals it. Every one must hold on the same record.
+    pub fields: Vec<JsonPredicate>,
 }
 
 /// A filter bound to a store: its analyzer, and each source's diagnostic profile as the
@@ -105,8 +106,8 @@ impl Store {
     ///
     /// # Errors
     /// Returns `INVALID_ARGUMENT` when the source is empty or over 512 bytes, when the
-    /// text is over 64 KiB or analyzes to no term, or when the field does not name a
-    /// valid path with a lexical or decoded value. Returns the store's error when it
+    /// text is over 64 KiB or analyzes to no term, or when a field names an invalid path
+    /// or has neither a lexical nor a decoded value. Returns the store's error when it
     /// cannot be read.
     pub fn tail_matcher(&self, filter: TailFilter) -> Result<TailMatcher, Error> {
         if filter
@@ -119,12 +120,12 @@ impl Store {
                 "source must be 1..512 bytes",
             ));
         }
-        if let Some(field) = &filter.field {
+        for field in &filter.fields {
             field.validate()?;
-            if field.path.is_none() || (field.lexical.is_none() && field.decoded.is_none()) {
+            if field.lexical.is_none() && field.decoded.is_none() {
                 return Err(Error::new(
                     "INVALID_ARGUMENT",
-                    "a field equality needs a path and a lexical or decoded value",
+                    "a field equality needs a lexical or decoded value",
                 ));
             }
         }
@@ -179,9 +180,16 @@ impl TailMatcher {
         {
             return Ok(false);
         }
+        if !filter
+            .fields
+            .iter()
+            .all(|field| may_hold(field, &record.bytes))
+        {
+            return Ok(false);
+        }
         let diagnostic = filter.host.is_some() || filter.severity_floor.is_some();
         let json = matches!(record.format, Format::Jsonl | Format::Json)
-            && (diagnostic || filter.field.is_some() || filter.text.is_some());
+            && (diagnostic || !filter.fields.is_empty() || filter.text.is_some());
         let facts = if json {
             let length = u64::try_from(record.bytes.len()).unwrap_or(u64::MAX);
             Some(projection::json_facts(Some(&record.bytes), length, "tail", &self.json)?.0)
@@ -191,11 +199,11 @@ impl TailMatcher {
         if diagnostic && !self.passes_diagnostics(record, facts.as_ref())? {
             return Ok(false);
         }
-        if let Some(field) = &self.filter.field
-            && !facts
+        if !self.filter.fields.iter().all(|field| {
+            facts
                 .as_ref()
                 .is_some_and(|facts| holds_field(field, facts))
-        {
+        }) {
             return Ok(false);
         }
         Ok(self.filter.text.is_none()
@@ -233,6 +241,19 @@ impl TailMatcher {
             known(DiagnosticDimension::Severity).is_some_and(|spelling| floor.admits(spelling))
         }))
     }
+}
+
+/// Whether the raw bytes of a record leave room for the equality, so that a record without it is
+/// not decoded. A lexical value stands in the bytes as it is spelled. A decoded one does too,
+/// unless the record spells a character of it as an escape.
+fn may_hold(field: &JsonPredicate, bytes: &[u8]) -> bool {
+    let holds =
+        |value: &str| value.is_empty() || crate::segment::find(bytes, value.as_bytes()).is_some();
+    field.lexical.as_deref().is_none_or(holds)
+        && field
+            .decoded
+            .as_deref()
+            .is_none_or(|value| holds(value) || bytes.contains(&b'\\'))
 }
 
 /// Whether any native occurrence of a complete projection satisfies the equality.
@@ -347,11 +368,11 @@ mod tests {
     #[test]
     fn a_field_equality_compares_the_decoded_value_at_the_path() {
         let (_dir, mut matcher) = matcher(TailFilter {
-            field: Some(JsonPredicate {
+            fields: vec![JsonPredicate {
                 path: Some("/outcome".into()),
                 decoded: Some("denied".into()),
                 ..JsonPredicate::default()
-            }),
+            }],
             ..TailFilter::default()
         });
         let mut passes = |text: &str| {
@@ -360,6 +381,7 @@ mod tests {
                 .expect("the record is evaluated")
         };
         assert!(passes(r#"{"outcome":"denied"}"#));
+        assert!(passes(r#"{"outcome":"den\u0069ed"}"#));
         assert!(!passes(r#"{"outcome":"allowed"}"#));
         assert!(!passes(r#"{"result":"denied"}"#));
     }
@@ -392,10 +414,10 @@ mod tests {
             .expect("the store opens");
         let refused = store
             .tail_matcher(TailFilter {
-                field: Some(JsonPredicate {
+                fields: vec![JsonPredicate {
                     path: Some("/outcome".into()),
                     ..JsonPredicate::default()
-                }),
+                }],
                 ..TailFilter::default()
             })
             .expect_err("a path alone is not an equality");
