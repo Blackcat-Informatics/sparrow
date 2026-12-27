@@ -36,6 +36,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- The answers of one search, and reads of single records, no longer read and check a whole segment
+  file each time. The store keeps the rows of the segments read last, in at most 64 MiB, and reads
+  only the frames of the pages an answer needs.
 - A start checks the newest segment one page at a time and keeps no decoded page. For a segment of
   64 MB that holds 991 MB of text, the check takes 10 MB beyond the file itself instead of 1,000 MB,
   and 2.3 seconds instead of 1.3. It refuses the same damage and recovers the same torn tails.

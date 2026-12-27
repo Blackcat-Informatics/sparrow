@@ -471,6 +471,7 @@ fn collect_rows(
 }
 
 /// The decoded rows of one page.
+#[derive(Clone)]
 pub(super) struct Envelope {
     /// The digest of the blob that holds the page's bytes.
     pub(super) digest: Digest,
@@ -487,6 +488,17 @@ pub(super) struct Envelope {
 }
 
 impl Envelope {
+    /// The memory the envelope holds, about.
+    pub(super) fn held_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.source.as_str().len()
+            + self.lengths.as_ref().map_or(0, Vec::len)
+            + self
+                .source_times
+                .as_ref()
+                .map_or(0, |times| size_of_val(times.as_slice()))
+    }
+
     /// Whether the page holds a record whose ordinal lies in `ordinals`.
     pub(super) fn holds_any_of(&self, ordinals: &std::ops::Range<u64>) -> bool {
         let end = self.first.saturating_add(self.records);

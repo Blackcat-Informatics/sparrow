@@ -138,7 +138,13 @@ page as one whole `Blob` frame, so a page is one GTS unit at any bound.
 
 A whole read decodes every page, so its cost follows the decoded text of the file and
 does not depend on the bound; the smaller file is the gain. A search reads the file and its
-rows and decodes the pages of the sources and the receipt interval it selects. Within them a
+rows and decodes the pages of the sources and the receipt interval it selects. The store keeps
+the rows of the segments read last, in at most 64 MiB of memory. The next answer of the search,
+and a read of single records, then read only the frames of the pages they need. A page is checked
+against the digest in its row each time. Kept rows serve only a file with the same inode, length
+and time of change, and a file changed less than a second ago is read whole. Damage that leaves
+the time of change alone, such as a fault of the disk, is found in the pages an answer needs, and
+elsewhere by the next read of the whole file. Within the selected pages a
 substring search decodes every page until the `string_index` filter lets it read only
 candidate units.
 
