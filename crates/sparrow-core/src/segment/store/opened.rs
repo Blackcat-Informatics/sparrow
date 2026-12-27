@@ -16,11 +16,11 @@ use crate::segment::{scan::Index, types::SegmentSequence};
 /// The memory that the kept indexes may hold together.
 const KEPT_BYTES: usize = 64 * 1024 * 1024;
 
-/// How long a file must be unchanged before its index is kept. A file system states the time of a
-/// change in steps of some milliseconds, so a file changed twice within one step has one time.
+/// How long a file must be unmodified before its index is kept. A file system states the time of a
+/// modification in steps of some milliseconds, so a file written twice within one step has one time.
 const UNCHANGED_FOR: Duration = Duration::from_secs(1);
 
-/// The content that an index describes: a length of one file as it was last changed.
+/// The content that an index describes: a length of one file as it was last modified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Content {
     pub(super) sequence: SegmentSequence,
@@ -41,7 +41,7 @@ impl Content {
         })
     }
 
-    /// Whether a later change to the file gives it another time of change.
+    /// Whether a later write to the file gives it another modification time.
     ///
     /// The file system takes that time from the system clock, so this reads the same clock and not
     /// the [`Clock`](super::Clock) of the store.

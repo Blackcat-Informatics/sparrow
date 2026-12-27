@@ -73,12 +73,13 @@ a restart, so a restart does not report these duplicates.
 
 A scratch daemon answers `recordsSearch` by a scan of its segment store, one
 segment at a time, with no content index. The scan leaves out each closed segment whose
-catalogued receipt range (section 4.1) misses the receipt interval. Of each segment it visits,
-it reads the file, verifies the links, commits and parity frames, and decodes the rows that
-describe its pages. It decodes only the pages whose source and receipt time the query selects.
+catalogued receipt range (section 4.1) misses the receipt interval. Of each segment it visits
+whose rows are not [kept](#kept-rows), it reads the file, verifies the links, commits and parity
+frames, and decodes the rows that describe its pages. It decodes only the pages whose source and receipt time the query selects.
 A search need not report damage in the bytes of a page it leaves out, a damaged page whose
 bytes another page of the segment also stores, or a missing commit or parity frame. Any other
-damage that the whole read refuses fails the queries that read it. The scan checks before each segment and each
+damage that the whole read refuses fails the queries that read it, except as stated for kept rows.
+The scan checks before each segment and each
 page whether its caller is still there, and ends
 with `CANCELLED` when it is not, so an abandoned search gives its reader place back. A record's
 identity is `segment:<sequence>:<ordinal>`, the
@@ -114,14 +115,29 @@ it as a gap that no search covered, and the answer is incomplete. No archive is 
 A daemon without a segment store answers from the database.
 
 The scan holds one segment file at a time, with its rows and one decoded page, and releases
-them before the next. The peak grows with the largest segment file and its rows, not with the
-decoded text, the number of segments or the result. A file that ends inside a frame, that
+the file and the page before the next. The peak grows with the largest segment file and its rows,
+and with the kept rows up to their limit, not with the decoded text, the number of segments or the
+result. A file that ends inside a frame, that
 PurRDF compacted or that is damaged outside the bytes of its pages takes the whole read
 instead, which decodes every page.
 On four segments of 24 to 64 MB that hold 3.8 GB of text, a release build reached a peak of
 157 MB, both for one source and for every record. A whole read of the same files reached
 1,707 MB. The search for one source took between a third and a half of the time of the whole
 read.
+
+<a id="kept-rows"></a>
+**Kept rows.** The store keeps in memory the rows of the segments that searches and reads of
+single records opened last, with the place of each page and the payload digest its frame
+declares. All kept rows together hold at most about 64 MiB, and the ones unused for longest go
+first. An answer in progress can hold the rows of one more segment. A later read of the segment
+then reads only the frames of the pages it needs. Each frame must declare the payload digest that
+was verified when the rows were read, and its payload must have that digest.
+
+Kept rows serve only a file with the same inode, length and modification time. The rows of a file
+modified less than a second before the read, and of a file that takes the whole read, are not
+kept. Damage that leaves the modification time alone, such as a fault of the disk, is found in the
+pages an answer needs. Elsewhere in the file it is found by the next read of the whole file, and
+a search answered from kept rows does not report it.
 
 A context read decodes whole segments. It walks outward from the anchor's segment in each
 direction, one whole segment file at a time. The anchor's segment is read once for both

@@ -54,7 +54,7 @@ use self::{
 };
 use super::{
     Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
-    SegmentSource, SegmentWriter, layout::check_batch, reader::Envelope, scan,
+    SegmentSource, SegmentWriter, error::chain, layout::check_batch, reader::Envelope, scan,
 };
 use crate::{Error, format::Format};
 
@@ -702,6 +702,7 @@ impl SegmentStore {
         // Taken before the bytes are read, so a change during the read gives other content.
         let content =
             Content::of(&file, sequence, length).map_err(|source| unread(sequence, &source))?;
+        let keep = keep && content.is_settled();
         if let Some(index) = self.opened.get(content) {
             use std::os::unix::fs::FileExt;
             let read = |range: &Range<usize>| {
@@ -719,7 +720,6 @@ impl SegmentStore {
         // A file shorter than the length asked for is not the file that a later read finds.
         if keep
             && bytes.len() as u64 == length
-            && content.is_settled()
             && let Some(index) = blobs.index(&envelopes)
         {
             self.opened.keep(content, index);
@@ -962,7 +962,8 @@ impl SegmentStore {
 
     /// The records of each source, in source order, over the complete pages of every segment.
     /// `source` selects one source when it is given, and `checkpoint` runs before each page.
-    /// No index is consulted: every segment file is read and the pages of the selected sources
+    /// No index of sources is consulted: the rows of every segment are read, from memory where
+    /// they are kept, and the pages of the selected sources
     /// are decoded one at a time. One count reads at a time and the others wait, so that
     /// concurrent counts hold one segment file in memory between them; `checkpoint` also runs
     /// while a count waits.
@@ -1156,7 +1157,7 @@ fn records_of(
 fn unparsed(sequence: SegmentSequence, error: &SegmentError) -> Error {
     Error::new(
         "STORAGE_FAILURE",
-        format!("segment {sequence} does not parse: {error}"),
+        format!("segment {sequence} does not parse: {}", chain(error)),
     )
 }
 

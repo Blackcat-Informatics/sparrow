@@ -95,11 +95,16 @@ impl<'a> Blobs<'a> {
             let Blob::Stored(stored) = blob else {
                 return None;
             };
-            let ranges = stored
+            let places = stored
                 .iter()
-                .map(|(range, _)| range.clone())
-                .collect::<Box<[_]>>();
-            frames.insert(*digest, ranges);
+                .map(|(range, frame)| {
+                    Some(Place {
+                        range: range.clone(),
+                        payload: payload_digest(frame)?,
+                    })
+                })
+                .collect::<Option<Box<[_]>>>()?;
+            frames.insert(*digest, places);
         }
         Some(Index {
             envelopes: envelopes.into(),
@@ -135,17 +140,25 @@ fn payload<'a>(
     })
 }
 
+/// Where a frame of a page is, and the digest it declares for its payload. The digest comes from
+/// the walk that verified the link of the frame, which covers it.
+struct Place {
+    range: Range<usize>,
+    payload: Digest,
+}
+
 /// The rows of a segment file and the place of each page in it, without the file's bytes.
 pub(super) struct Index {
     pub(super) envelopes: Box<[Envelope]>,
-    frames: HashMap<Digest, Box<[Range<usize>]>>,
+    frames: HashMap<Digest, Box<[Place]>>,
     capacity: PayloadCapacity,
     registry: std::num::NonZeroU64,
 }
 
 impl Index {
     /// Decode the page `number` that `envelope` describes from the bytes that `read` returns for
-    /// a range of the file. The bytes are checked against the digest in the page's row.
+    /// a range of the file. The frame must declare the payload digest that the walk verified, and
+    /// its payload must have that digest.
     ///
     /// # Errors
     /// As [`Blobs::page`], and the error of `read`.
@@ -155,12 +168,12 @@ impl Index {
         envelope: Envelope,
         read: impl Fn(&Range<usize>) -> std::io::Result<Vec<u8>>,
     ) -> Result<SegmentPage<'static>, SegmentError> {
-        let ranges = self
+        let places = self
             .frames
             .get(&envelope.digest)
             .ok_or_else(|| no_blob(number))?;
-        for range in ranges {
-            let stored = read(range).map_err(|error| SegmentError::Unreadable {
+        for place in places {
+            let stored = read(&place.range).map_err(|error| SegmentError::Unreadable {
                 source: std::sync::Arc::new(error),
             })?;
             let Some(frame) = Item::first(&stored)
@@ -170,7 +183,7 @@ impl Index {
             else {
                 continue;
             };
-            if blob_digest(&frame) != Some(envelope.digest) {
+            if payload_digest(&frame) != Some(place.payload) {
                 continue;
             }
             if let Some(bytes) = payload(&frame, self.registry, self.capacity)? {
@@ -178,7 +191,7 @@ impl Index {
             }
         }
         Err(SegmentError::Damaged(SegmentDamage::FrameFailures {
-            count: ranges.len(),
+            count: places.len(),
         }))
     }
 
@@ -188,7 +201,7 @@ impl Index {
         let frames: usize = self
             .frames
             .values()
-            .map(|ranges| size_of::<(Digest, Box<[Range<usize>]>)>() + size_of_val(&**ranges))
+            .map(|places| size_of::<(Digest, Box<[Place]>)>() + size_of_val(&**places))
             .sum();
         pages + frames
     }
@@ -546,6 +559,14 @@ fn admitted(findings: &DefinitionFindings) -> bool {
         && !findings.position_constraint
         && !findings.declared_order_violated
         && findings.missing_values.is_empty()
+}
+
+/// The digest a frame declares for its decoded payload, a CBOR byte string of 32 bytes.
+fn payload_digest(frame: &FrameEnvelope<'_>) -> Option<Digest> {
+    let digest = frame
+        .field(FrameField::PayloadDigest)
+        .strip_prefix(&[0x58, 0x20])?;
+    digest.first_chunk().copied()
 }
 
 /// The digest a blob frame declares for its bytes: the first element of its content, the CBOR

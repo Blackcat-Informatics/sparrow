@@ -2910,13 +2910,13 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
     assert_eq!(between(0, 1), Err("STORAGE_FAILURE"));
 }
 
-/// Set the time of change of the file at `path` to a fixed time in the past.
+/// Set the modification time of the file at `path` to a fixed time in the past.
 fn settle(path: &Path) {
     fs::File::options()
         .append(true)
         .open(path)
         .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
-        .expect("the time of change is set");
+        .expect("the modification time is set");
 }
 
 /// INVARIANT: a search answered from kept rows returns the segment as it is now: with the records
@@ -2952,7 +2952,7 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
         fixture.store.opened.get(content).is_some()
     };
     assert_eq!(lines(), text(&["one", "two"]));
-    assert!(!is_kept(), "the file changed a moment ago");
+    assert!(!is_kept(), "the file was written a moment ago");
     settle(&path);
     assert_eq!(lines(), text(&["one", "two"]));
     assert!(is_kept());
@@ -2973,10 +2973,35 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
     spoiled[at] ^= 1;
     fs::write(&path, &spoiled).expect("changed");
     assert!(!is_kept());
-    // Damage that leaves the time of change alone, as a fault of the disk does.
+    // Damage that leaves the modification time alone, as a fault of the disk does.
     settle(&path);
     assert!(is_kept());
     assert_eq!(lines(), Err("STORAGE_FAILURE"));
+
+    // Another payload with its own digest, in the frame of this page: the bytes of a page differ
+    // and match the digest beside them.
+    let other = Fixture::new(config());
+    let written = other.append(&["one", "two"]).expect("appended");
+    other.append(&["threw"]).expect("appended");
+    let bytes = fs::read(other.dir.path().join(seq(&written).file_name())).expect("the segment");
+    assert_eq!(bytes.get(at..at + 6), Some(&b"threw\n"[..]));
+    let mut forged = whole.clone();
+    // The digest of 32 bytes and the one-byte head of the payload stand before the payload.
+    forged[at - 33..at + 6].copy_from_slice(&bytes[at - 33..at + 6]);
+    assert_ne!(forged[at - 33..at - 1], whole[at - 33..at - 1]);
+    fs::write(&path, &forged).expect("changed");
+    settle(&path);
+    assert_eq!(lines(), Err("STORAGE_FAILURE"));
+
+    // Damage in the last frame, which no page needs, is found by a read of the whole file only.
+    let mut spoiled = whole.clone();
+    let last = spoiled.len() - 10;
+    spoiled[last] ^= 1;
+    fs::write(&path, &spoiled).expect("changed");
+    let whole_read = || SegmentStore::read_records_at(&path, seq(&receipt), 0, 1);
+    assert_eq!(whole_read().expect_err("damaged").code, "STORAGE_FAILURE");
+    settle(&path);
+    assert_eq!(lines(), text(&["one", "two", "three"]));
 
     fs::write(&path, &whole).expect("restored");
     settle(&path);

@@ -467,7 +467,7 @@ impl SegmentError {
 }
 
 /// The message of an error and of each cause below it.
-fn chain(error: &SegmentError) -> String {
+pub(super) fn chain(error: &SegmentError) -> String {
     let mut message = error.to_string();
     let mut cause = error.source();
     while let Some(next) = cause {
