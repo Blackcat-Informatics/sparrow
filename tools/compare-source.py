@@ -309,12 +309,14 @@ def search(store, source, store_id, held, scratch):
 def on_time(store, source, newest, limit, scratch, text=None, unit=None):
     """Whether the store holds an event as new as `newest`, the second of an event due by now."""
     since = dt.datetime.fromtimestamp(newest, UTC)
-    rows, store_id, _ = store.rows(source, since, dt.datetime.now(UTC) + dt.timedelta(seconds=1), limit, text)
+    rows, store_id, more = store.rows(source, since, dt.datetime.now(UTC) + dt.timedelta(seconds=1), limit, text)
     for row in reversed(rows):
         event = json.loads(store.raw(store_id, row, os.path.join(scratch, "newest")))
         if event["event_time"] // 1000 >= newest and (unit is None or of_unit(event, unit)):
             print(f"newest event due: {stamp(since)}, and the store holds one as new")
             return True
+    if more:
+        cannot(f"the store holds more than {limit} events received since {stamp(since)}; raise --max-events")
     print(f"newest event due: {stamp(since)}, and the store holds NONE as new")
     return False
 
@@ -366,8 +368,12 @@ def judge(options, store, store_id, held, more, text, start, end, delay, scratch
         same, seconds = same_lines(options.log, held, events, start, end)
         due = (dt.datetime.now(UTC) - delay).timestamp()
         seconds = [second for second in seconds if second <= due]
-    if not seconds:
+    if not seconds and not held:
         cannot("the log holds no event that is due")
+    if not seconds:
+        # Every event of the window is due by now, so each one the store holds is extra.
+        print("DIFFERENT")
+        return 1
     if held:
         same &= search(store, options.source, store_id, held, scratch)
     same &= on_time(store, options.source, max(seconds), options.max_events, scratch, text, options.unit)
