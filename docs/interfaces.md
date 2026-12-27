@@ -2651,7 +2651,8 @@ certainty and the receipts. The wire page shows it as `certain`, `atMost` or `un
 and never as `complete`. A cancelled query fails with `CANCELLED`, and one whose read
 lease ends fails with `RESULT_EXPIRED`; neither has an outcome or a partial answer. The
 governor receipt lists eight resources. The native ceiling on live bytes is not among them,
-because Sparrow sets none: the read evidence states the live bytes and their limit. UPDATE is
+because Sparrow sets none: the read evidence states the live bytes, and the limits of the page
+state their ceiling. UPDATE is
 refused by native read preparation; federation is disabled. These are core
 integration surfaces. Schema 51 exposes the same native read through typed
 `Sparrow.sparqlQuery`, CLI `sparrow ENDPOINT sparql REQUEST.json`, and MCP
@@ -4702,7 +4703,7 @@ watch owner, never from RPC callers. Older schemas refuse with `UNSUPPORTED`.
 
 On a store that keeps its records in segment files, `retained_records` and
 `retained_payload_bytes` include the segment records of the source. No per-source count is
-stored for them: each new listing reads every segment file and decodes the pages of the
+stored for them: each new listing reads the rows of every segment and decodes the pages of the
 sources it lists, so it costs as much as a record search without a match. The read is outside
 the scan and byte budgets; each source listed still costs its entries. It runs as a listing build (see "Listing builds"): a call
 that finds it unfinished after 5 seconds returns no rows and a cursor to follow, and `build`

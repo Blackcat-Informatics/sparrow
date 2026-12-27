@@ -26,7 +26,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   while the count is above zero. Such a batch was only logged, or not reported at all, and a
   lookup could miss it.
 - `tools/compare-source.py` compares the events of one source in a store with the console log its
-  producer wrote, line by line for whole seconds, and exits 1 when they differ.
+  producer wrote, line by line for whole seconds, and exits 1 when they differ. With `--unit` it
+  compares the entries of a system unit with the journal. It also searches for one of the events and
+  checks that the newest one that is due is stored.
 - `expected_store_id` in `server.toml` names the one store the daemon opens. A start with an empty
   `data_dir` or with another store is refused; it creates no store and changes no record. An earlier
   image refuses a configuration with this key.
@@ -36,9 +38,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- The answers of one search, and reads of single records, no longer read and check a whole segment
+  file each time. The store keeps the rows of the segments read last, in at most 64 MiB, and reads
+  only the frames of the pages an answer needs.
 - Sparrow compiles with PurRDF 5.1.4, and its lock holds that version. From 5.1.3 a query that a ceiling
   stops comes back from PurRDF as an incomplete answer and no longer as an error. Sparrow gives it
-  the same stopped form as before, never a complete one.
+  the same stopped form as before, never a complete one. A ceiling on intermediate cells can stop a
+  UNION before its later arms start, and the partial answer of a stopped UNION can hold more rows.
 - **Stored format:** new segment files have the GTS header of registry version 3, which PurRDF writes
   from 5.1.3. Sparrow reads, checks and recovers files of version 1 and of version 3. An image with
   PurRDF 5.1.2 or earlier does not support version 3: it refuses to start when a crash has cut the

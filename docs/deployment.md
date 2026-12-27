@@ -482,7 +482,7 @@ The Unix classes use the connecting account's kernel-reported UID.
 Unbound sources keep their endpoint's ordinary access. See
 [producer source admission](interfaces.md#producer-source-admission).
 
-## Comparing a source with its producer's log
+## Comparing a source with its log
 
 A producer that logs through `sparrow-client` and also writes a console log holds the same events
 twice. `tools/compare-source.py` shows whether the store holds what the producer wrote:
@@ -520,8 +520,30 @@ minutes. At most the last 64 MiB are read, and they must start before the window
 
 Lines that do not have the form of an event line, such as printed text or lines of other writers,
 are counted and not compared. The command exits 0 when both sides hold the
-same event lines and at least one, 1 when they differ or the store holds none, and 2 when it cannot
-compare.
+same event lines, at least one, and the two checks below pass. It exits 1 when any of this fails, and
+2 when it cannot compare.
+
+For the entries of a system unit, give `--unit` in place of `--log`, and the source of the journal
+forwarder:
+
+```sh
+python3 -I tools/compare-source.py --cli "sudo /usr/local/bin/sparrow" \
+    --socket /var/lib/sparrow/rpc.sock --source journal.system \
+    --unit worker.service --from 2026-01-02T03:04:05Z --max-events 1000
+```
+
+The command compares the entries whose field `_SYSTEMD_UNIT` is that unit, by the cursor and the
+message of the journal. An entry of another unit that quotes the name does not count. The account
+that runs the command must be able to read the system journal. The output holds no message text.
+
+These entries make the command exit 1, because the store does not hold them as the journal does: one
+whose message the forwarder shortened, one with more than one `MESSAGE` field, and one the forwarder
+leaves out, such as an entry of an excluded unit or one that is too large. The output counts the
+shortened ones.
+
+Two checks follow each comparison. The command searches for the text of one compared event, and the
+event must be found with the same bytes. The store must hold an event as new as the newest one in the
+log that is at least `--delay` minutes old.
 
 ## Recovery qualification
 

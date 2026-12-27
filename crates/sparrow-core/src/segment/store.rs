@@ -15,6 +15,7 @@ mod flush;
 mod identity;
 mod lookup;
 mod neighbors;
+mod opened;
 mod queue;
 mod seal;
 #[cfg(test)]
@@ -45,6 +46,7 @@ pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, T
 use self::{
     catalog::Catalog,
     flush::{CloseResult, Core, Create, Wiring},
+    opened::{Content, Opened},
     queue::{Queue, Request},
     stats::SharedStats,
     syncer::SyncCommand,
@@ -52,7 +54,7 @@ use self::{
 };
 use super::{
     Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
-    SegmentSource, SegmentWriter, layout::check_batch, scan,
+    SegmentSource, SegmentWriter, error::chain, layout::check_batch, reader::Envelope, scan,
 };
 use crate::{Error, format::Format};
 
@@ -373,6 +375,8 @@ pub struct SegmentStore {
     counts: catalog::Counts,
     /// Held by the one [`SegmentStore::count_sources`] that reads the segments.
     counting: Mutex<()>,
+    /// The rows of the segments read last.
+    opened: Opened,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
     byte_budget: u64,
@@ -510,6 +514,7 @@ impl SegmentStore {
             ranges,
             counts,
             counting: Mutex::new(()),
+            opened: Opened::default(),
             clock,
             retention_ms,
             byte_budget: config.byte_budget,
@@ -630,7 +635,16 @@ impl SegmentStore {
         first: u64,
         end: u64,
     ) -> Result<Vec<(Ordinal, Vec<u8>)>, Error> {
-        Self::read_records_at(&self.dir.join(sequence.file_name()), sequence, first, end)
+        let missing = || Error::new("NOT_FOUND", format!("no segment {sequence} in this store"));
+        let length = match std::fs::metadata(self.dir.join(sequence.file_name())) {
+            Ok(meta) => meta.len(),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
+            Err(source) => return Err(unread(sequence, &source)),
+        };
+        self.with_segment(sequence, length, true, |envelopes, page| {
+            records_of(sequence, envelopes, page, first, end)
+        })?
+        .ok_or_else(missing)?
     }
 
     /// The records of the segment file at `path` (named `sequence`) whose ordinals lie in
@@ -656,27 +670,63 @@ impl SegmentStore {
                 )
             }
         })?;
-        let unparsed = |error| {
-            Error::new(
-                "STORAGE_FAILURE",
-                format!("segment {sequence} does not parse: {error}"),
-            )
+        let (envelopes, blobs) =
+            scan::open(&bytes, sequence).map_err(|error| unparsed(sequence, &error))?;
+        records_of(
+            sequence,
+            &envelopes,
+            &|number, envelope| blobs.page(number, envelope),
+            first,
+            end,
+        )
+    }
+
+    /// Give `visit` the rows of the segment `sequence` up to `length`, and a way to decode a page
+    /// of it. `None` when retention has deleted the file.
+    ///
+    /// The rows of a file read before, and not changed since, can be kept in memory. Then only the
+    /// frames of the pages that `visit` asks for are read. With `keep`, the rows read here are kept.
+    fn with_segment<R>(
+        &self,
+        sequence: SegmentSequence,
+        length: u64,
+        keep: bool,
+        visit: impl for<'a> FnOnce(&'a [Envelope], &'a PageOf<'a>) -> R,
+    ) -> Result<Option<R>, Error> {
+        let path = self.dir.join(sequence.file_name());
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(unread(sequence, &source)),
         };
-        let (envelopes, blobs) = scan::open(&bytes, sequence).map_err(unparsed)?;
-        let mut records = Vec::new();
-        for (number, envelope) in (0_u64..).zip(envelopes) {
-            if !envelope.holds_any_of(&(first..end)) {
-                continue;
-            }
-            let page = blobs.page(number, envelope).map_err(unparsed)?;
-            for (index, record) in page.records().enumerate() {
-                let ordinal = page.first.get() + index as u64;
-                if (first..end).contains(&ordinal) {
-                    records.push((Ordinal::new(ordinal), record.to_vec()));
-                }
-            }
+        // Taken before the bytes are read, so a change during the read gives other content.
+        let content =
+            Content::of(&file, sequence, length).map_err(|source| unread(sequence, &source))?;
+        let keep = keep && content.is_settled();
+        if let Some(index) = self.opened.get(content) {
+            use std::os::unix::fs::FileExt;
+            let read = |range: &Range<usize>| {
+                let mut bytes = vec![0; range.len()];
+                file.read_exact_at(&mut bytes, range.start as u64)?;
+                Ok(bytes)
+            };
+            return Ok(Some(visit(&index.envelopes, &|number, envelope| {
+                index.page(number, envelope, read)
+            })));
         }
-        Ok(records)
+        let bytes = prefix_of(&file, length).map_err(|source| unread(sequence, &source))?;
+        let (envelopes, blobs) =
+            scan::open(&bytes, sequence).map_err(|error| unparsed(sequence, &error))?;
+        // A file shorter than the length asked for is not the file that a later read finds.
+        if keep
+            && bytes.len() as u64 == length
+            && let Some(index) = blobs.index(&envelopes)
+        {
+            self.opened.keep(content, index);
+        }
+        Ok(Some(visit(&envelopes, &|number, envelope| {
+            blobs.page(number, envelope)
+        })))
     }
 
     /// The records whose receipt time lies in `from_ms..to_ms`, across every segment file in
@@ -861,41 +911,33 @@ impl SegmentStore {
         }
         for (sequence, length) in snapshot {
             checkpoint()?;
-            let path = self.dir.join(sequence.file_name());
-            let bytes = match read_prefix(&path, length) {
-                Ok(bytes) => bytes,
-                // Retention deleted the segment after the snapshot. A scan started a moment
-                // later would not list it, so the scan skips it like any retired segment.
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(Error::new(
-                        "STORAGE_FAILURE",
-                        format!("could not read segment {sequence}: {source}"),
-                    ));
-                }
-            };
-            let unparsed = |error| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    format!("segment {sequence} does not parse: {error}"),
-                )
-            };
-            let (envelopes, blobs) = scan::open(&bytes, sequence).map_err(unparsed)?;
             let first = resume
                 .filter(|(from, _)| *from == sequence)
                 .map_or(0, |(_, ordinal)| ordinal.get());
-            for (number, envelope) in (0_u64..).zip(envelopes) {
-                checkpoint()?;
-                if received.is_some_and(|received| !received.contains(&envelope.received_ms.0))
-                    || !envelope.holds_any_of(&(first..u64::MAX))
-                    || !selects(envelope.source.as_str())
-                {
-                    continue;
+            // A count of all sources reads every segment, and would only displace the rows that
+            // the next answer of a search needs.
+            let keep = received.is_some();
+            // Retention can delete the segment after the snapshot. A scan started a moment later
+            // would not list it, so the scan skips it like any retired segment.
+            let flow = self.with_segment(sequence, length, keep, |envelopes, page_of| {
+                for (number, envelope) in (0_u64..).zip(envelopes) {
+                    checkpoint()?;
+                    if received.is_some_and(|received| !received.contains(&envelope.received_ms.0))
+                        || !envelope.holds_any_of(&(first..u64::MAX))
+                        || !selects(envelope.source.as_str())
+                    {
+                        continue;
+                    }
+                    let page = page_of(number, envelope.clone())
+                        .map_err(|error| unparsed(sequence, &error))?;
+                    if visit(sequence, &page).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
                 }
-                let page = blobs.page(number, envelope).map_err(unparsed)?;
-                if visit(sequence, &page).is_break() {
-                    return Ok(());
-                }
+                Ok::<_, Error>(ControlFlow::Continue(()))
+            })?;
+            if flow.transpose()?.is_some_and(|flow| flow.is_break()) {
+                return Ok(());
             }
         }
         Ok(())
@@ -920,7 +962,8 @@ impl SegmentStore {
 
     /// The records of each source, in source order, over the complete pages of every segment.
     /// `source` selects one source when it is given, and `checkpoint` runs before each page.
-    /// No index is consulted: every segment file is read and the pages of the selected sources
+    /// No index of sources is consulted: the rows of every segment are read, from memory where
+    /// they are kept, and the pages of the selected sources
     /// are decoded one at a time. One count reads at a time and the others wait, so that
     /// concurrent counts hold one segment file in memory between them; `checkpoint` also runs
     /// while a count waits.
@@ -1084,12 +1127,51 @@ fn spawn<T: Send + 'static>(
         })
 }
 
-/// The first `length` bytes of the file at `path`, or fewer when it is shorter now.
-fn read_prefix(path: &Path, length: u64) -> std::io::Result<Vec<u8>> {
+/// Decodes one page of a segment from its number and row.
+type PageOf<'a> = dyn Fn(u64, Envelope) -> Result<super::SegmentPage<'a>, SegmentError> + 'a;
+
+/// The records with an ordinal in `first..end`, from the pages that hold them.
+fn records_of(
+    sequence: SegmentSequence,
+    envelopes: &[Envelope],
+    page_of: &PageOf<'_>,
+    first: u64,
+    end: u64,
+) -> Result<Vec<(Ordinal, Vec<u8>)>, Error> {
+    let mut records = Vec::new();
+    for (number, envelope) in (0_u64..).zip(envelopes) {
+        if !envelope.holds_any_of(&(first..end)) {
+            continue;
+        }
+        let page = page_of(number, envelope.clone()).map_err(|error| unparsed(sequence, &error))?;
+        for (index, record) in page.records().enumerate() {
+            let ordinal = page.first.get() + index as u64;
+            if (first..end).contains(&ordinal) {
+                records.push((Ordinal::new(ordinal), record.to_vec()));
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn unparsed(sequence: SegmentSequence, error: &SegmentError) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!("segment {sequence} does not parse: {}", chain(error)),
+    )
+}
+
+fn unread(sequence: SegmentSequence, source: &std::io::Error) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!("could not read segment {sequence}: {source}"),
+    )
+}
+
+/// The first `length` bytes from where `file` stands, or fewer when it is shorter now.
+fn prefix_of(file: &File, length: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(length)
-        .read_to_end(&mut bytes)?;
+    file.take(length).read_to_end(&mut bytes)?;
     Ok(bytes)
 }

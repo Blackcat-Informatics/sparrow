@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
-"""Compare the events of one source in a store with the console log its producer wrote.
+"""Compare the events of one source in a store with the log they come from.
 
-The producer logs through sparrow-client, which stores each event and writes it to the console as
+With --log, that is the console log of a producer. The producer logs through sparrow-client, which
+stores each event and writes it to the console as
 `YYYY-MM-DDTHH:MM:SSZ  LEVEL  target  message  name=value ...`. The command reads the events received
 from --from on, byte for byte, renders each as the client does and compares both sides for whole
 seconds. It only reads.
@@ -20,13 +21,22 @@ A producer sends a batch again when the answer to it is uncertain, and the store
 An event with the process, sequence number and content of one already read is counted as stored
 again and compared once.
 
+With --unit, the log is the system journal, and --source names the source of the journal forwarder. The
+entries whose _SYSTEMD_UNIT is that unit are compared by their cursor and message. An entry of
+another unit that quotes the name does not count. An entry whose message the forwarder shortened
+differs from the journal.
+
+Two more checks run for either. The text of one compared event is searched for, and the event found
+must have the bytes read before. The store must hold an event as new as the newest one in the log
+that is at least --delay minutes old.
+
 An event must reach the store within --delay minutes. After an outage of the store, give the time
 its delivery can take: a later event shows as missing from the store.
 
 At most --max-events events are read, one read of a segment file for each. When the store holds
 more, the comparison ends --delay minutes before the receipt of the last event read.
 
-Exit 0: both sides hold the same lines, and at least one. 1: they differ, or nothing is stored.
+Exit 0: both sides hold the same lines, at least one, and both checks pass. 1: any of these fails.
 2: the command cannot compare, for example because the window has not ended.
 """
 
@@ -76,6 +86,14 @@ def stamp(at):
     return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def finish(name, command):
+    """The finished run of `command`. Its arguments can hold log text, so a failure names `name`."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return cannot(f"{name} did not end within 120 s")
+
+
 class Store:
     def __init__(self, cli, socket):
         self.cli = shlex.split(cli)
@@ -84,18 +102,19 @@ class Store:
         self.root = os.path.basename(self.cli[0]) == "sudo" if self.cli else False
 
     def call(self, *arguments):
-        run = subprocess.run([*self.cli, self.socket, *arguments], capture_output=True, text=True, timeout=120)
+        run = finish(arguments[0], [*self.cli, self.socket, *arguments])
         if run.returncode:
             cannot(f"{arguments[0]} failed: {run.stderr[-600:].strip()}")
         return json.loads(run.stdout)
 
-    def rows(self, source, start, before, limit):
+    def rows(self, source, start, before, limit, text=None):
         """At most `limit` rows, the store's identity, and whether the store holds more."""
         rows, cursor = [], None
         while True:
             size = min(100, limit - len(rows))
             arguments = ["records", "--source", source, "--received-from", stamp(start),
-                         "--received-before", stamp(before), "--page-size", str(size)]
+                         "--received-before", stamp(before), "--page-size", str(size),
+                         *(["--text", text] if text else [])]
             page = self.call(*arguments, *(["--cursor", cursor] if cursor else []))
             gap, certainty = page["archive_coverage"]["gap"], page["receipt"]["certainty"]
             if gap or certainty != "exact":
@@ -106,7 +125,7 @@ class Store:
             if not more or len(rows) >= limit:
                 return rows, page["page"]["store_id"], more
 
-    def event(self, store_id, row, path):
+    def raw(self, store_id, row, path):
         size = int(row["byte_end"]) - int(row["byte_start"])
         self.call("bytes", store_id, row["record_id"], row["byte_start"], str(size), path)
         prefix = ["sudo"] if self.root else []
@@ -114,7 +133,7 @@ class Store:
         os.unlink(path)
         if len(raw) != size:
             cannot(f"{row['record_id']} has {len(raw)} bytes, not {size}")
-        return json.loads(raw)
+        return raw
 
 
 def visible(text, breaks=False):
@@ -219,7 +238,87 @@ def log_lines(path, start, end):
         return start.timestamp() <= at < end.timestamp()
 
     return (collections.Counter(entry for entry in stamped if within(entry[0])),
-            collections.Counter(line for place, line in untimed if within(stamped[place][0])))
+            collections.Counter(line for place, line in untimed if within(stamped[place][0])),
+            [at for at, _ in stamped])
+
+
+def journal(*arguments):
+    """The entries of the system journal that `arguments` select, each as (cursor, second, message)."""
+    run = finish("journalctl", ["journalctl", "--system", "--quiet", "--all", "--output=json",
+                                "--output-fields=MESSAGE", *arguments])
+    if run.returncode:
+        cannot(f"journalctl failed: {run.stderr[-600:].strip()}")
+    entries = []
+    # A message can hold characters that splitlines() also takes for the end of a line.
+    for line in run.stdout.removesuffix("\n").split("\n") if run.stdout else []:
+        entry = json.loads(line)
+        message = entry.get("MESSAGE")
+        # journalctl gives a message that is not text as a list of bytes, and a field that the entry
+        # holds more than once as a list of its values. No stored message is equal to the latter.
+        if not isinstance(message, list):
+            message = (message or "").encode()
+        elif all(isinstance(byte, int) for byte in message):
+            message = bytes(message)
+        else:
+            message = repr(message)
+        entries.append((entry["__CURSOR"], int(entry["__REALTIME_TIMESTAMP"]) // 1_000_000, message))
+    return entries
+
+
+def journal_entry(event):
+    """The fields of a stored journal entry by name, each as bytes."""
+    return {field["name"]: bytes.fromhex(field["value"]) if field["kind"] == "bytes_hex"
+            else str(field["value"]).encode() for field in event["fields"]}
+
+
+def of_unit(event, unit):
+    """Whether a stored journal entry is of a process of `unit`."""
+    entry = journal_entry(event)
+    # Beside a message that the forwarder shortened, other fields of the journal can be left out.
+    name = entry.get("_SYSTEMD_UNIT", entry["service"] if "message_truncated" in entry else None)
+    return name == unit.encode()
+
+
+def longest_run(texts):
+    """The longest run in `texts` that JSON does not escape and a command argument can carry."""
+    runs = (run for text in texts for run in re.findall(r'[ !#-\[\]-~]{8,160}', text))
+    return max(runs, key=len, default="")
+
+
+def search(store, source, store_id, held, scratch):
+    """Whether a search for the text of one of `held` finds it with the same bytes."""
+    def message(event):
+        return [str(field["value"]) for field in event["fields"] if field["name"] == "message"]
+
+    texts = [(longest_run(message(json.loads(raw))), row, raw) for row, raw in held]
+    if not any(text for text, _, _ in texts):
+        # No message is long enough, so another part of a record serves.
+        texts = [(longest_run([raw.decode()]), row, raw) for row, raw in held]
+    literal, row, raw = max(texts, key=lambda choice: len(choice[0]))
+    if not literal:
+        cannot("no event compared holds a text to search for")
+    at = dt.datetime.fromisoformat(row["received_at"]).replace(microsecond=0)
+    found, _, _ = store.rows(source, at, at + dt.timedelta(seconds=1), 1000, literal)
+    same = [other for other in found if other["record_id"] == row["record_id"]]
+    equal = bool(same) and store.raw(store_id, same[0], os.path.join(scratch, "found")) == raw
+    result = "with the same bytes" if equal else "NOT FOUND or with other bytes"
+    print(f"search for a text of {len(literal)} bytes: {len(found)} found, the event chosen {result}")
+    return equal
+
+
+def on_time(store, source, newest, limit, scratch, text=None, unit=None):
+    """Whether the store holds an event as new as `newest`, the second of an event due by now."""
+    since = dt.datetime.fromtimestamp(newest, UTC)
+    rows, store_id, more = store.rows(source, since, dt.datetime.now(UTC) + dt.timedelta(seconds=1), limit, text)
+    for row in reversed(rows):
+        event = json.loads(store.raw(store_id, row, os.path.join(scratch, "newest")))
+        if event["event_time"] // 1000 >= newest and (unit is None or of_unit(event, unit)):
+            print(f"newest event due: {stamp(since)}, and the store holds one as new")
+            return True
+    if more:
+        cannot(f"the store holds more than {limit} events received since {stamp(since)}; raise --max-events")
+    print(f"newest event due: {stamp(since)}, and the store holds NONE as new")
+    return False
 
 
 def compare():
@@ -227,7 +326,9 @@ def compare():
     parser.add_argument("--cli", default="sparrow", help='the CLI, such as "sudo /usr/local/bin/sparrow"')
     parser.add_argument("--socket", required=True, help="the store's socket")
     parser.add_argument("--source", required=True)
-    parser.add_argument("--log", required=True, help="the producer's console log")
+    local_side = parser.add_mutually_exclusive_group(required=True)
+    local_side.add_argument("--log", help="the producer's console log")
+    local_side.add_argument("--unit", help="a system unit, by its full name")
     parser.add_argument("--from", dest="start", required=True, type=instant, help="the first second, RFC 3339")
     parser.add_argument("--minutes", type=int, default=10)
     parser.add_argument("--delay", type=int, default=2, help="the minutes an event can take to the store")
@@ -242,18 +343,84 @@ def compare():
 
     store = Store(options.cli, options.socket)
     began = time.monotonic()
-    rows, store_id, more = store.rows(options.source, start, end + delay, options.max_events)
+    # Every entry of the unit holds its name as JSON writes it, so this text leaves none out.
+    text = json.dumps(options.unit, ensure_ascii=False)[1:-1] if options.unit else None
+    rows, store_id, more = store.rows(options.source, start, end + delay, options.max_events, text)
     print(f"search: {len(rows)} events in {time.monotonic() - began:.1f} s, more held: {'yes' if more else 'no'}")
     with tempfile.TemporaryDirectory() as scratch:
-        events = [store.event(store_id, row, os.path.join(scratch, str(n))) for n, row in enumerate(rows)]
+        held = [(row, store.raw(store_id, row, os.path.join(scratch, "event"))) for row in rows]
+        return judge(options, store, store_id, held, more, text, start, end, delay, scratch)
+
+
+def judge(options, store, store_id, held, more, text, start, end, delay, scratch):
+    events = [json.loads(raw) for _, raw in held]
     if more:
         # Events received after the last one read can be earlier than it by the delay allowed.
-        end = min(end, dt.datetime.fromisoformat(rows[-1]["received_at"]).replace(microsecond=0) - delay)
+        end = min(end, dt.datetime.fromisoformat(held[-1][0]["received_at"]).replace(microsecond=0) - delay)
         if end <= start:
             cannot(f"the events read do not reach {options.delay} minutes past --from; raise --max-events")
 
+    if options.unit:
+        same = same_entries(options.unit, held, events, start, end)
+        due = f"--until=@{int((dt.datetime.now(UTC) - delay).timestamp())}"
+        seconds = [entry[1] for entry in journal("--lines=1", due, f"_SYSTEMD_UNIT={options.unit}")]
+    else:
+        same, seconds = same_lines(options.log, held, events, start, end)
+        due = (dt.datetime.now(UTC) - delay).timestamp()
+        seconds = [second for second in seconds if second <= due]
+    if not seconds and not held:
+        cannot("the log holds no event that is due")
+    if not seconds:
+        # Every event of the window is due by now, so each one the store holds is extra.
+        print("DIFFERENT")
+        return 1
+    if held:
+        same &= search(store, options.source, store_id, held, scratch)
+    same &= on_time(store, options.source, max(seconds), options.max_events, scratch, text, options.unit)
+    print("SAME" if same else "DIFFERENT")
+    return 0 if same else 1
+
+
+def same_entries(unit, held, events, start, end):
+    """Whether the store and the journal hold the same entries of `unit`. Leaves those in `held`."""
+    def within(second):
+        return start.timestamp() <= second < end.timestamp()
+
+    if not journal("--lines=1", f"--until=@{int(start.timestamp()) - 1}"):
+        cannot(f"the journal does not reach back to {stamp(start)}")
+    stored, others, shortened, kept = collections.Counter(), 0, 0, []
+    for pair, event in zip(held, events):
+        entry = journal_entry(event)
+        second = event["event_time"] // 1000
+        if not of_unit(event, unit):
+            others += 1
+        elif within(second):
+            kept.append(pair)
+            shortened += "message_truncated" in entry
+            stored[entry["journal_cursor"].decode(), second, entry.get("message", b"")] += 1
+    held[:] = kept
+    local = {entry for entry in
+             journal(f"--since=@{int(start.timestamp())}", f"--until=@{int(end.timestamp())}",
+                     f"_SYSTEMD_UNIT={unit}")
+             if within(entry[1])}
+    held_once = set(stored)
+    print(f"compared [{stamp(start)}, {stamp(end)}): stored {len(held_once)}, local {len(local)}, "
+          f"equal {len(held_once & local)}")
+    print(f"stored again: {stored.total() - len(held_once)} entries, each counted once; "
+          f"{others} events of other units name this one; {shortened} messages shortened by the forwarder")
+    for title, difference in (("only in the journal", local - held_once), ("only in the store", held_once - local)):
+        if difference:
+            print(f"{title}, or with another message: {len(difference)}, the first at "
+                  f"{stamp(dt.datetime.fromtimestamp(min(entry[1] for entry in difference), UTC))}")
+    return bool(stored) and held_once == local
+
+
+def same_lines(log, held, events, start, end):
+    """Whether the store and the console log hold the same lines, and the seconds of the log's lines.
+    Leaves the events compared in `held`."""
     stored, printed, repeats, sequences = collections.Counter(), 0, 0, collections.defaultdict(dict)
-    for event in events:
+    kept = []
+    for pair, event in zip(held, events):
         # A batch sent again after an uncertain answer is stored twice. Its events count once.
         first = sequences[event["client_instance"]].setdefault(event["sequence"], event)
         if first is not event and first == event:
@@ -263,8 +430,10 @@ def compare():
             if event["target"] == event["name"] == "stdio":
                 printed += 1
             else:
+                kept.append(pair)
                 stored[render(event)] += 1
-    local, untimed = log_lines(options.log, start, end)
+    held[:] = kept
+    local, untimed, seconds = log_lines(log, start, end)
     print(f"compared [{stamp(start)}, {stamp(end)}): stored {stored.total()}, local {local.total()}, "
           f"equal {(stored & local).total()}")
     for instance, numbers in sequences.items():
@@ -277,9 +446,7 @@ def compare():
             print(f"{title}: {difference.total()}")
             for at, line in list(difference)[:5]:
                 print("  ", f"{stamp(dt.datetime.fromtimestamp(at, UTC))}  {line}"[:240])
-    same = bool(stored) and stored == local
-    print("SAME" if same else "DIFFERENT")
-    return 0 if same else 1
+    return bool(stored) and stored == local, seconds
 
 
 def main():
