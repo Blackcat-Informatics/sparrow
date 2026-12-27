@@ -42,6 +42,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   JSON value of the record equals it, and takes several constraints that must hold on one record. A
   request identifier in a producer event is now found by its exact value; its place in the event
   differs, and a path was required.
+- An exact search for a decoded value decodes a record only when it holds the value, or an escape that
+  can spell a character of it. Each record with a backslash was decoded, so a search over all sources
+  took many times longer than one for the same value as `lexical`.
 - `keysList`, `valuesSearch`, `textSearch`, `sparqlQuery`, `sparqlExplain` and `correlate` are refused
   with `UNSUPPORTED` on an instance with a segment store. They read the database, which holds none
   of its records, and answered as if no record matched.

@@ -245,7 +245,7 @@ impl TailMatcher {
 
 /// Whether the raw bytes of a record leave room for the equality, so that a record without it is
 /// not decoded. A lexical value stands in the bytes as it is spelled. A decoded one does too,
-/// unless the record spells a character of it as an escape.
+/// unless the record spells a character of it as an escape ([`escapes_one_of`]).
 fn may_hold(field: &JsonPredicate, bytes: &[u8]) -> bool {
     let holds =
         |value: &str| value.is_empty() || crate::segment::find(bytes, value.as_bytes()).is_some();
@@ -253,7 +253,23 @@ fn may_hold(field: &JsonPredicate, bytes: &[u8]) -> bool {
         && field
             .decoded
             .as_deref()
-            .is_none_or(|value| holds(value) || bytes.contains(&b'\\'))
+            .is_none_or(|value| holds(value) || escapes_one_of(value, bytes))
+}
+
+/// Whether a JSON escape in `bytes` spells a character of `value`. A string with an escape that does
+/// not decode has no decoded value, so such an escape counts for none.
+fn escapes_one_of(value: &str, bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|byte| *byte == b'\\') {
+        rest = &rest[at..];
+        let consumed = match purrdf_lex::json_escape::decode_escape(rest) {
+            Ok((spelled, _)) if value.contains(spelled) => return true,
+            Ok((_, consumed)) => consumed,
+            Err(_) => 2,
+        };
+        rest = rest.get(consumed..).unwrap_or_default();
+    }
+    false
 }
 
 /// Whether any native occurrence of a complete projection satisfies the equality.
@@ -384,6 +400,52 @@ mod tests {
         assert!(passes(r#"{"outcome":"den\u0069ed"}"#));
         assert!(!passes(r#"{"outcome":"allowed"}"#));
         assert!(!passes(r#"{"result":"denied"}"#));
+    }
+
+    /// INVARIANT: a record that spells the wanted value with escapes is found, whichever escape it
+    /// uses. A record whose escapes spell only other characters is not decoded for it.
+    #[test]
+    fn a_value_is_found_behind_every_escape_and_other_escapes_cost_no_decoding() {
+        let wanted = |value: &str| JsonPredicate {
+            decoded: Some(value.into()),
+            ..JsonPredicate::default()
+        };
+        let (_dir, mut matcher) = matcher(TailFilter::default());
+        // Each escape that hides the value is the only one of its record that can.
+        for (value, record_text) in [
+            ("x\"y", r#"{"v":"x\"y"}"#),
+            ("x\\y", r#"{"v":"x\\y"}"#),
+            ("x/y", r#"{"v":"x\/y"}"#),
+            ("x\u{8}y", r#"{"v":"x\by"}"#),
+            ("x\u{c}y", r#"{"v":"x\fy"}"#),
+            ("x\ny", r#"{"v":"x\ny"}"#),
+            ("x\ry", r#"{"v":"x\ry"}"#),
+            ("x\ty", r#"{"v":"x\ty"}"#),
+            ("a-1", r#"{"v":"a\u002d1"}"#),
+            ("K-1", r#"{"v":"\u004B-1"}"#),
+            ("a-1", r#"{"t":"say \"x\"\n\\","v":"\u0061-1"}"#),
+            ("a-1", r#"{"t":"cut \ud83d","v":"\u0061-1"}"#),
+            ("caf\u{e9}", r#"{"v":"caf\u00e9"}"#),
+            ("id \u{1f600}", r#"{"v":"id \ud83d\ude00"}"#),
+        ] {
+            matcher.filter.fields = vec![wanted(value)];
+            let mut passes = |text: &str| {
+                matcher
+                    .matches(&record("app", Format::Jsonl, text))
+                    .expect("the record is evaluated")
+            };
+            assert!(passes(record_text), "{value:?} in {record_text}");
+            assert!(!passes(r#"{"v":"\u007a\n\"\/"}"#), "{value:?}");
+        }
+        for text in [
+            r#"{"v":"say \"x\"\r\n\tdone"}"#,
+            r#"{"v":"\u001b[32mINFO\u001b[0m"}"#,
+            r#"{"v":"C:\\u0061-1"}"#,
+            r#"{"v":"\ud83d\ude00"}"#,
+            r#"{"v":"\ud83d \q"}"#,
+        ] {
+            assert!(!may_hold(&wanted("a-1"), text.as_bytes()), "{text}");
+        }
     }
 
     /// INVARIANT: a text term selects a record that holds every analyzed token and never
