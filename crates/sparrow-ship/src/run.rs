@@ -6,7 +6,7 @@
 
 use crate::collector::{self, Collector};
 use crate::config::{Config, Source};
-use crate::cursor::{Checkpoints, Cursor, HeldLine};
+use crate::cursor::{Checkpoints, Cursor, FileId, HeldLine};
 use crate::pattern;
 use crate::sink::{Intake, Refusal};
 use crate::{Error, split};
@@ -257,13 +257,13 @@ fn ship_file(
     pass: &mut Pass,
 ) -> Result<(), Error> {
     let name = file_name(path);
-    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+    let (file, size) = (FileId::of(meta), meta.len());
     let finished = collector::for_rule(source.rule) == Collector::FinishedFile;
     let (start, truncated) = match checkpoints.cursor(&source.name, &name) {
-        Some(cursor) if cursor.dev == dev && cursor.ino == ino && cursor.offset <= size => {
+        Some(cursor) if cursor.file.matches(&file) && cursor.offset <= size => {
             (cursor.offset, false)
         }
-        Some(cursor) if cursor.dev == dev && cursor.ino == ino => (0, true),
+        Some(cursor) if cursor.file.matches(&file) => (0, true),
         _ => (0, false),
     };
     if truncated {
@@ -310,8 +310,7 @@ fn ship_file(
                 return Ok(());
             };
             let held = HeldLine {
-                dev,
-                ino,
+                file,
                 offset: start,
                 length,
             };
@@ -322,17 +321,13 @@ fn ship_file(
         debug_assert!(consumed <= window.len());
         for range in chunks {
             let (from, to) = (start + range.start as u64, start + range.end as u64);
-            let request_id = format!("{}:{dev}:{ino}:{from}-{to}", source.name);
+            let request_id = file.request_id(&source.name, from, to);
             match intake.ingest(&request_id, &source.name, &source.format, &window[range]) {
                 Ok(()) => accepted(
                     source,
                     checkpoints,
                     &name,
-                    Cursor {
-                        dev,
-                        ino,
-                        offset: to,
-                    },
+                    Cursor { file, offset: to },
                     to - from,
                     pass,
                 )?,
@@ -363,10 +358,10 @@ fn release_held(
     pass: &mut Pass,
 ) -> Result<(), Error> {
     let name = file_name(path);
-    let (dev, ino) = (meta.dev(), meta.ino());
+    let file = FileId::of(meta);
     let held: Vec<HeldLine> = checkpoints.held(&source.name, &name).to_vec();
     for line in held {
-        if line.dev != dev || line.ino != ino || line.length > config.max_chunk_bytes as u64 {
+        if !line.file.matches(&file) || line.length > config.max_chunk_bytes as u64 {
             continue;
         }
         if budget_spent(config, pass) {
@@ -379,7 +374,7 @@ fn release_held(
             continue;
         }
         let (from, to) = (line.offset, line.offset + line.length);
-        let request_id = format!("{}:{dev}:{ino}:{from}-{to}", source.name);
+        let request_id = file.request_id(&source.name, from, to);
         match intake.ingest(&request_id, &source.name, &source.format, &bytes) {
             Ok(()) => {
                 checkpoints.release(&source.name, &name, &line);
@@ -421,14 +416,13 @@ fn ship_document(
         source,
     };
     let meta = fs::metadata(path).map_err(io_error)?;
-    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let (file, len) = (FileId::of(&meta), meta.len());
     if len > config.max_chunk_bytes as u64 {
         // A document is one request, so one above the chunk bound is never sent. It is held in
         // place, as a record above the bound is, and the pass moves on.
         if checkpoints.held(&source.name, name).is_empty() {
             let held = HeldLine {
-                dev,
-                ino,
+                file,
                 offset: 0,
                 length: len,
             };
@@ -440,15 +434,7 @@ fn ship_document(
                 "a document is larger than the chunk bound; it is held in place and its file is kept"
             );
             checkpoints.hold(&source.name, name, held);
-            checkpoints.set(
-                &source.name,
-                name,
-                Cursor {
-                    dev,
-                    ino,
-                    offset: len,
-                },
-            );
+            checkpoints.set(&source.name, name, Cursor { file, offset: len });
             checkpoints.save()?;
         }
         return Ok(());
@@ -461,17 +447,13 @@ fn ship_document(
         // The file shrank since it was measured; the next pass reads it again.
         return Ok(());
     }
-    let request_id = format!("{}:{dev}:{ino}:0-{len}", source.name);
+    let request_id = file.request_id(&source.name, 0, len);
     match intake.ingest(&request_id, &source.name, &source.format, &body) {
         Ok(()) => accepted(
             source,
             checkpoints,
             name,
-            Cursor {
-                dev,
-                ino,
-                offset: len,
-            },
+            Cursor { file, offset: len },
             len,
             pass,
         ),
@@ -526,8 +508,7 @@ fn hold(
         &source.name,
         name,
         Cursor {
-            dev: held.dev,
-            ino: held.ino,
+            file: held.file,
             offset: next,
         },
     );
@@ -589,13 +570,10 @@ fn reap(source: &Source, path: &Path, checkpoints: &mut Checkpoints) -> Result<(
         Err(error) => return Err(io_error(error)),
     };
     let name = file_name(path);
+    let file = FileId::of(&meta);
     let cursor = match checkpoints.cursor(&source.name, &name) {
-        Some(cursor) if cursor.dev == meta.dev() && cursor.ino == meta.ino() => cursor,
-        _ if meta.len() == 0 => Cursor {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            offset: 0,
-        },
+        Some(cursor) if cursor.file.matches(&file) => cursor,
+        _ if meta.len() == 0 => Cursor { file, offset: 0 },
         _ => return Ok(()),
     };
     if cursor.offset != meta.len() || !checkpoints.held(&source.name, &name).is_empty() {
@@ -643,7 +621,7 @@ fn settle_aside(
     let Some(cursor) = checkpoints.cursor(&source.name, &aside) else {
         return restore(source, aside_path, &meta, name);
     };
-    if cursor.dev != meta.dev() || cursor.ino != meta.ino() {
+    if !cursor.file.matches(&FileId::of(&meta)) {
         tracing::warn!(source = %source.name, file = %aside, "a set-aside file changed identity; it is kept");
         return Ok(());
     }
@@ -705,7 +683,7 @@ fn file_name(path: &Path) -> String {
 mod tests {
     use super::{Pass, run_pass};
     use crate::config::Config;
-    use crate::cursor::Checkpoints;
+    use crate::cursor::{Checkpoints, Cursor, FileId};
     use crate::sink::{Intake, Refusal};
     use std::cell::RefCell;
     use std::io::Write;
@@ -928,6 +906,51 @@ mod tests {
         let shrunk = pass(&config, &intake, &mut checkpoints, 3);
         assert_eq!(shrunk.truncations, 1);
         assert_eq!(shrunk.chunks_sent, 0, "three bytes hold no complete record");
+    }
+
+    /// INVARIANT: a new file that was given the inode of a deleted one ships from its first byte,
+    /// under a request identity of its own, and is not counted as a truncation. A checkpoint
+    /// without a creation time, as an earlier release wrote it, still holds.
+    #[test]
+    fn a_reused_inode_is_a_new_file_and_an_earlier_checkpoint_still_holds() {
+        for (created_before, expected) in [(Some(1), b"one\ntwo\n".as_slice()), (None, b"two\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let source = dir.path().join("src");
+            std::fs::create_dir(&source).unwrap();
+            let file = source.join("events.jsonl");
+            std::fs::write(&file, b"one\ntwo\n").unwrap();
+            let mut id = FileId::of(&std::fs::metadata(&file).unwrap());
+            id.born = created_before
+                .map(|earlier| id.born.expect("this file system records creation times") - earlier);
+            let earlier_request = id.request_id("app", 0, 8);
+            let mut checkpoints = Checkpoints::load(&state).unwrap();
+            checkpoints.set(
+                "app",
+                "events.jsonl",
+                Cursor {
+                    file: id,
+                    offset: 4,
+                },
+            );
+            checkpoints.save().unwrap();
+            let mut checkpoints = Checkpoints::load(&state).unwrap();
+            let intake = Recorder::default();
+            let config = config(&source, &state, "daily", "jsonl", 0);
+            let pass = pass(&config, &intake, &mut checkpoints, 1);
+            assert_eq!(pass.truncations, 0);
+            let offered = intake.offered.borrow();
+            assert_eq!(
+                offered.first().map(|(_, bytes)| bytes.as_slice()),
+                Some(expected),
+                "{created_before:?}"
+            );
+            assert!(
+                offered
+                    .iter()
+                    .all(|(request, _)| *request != earlier_request)
+            );
+        }
     }
 
     /// INVARIANT: a settled file is read whole only after it has been quiet for its settle

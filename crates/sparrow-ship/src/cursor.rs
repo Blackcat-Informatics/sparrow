@@ -7,16 +7,71 @@
 use crate::Error;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::{File, Metadata};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-/// Where the shipper stopped in one file. The file identity is its device and inode, so a
-/// rotated file under the same name starts again at its first byte.
+/// Which file a name stood for. A file system gives the inode of a deleted file to a new one, so
+/// the time the file was created is part of the identity where the file system records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileId {
+    /// The device the file is on.
+    pub dev: u64,
+    /// The inode of the file.
+    pub ino: u64,
+    /// When the file was created, in nanoseconds since the Unix epoch. Absent on a file system
+    /// that does not record it, and in a checkpoint of a release that did not save it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<u64>,
+}
+
+impl FileId {
+    /// The identity of the file `meta` describes.
+    #[must_use]
+    pub fn of(meta: &Metadata) -> Self {
+        // TOML integers are signed, so a time past their range counts as unknown.
+        let born = meta
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|age| i64::try_from(age.as_nanos()).ok())
+            .map(i64::unsigned_abs);
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            born,
+        }
+    }
+
+    /// Whether both name the same file, for one name seen twice. Creation times are compared when
+    /// both are known.
+    #[must_use]
+    pub fn matches(&self, other: &Self) -> bool {
+        let created_apart = matches!((self.born, other.born), (Some(a), Some(b)) if a != b);
+        (self.dev, self.ino) == (other.dev, other.ino) && !created_apart
+    }
+
+    /// The request identity of bytes `from` to `to` of this file in `source`. The creation time
+    /// keeps a new file on a reused inode from repeating a request of the deleted one with other
+    /// bytes, which a store may refuse as a conflict on every pass.
+    #[must_use]
+    pub(crate) fn request_id(&self, source: &str, from: u64, to: u64) -> String {
+        let Self { dev, ino, born } = self;
+        match born {
+            Some(born) => format!("{source}:{dev}:{ino}:{born}:{from}-{to}"),
+            None => format!("{source}:{dev}:{ino}:{from}-{to}"),
+        }
+    }
+}
+
+/// Where the shipper stopped in one file. A new file under the same name starts at its first byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
-    /// The device the file was read on.
-    pub dev: u64,
-    /// The inode the file was read under.
-    pub ino: u64,
+    /// The file that was read.
+    #[serde(flatten)]
+    pub file: FileId,
     /// The first byte not yet accepted by intake.
     pub offset: u64,
 }
@@ -25,10 +80,9 @@ pub struct Cursor {
 /// chunk; the file keeps its bytes at `offset` for `length` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldLine {
-    /// The device the file was read on when the record was held.
-    pub dev: u64,
-    /// The inode the file was read under when the record was held.
-    pub ino: u64,
+    /// The file that was read when the record was held.
+    #[serde(flatten)]
+    pub file: FileId,
     /// The first byte of the record.
     pub offset: u64,
     /// The record's length in bytes, including its newline.
@@ -147,7 +201,9 @@ impl Checkpoints {
         }
     }
 
-    /// Persist every checkpoint, replacing the file atomically.
+    /// Persist every checkpoint, replacing the file atomically. The new file is on disk before
+    /// it takes the name, so a host crash leaves the earlier checkpoints or these, never an empty
+    /// file, which would send every retained file again.
     ///
     /// # Errors
     /// [`Error::State`] when the state directory or the file cannot be written.
@@ -159,10 +215,15 @@ impl Checkpoints {
         let path = self.state_dir.join(FILE);
         let temporary = self.state_dir.join(format!("{FILE}.tmp"));
         let text = toml::to_string(self).map_err(|error| Error::Config(error.to_string()))?;
-        std::fs::write(&temporary, text).map_err(|source| Error::State {
-            path: temporary.clone(),
-            source,
-        })?;
+        File::create(&temporary)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(|source| Error::State {
+                path: temporary.clone(),
+                source,
+            })?;
         std::fs::rename(&temporary, &path).map_err(|source| Error::State { path, source })
     }
 }

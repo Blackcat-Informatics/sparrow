@@ -2493,3 +2493,118 @@ fn a_segment_store_daemon_takes_the_shipped_records_and_holds_a_record_above_the
         contents
     );
 }
+
+/// INVARIANT: a source that keeps its completed files adds only new records to the store when a
+/// file grows, when rotation replaces it and when it is truncated and written again. A shipper
+/// that stops between the store's receipt and its checkpoint sends that one chunk again under
+/// the same request identity, and the store then holds it twice, as two receipts of that request.
+#[test]
+fn a_retained_source_adds_only_new_records_and_an_uncertain_chunk_is_two_receipts() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("store");
+    let socket = data.join("rpc.sock");
+    let (config, _segments) =
+        sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+    let archive = tempfile::tempdir_in("/dev/shm").unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("archive = {{ dir = {:?} }}\n{text}", archive.path()),
+    )
+    .unwrap();
+    let (_daemon, client) = local.block_on(&runtime, async {
+        let daemon = start(&config, &socket).await;
+        let client = sparrow_client::Client::connect_producer(&sparrow_client::Endpoint::Unix(
+            socket.clone(),
+        ))
+        .await
+        .unwrap();
+        (daemon, client)
+    });
+    let source = dir.path().join("logs");
+    std::fs::create_dir(&source).unwrap();
+    let state = dir.path().join("state");
+    let shipper = sparrow_ship::config::Config::parse(&format!(
+        "socket = {socket:?}\nstate_dir = {state:?}\nmax_chunk_bytes = 65536\nmax_chunk_lines = 100\nmax_pass_bytes = 1048576\n\
+         [[source]]\nname = \"retained\"\ndir = {source:?}\npattern = \"app.jsonl\"\nrule = \"settled\"\n\
+         format = \"jsonl\"\nsettle_seconds = 0\n"
+    ))
+    .unwrap();
+    let intake = sparrow_ship::daemon::DaemonIntake::new(&client, &local, &runtime);
+    // Each pass is a new shipper process: it knows only what the state directory holds.
+    let ship = || {
+        let mut checkpoints = sparrow_ship::cursor::Checkpoints::load(&state).unwrap();
+        let pass =
+            sparrow_ship::run_pass(&shipper, &intake, &mut checkpoints, 4_000_000_000).unwrap();
+        (pass.chunks_sent, pass.chunks_refused, pass.truncations)
+    };
+    let store = cli(&socket, &["status"])["store_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let held = || {
+        let page = cli(&socket, &["sources", &store, "--source", "retained"]);
+        page["rows"][0]["retained_records"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let append = |name: &str, text: &str| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(source.join(name))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    };
+
+    append("app.jsonl", "{\"n\":1}\n{\"n\":2}\n");
+    assert_eq!((ship(), held().as_str()), ((1, 0, 0), "2"));
+    append("app.jsonl", "{\"n\":3}\n");
+    assert_eq!((ship(), held().as_str()), ((1, 0, 0), "3"), "growth");
+    std::fs::rename(source.join("app.jsonl"), source.join("app-1.jsonl")).unwrap();
+    append("app.jsonl", "{\"n\":4}\n");
+    assert_eq!((ship(), held().as_str()), ((1, 0, 0), "4"), "rotation");
+    std::fs::write(source.join("app.jsonl"), "{}\n").unwrap();
+    assert_eq!((ship(), held().as_str()), ((1, 0, 1), "5"), "truncation");
+    assert_eq!((ship(), held().as_str()), ((0, 0, 0), "5"), "nothing new");
+
+    // The store accepts the chunk, and the shipper stops before its checkpoint is saved.
+    let saved = state.join("checkpoints.toml");
+    let before = std::fs::read(&saved).unwrap();
+    append("app.jsonl", "{\"n\":5}\n");
+    assert_eq!((ship(), held().as_str()), ((1, 0, 0), "6"));
+    std::fs::write(&saved, before).unwrap();
+    assert_eq!((ship(), held().as_str()), ((1, 0, 0), "7"), "sent again");
+    assert_eq!(
+        (ship(), held().as_str()),
+        ((0, 0, 0), "7"),
+        "sent once more"
+    );
+    let file = std::fs::metadata(source.join("app.jsonl")).unwrap();
+    let created = file
+        .created()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let request = format!("retained:{}:{}:{created}:3-11", file.dev(), file.ino());
+    let receipts = cli(&socket, &["payload", &store, "--request-id", &request]);
+    let receipts = receipts["segment_matches"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    for receipt in receipts {
+        assert_eq!(
+            receipt["records"],
+            purrdf_lex::json::Value::array(["{\"n\":5}\n"])
+        );
+    }
+}

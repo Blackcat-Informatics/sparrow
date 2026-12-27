@@ -685,23 +685,57 @@ stopped at the budget, the next one starts with the source that is due and wraps
 has more than the budget to ship does not keep the others waiting. `state_dir` keeps the name of that source.
 
 The shipper keeps one checkpoint per file in `state_dir`: the
-file's device, inode and the first byte the intake has not accepted. The checkpoint moves past a
+file's device, inode and creation time, and the first byte the intake has not accepted. The checkpoint moves past a
 chunk only after the intake accepts it, so a refused chunk is offered again on the next pass under
-the same request identity. A file replaced under the same name is a new file and is read from its
-first byte; a file that shrinks under its checkpoint is counted as a truncation and read again.
+the same request identity. The checkpoints reach the disk before they replace the earlier ones.
+
+What a change to a file ships, for a line format:
+
+| Change since the last pass | What ships |
+| --- | --- |
+| The file grew | The complete records after its checkpoint. |
+| Another file has the name, also one that was given the inode of the deleted file | The new file from its first byte. |
+| The file is shorter than its checkpoint | The file from its first byte, counted in `truncations`. |
+
+Limits:
+
+- A checkpoint holds for its file name. A file renamed to another name the pattern admits, as rotation from `app.log` to
+  `app.log.1` does under `app.log*`, ships again from its first byte. Use names that do not change, such as dated ones.
+- A file renamed to a name the pattern does not admit is no longer read, so records written after its last pass do not
+  ship.
+- A new file with the inode of a deleted one is recognized by its creation time. On a file system that records none, and
+  for a checkpoint an earlier release wrote, such a file under the same name passes for the old one.
+- A file truncated and then written past its checkpoint before the next pass looks like a file that grew. The records
+  below the checkpoint do not ship.
+
+**Uncertain retries.** A chunk is uncertain when the shipper stops, or its connection ends, after the store accepted the
+chunk and before the checkpoint is saved. The next pass sends that chunk again under the same request identity,
+`SOURCE:DEVICE:INODE:CREATED:FROM-TO`, where `CREATED` is the creation time in nanoseconds and is left out when it is not
+known. A segment store keeps both copies, so the records of that one chunk are there twice and `Status` counts them twice.
+The stop repeats no other chunk and loses none. `sparrow ENDPOINT payload STORE_ID --request-id ID` lists both receipts.
+Two matches with the same `payload_id` are a repeat, from an uncertain chunk or from a rename within the pattern. Two with
+different ones are a file that was truncated and written again or, where the creation time is not known, a new file on
+the inode of a deleted one. An earlier release sent no creation time, so a chunk that is uncertain across the upgrade is sent again
+under a new identity.
+
+**Host crash.** The segment store acknowledges a chunk before it syncs it, and the checkpoint is synced after each chunk.
+Records the store accepted after its last sync can therefore be lost in a host crash while the checkpoint is past them.
+They are not sent again. A crash can also bring back the checkpoints from before the last chunks, and those chunks are
+sent again. When a crash cuts the unsynced end off a log, the file can be shorter than its checkpoint: it then ships
+again from its first byte, or, when it grew past the checkpoint before the next pass, as the last limit states.
 
 `delete_acknowledged` is refused with `rule = "daily"`, whose newest file is still appended to.
 
 #### Deleting acknowledged files
 
-On the pass where a finished file's checkpoint names its device and inode and its offset equals the
+On the pass where a finished file's checkpoint names its identity and its offset equals the
 file's size, the shipper renames the file to `.reaping-NAME` in the same directory and moves its
 checkpoint with it. An empty file needs no checkpoint and is set aside the same way. No file is
 deleted on the pass that first sets it aside. While a `.reaping-NAME` exists, a new `NAME` waits.
 
 At the start of each source on a later pass, the shipper settles every set-aside file:
 
-- If its device, inode and size still match its checkpoint, it is deleted with its checkpoint, and
+- If its identity and size still match its checkpoint, it is deleted with its checkpoint, and
   the pass counts the delete in `files_deleted`.
 - If it has grown, its bytes past the checkpoint ship under its source once it is finished by the
   source's rule, and the checkpoint moves past each accepted chunk. It is deleted on a later pass by
