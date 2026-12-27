@@ -175,11 +175,19 @@ if [[ $(image_schema "$new") != "$(image_schema "$old_daemon")" ]]; then
     die "$new did not come up; $SPARROW_UNIT is stopped, because $old_daemon cannot open a store of a newer schema (RECOVERY.md, \"Rollback\")"
 fi
 
-# Within one schema the old image can take over.
-stop_unit
+# Within one schema the old image can take over, if it supports the segment files that the new one
+# wrote. A new daemon that runs without serving stays up when no other image can replace it.
+ran=$(unit_state)
 attempt refuse_unread_segments "$LIBEXEC/$old_daemon"
-((status == 0)) \
-    || die "$new did not come up; $SPARROW_UNIT is stopped, because $old_daemon does not support the segment files that $new wrote (RECOVERY.md, \"Rollback\")"
+[[ $status == 0 || $ran != active ]] \
+    || die "$new runs and does not serve yet; it stays, because $old_daemon does not support the segment files that $new wrote (RECOVERY.md, \"Rollback\")"
+stop_unit
+# The new daemon can have written its first segment until it stopped.
+((status != 0)) || attempt refuse_unread_segments "$LIBEXEC/$old_daemon"
+if ((status != 0)); then
+    [[ $ran != active ]] || "${SYSTEMCTL[@]}" start "$SPARROW_UNIT" || true
+    die "$new did not come up, and $old_daemon does not support the segment files that $new wrote; $SPARROW_UNIT is $(unit_state) on $new (RECOVERY.md, \"Rollback\")"
+fi
 attempt restore_links
 ((status == 0)) || die "$LINKS_FAILED"
 [[ -n $store ]] || die "$new did not come up; the links name $old_daemon again, and $SPARROW_UNIT stays stopped as before"

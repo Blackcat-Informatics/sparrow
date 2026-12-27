@@ -44,7 +44,8 @@ PY
 
 # KIND names a fault: crash and deaf (no ingest socket), mute (no status), late (answers status once
 # and then hangs), wait (runs and waits for space), other (another store), once (one start only),
-# readerwrites and readerfails (a segment of version 3 at the stop, or at a start that fails).
+# readerwrites, readerfails and readerdeaf (a segment of version 3 at the stop, at a start that
+# fails, or from a daemon that then takes no connection).
 # The stub reads the kind of the selected image from its last word and keeps the unit's state in files.
 cat > "$work/stub/systemctl" <<'STUB'
 #!/usr/bin/env bash
@@ -60,6 +61,7 @@ case $1 in
         [[ $kind != once || $(grep -c 'once$' "$WORK_STUB/calls") == 1 ]] || kind=crash
         case $kind in
             readerfails) cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"; echo failed > "$WORK_STUB/state"; exit 0 ;;
+            readerdeaf) cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"; python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" > /dev/null 2>&1 & ;;
             crash*) echo failed > "$WORK_STUB/state"; exit 0 ;;
             deaf* | wait*) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" > /dev/null 2>&1 & ;;
             *) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" bind > /dev/null 2>&1 & ;;
@@ -104,7 +106,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -159,6 +161,9 @@ begin readerwrites; expect "a newer segment written at the stop" 1 active schema
 [[ $(tail -n 1 "$work/out") == *'runs again'* ]] || fail "a newer segment written at the stop: the result is not named"
 rm -- "$work/segments/2.gts"
 begin good; expect "a failed image that left a newer segment" 1 inactive schema7-readerfails schema7-good --rev readerfails
+rm -- "$work/segments/2.gts"
+begin good; expect "a deaf image that left a newer segment" 1 active schema7-readerdeaf schema7-good --rev readerdeaf
+[[ $(grep -c '^stop' "$work/calls") == 1 ]] || fail "a deaf image that left a newer segment: the daemon was stopped"
 rm -r -- "$work/segments"
 begin good; expect "an image that waits" 1 active schema7-wait schema7-good --rev wait
 grep -q 'waiting to open the store: only 5 bytes free' "$work/out" || fail "an image that waits: the reason is not named"

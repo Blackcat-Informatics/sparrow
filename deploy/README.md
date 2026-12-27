@@ -492,7 +492,8 @@ its last line. The first row that matches applies:
 | `--rollback`, or a restart of the image that already ran | The unit as systemd holds it: the script does not switch again | 1 |
 | The new image has a higher schema, and its daemon runs without serving | The daemon runs: it can still be upgrading the store | 1 |
 | The new image has a higher schema, and its daemon ended | The unit is stopped, and the links name the new image | 1 |
-| The new image ended, and the old image does not support a segment file it wrote | The unit is stopped, and the links name the new image | 1 |
+| The old image does not support a segment file that the new image wrote, and the new daemon runs without serving | The new daemon runs, and the links name the new image | 1 |
+| The old image does not support a segment file that the new image wrote, and the new daemon ended | The unit is stopped, and the links name the new image | 1 |
 | The unit was stopped before the restart | The links name the old image, and the unit is stopped | 1 |
 | The old image serves again | The old image runs, and `.previous` names what it named before the switch | 3 |
 | The old image does not come up either | The unit is stopped, and the links name the old image | 1 |
@@ -507,10 +508,10 @@ refuse an image with a lower number than the current one. A format-changing upgr
 therefore has no undo: after the new image has opened the store, the way out is forward.
 The store's actual format is `store_format` in the daemon's status.
 
-Images of one schema can differ in the segment files they read. `start.sh` and `restart.sh`, with
-`--rollback` too, compare the registry version in the header of each file in `segment_store_path`
-with the versions that the image names in its usage line. They refuse an image that does not name
-one of them, and state the version. The running daemon stays as it is.
+Images of one schema can differ in the segment files they read. `start.sh`, `restart.sh` (with
+`--rollback` too) and `user-unit-upgrade.sh` compare the registry version in the header of each
+file in `segment_store_path` with the versions that the image names in its usage line. They refuse
+an image that does not name one of them, and state the version. The running daemon stays as it is.
 
 `sudo deploy/stop.sh` stops the service through the drain and reports what it
 still held.

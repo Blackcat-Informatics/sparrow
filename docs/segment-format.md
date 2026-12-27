@@ -340,8 +340,9 @@ the page key.
 
 - Compatibility: PurRDF GTS v2, stream profile. The writer emits registry version 3, which
   PurRDF emits from 5.1.3. The reader, the check at start and recovery accept a file of
-  registry version 3 and one of version 1, which PurRDF emits up to 5.1.2. No other header is
-  accepted. A store can hold files of both versions, and an old file keeps its header.
+  registry version 3 and one of version 1, which PurRDF emits up to 5.1.2. Recovery
+  accepts no other header. A store can hold files of both versions, and an old file keeps its
+  header.
 - An image that is compiled with PurRDF 5.1.2 or earlier does not support version 3. Observed on
   an image with 5.1.2: it opens a store with whole files of version 3 and reads their records. When
   the newest file is cut inside a write, it refuses to start, because its recovery accepts the

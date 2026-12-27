@@ -1174,8 +1174,7 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     for at in 0..bytes.len() {
         let cut = &bytes[..at];
         assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
-        std::fs::write(&path, cut).expect("the cut file is written");
-        let recovery = super::recover_pages(&path).expect("a cut file recovers");
+        let recovery = super::recover::inspect(cut).expect("a cut file recovers");
         assert_eq!(
             recovery.kept_bytes + recovery.dropped_bytes,
             u64::try_from(at).expect("a length"),

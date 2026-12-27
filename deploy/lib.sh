@@ -212,11 +212,15 @@ unread_segments() {
     [[ ! $usage =~ reads\ segment\ registry\ versions\ ([0-9\ ]+) ]] || reads=${BASH_REMATCH[1]}
     # shellcheck disable=SC2086  # each version is an argument
     python3 -I - "$dir" $reads <<'PY'
-import pathlib, sys
+import os, sys
 reads, found = {int(v) for v in sys.argv[2:]}, set()
-for path in pathlib.Path(sys.argv[1]).glob("*.gts"):
+try:
+    names = [name for name in os.listdir(sys.argv[1]) if name.endswith(".gts")]
+except FileNotFoundError:
+    names = []  # a store that has not started yet
+for name in names:
     try:
-        with path.open("rb") as file:
+        with open(os.path.join(sys.argv[1], name), "rb") as file:
             head = file.read(4)
     except FileNotFoundError:
         continue  # the running daemon retired it
