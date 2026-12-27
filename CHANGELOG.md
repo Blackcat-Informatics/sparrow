@@ -38,6 +38,17 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `recordsSearch` on a segment store takes a field constraint without a path, which holds when any
+  JSON value of the record equals it, and takes several constraints that must hold on one record. A
+  request identifier in a producer event is now found by its exact value; its place in the event
+  differs, and a path was required.
+- `keysList`, `valuesSearch`, `textSearch`, `sparqlQuery`, `sparqlExplain` and `correlate` are refused
+  with `UNSUPPORTED` on an instance with a segment store. They read the database, which holds none
+  of its records, and answered as if no record matched.
+- `recordsSearch`, `bytesRead` and `sequenceRead` read a segment that retention deleted from its
+  archived copy. A search reports the archive as covered (`local+archive`), and an archive that cannot
+  be read as a gap up to the newest local segment. It read no archive, and reported a gap only
+  before a configured `segment_retention_floor_ms`.
 - The answers of one search, and reads of single records, no longer read and check a whole segment
   file each time. The store keeps the rows of the segments read last, in at most 64 MiB, and reads
   only the frames of the pages an answer needs.

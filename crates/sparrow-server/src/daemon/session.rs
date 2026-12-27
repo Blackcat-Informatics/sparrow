@@ -214,8 +214,14 @@ impl Session {
         .with_watches(self.watches.clone())
         .with_syslog(syslog);
         if let Some(archive) = config.archive.as_ref() {
-            crate::rpc::ensure_archive_scope(&archive.dir, &self.store.store_id()?)?;
-            rpc = rpc.with_segment_archive_dir(archive.dir.clone());
+            let store_id = self.store.store_id()?;
+            crate::rpc::ensure_archive_scope(&archive.dir, &store_id)?;
+            if let Some(segments) = self.store.segment_store() {
+                segments.read_archive(
+                    archive.dir.join("segments").join(store_id),
+                    crate::archive::mount_check(archive.dir.clone()),
+                )?;
+            }
         }
         if let Some((_, socket)) = sockets.ingest {
             rpc = rpc.with_ingest_socket(socket.clone());

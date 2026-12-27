@@ -139,6 +139,20 @@ pub fn write_segment_server_config(
     (config, segments)
 }
 
+/// Name an archive directory that exists in the daemon configuration `config`. It is in `/dev/shm`,
+/// because the daemon refuses an archive on the device or the filesystem type of `/`. The archive
+/// is deleted when the returned directory is dropped.
+pub fn add_mounted_archive(config: &std::path::Path) -> tempfile::TempDir {
+    let archive = tempfile::tempdir_in("/dev/shm").unwrap();
+    let text = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        config,
+        format!("archive = {{ dir = {:?} }}\n{text}", archive.path()),
+    )
+    .unwrap();
+    archive
+}
+
 /// Give a daemon configuration the archive destination a writable `sparrowd` requires, unless it
 /// already names `[archive]` or selects query-only mode. The destination is a directory beside
 /// the configuration that does not exist, so the archive worker refuses every due segment and

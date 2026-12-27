@@ -231,8 +231,8 @@ impl Input {
     }
 }
 
-/// The segment route's archive coverage: the store read, the retention floor and, when the scope
-/// starts before the floor, the receipt interval no search covered. `null` on the database route,
+/// The segment route's archive coverage: whether the archive was read, the retention floor and,
+/// when a part of the scope was not searched, that receipt interval. `null` on the database route,
 /// which sets none.
 fn archive_coverage(found: wire::records_results::Reader<'_>) -> Result<Value> {
     if !found.has_archive_coverage() {

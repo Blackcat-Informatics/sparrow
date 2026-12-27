@@ -154,8 +154,8 @@ is `/mnt/xfs-2/sparrow/store-live/segments`: the configuration template sets it,
 AppArmor profile grant.
 `segment_retention_floor_ms` (an integer in Unix milliseconds, default 0, read only with
 `segment_store_path`) is the receipt time before which segment records were retired to the
-archive. A search that starts before it reports the interval before the floor as an
-unsearched gap.
+archive. A search that reads the archive ignores it. Without an archive to read, a search that
+starts before it reports the interval before the floor as an unsearched gap.
 
 #### Stamp the role
 

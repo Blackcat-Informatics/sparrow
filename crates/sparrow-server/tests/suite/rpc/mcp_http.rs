@@ -28,24 +28,7 @@ async fn loopback_http_mcp_discovers_and_searches_logs() {
                 .unwrap();
             assert_eq!(receipt.record_ids.len(), 1);
 
-            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
-                .arg(&socket)
-                .args(["mcp", "--http", "127.0.0.1:0"])
-                .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .admitted_spawn()
-                .unwrap();
-            let mut ready = String::new();
-            tokio::time::timeout(
-                HANG_GUARD,
-                BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
-            )
-            .await
-            .expect("the HTTP MCP adapter never named its address")
-            .unwrap();
-            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
-            let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
-                .strip_suffix("/mcp").unwrap().parse().unwrap();
+            let (mut child, address) = serve(&socket).await;
 
             let (status, headers, body) = exchange(
                 address,
@@ -146,6 +129,8 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
                 segments.display()
             ));
             std::fs::write(&config, text).unwrap();
+            // With an archive that the daemon can read, the answers are exact.
+            let _archive = sparrow_test_support::add_mounted_archive(&config);
             let _daemon = start(&config, &socket).await;
 
             let lines: Vec<String> = (0..60)
@@ -165,7 +150,12 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
             input.set_bytes(body.as_bytes());
             let response = request.send().promise.await.unwrap();
             let artifact = super::rpc_ok(response.get().unwrap().get_result().unwrap());
-            let store_id = artifact.get_store_id().unwrap().to_str().unwrap().to_owned();
+            let store_id = artifact
+                .get_store_id()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
             let sequence = match artifact.get_segment_receipt().unwrap().which().unwrap() {
                 wire::optional_segment_receipt::Value(value) => value.unwrap().get_sequence(),
                 wire::optional_segment_receipt::Absent(()) => panic!("no segment receipt"),
@@ -180,65 +170,77 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
                     .collect()
             };
 
-            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
-                .arg(&socket)
-                .args(["mcp", "--http", "127.0.0.1:0"])
-                .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .admitted_spawn()
-                .unwrap();
-            let mut ready = String::new();
-            tokio::time::timeout(
-                HANG_GUARD,
-                BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
-            )
-            .await
-            .expect("the HTTP MCP adapter never named its address")
-            .unwrap();
-            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
-            let address: SocketAddr = ready.trim().strip_prefix("http://").unwrap()
-                .strip_suffix("/mcp").unwrap().parse().unwrap();
-            let host = address.to_string();
-            let call = |tool: &'static str, arguments: String| {
-                let host = host.clone();
-                async move {
-                    let body = format!(
-                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
-                    );
-                    let (status, _, body) = exchange(address, "POST", &host, "MCP-Protocol-Version: 2025-11-25\r\n", &body).await;
-                    assert_eq!(status, 200);
-                    let response = decode(&body);
-                    assert_eq!(response["result"]["isError"].as_bool(), Some(false), "{response:?}");
-                    response["result"]["structuredContent"].clone()
-                }
-            };
+            let (mut child, address) = serve(&socket).await;
             let ids = |answer: &Value| -> Vec<String> {
-                answer["rows"].as_array().unwrap().iter()
+                answer["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
                     .map(|row| row["record_id"].as_str().unwrap().to_owned())
                     .collect()
             };
 
-            for (literal, limit, truncated) in [("id-7f3a9c", 100, false), ("disk error", 100, false), ("disk error", 3, true)] {
+            for (literal, limit, truncated) in [
+                ("id-7f3a9c", 100, false),
+                ("disk error", 100, false),
+                ("disk error", 3, true),
+            ] {
                 let limit_text = limit.to_string();
                 let cli = cli(
                     &socket,
-                    &["records", "--source", "agree", "--text", literal, "--limit", &limit_text],
+                    &[
+                        "records",
+                        "--source",
+                        "agree",
+                        "--text",
+                        literal,
+                        "--limit",
+                        &limit_text,
+                    ],
                 );
-                let mcp = call("records_search", format!(
-                    r#"{{"source":"agree","text":"{literal}","limit":{limit}}}"#
-                ))
+                let mcp = call(
+                    address,
+                    "records_search",
+                    &format!(r#"{{"source":"agree","text":"{literal}","limit":{limit}}}"#),
+                )
                 .await;
                 let want = expected(literal, limit);
                 assert_eq!(ids(&cli), want, "{literal} cli");
                 assert_eq!(ids(&mcp), want, "{literal} mcp");
                 for answer in [&cli, &mcp] {
-                    assert_eq!(answer["text"]["ranking"]["analyzer"].as_str(), Some("byte-literal"));
-                    assert_eq!(answer["text"]["ranking"]["terms"][0].as_str(), Some(literal));
-                    assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"), "{literal}");
-                    assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"), "{literal}");
-                    assert_eq!(answer["page"]["has_more"].as_bool(), Some(truncated), "{literal}");
-                    assert_eq!(answer["page"]["next_cursor"].is_null(), !truncated, "{literal}");
-                    assert_eq!(answer["qualified_records"].is_null(), truncated, "{literal}");
+                    assert_eq!(
+                        answer["text"]["ranking"]["analyzer"].as_str(),
+                        Some("byte-literal")
+                    );
+                    assert_eq!(
+                        answer["text"]["ranking"]["terms"][0].as_str(),
+                        Some(literal)
+                    );
+                    assert_eq!(
+                        answer["receipt"]["execution"].as_str(),
+                        Some("complete"),
+                        "{literal}"
+                    );
+                    assert_eq!(
+                        answer["receipt"]["certainty"].as_str(),
+                        Some("exact"),
+                        "{literal}"
+                    );
+                    assert_eq!(
+                        answer["page"]["has_more"].as_bool(),
+                        Some(truncated),
+                        "{literal}"
+                    );
+                    assert_eq!(
+                        answer["page"]["next_cursor"].is_null(),
+                        !truncated,
+                        "{literal}"
+                    );
+                    assert_eq!(
+                        answer["qualified_records"].is_null(),
+                        truncated,
+                        "{literal}"
+                    );
                 }
                 assert_eq!(cli["rows"], mcp["rows"]);
                 assert_eq!(cli["qualified_records"], mcp["qualified_records"]);
@@ -247,26 +249,93 @@ async fn cli_and_mcp_records_search_and_context_agree_with_the_exhaustive_scan_o
 
             let anchor = format!("segment:{sequence:020}:41");
             let side = |ordinals: std::ops::Range<usize>| -> Vec<String> {
-                ordinals.map(|ordinal| format!("segment:{sequence:020}:{ordinal}")).collect()
+                ordinals
+                    .map(|ordinal| format!("segment:{sequence:020}:{ordinal}"))
+                    .collect()
             };
-            let cli = cli(&socket, &["context", &store_id, &anchor, "--before", "2", "--after", "2", "--limit", "5"]);
+            let cli = cli(
+                &socket,
+                &[
+                    "context", &store_id, &anchor, "--before", "2", "--after", "2", "--limit", "5",
+                ],
+            );
             let mcp = call(
+                address,
                 "records_context",
-                format!(r#"{{"store_id":"{store_id}","id":"{anchor}","before":2,"after":2,"limit":5}}"#),
+                &format!(
+                    r#"{{"store_id":"{store_id}","id":"{anchor}","before":2,"after":2,"limit":5}}"#
+                ),
             )
             .await;
             for answer in [&cli, &mcp] {
-                assert_eq!(answer["anchor"]["record_id"].as_str(), Some(anchor.as_str()));
+                assert_eq!(
+                    answer["anchor"]["record_id"].as_str(),
+                    Some(anchor.as_str())
+                );
                 assert_eq!(ids(&answer["before"]), side(39..41));
                 assert_eq!(ids(&answer["after"]), side(42..44));
                 assert_eq!(answer["receipt"]["execution"].as_str(), Some("complete"));
             }
-            for key in ["anchor", "before", "after", "ordering", "continuity_unknown"] {
+            for key in [
+                "anchor",
+                "before",
+                "after",
+                "ordering",
+                "continuity_unknown",
+            ] {
                 assert_eq!(cli[key], mcp[key], "{key}");
             }
             child.kill().await.unwrap();
         })
         .await;
+}
+
+/// Start the HTTP MCP adapter of the daemon at `socket`, and return it with its address.
+async fn serve(socket: &std::path::Path) -> (tokio::process::Child, SocketAddr) {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
+        .arg(socket)
+        .args(["mcp", "--http", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .admitted_spawn()
+        .unwrap();
+    let mut ready = String::new();
+    tokio::time::timeout(
+        HANG_GUARD,
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
+    )
+    .await
+    .expect("the HTTP MCP adapter never named its address")
+    .unwrap();
+    assert!(
+        !ready.is_empty(),
+        "the HTTP MCP adapter ended before it named its address"
+    );
+    let address = ready
+        .trim()
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (child, address)
+}
+
+/// The answer of `tool` with `arguments`, a JSON object, from the adapter at `address`.
+async fn call(address: SocketAddr, tool: &str, arguments: &str) -> Value {
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+    );
+    let headers = "MCP-Protocol-Version: 2025-11-25\r\n";
+    let (status, _, body) = exchange(address, "POST", &address.to_string(), headers, &body).await;
+    assert_eq!(status, 200);
+    let response = decode(&body);
+    assert_eq!(
+        response["result"]["isError"].as_bool(),
+        Some(false),
+        "{response:?}"
+    );
+    response["result"]["structuredContent"].clone()
 }
 
 async fn exchange(
@@ -297,6 +366,130 @@ async fn exchange(
 
 fn decode(body: &str) -> Value {
     json::read_slice(body.as_bytes(), json::Limits::default()).unwrap()
+}
+
+/// Value: a request identifier is found in the records of two producers by its exact value, also
+/// when retention has moved the older record to the archive and the newer one arrived after that.
+/// Protects: the CLI and the MCP tool give the same rows, page cursor and coverage, a longer
+/// identifier that contains the value is no match, a cursor continues from the archived record to
+/// the local one, and an archive that is gone is reported as a gap in an incomplete answer.
+#[tokio::test(flavor = "current_thread")]
+async fn an_identifier_is_found_across_producers_and_a_moved_segment_by_the_cli_and_mcp() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let archive = sparrow_test_support::add_mounted_archive(&config);
+            let payload = dir.path().join("events.jsonl");
+            let ingest = |request: &str, source: &str, identifiers: &[&str]| {
+                let lines: String = identifiers
+                    .iter()
+                    .map(|value| {
+                        format!(
+                            "{{\"fields\":[{{\"name\":\"request_id\",\"value\":\"{value}\"}}]}}\n"
+                        )
+                    })
+                    .collect();
+                std::fs::write(&payload, lines).unwrap();
+                let file = payload.to_str().unwrap();
+                cli(&socket, &["ingest", request, source, "jsonl", file]);
+            };
+
+            let daemon = start(&config, &socket).await;
+            ingest("one", "gateway", &["req-99", "req-9"]);
+            let store = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            drop(daemon);
+            let archived = archive.path().join("segments").join(store);
+            let mut moved = Vec::new();
+            for entry in std::fs::read_dir(&segments).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .extension()
+                    .is_some_and(|kind| kind == "gts" || kind == "receipts")
+                {
+                    let name = path.file_name().unwrap().to_owned();
+                    std::fs::copy(&path, archived.join(&name)).unwrap();
+                    std::fs::remove_file(&path).unwrap();
+                    moved.push(name.into_string().unwrap());
+                }
+            }
+            assert_eq!(moved.len(), 2, "{moved:?}");
+
+            let _daemon = start(&config, &socket).await;
+            ingest("two", "worker", &["req-9", "xreq-9"]);
+            let (mut child, address) = serve(&socket).await;
+            let wanted = dir.path().join("wanted.json");
+            let fields = r#"[{"kind":"string","decoded":"req-9"}]"#;
+            std::fs::write(&wanted, fields).unwrap();
+            // Both front ends give the same answer, which is returned.
+            let find = async |cursor: Option<&str>| {
+                let mut args = vec!["records", "--where-file", wanted.to_str().unwrap()];
+                args.extend(["--page-size", "1"]);
+                args.extend(
+                    cursor
+                        .map(|cursor| ["--cursor", cursor])
+                        .into_iter()
+                        .flatten(),
+                );
+                let answer = cli(&socket, &args);
+                let resume = cursor
+                    .map(|cursor| format!(r#","cursor":"{cursor}""#))
+                    .unwrap_or_default();
+                let mcp = call(
+                    address,
+                    "records_search",
+                    &format!(r#"{{"fields":{fields},"page_size":1{resume}}}"#),
+                )
+                .await;
+                for part in ["rows", "archive_coverage"] {
+                    assert_eq!(answer[part], mcp[part], "{part}");
+                }
+                // The page also holds the time of the answer, which differs.
+                for part in ["has_more", "next_cursor"] {
+                    assert_eq!(answer["page"][part], mcp["page"][part], "{part}");
+                }
+                let certainty = &answer["receipt"]["certainty"];
+                assert_eq!(certainty, &mcp["receipt"]["certainty"]);
+                answer
+            };
+            let sources = |answer: &Value| -> Vec<String> {
+                let rows = answer["rows"].as_array().unwrap();
+                rows.iter()
+                    .map(|row| row["source"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+
+            let first = find(None).await;
+            assert_eq!(sources(&first), ["gateway"], "{first:?}");
+            let id = first["rows"][0]["record_id"].as_str().unwrap();
+            assert!(id.ends_with(":1"), "{id}");
+            assert_eq!(first["page"]["has_more"].as_bool(), Some(true));
+            let second = find(first["page"]["next_cursor"].as_str()).await;
+            assert_eq!(sources(&second), ["worker"], "{second:?}");
+            assert_eq!(second["page"]["has_more"].as_bool(), Some(false));
+            for answer in [&first, &second] {
+                let coverage = &answer["archive_coverage"];
+                assert_eq!(coverage["origin"].as_str(), Some("local+archive"));
+                assert!(coverage["gap"].is_null(), "{coverage:?}");
+                assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"));
+            }
+
+            std::fs::remove_dir_all(archive.path()).unwrap();
+            let partial = find(None).await;
+            assert_eq!(sources(&partial), ["worker"], "{partial:?}");
+            assert_eq!(partial["receipt"]["certainty"].as_str(), Some("incomplete"));
+            let coverage = &partial["archive_coverage"];
+            assert_eq!(coverage["origin"].as_str(), Some("local"));
+            assert!(coverage["gap"]["before"].as_str().is_some(), "{coverage:?}");
+            child.kill().await.unwrap();
+        })
+        .await;
 }
 
 /// One ingested line of the event-window fixture: the source time the profile reads from it
@@ -435,36 +628,10 @@ async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_t
             }
             drop(connection);
 
-            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow-rpc-fixture"))
-                .arg(&socket)
-                .args(["mcp", "--http", "127.0.0.1:0"])
-                .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .admitted_spawn()
-                .unwrap();
-            let mut ready = String::new();
-            tokio::time::timeout(
-                HANG_GUARD,
-                BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
-            )
-            .await
-            .expect("the HTTP MCP adapter never named its address")
-            .unwrap();
-            assert!(!ready.is_empty(), "the HTTP MCP adapter ended before it named its address");
-            let address: SocketAddr = ready
-                .trim()
-                .strip_prefix("http://")
-                .unwrap()
-                .strip_suffix("/mcp")
-                .unwrap()
-                .parse()
-                .unwrap();
-            let host = address.to_string();
+            let (mut child, address) = serve(&socket).await;
 
-            let windows: [Option<(&str, &str)>; 2] = [
-                None,
-                Some(("2026-03-01T10:25:00Z", "2026-03-01T10:35:00Z")),
-            ];
+            let windows: [Option<(&str, &str)>; 2] =
+                [None, Some(("2026-03-01T10:25:00Z", "2026-03-01T10:35:00Z"))];
             let literals = [
                 "disk error",
                 "repeated disk error",
@@ -490,7 +657,9 @@ async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_t
                         .map(|line| line.id.as_str())
                         .collect();
 
-                    let mut cli_args = vec!["records", "--source", "events", "--text", literal, "--limit", "100"];
+                    let mut cli_args = vec![
+                        "records", "--source", "events", "--text", literal, "--limit", "100",
+                    ];
                     if let Some((from, before)) = window {
                         cli_args.extend(["--event-from", from, "--event-before", before]);
                     }
@@ -505,21 +674,8 @@ async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_t
                             r#","event_from":"{from}","event_before":"{before}""#
                         ));
                     }
-                    let body = format!(
-                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"records_search","arguments":{{{arguments}}}}}}}"#
-                    );
-                    let (status, _, body) = exchange(
-                        address,
-                        "POST",
-                        &host,
-                        "MCP-Protocol-Version: 2025-11-25\r\n",
-                        &body,
-                    )
-                    .await;
-                    assert_eq!(status, 200);
-                    let response = decode(&body);
-                    assert_eq!(response["result"]["isError"].as_bool(), Some(false), "{response:?}");
-                    let mcp_answer = response["result"]["structuredContent"].clone();
+                    let mcp_answer =
+                        call(address, "records_search", &format!("{{{arguments}}}")).await;
 
                     let ids = |answer: &Value| -> Vec<String> {
                         answer["rows"]

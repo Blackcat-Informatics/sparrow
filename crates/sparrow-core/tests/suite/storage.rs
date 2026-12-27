@@ -25540,6 +25540,48 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         1
     );
 
+    // Producer events hold a field as a name and a value at a position that differs from event
+    // to event. A value without a path is found at each of them, and as a whole value only.
+    let events = [
+        r#"{"fields":[{"name":"request_id","value":"req-9"}]}"#,
+        r#"{"fields":[{"name":"n","value":"1"},{"name":"request_id","value":"req-9"}]}"#,
+        r#"{"fields":[{"name":"request_id","value":"req-99"}]}"#,
+        r#"{"fields":[{"name":"request_id","value":"req\u002d9"},{"name":"a","value":"try-2"}]}"#,
+        r#"{"req-9":"the member name is no value"}"#,
+    ];
+    let body: String = events.iter().map(|event| format!("{event}\n")).collect();
+    store
+        .ingest("search-4", "host-c", "jsonl", body.as_bytes(), 4)
+        .unwrap();
+    let values = |wanted: &[&str]| RecordQuery {
+        fields: wanted
+            .iter()
+            .map(|value| FieldConstraint {
+                predicate: JsonPredicate {
+                    decoded: Some((*value).into()),
+                    ..JsonPredicate::default()
+                },
+                ..FieldConstraint::default()
+            })
+            .collect(),
+        ..RecordQuery::default()
+    };
+    let ordinals = |wanted: &[&str]| -> Vec<u64> {
+        let found = store.segment_search(&all, &values(wanted)).unwrap();
+        found
+            .matches
+            .iter()
+            .map(|hit| {
+                let (_, ordinal) = sparrow_core::parse_segment_record_id(&hit.id).unwrap();
+                ordinal.get()
+            })
+            .collect()
+    };
+    let first = ordinals(&["req-99"])[0] - 2;
+    assert_eq!(ordinals(&["req-9"]), [first, first + 1, first + 3]);
+    assert_eq!(ordinals(&["req-9", "try-2"]), [first + 3]);
+    assert!(ordinals(&["req-99", "try-2"]).is_empty());
+
     // Every record of one flush shares its receipt time, so a window holding that
     // instant holds all of them and a half-open window ending at it holds none.
     let at = first_receipt.received_at_ms;
@@ -25585,7 +25627,31 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         .segment_search(&scope(1000, at, u64::MAX), &RecordQuery::default())
         .unwrap();
     assert_eq!(covered.gap, None);
+
+    // An archive that can be read leaves no gap, whatever the floor. One that cannot be read
+    // leaves the time before the newest local segment as a gap, whatever the floor.
+    let archive = tempfile::tempdir().unwrap();
+    let mounted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = std::sync::Arc::clone(&mounted);
+    let held = store.segment_store().unwrap();
+    held.read_archive(archive.path().to_owned(), move || {
+        let mounted = check.load(std::sync::atomic::Ordering::SeqCst);
+        mounted
+            .then_some(())
+            .ok_or_else(|| "not mounted".to_owned())
+    })
+    .unwrap();
+    let read = store.segment_search(&all, &text("disk error")).unwrap();
+    assert_eq!((read.archive_read, read.gap), (true, None));
+    assert_eq!(read.matches, common.matches);
     store.set_segment_retention_floor(0);
+    mounted.store(false, std::sync::atomic::Ordering::SeqCst);
+    let unread = store.segment_search(&all, &text("disk error")).unwrap();
+    assert_eq!(
+        (unread.archive_read, unread.gap),
+        (false, Some((0, sequence.get() + 1)))
+    );
+    assert_eq!(unread.matches, common.matches);
 
     let refused = RecordQuery {
         fields: vec![FieldConstraint::default(), FieldConstraint::default()],

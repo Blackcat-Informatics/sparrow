@@ -4,16 +4,16 @@
 //! The segment route's record search: a scan of the segments that meet the receipt interval,
 //! with the live tail's per-record filter and an exact byte literal, and no content index.
 //!
-//! The query's text is a byte literal verified as a substring within each record. At most
-//! one field constraint is applied, through [`TailFilter`]. Every other part of a record
-//! query that the scan cannot answer is refused, so a result is never narrower than asked.
+//! The query's text is a byte literal verified as a substring within each record. The field
+//! constraints are applied through [`TailFilter`]. Every other part of a record query that the
+//! scan cannot answer is refused, so a result is never narrower than asked.
 
 use std::ops::ControlFlow;
 
 use super::Store;
 use crate::{
     Error, JsonPredicate, QueryScope, QuerySelection, RecordQuery, TailFilter,
-    segment::{Ordinal, SegmentSequence, find},
+    segment::{ArchiveCoverage, Ordinal, SegmentSequence, find},
 };
 
 /// The record identity of a segment record: `segment:<sequence>:<ordinal>`, the sequence as
@@ -89,29 +89,35 @@ pub struct SegmentSearch {
     /// How the records in the receipt and source scope fared against the event interval, when
     /// the query has one.
     pub event: Option<EventWindow>,
-    /// The configured retention floor in Unix milliseconds: the receipt time before which
-    /// segment records were retired to the archive and are not searched.
+    /// The configured retention floor in Unix milliseconds: without an archive to read, the
+    /// receipt time before which segment records are not searched.
     pub floor_ms: u64,
+    /// Whether the segments that retention deleted locally were searched in the archive.
+    pub archive_read: bool,
     /// The receipt interval, half-open in Unix milliseconds, that the request asked for and
-    /// the scan did not cover because it lies before the floor.
+    /// the scan may not have covered: before the floor without an archive, and before the newest
+    /// local segment with an archive that could not be read.
     pub gap: Option<(u64, u64)>,
 }
 
 impl Store {
     /// Search the segment store of this instance by a scan of every segment that can hold a record
-    /// received in the scope's interval.
+    /// received in the scope's interval. A segment that retention deleted is read from its
+    /// archived copy, in its place in the order.
     ///
     /// The scope's receipt interval, exact source and source alternatives select records;
-    /// the query's text is an exact byte literal within one record, and at most one field
-    /// constraint without a parent binding must hold on the same record. At most the
+    /// the query's text is an exact byte literal within one record, and every field
+    /// constraint must hold on the same record. A constraint without a path holds when any
+    /// JSON value of the record equals it, so an identifier is found wherever a producer
+    /// writes it, and a longer text that contains it is not. At most the
     /// scope's limit of records is returned; the scan stops at the first match over it and
     /// reports the truncation.
     ///
     /// # Errors
     /// `INVALID_ARGUMENT` when no segment store is open on this instance, when the scope or
     /// query is invalid, and for each part the scan does not answer: a selection other than
-    /// the live store, diagnostic scope dimensions, `require_complete_index`, more than one
-    /// field constraint, a parent binding or path, and an empty text. Otherwise the segment store's error when a segment cannot be read.
+    /// the live store, diagnostic scope dimensions, `require_complete_index`, a parent
+    /// binding or path, and an empty text. Otherwise the segment store's error when a segment cannot be read.
     pub fn segment_search(
         &self,
         scope: &QueryScope,
@@ -160,9 +166,6 @@ impl Store {
         if scope.require_complete_index || query.require_complete_index {
             return refuse("require_complete_index");
         }
-        if query.fields.len() > 1 {
-            return refuse("more than one field constraint");
-        }
         if query
             .fields
             .iter()
@@ -186,12 +189,15 @@ impl Store {
                 })
             })
             .transpose()?;
-        let predicate: Option<JsonPredicate> =
-            query.fields.first().map(|field| field.predicate.clone());
-        let mut matcher = predicate
-            .map(|field| {
+        let fields: Vec<JsonPredicate> = query
+            .fields
+            .iter()
+            .map(|field| field.predicate.clone())
+            .collect();
+        let mut matcher = (!fields.is_empty())
+            .then(|| {
                 self.tail_matcher(TailFilter {
-                    field: Some(field),
+                    fields,
                     ..TailFilter::default()
                 })
             })
@@ -205,19 +211,18 @@ impl Store {
             visited: 0,
             literal: query.text.clone(),
             floor_ms: self.segment_floor_ms,
-            gap: {
-                let end = scope.received_before.min(self.segment_floor_ms);
-                (scope.received_from < end).then_some((scope.received_from, end))
-            },
+            archive_read: false,
+            gap: None,
         };
         let mut failure = None;
         let mut profiles: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         let received = scope.received_from..scope.received_before;
         let selects = |source: &str| scope.matches_source(source);
-        segments.scan_located(
+        let coverage = segments.scan_located(
             resume,
             &received,
+            &segments.archive_access(),
             selects,
             || cancellation.checkpoint(),
             |sequence, record, source_time_ns| {
@@ -295,10 +300,23 @@ impl Store {
                 ControlFlow::Continue(())
             },
         )?;
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(search),
+        if let Some(error) = failure {
+            return Err(error);
         }
+        let unread_before = match coverage {
+            ArchiveCoverage::Read => {
+                search.archive_read = true;
+                0
+            }
+            ArchiveCoverage::NotConfigured => self.segment_floor_ms,
+            ArchiveCoverage::Unread { before_ms, reason } => {
+                tracing::warn!(%reason, before_ms, "a segment search did not read the archive");
+                before_ms.max(self.segment_floor_ms)
+            }
+        };
+        let end = scope.received_before.min(unread_before);
+        search.gap = (scope.received_from < end).then_some((scope.received_from, end));
+        Ok(search)
     }
 
     /// Read `length` bytes of the segment record `id` names, from `offset` within the record.
@@ -308,7 +326,7 @@ impl Store {
     /// # Errors
     /// `INVALID_ARGUMENT` when no segment store is open on this instance, when `id` is not a
     /// [`segment_record_id`] and when the range is outside the record; `NOT_FOUND` when the
-    /// store holds no such segment or the segment holds no such record; otherwise the
+    /// store and its archive hold no such segment or the segment holds no such record; otherwise the
     /// segment store's error when the segment cannot be read.
     pub fn segment_bytes(&self, id: &str, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
         let segments = self.segments.as_ref().ok_or_else(|| {

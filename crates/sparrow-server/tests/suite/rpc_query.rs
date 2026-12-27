@@ -2907,6 +2907,7 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                     text.push_str("segment_retention_floor_ms = 1000\n");
                 }
                 std::fs::write(&config, text).unwrap();
+                let _archive = sparrow_test_support::add_mounted_archive(&config);
                 let _daemon = start(&config, &socket).await;
                 let connection = connect(&socket).await.unwrap();
                 let client = connection.client.clone();
@@ -2951,24 +2952,24 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                         results.get_receipt().unwrap().get_execution().unwrap(),
                         wire::Execution::Complete
                     ));
-                    // The scope starts at 0 and the floor is 1000: the first thousand
-                    // milliseconds are reported as a gap and the answer as incomplete.
+                    // The scope starts at 0 and the floor is 1000. The archive that holds the
+                    // records before the floor was read, so there is no gap.
                     let coverage = results.get_archive_coverage().unwrap();
-                    assert_eq!(coverage.get_origin().unwrap().to_str().unwrap(), "local");
+                    assert_eq!(
+                        coverage.get_origin().unwrap().to_str().unwrap(),
+                        "local+archive"
+                    );
                     assert_eq!(coverage.get_floor().unwrap().get_unix_millis(), 1000);
-                    assert!(coverage.get_gap());
-                    assert_eq!(coverage.get_gap_from().unwrap().get_unix_millis(), 0);
-                    assert_eq!(coverage.get_gap_before().unwrap().get_unix_millis(), 1000);
+                    assert!(!coverage.get_gap());
                     assert!(matches!(
                         results.get_receipt().unwrap().get_certainty().unwrap(),
-                        wire::Certainty::Incomplete
+                        wire::Certainty::Exact
                     ));
                     let cut = search(&client, "needle-1", 1, (1000, None)).await;
                     let cut = rpc_ok(cut.get().unwrap().get_result().unwrap());
                     assert_eq!(cut.get_rows().unwrap().len(), 1);
-                    // The page is full and another record matches. The scope starts at the
-                    // floor, so nothing but the cut could make the answer incomplete: the
-                    // page is complete and exact, and the counts past it are unknown.
+                    // The page is full and another record matches. There is no gap, so nothing
+                    // but the cut could make the answer incomplete: the page is complete and exact, and the counts past it are unknown.
                     let receipt = cut.get_receipt().unwrap();
                     assert!(matches!(
                         receipt.get_execution().unwrap(),

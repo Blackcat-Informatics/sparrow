@@ -106,7 +106,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub segment_store_path: Option<PathBuf>,
     /// Receipt time in Unix milliseconds before which segment records were retired to the
-    /// archive. A search that starts before it reports the interval as an unsearched gap.
+    /// archive. A search that does not read the archive and starts before it reports the interval
+    /// as an unsearched gap.
     /// Read only with `segment_store_path`; zero states that nothing was retired.
     #[serde(default)]
     pub segment_retention_floor_ms: u64,

@@ -323,15 +323,8 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
             let socket = data.join("rpc.sock");
             let (config, _segments) =
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
-            // An archive must be on another device than `/`, which the temporary directory need
-            // not be. Startup creates the store's scope in it.
-            let archive = tempfile::tempdir_in("/dev/shm").unwrap();
-            let text = std::fs::read_to_string(&config).unwrap();
-            std::fs::write(
-                &config,
-                format!("archive = {{ dir = {:?} }}\n{text}", archive.path()),
-            )
-            .unwrap();
+            // Startup creates the store's scope in the archive.
+            let _archive = sparrow_test_support::add_mounted_archive(&config);
             let _daemon = start(&config, &socket).await;
             let store = cli(&socket, &["status"])["store_id"]
                 .as_str()
@@ -379,8 +372,9 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
 }
 
 /// INVARIANT: records accepted through the segment route, which leave no database row, are
-/// counted by the source listing and by status, for each source and in total. The artifact listing
-/// refuses and does not read as an empty store.
+/// counted by the source listing and by status, for each source and in total. The reads that see
+/// only database rows refuse and do not read as an empty store, and an exact field value finds
+/// its records.
 #[tokio::test(flavor = "current_thread")]
 async fn a_segment_store_counts_the_records_it_holds() {
     tokio::task::LocalSet::new()
@@ -436,6 +430,50 @@ async fn a_segment_store_counts_the_records_it_holds() {
             let refusal = cli_failure(socket.to_str().unwrap(), &["artifacts", store]);
             assert!(refusal.contains("UNSUPPORTED"), "{refusal}");
             assert!(refusal.contains("recordsSearch"), "{refusal}");
+            let graph = dir.path().join("graph.json");
+            let layers = r#"{"metadata":true,"content":false,"diagnostic":false}"#;
+            let request = format!(
+                r#"{{"store_id":"{store}","query":"SELECT ?s WHERE {{ ?s ?p ?o }} LIMIT 1","layers":{layers}}}"#
+            );
+            std::fs::write(&graph, request).unwrap();
+            let graph = graph.to_str().unwrap();
+            let related = dir.path().join("related.json");
+            let selector = r#"{"kind":"diagnostic","dimension":"trace_id","value":"shared"}"#;
+            let request = format!(
+                r#"{{"store_id":"{store}","selector":{selector},"relation":"shared_trace_id"}}"#
+            );
+            std::fs::write(&related, request).unwrap();
+            for read in [
+                &["keys"][..],
+                &["values"],
+                &["text", "held"],
+                &["sparql", graph],
+                &["sparql-explain", graph],
+                &["correlate", related.to_str().unwrap()],
+            ] {
+                let refusal = cli_failure(socket.to_str().unwrap(), read);
+                assert!(refusal.contains("UNSUPPORTED"), "{read:?}: {refusal}");
+                assert!(refusal.contains("recordsSearch"), "{read:?}: {refusal}");
+            }
+
+            let events = concat!(
+                r#"{"fields":[{"name":"request_id","value":"req-9"}]}"#,
+                "\n",
+                r#"{"fields":[{"name":"n","value":"1"},{"name":"request_id","value":"req-99"}]}"#,
+                "\n",
+            );
+            std::fs::write(&payload, events).unwrap();
+            let file = payload.to_str().unwrap();
+            cli(&socket, &["ingest", "four", "events", "jsonl", file]);
+            let wanted = dir.path().join("wanted.json");
+            std::fs::write(&wanted, r#"[{"decoded":"req-9"}]"#).unwrap();
+            let found = cli(
+                &socket,
+                &["records", "--where-file", wanted.to_str().unwrap()],
+            );
+            let rows = found["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{found:?}");
+            assert_eq!(rows[0]["source"].as_str(), Some("events"), "{found:?}");
         })
         .await;
 }

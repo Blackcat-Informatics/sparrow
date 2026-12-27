@@ -917,10 +917,11 @@ struct RecordsResults {
   # on the database route. A reader that does not know this field sees no coverage.
   archiveCoverage @11 :ArchiveCoverage;
 }
-# Schema 77: `origin` names the store the rows were read from, "local" for the scratch
-# segment store. `floor` is the receipt time before which segment records were retired to the
-# archive and are not searched; 0 when none is configured. When the scope starts before the
-# floor, `gap` is true and [gapFrom, gapBefore) is the receipt interval no search covered.
+# Schema 77: `origin` is "local" when the segment store was searched alone, and "local+archive"
+# when the segments that retention deleted were searched in the archive too. `floor` is the
+# configured receipt time before which segment records were retired to the archive; 0 when none is
+# configured. When `gap` is true, records received in [gapFrom, gapBefore) can be missing, because
+# their segments were not read.
 struct ArchiveCoverage {
   origin @0 :Text; floor @1 :Instant; gap @2 :Bool; gapFrom @3 :Instant; gapBefore @4 :Instant;
 }
@@ -1330,7 +1331,7 @@ struct SequenceReadPage {
 # floor is `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info`, `debug` or a digit 0 to
 # 7; a record passes at that level or a more severe one on its diagnostic severity. `text` is
 # analyzed by the store's analyzer and a record must hold every token. `field` is one JSON
-# field equality: a path with an exact lexical or decoded value.
+# field equality: an exact lexical or decoded value, at a path or at any place in the record.
 struct OptionalJsonPredicate { union { absent @0 :Void; value @1 :JsonPredicate; } }
 struct TailFilter {
   source @0 :OptionalText; host @1 :List(Text); severityFloor @2 :OptionalText;
