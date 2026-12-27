@@ -16,6 +16,10 @@ forms. The date of such a line comes from the next event line, or from the last 
 so give the file the producer writes and not a later copy. The time from the line to that one must
 be less than 23 hours 59 minutes.
 
+A producer sends a batch again when the answer to it is uncertain, and the store then holds it twice.
+An event with the process, sequence number and content of one already read is counted as stored
+again and compared once.
+
 An event must reach the store within --delay minutes. After an outage of the store, give the time
 its delivery can take: a later event shows as missing from the store.
 
@@ -248,9 +252,13 @@ def compare():
         if end <= start:
             cannot(f"the events read do not reach {options.delay} minutes past --from; raise --max-events")
 
-    stored, printed, sequences = collections.Counter(), 0, collections.defaultdict(list)
+    stored, printed, repeats, sequences = collections.Counter(), 0, 0, collections.defaultdict(dict)
     for event in events:
-        sequences[event["client_instance"]].append(event["sequence"])
+        # A batch sent again after an uncertain answer is stored twice. Its events count once.
+        first = sequences[event["client_instance"]].setdefault(event["sequence"], event)
+        if first is not event and first == event:
+            repeats += 1
+            continue
         if event["kind"] == "log" and start.timestamp() * 1000 <= event["event_time"] < end.timestamp() * 1000:
             if event["target"] == event["name"] == "stdio":
                 printed += 1
@@ -260,8 +268,9 @@ def compare():
     print(f"compared [{stamp(start)}, {stamp(end)}): stored {stored.total()}, local {local.total()}, "
           f"equal {(stored & local).total()}")
     for instance, numbers in sequences.items():
-        missing = max(numbers) - min(numbers) + 1 - len(set(numbers))
+        missing = max(numbers) - min(numbers) + 1 - len(numbers)
         print(f"process {instance[:8]}: sequence {min(numbers)} to {max(numbers)}, missing between {missing}")
+    print(f"stored again after a retry: {repeats} events, each counted once")
     print(f"not compared: {printed} stored events of printed text, {untimed.total()} lines without a time in the log")
     for title, difference in (("only in the log", local - stored), ("only in the store", stored - local)):
         if difference:
