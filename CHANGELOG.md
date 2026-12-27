@@ -213,6 +213,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- `tools/compare-source.py` compares an event once when the store holds it twice after a retry, and
+  states the number of such events. It reported them as a difference and exited 1.
 - An archive segment of many records no longer exhausts its read's byte ceiling and
   halves. Each dictionary term read is charged by its own length rather than the
   store's largest term, which had charged up to 64 KiB for every term. The source
