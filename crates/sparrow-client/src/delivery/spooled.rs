@@ -766,12 +766,13 @@ pub(super) async fn deliver(shared: &Shared) -> Result<(), Error> {
             if connection.is_none() || discovered_at.elapsed() >= Duration::from_secs(60) {
                 drop(connection.take());
                 connection = Some(
-                    Client::open(
-                        &shared.config.endpoint,
-                        shared.config.expect.as_ref(),
-                        crate::receipt::Contract::Producer,
-                    )
-                    .await?,
+                    backoff
+                        .answer(Client::open(
+                            &shared.config.endpoint,
+                            shared.config.expect.as_ref(),
+                            crate::receipt::Contract::Producer,
+                        ))
+                        .await?,
                 );
                 discovered_at = Instant::now();
             }
@@ -799,20 +800,17 @@ pub(super) async fn deliver(shared: &Shared) -> Result<(), Error> {
                 prepared
             };
             shared.intake_room.notify_waiters();
-            let receipt = client
-                .submit_events(
+            let receipt = backoff
+                .answer(client.submit_events(
                     &prepared.batch,
                     Durability::Durable,
                     Some(prepared.deadline),
-                )
+                ))
                 .await?;
             certified = Some((prepared, receipt));
             Ok::<_, Error>(())
         };
-        let result = tokio::select! { _=shared.abort_wake.notified()=>return Ok(()), result=tokio::time::timeout(backoff.answer_limit,attempt)=> result.unwrap_or_else(|_| {
-            backoff.unanswered();
-            Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut,"sealed event RPC timed out")))
-        }) };
+        let result = tokio::select! { _=shared.abort_wake.notified()=>return Ok(()), result=attempt=>result };
         match result {
             Ok(()) => {
                 ready_since = None;

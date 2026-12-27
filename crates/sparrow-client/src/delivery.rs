@@ -40,9 +40,9 @@ pub struct DeliveryConfig {
     pub batch_bytes: usize,
     /// Maximum intended batching delay before starting delivery.
     pub flush_interval: Duration,
-    /// Deadline for one attempt, from the connection to the durable answer. After an attempt
-    /// that ran out of time, the next one gets twice the time, at most 60 s. An accepted batch
-    /// restarts it here.
+    /// Time the daemon has to accept a connection, and again to answer a batch. The producer's own
+    /// disk work is no part of it. After an attempt that ran out of time, the next one gets twice
+    /// the time, at most 60 s. An accepted batch restarts it here.
     pub rpc_timeout: Duration,
     /// Delay before the first retry of the same immutable pending batch. Each further
     /// failed attempt doubles the delay up to [`Self::retry_max_interval`]; an accepted
@@ -2158,7 +2158,7 @@ struct Backoff {
     max: Duration,
     next: Duration,
     initial_answer_limit: Duration,
-    /// The time the next attempt gets, from its connection to the answer.
+    /// The time the daemon gets for its next answer.
     answer_limit: Duration,
 }
 impl Backoff {
@@ -2170,6 +2170,22 @@ impl Backoff {
             initial_answer_limit: config.rpc_timeout,
             answer_limit: config.rpc_timeout,
         }
+    }
+    /// Wait for the daemon in one `exchange`, no longer than the limit. Only the exchange counts:
+    /// a batch that leaves after other work used up the time is stored, never confirmed and sent
+    /// again.
+    async fn answer<T>(
+        &mut self,
+        exchange: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        if let Ok(result) = tokio::time::timeout(self.answer_limit, exchange).await {
+            return result;
+        }
+        self.unanswered();
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "producer RPC deadline elapsed; delivery unknown; retry immutable pending batch",
+        )))
     }
     /// An attempt ran out of time: the next one gets twice the time.
     /// The daemon can store each attempt and still answer too late, so repeats with the same limit
@@ -2265,12 +2281,13 @@ async fn run(shared: &Shared) -> Result<(), Error> {
                         return Err(error);
                     }
                     if connection.is_none() {
-                        let client = Client::open(
-                            &shared.config.endpoint,
-                            shared.config.expect.as_ref(),
-                            crate::receipt::Contract::Producer,
-                        )
-                        .await?;
+                        let client = backoff
+                            .answer(Client::open(
+                                &shared.config.endpoint,
+                                shared.config.expect.as_ref(),
+                                crate::receipt::Contract::Producer,
+                            ))
+                            .await?;
                         let bound = shared.bind_store(&client.discovery().store_id);
                         if matches!(&bound, Err(Error::Domain { code, .. }) if code == STORE_MISMATCH)
                         {
@@ -2290,8 +2307,8 @@ async fn run(shared: &Shared) -> Result<(), Error> {
                         crate::quarantine::Original::Submitted
                     );
                     may_have_sent = true;
-                    let receipt = match client
-                        .events_with_durability(&batch, Durability::Durable)
+                    let receipt = match backoff
+                        .answer(client.events_with_durability(&batch, Durability::Durable))
                         .await
                     {
                         Err(error @ Error::InvalidArgument(_)) => {
@@ -2325,13 +2342,7 @@ async fn run(shared: &Shared) -> Result<(), Error> {
                 };
                 let result = tokio::select! {
                     _ = shared.abort_wake.notified() => return Ok(()),
-                    result = tokio::time::timeout(backoff.answer_limit, attempt) => match result {
-                        Ok(result) => result,
-                        Err(_) => {
-                            backoff.unanswered();
-                            Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "producer RPC deadline elapsed; delivery unknown; retry immutable pending batch")))
-                        }
-                    },
+                    result = attempt => result,
                 };
                 match result {
                     Ok(receipt) => {
