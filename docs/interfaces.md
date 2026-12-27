@@ -2651,7 +2651,8 @@ certainty and the receipts. The wire page shows it as `certain`, `atMost` or `un
 and never as `complete`. A cancelled query fails with `CANCELLED`, and one whose read
 lease ends fails with `RESULT_EXPIRED`; neither has an outcome or a partial answer. The
 governor receipt lists eight resources. The native ceiling on live bytes is not among them,
-because Sparrow sets none: the read evidence states the live bytes and their limit. UPDATE is
+because Sparrow sets none: the read evidence states the live bytes, and the limits of the page
+state their ceiling. UPDATE is
 refused by native read preparation; federation is disabled. These are core
 integration surfaces. Schema 51 exposes the same native read through typed
 `Sparrow.sparqlQuery`, CLI `sparrow ENDPOINT sparql REQUEST.json`, and MCP

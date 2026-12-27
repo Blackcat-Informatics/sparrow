@@ -41,7 +41,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   only the frames of the pages an answer needs.
 - Sparrow compiles with PurRDF 5.1.4, and its lock holds that version. From 5.1.3 a query that a ceiling
   stops comes back from PurRDF as an incomplete answer and no longer as an error. Sparrow gives it
-  the same stopped form as before, never a complete one.
+  the same stopped form as before, never a complete one. A ceiling on intermediate cells can stop a
+  UNION before its later arms start, and the partial answer of a stopped UNION can hold more rows.
 - **Stored format:** new segment files have the GTS header of registry version 3, which PurRDF writes
   from 5.1.3. Sparrow reads, checks and recovers files of version 1 and of version 3. An image with
   PurRDF 5.1.2 or earlier does not support version 3: it refuses to start when a crash has cut the
