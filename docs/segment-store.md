@@ -166,6 +166,8 @@ sparrow SOCKET records --where-file wanted.json --received-from FROM --received-
 - The value matches a whole JSON string, in every source. Only a record that is JSON can match; for
   other text use `--text`. A longer identifier that contains it does
   not match. Add `--source` for one producer.
+- `decoded` also finds a value that a record spells with escapes. `lexical` in its place, without
+  quotes in the value, compares the spelling in the record.
 - A second entry in the file must hold on the same record, such as the attempt identifier.
 - `--received-from` and `--received-before` select by the time the store received the record, so a
   late record needs a later end. `--event-from` and `--event-before` select by the time the producer
