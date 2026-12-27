@@ -536,9 +536,14 @@ The command compares the entries whose field `_SYSTEMD_UNIT` is that unit, by th
 message of the journal. An entry of another unit that quotes the name does not count. The account
 that runs the command must be able to read the system journal. The output holds no message text.
 
+These entries make the command exit 1, because the store does not hold them as the journal does: one
+whose message the forwarder shortened, one with more than one `MESSAGE` field, and one the forwarder
+leaves out, such as an entry of an excluded unit or one that is too large. The output counts the
+shortened ones.
+
 Two checks follow each comparison. The command searches for the text of one compared event, and the
-event must be found with the same bytes. The newest stored event must be at most `--delay` minutes
-older than the newest one in the log.
+event must be found with the same bytes. The store must hold an event as new as the newest one in the
+log that is at least `--delay` minutes old.
 
 ## Recovery qualification
 
