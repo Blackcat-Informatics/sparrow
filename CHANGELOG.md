@@ -47,6 +47,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 - Sparrow uses thin-rust for BLAKE3, hexadecimal encoding and decoding,
   length framing, TCP secret buffers, and deterministic test data.
+- The dependency lock updates Tokio to 1.55.1 and replaces yanked releases of Serde and
+  `pin-project-lite`.
 
 - A new client gets its discovery from a daemon in which ordinary work holds every operation permit.
   Discovery waited for such a permit, so a client could time out before its first answer. It now has
@@ -68,7 +70,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - The answers of one search, and reads of single records, no longer read and check a whole segment
   file each time. The store keeps the rows of the segments read last, in at most 64 MiB, and reads
   only the frames of the pages an answer needs.
-- Sparrow compiles with PurRDF 5.1.4, and its lock holds that version. From 5.1.3 a query that a ceiling
+- Sparrow uses PurRDF 5.1.5, which fixes queries that merge graphs with FROM and retains EXISTS
+  preparations through evaluation. From 5.1.3 a query that a ceiling
   stops comes back from PurRDF as an incomplete answer and no longer as an error. Sparrow gives it
   the same stopped form as before, never a complete one. A ceiling on intermediate cells can stop a
   UNION before its later arms start, and the partial answer of a stopped UNION can hold more rows.
