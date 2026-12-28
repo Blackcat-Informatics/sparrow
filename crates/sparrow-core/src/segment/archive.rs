@@ -58,7 +58,7 @@ impl SegmentStore {
         let mut retention = Ok(());
         let mut retain = |retired: &mut Vec<SegmentSequence>| {
             if retention.is_ok() {
-                match self.retain() {
+                match self.retain(root) {
                     Ok(deleted) => retired.extend(deleted),
                     Err(error) => retention = Err(error),
                 }
@@ -82,6 +82,20 @@ impl SegmentStore {
             }
         }
         retention.map(|()| pass)
+    }
+}
+
+/// Whether the archive directory `root` holds a file of `bytes` bytes under the name of `sequence`.
+///
+/// # Errors
+/// Fails when `root` is not a directory or the file cannot be examined, so an archive that went
+/// away is not taken for one without the copy.
+pub(super) fn holds(root: &Path, sequence: SegmentSequence, bytes: u64) -> Result<bool, Error> {
+    let path = root.join(sequence.file_name());
+    match fs::metadata(&path) {
+        Ok(found) => Ok(found.is_file() && found.len() == bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && root.is_dir() => Ok(false),
+        Err(error) => Err(io_error(&path, &error)),
     }
 }
 

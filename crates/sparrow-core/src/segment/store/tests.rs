@@ -1314,6 +1314,17 @@ fn retention_config() -> StoreConfig {
     }
 }
 
+/// Run retention against an archive that holds a copy of every segment file in `dir`.
+fn retain(store: &SegmentStore, dir: &Path) -> Result<Vec<SegmentSequence>, Error> {
+    let archive = tempfile::tempdir().expect("an archive");
+    for name in entries(dir) {
+        if dir.join(&name).is_file() {
+            fs::copy(dir.join(&name), archive.path().join(&name)).expect("a copy");
+        }
+    }
+    store.retain(archive.path())
+}
+
 /// The length of a segment file in `dir`.
 fn file_len(dir: &Path, sequence: SegmentSequence) -> u64 {
     fs::metadata(dir.join(sequence.file_name()))
@@ -1354,11 +1365,18 @@ fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
         .expect("marked");
 
     fixture.clock.set(T0 + 59_999);
-    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(
+        retain(&fixture.store, fixture.dir.path())
+            .expect("retains")
+            .is_empty()
+    );
     assert!(path.exists());
 
     fixture.clock.set(T0 + 60_000);
-    assert_eq!(fixture.store.retain().expect("retains"), vec![older]);
+    assert_eq!(
+        retain(&fixture.store, fixture.dir.path()).expect("retains"),
+        vec![older]
+    );
     assert!(!path.exists());
     assert_eq!(fixture.store.catalog_bytes(), file_len(dir, newer));
 }
@@ -1413,7 +1431,7 @@ fn retention_over_the_byte_budget_deletes_the_oldest_archived_segment_and_keeps_
         faulty_create(&plan),
     )
     .expect("the store reopens under the budget");
-    assert_eq!(store.retain().expect("retains"), vec![oldest]);
+    assert_eq!(retain(&store, tmp.path()).expect("retains"), vec![oldest]);
     assert!(!tmp.path().join(oldest.file_name()).exists());
     assert!(tmp.path().join(unarchived.file_name()).exists());
     assert!(tmp.path().join(highest.file_name()).exists());
@@ -1478,7 +1496,7 @@ fn intake_goes_on_past_the_byte_budget_while_segments_are_archived() {
             .store
             .record_archive_copy(sequence, copy)
             .expect("marked");
-        fixture.store.retain().expect("retains");
+        retain(&fixture.store, fixture.dir.path()).expect("retains");
         assert!(fixture.store.catalog_bytes() <= budget);
     }
     assert!(stored > 2 * budget, "the test did not pass the budget");
@@ -1522,7 +1540,10 @@ fn a_flush_past_the_byte_budget_is_refused_as_pressure_until_retention_returns_b
         .record_archive_copy(older, copy)
         .expect("marked");
     fixture.clock.set(T0 + 60_000);
-    assert_eq!(fixture.store.retain().expect("retains"), vec![older]);
+    assert_eq!(
+        retain(&fixture.store, fixture.dir.path()).expect("retains"),
+        vec![older]
+    );
     fixture
         .store
         .appender()
@@ -1544,7 +1565,11 @@ fn retention_keeps_a_segment_that_is_pinned_unarchived_mismatched_or_unexpired()
     let path = dir.join(sequence.file_name());
     fixture.clock.set(T0 + 60_000);
 
-    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(
+        retain(&fixture.store, fixture.dir.path())
+            .expect("retains")
+            .is_empty()
+    );
 
     let copy = |length| ArchiveCopy {
         bytes: length,
@@ -1554,19 +1579,31 @@ fn retention_keeps_a_segment_that_is_pinned_unarchived_mismatched_or_unexpired()
         .store
         .record_archive_copy(sequence, copy(bytes + 1))
         .expect("marked");
-    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(
+        retain(&fixture.store, fixture.dir.path())
+            .expect("retains")
+            .is_empty()
+    );
 
     fixture
         .store
         .record_archive_copy(sequence, copy(bytes))
         .expect("marked");
     fixture.store.pin(sequence).expect("pinned");
-    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(
+        retain(&fixture.store, fixture.dir.path())
+            .expect("retains")
+            .is_empty()
+    );
     assert!(path.exists());
 
     fixture.store.unpin(sequence).expect("unpinned");
     fixture.clock.set(T0 + 59_999);
-    assert!(fixture.store.retain().expect("retains").is_empty());
+    assert!(
+        retain(&fixture.store, fixture.dir.path())
+            .expect("retains")
+            .is_empty()
+    );
     assert!(path.exists());
 
     let error = fixture
@@ -1602,9 +1639,9 @@ fn the_catalogue_survives_a_restart_with_its_marks_and_receipt_range() {
     let store = SegmentStore::open(dir.path(), retention_config(), TestClock::at(T0 + 60_000))
         .expect("reopens");
     assert_eq!(store.catalog_bytes(), bytes + file_len(dir.path(), newer));
-    assert!(store.retain().expect("retains").is_empty());
+    assert!(retain(&store, dir.path()).expect("retains").is_empty());
     store.unpin(sequence).expect("unpinned");
-    assert_eq!(store.retain().expect("retains"), vec![sequence]);
+    assert_eq!(retain(&store, dir.path()).expect("retains"), vec![sequence]);
     store.shutdown().expect("the store shuts down");
 }
 
@@ -1636,7 +1673,7 @@ fn retention_never_deletes_or_marks_the_open_segment() {
     store
         .record_archive_copy(older, copy.clone())
         .expect("marked");
-    assert_eq!(store.retain().expect("retains"), vec![older]);
+    assert_eq!(retain(&store, dir.path()).expect("retains"), vec![older]);
     assert_eq!(store.record_count(), 2, "a deleted segment is not counted");
     assert!(dir.path().join(newer.file_name()).exists());
     assert!(dir.path().join(open.file_name()).exists());
@@ -1759,7 +1796,10 @@ fn the_highest_closed_segment_is_kept_when_it_is_expired_and_archived() {
     }
 
     fixture.clock.set(T0 + 60_000);
-    assert_eq!(fixture.store.retain().expect("retains"), vec![older]);
+    assert_eq!(
+        retain(&fixture.store, fixture.dir.path()).expect("retains"),
+        vec![older]
+    );
     assert!(dir.join(newer.file_name()).exists());
     assert_eq!(fixture.store.catalog_bytes(), file_len(dir, newer));
 }
@@ -2233,6 +2273,64 @@ fn an_archive_pass_copies_a_closed_segment_and_retires_it_once_expired() {
         .expect("the pass runs");
     assert_eq!(expired.retired, vec![older]);
     assert!(!dir.join(older.file_name()).exists());
+}
+
+/// INVARIANT: retention deletes no segment whose copy the archive no longer holds at its name and
+/// length, whatever the state file records. The pass copies the segment again and deletes the
+/// local file only after that.
+#[test]
+fn a_segment_whose_archive_copy_is_gone_stays_and_is_copied_again() {
+    for damage in ["gone", "short"] {
+        let fixture = Fixture::new(retention_config());
+        let (older, _) = two_closed_segments(&fixture);
+        let local = fixture.dir.path().join(older.file_name());
+        let archive = tempfile::tempdir().expect("archive dir");
+        let copy = archive.path().join(older.file_name());
+        let pass = || fixture.store.archive_pass(archive.path());
+        assert_eq!(pass().expect("the first pass").copied, 2);
+        let whole = fs::read(&copy).expect("the copy");
+        if damage == "gone" {
+            fs::remove_file(&copy).expect("the copy is removed");
+        } else {
+            fs::write(&copy, &whole[..whole.len() - 1]).expect("the copy is cut");
+        }
+
+        fixture.clock.set(T0 + 60_000);
+        let next = pass().expect("the pass runs");
+        if damage == "gone" {
+            assert_eq!((next.copied, next.retired), (1, vec![older]));
+            assert_eq!(fs::read(&copy).expect("the new copy"), whole);
+        } else {
+            // Another file under the name is a conflict, which no pass overwrites.
+            assert_eq!((next.conflicts, next.retired), (1, vec![]));
+            assert!(local.exists());
+        }
+    }
+}
+
+/// INVARIANT: a segment expires by its oldest record. One that also holds a younger record goes
+/// whole, and the archive then holds both.
+#[test]
+fn a_segment_expires_when_its_oldest_record_does() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..retention_config()
+    });
+    let older = seq(&fixture.append(&["old"]).expect("appended"));
+    fixture.clock.set(T0 + 30_000);
+    assert_eq!(seq(&fixture.append(&["young"]).expect("appended")), older);
+    let newer = seq(&fixture.append(&["c", "d"]).expect("appended"));
+    let dir = fixture.dir.path();
+    wait_for_catalog(&fixture.store, file_len(dir, older) + file_len(dir, newer));
+    let archive = tempfile::tempdir().expect("archive dir");
+    let retired = |at| {
+        fixture.clock.set(at);
+        let pass = fixture.store.archive_pass(archive.path());
+        pass.expect("the pass runs").retired
+    };
+    assert_eq!(retired(T0 + 59_999), vec![]);
+    assert_eq!(retired(T0 + 60_000), vec![older]);
+    assert_eq!(stored(archive.path(), older), ["old", "young"]);
 }
 
 /// INVARIANT: an archive pass whose root is not a directory, as an unmounted share is not,

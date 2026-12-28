@@ -28,7 +28,7 @@ mod tail;
 #[cfg(test)]
 mod tests;
 
-use super::receipts;
+use super::{archive, receipts};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -114,7 +114,7 @@ pub struct StoreConfig {
     /// The most bytes of records one flush takes from the queue, unless one request
     /// holds more.
     pub flush_bytes: usize,
-    /// How long a closed segment is kept after its greatest receipt time, once it is
+    /// How long a closed segment is kept after its least receipt time, once it is
     /// archived and unpinned. Retention deletes it whole after that.
     pub retention: Duration,
     /// The most bytes the closed and open segments may hold together, header included. A
@@ -610,19 +610,48 @@ impl SegmentStore {
     /// Delete each closed segment that is unpinned, archived at its current length and
     /// expired by the store's clock, whole. When the closed segments would leave less room in
     /// the byte budget than two full segments need, the oldest unpinned archived segments go
-    /// before they expire, so archived segments do not stop intake while this runs. Returns the sequences deleted.
+    /// before they expire, so archived segments do not stop intake while this runs. Returns the
+    /// sequences deleted.
     ///
-    /// A segment is expired when its greatest receipt time plus the configured
-    /// retention is not after the clock's reading. The open segment is never a
-    /// candidate.
+    /// Each segment's copy is looked for in `root`, the archive directory of the store, by its
+    /// name and length before the local file is deleted. A segment whose copy is gone or has
+    /// another length stays, and loses its archive mark, so the next pass copies it again.
+    ///
+    /// A segment is expired when its least receipt time plus the configured retention is
+    /// not after the clock's reading. The open segment is never a candidate.
     ///
     /// # Errors
-    /// Fails when a file cannot be deleted or the directory or state cannot be synced.
-    /// The deletions made before the failure stay made.
-    pub fn retain(&self) -> Result<Vec<SegmentSequence>, Error> {
+    /// Fails when `root` cannot be read, and then deletes nothing; and when a file cannot be
+    /// deleted or the directory or state cannot be synced. The deletions made before that
+    /// failure stay made.
+    pub fn retain(&self, root: &Path) -> Result<Vec<SegmentSequence>, Error> {
         let now = self.clock.now_ms();
-        self.lock_catalog()
-            .retain(now, self.retention_ms, self.keep_bytes)
+        loop {
+            let candidates = self
+                .lock_catalog()
+                .retirable(now, self.retention_ms, self.keep_bytes);
+            // The archive can be slow to answer, and a roll takes the catalogue's lock, so the
+            // lock is not held here.
+            let mut seen = Vec::with_capacity(candidates.len());
+            let mut gone = Vec::new();
+            for (sequence, bytes) in candidates {
+                if archive::holds(root, sequence, bytes)? {
+                    seen.push(sequence);
+                } else {
+                    gone.push(sequence);
+                }
+            }
+            if gone.is_empty() {
+                return self.lock_catalog().retire(&seen);
+            }
+            tracing::warn!(
+                segments = gone.len(),
+                first = %gone[0],
+                "archive copies are gone; their segments stay local and are copied again"
+            );
+            // Each turn drops at least one mark, so the loop ends.
+            self.lock_catalog().forget_archive_copies(&gone)?;
+        }
     }
 
     /// The sum of the file lengths of the closed segments. With the open segment they are held

@@ -375,8 +375,14 @@ sequence still yields a higher sequence.
 
 - `retain` deletes a closed segment whole when all of these hold: it is unpinned; it has
   an archive mark whose length equals the file's current length; and it is expired. A
-  segment is expired when its greatest receipt time plus the retention (section 10) is
-  not after the clock's reading. A segment with no record is expired.
+  segment is expired when its least receipt time plus the retention (section 10) is
+  not after the clock's reading. Its younger records go with it and are read from the archive.
+  A segment with no record is expired.
+- Before it deletes a file, `retain` looks for the copy in the archive directory by its name and
+  length. A segment whose copy is gone or has another length stays and loses its archive mark, so
+  the pass copies it again or reports the conflict. When the archive directory does not answer,
+  `retain` fails and deletes nothing. It does not hold the catalogue lock while it looks, so a slow
+  archive does not hold intake at a roll; a segment pinned in that time is kept.
 - `retain` also makes room for intake. When the closed segments hold more than the byte budget
   less the file length of two full segments (section 10), it deletes the oldest unpinned archived
   segments, expired or not, until they do not. A small budget gives up at most a quarter in place
@@ -611,7 +617,7 @@ each start of the daemon, so a zero says nothing about the segments written befo
 | records in a segment | 4,194,304 |
 | file length of a segment | 256 MiB |
 | age of a segment | 1 hour |
-| retention of a closed segment after its greatest receipt time | 30 days |
+| retention of a closed segment after its least receipt time | 30 days |
 | sync interval | 2 seconds |
 | requests in the queue | 256 |
 | record bytes in the queue | 64 MiB |
