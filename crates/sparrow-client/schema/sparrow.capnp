@@ -349,6 +349,9 @@ struct Status {
   # daemon started. Null on an instance without a segment store. A reader that does not know this
   # field sees no change.
   receiptFailures @72 :ReceiptFailureStatus;
+  # Additive: the error answers since the process started, one row for each operation, code and
+  # retryable flag that occurred. A store reopen in the same process keeps them. A reader that does not know this field sees no change.
+  refusals @73 :List(OperationRefusals);
 }
 # What a store is for, fixed at creation from the `instance_role` configuration key. A sender
 # that must refuse the live store reads it from `Discovery`. `unspecified` is a store with no
@@ -434,6 +437,8 @@ struct AdmissionStatus {
   publicTcpConnections @8 :TcpConnectionStatus;
   # The permits in use now: who holds each, by its call site, and for how long.
   holders @9 :List(AdmissionHolder);
+  # Additive: discoveries that waited for a place, with the wait limit of a writer.
+  discoveryWait @10 :WaitStatus;
 }
 # A full tail generation registry never refuses a file. A file tailed without a stored
 # checkpoint is read again from its start after a restart, so its `records` and `bytes` are at
@@ -1361,6 +1366,9 @@ struct TailStarted { storeId @0 :Text; follow @1 :TailFollow; }
 # Follows since the daemon started: how many run now, and the records they lost, counted as the
 # store drops them, including those a follow ended without taking as a gap.
 struct TailFollowStatus { active @0 :UInt32; droppedRecords @1 :UInt64; }
+# `operation` is the method name in snake case, `code` the error code of the answer. `retryable` is the
+# flag the answer carried.
+struct OperationRefusals { operation @0 :Text; code @1 :Text; retryable @2 :Bool; count @3 :UInt64; }
 # `unrecorded` is an upper bound: a failed write counts each batch in it. The other fields describe
 # the latest failure and are empty or zero while the count is zero. `lastCause` is `no_sidecar`,
 # `encoding` or `write`; `lastAt` is in Unix milliseconds.

@@ -158,6 +158,8 @@ pub struct Rpc {
     archive: crate::archive::ArchiveStatus,
     /// The live tail follows, shared by every connection and reported by `status`.
     tail: crate::live_tail::Follows,
+    /// The error answers by operation and code, shared by every connection.
+    refusals: crate::refusals::Refusals,
 }
 
 /// The exception a reserved, removed method returns. Its schema method has no result to carry a code.
@@ -324,12 +326,24 @@ impl Rpc {
             ingest_socket: None,
             admin: None,
             tail: crate::live_tail::Follows::default(),
+            refusals: crate::refusals::Refusals::default(),
         }
     }
 
     /// The store's one free-space floor, which the accept loop observes.
     pub(crate) fn store_floor(&self) -> &sparrow_core::SpaceFloor {
         self.store.space_floor()
+    }
+
+    /// Count the error answers in `refusals`, the table of the process.
+    pub(crate) fn with_refusals(mut self, refusals: crate::refusals::Refusals) -> Self {
+        self.refusals = refusals;
+        self
+    }
+
+    /// The error answers by operation and code.
+    pub(crate) fn refusals(&self) -> &crate::refusals::Refusals {
+        &self.refusals
     }
 
     /// The store whose free space and segments the accept loop warns of.
@@ -801,6 +815,20 @@ impl Rpc {
         operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
     ) -> impl std::future::Future<Output = Result<T, Error>> + '_ {
         self.diagnostic_at(std::panic::Location::caller(), operation)
+    }
+
+    /// Run fresh discovery on its own places, so ordinary work that holds every operation permit
+    /// does not keep a new client from its first answer.
+    #[track_caller]
+    fn discovery<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Store, u64) -> Result<T, Error> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T, Error>> + '_ {
+        let site = std::panic::Location::caller();
+        async move {
+            let permit = self.admission.discovery(site).await?;
+            self.run(permit, site, operation).await
+        }
     }
 
     async fn diagnostic_at<T: Send + 'static>(
@@ -1358,6 +1386,7 @@ pub(crate) fn failure<T: capnp::traits::Owned + 'static>(
     output: wire::result::Builder<'_, T>,
     error: &Error,
 ) {
+    crate::refusals::count(error.code, error.is_retryable());
     let mut out = output.init_error();
     out.set_code(error.code);
     out.set_message(&error.message);
@@ -3778,7 +3807,7 @@ impl wire::sparrow::Server for Rpc {
     ) -> capnp::Result<()> {
         let paused = self.pause.paused();
         let discovered = self
-            .work(|store, now| {
+            .discovery(|store, now| {
                 Ok((
                     store.properties()?,
                     store.durability_status()?,
@@ -3962,6 +3991,15 @@ impl wire::sparrow::Server for Rpc {
                 crate::transport::encode_lease_limits(out.reborrow().init_connection_lease());
                 self.pause.encode(out.reborrow().init_floor_pause());
                 self.tail.encode(out.reborrow().init_tail_follow());
+                let refused = self.refusals.snapshot();
+                let mut rows = out.reborrow().init_refusals(refused.len() as u32);
+                for (index, (row, count)) in refused.into_iter().enumerate() {
+                    let mut out = rows.reborrow().get(index as u32);
+                    out.set_operation(row.operation);
+                    out.set_code(row.code);
+                    out.set_retryable(row.retryable);
+                    out.set_count(count);
+                }
                 if let Some(segments) = self.store.segment_store() {
                     encode_receipt_failures(
                         out.reborrow().init_receipt_failures(),

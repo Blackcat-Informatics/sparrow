@@ -58,7 +58,7 @@ pub(super) async fn finish(
         }
     }
     // Intake workers may need their owned RPC transport to finish an admitted import.
-    // Once joined, drain and close both native budgets before the final WAL fence.
+    // Once joined, drain and close every native budget before the final WAL fence.
     let drained = admission.drain().await;
     // A listing build holds its own handle on the store, which would keep the segment store
     // from closing its open segment when the last handle here drops. The drain comes first, so
@@ -207,6 +207,10 @@ mod tests {
         let diagnostic = admission
             .diagnostic(std::panic::Location::caller())
             .unwrap();
+        let discovery = admission
+            .discovery(std::panic::Location::caller())
+            .await
+            .unwrap();
         let owner = store.clone();
         let (entered, running) = tokio::sync::oneshot::channel();
         let (release, paused) = std::sync::mpsc::channel();
@@ -286,6 +290,13 @@ mod tests {
             }
             assert_eq!(store.durability_status().unwrap().pending_writes, 1);
             drop(diagnostic);
+            tokio::select! {
+                biased;
+                _ = &mut teardown => panic!("final flush overtook an admitted discovery"),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(store.durability_status().unwrap().pending_writes, 1);
+            drop(discovery);
             teardown.await.unwrap();
         }
         let artifact = receipt.await.unwrap().unwrap();
