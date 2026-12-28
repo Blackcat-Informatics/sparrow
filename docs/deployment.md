@@ -541,9 +541,10 @@ holds. For each producer process it gives the range of client sequence numbers r
 are missing between.
 
 A producer sends a batch again when the answer to it is uncertain, and the store then holds the
-batch twice. The command compares such an event once and states how many events were stored again.
-A repeat has the producer process, the sequence number and the content of the first copy; it is not
-a difference.
+batch twice. An earlier `sparrow-client` also does this when its own disk takes longer than its
+`rpc_timeout_ms` to seal the batch. The command compares such an event once and states how many events
+were stored again. A repeat has the producer process, the sequence number and the content of the first
+copy; it is not a difference.
 
 A log line starts with date and time in UTC. A line of an earlier `sparrow-client` starts
 with the time of day only, and one file can hold both forms. The command takes the date of such a

@@ -247,6 +247,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - The daemon's own warnings reach its journal. Only those of the storage library did, so a failed or
   unmounted segment archive was shown in `status` alone, and an operation that held its place for more
   than one second was not shown at all.
+- A producer whose spool is on a slow disk sends a batch once. The time limit for an answer also
+  covered the sync of the spool, so a sync longer than the limit made the batch leave and time out
+  at once. The producer then sent it again, and a segment store held it twice.
 - `tools/compare-source.py` compares an event once when the store holds it twice after a retry, and
   states the number of such events. It reported them as a difference and exited 1.
 - An archive segment of many records no longer exhausts its read's byte ceiling and

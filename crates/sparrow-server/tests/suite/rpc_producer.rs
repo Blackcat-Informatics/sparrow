@@ -1933,6 +1933,40 @@ async fn a_batch_answered_later_than_the_limit_is_confirmed_and_later_events_fol
     tokio::task::LocalSet::new().run_until(test).await;
 }
 
+/// INVARIANT: the time a spool takes on a slow disk is no part of the time the daemon has for its
+/// answer. Otherwise the batch leaves and times out at once, and the producer sends it again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_batch_sealed_on_a_slow_disk_is_sent_once() {
+    use sparrow_client::{Delivery, DeliveryConfig, DeliveryMode, SpoolConfig};
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store");
+        let socket = store_path.join("rpc.sock");
+        let config = write_server_config(dir.path(), &store_path, &socket);
+        let _daemon = start(&config, &socket).await;
+        let backend = connect(&socket).await.unwrap();
+        let proxy_socket = dir.path().join("relay.sock");
+        let (state, _proxy) = relay(&proxy_socket, backend.client.clone());
+        state.drop_first.set(false);
+        let limit = Duration::from_secs(2);
+        let mut config = DeliveryConfig::new(&proxy_socket, "slow-disk")
+            .with_quarantine_dir(dir.path().join("quarantine"));
+        config.mode = DeliveryMode::LosslessConfirmed(
+            SpoolConfig::new(dir.path().join("spool"))
+                .with_test_checkpoint_delay(limit + Duration::from_millis(200)),
+        );
+        config.batch_events = 1;
+        config.rpc_timeout = limit;
+        let delivery = Delivery::start_async(config).await.unwrap();
+        delivery.ready().await.unwrap();
+        admit(&delivery, delivery_event("sealed slowly"));
+        let last = delivery.shutdown_async(HANG_GUARD).await.unwrap();
+        assert_eq!(last.durable_events, 1);
+        assert_eq!(state.calls.borrow().len(), 1, "the batch was sent again");
+    };
+    tokio::task::LocalSet::new().run_until(test).await;
+}
+
 /// INVARIANT: a daemon answer is not a broken connection. A busy refusal (retryable
 /// `RESOURCE_LIMIT`) keeps retrying the same pending batch, and every retry reuses the one
 /// healthy connection: before, each retry reconnected and so spent a slot of the daemon's

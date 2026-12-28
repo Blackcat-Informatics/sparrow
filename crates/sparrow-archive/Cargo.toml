@@ -19,6 +19,8 @@ path = "src/lib.rs"
 [[bin]]
 name = "sparrow-archive"
 path = "src/main.rs"
+# It holds no unit test; tests of its code belong in the library.
+test = false
 
 [dependencies]
 sparrow-core = { path = "../sparrow-core" }

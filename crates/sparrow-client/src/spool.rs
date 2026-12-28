@@ -30,6 +30,9 @@ pub struct SpoolConfig {
     pub sync_interval: Duration,
     /// Longest wait for a confirmed caller to obtain intake capacity.
     pub max_wait: Duration,
+    /// The time each checkpoint takes at least, as on a slow disk.
+    #[cfg(any(test, feature = "test-timing"))]
+    checkpoint_delay: Duration,
 }
 
 impl SpoolConfig {
@@ -42,7 +45,17 @@ impl SpoolConfig {
             segment_bytes: 16 << 20,
             sync_interval: Duration::from_secs(1),
             max_wait: Duration::from_millis(20),
+            #[cfg(any(test, feature = "test-timing"))]
+            checkpoint_delay: Duration::ZERO,
         }
+    }
+
+    /// Make each checkpoint take at least `delay`, as on a slow disk. Only tests can reach this.
+    #[cfg(any(test, feature = "test-timing"))]
+    #[must_use]
+    pub fn with_test_checkpoint_delay(mut self, delay: Duration) -> Self {
+        self.checkpoint_delay = delay;
+        self
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -636,6 +649,8 @@ impl Log {
     }
 
     fn checkpoint(&self, head: &Header) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-timing"))]
+        std::thread::sleep(self.config.checkpoint_delay);
         let path = self.config.dir.join("HEADER.new");
         let mut file = options()
             .write(true)
