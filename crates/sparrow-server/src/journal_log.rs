@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! The daemon's `tracing` subscriber (#324): events the storage library raises, written to
-//! stderr as whole single lines for the journal.
+//! The daemon's `tracing` subscriber: events the daemon and the storage library raise,
+//! written to stderr as whole single lines for the journal.
 //!
-//! Only warnings and errors from `sparrow_core` are written. The daemon's own warnings already
-//! have a `sparrowd:` operator line beside their event, and writing both would print each
-//! twice. Without this subscriber the library's events, such as an archive prepare halving its
-//! range, were dropped.
+//! Only warnings and errors of `sparrow_core` and `sparrow_server` are written. A condition the
+//! daemon prints as a `sparrowd:` operator line raises no event beside it, so each is written
+//! once.
 
 use std::io::{self, Write};
 use tracing::{Level, Subscriber};
@@ -33,7 +32,10 @@ fn subscriber<W: Write + 'static>(
         .without_time()
         .with_writer(OneLine(make))
         .with_filter(filter_fn(|metadata| {
-            *metadata.level() <= Level::WARN && metadata.target().starts_with("sparrow_core")
+            *metadata.level() <= Level::WARN
+                && ["sparrow_core", "sparrow_server"]
+                    .iter()
+                    .any(|own| metadata.target().starts_with(own))
         }));
     tracing_subscriber::registry().with(layer)
 }
@@ -103,8 +105,8 @@ mod tests {
     }
 
     /// INVARIANT: a warning from the storage library reaches the journal as exactly one line
-    /// with its structured fields, even when an error message holds line breaks; the daemon's
-    /// own events (which have an operator line) and anything below a warning are not written.
+    /// with its structured fields, even when an error message holds line breaks; events of other
+    /// crates and anything below a warning are not written.
     #[test]
     fn a_library_warning_is_one_journal_line_and_nothing_else_is_written() {
         let sink = Sink::default();
@@ -119,7 +121,7 @@ mod tests {
                 entries = 10_u64,
                 "archive segment encoding failed; the range is halved and retried"
             );
-            tracing::warn!(target: "sparrow_server::archive", "has its own operator line");
+            tracing::warn!(target: "h2::proto", "belongs to another crate");
             tracing::info!(target: "sparrow_core::storage", "below a warning");
         });
         let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
@@ -140,5 +142,31 @@ mod tests {
             !text.chars().any(|c| c != '\n' && c.is_control()),
             "no raw control character: {text:?}"
         );
+    }
+
+    /// INVARIANT: a warning of the daemon itself reaches the journal. An archive that is not
+    /// mounted is the case an operator must hear of, because segments then stay local.
+    #[test]
+    fn an_archive_that_is_not_mounted_is_named_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sparrow_core::SegmentStore::open(
+            dir.path(),
+            sparrow_core::StoreConfig::default(),
+            Arc::new(sparrow_core::SystemClock),
+        )
+        .unwrap();
+        let sink = Sink::default();
+        let out = sink.clone();
+        tracing::subscriber::with_default(subscriber(move || out.clone()), || {
+            crate::segment_archive::pass(
+                &store,
+                &dir.path().join("absent"),
+                "store:test",
+                &crate::archive::ArchiveStatus::new(),
+            );
+        });
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(text.contains("the archive is not mounted"), "{text:?}");
     }
 }

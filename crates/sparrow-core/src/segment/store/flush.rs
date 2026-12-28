@@ -148,6 +148,7 @@ impl Core {
         clock: Arc<dyn Clock>,
         create: Create,
         wiring: Wiring,
+        floor: SpaceFloor,
     ) -> Self {
         let Wiring {
             queue,
@@ -157,7 +158,6 @@ impl Core {
             counts,
             tail,
         } = wiring;
-        let floor = SpaceFloor::new(&dir, config.min_free);
         Self {
             dir,
             segment_records: config.segment_records,
@@ -451,7 +451,7 @@ impl Core {
                 "STORAGE_PRESSURE",
                 format!(
                     "the segment store holds {held} bytes and this flush adds {incoming}, past \
-                     its budget of {}; retention returns bytes once an archived segment expires",
+                     its budget of {}; retention returns bytes once a segment has its archive copy",
                     self.byte_budget
                 ),
             ));

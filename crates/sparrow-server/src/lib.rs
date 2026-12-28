@@ -22,6 +22,7 @@ mod source_file;
 pub use source_binding::SourceBindings;
 pub mod staging_refusal;
 pub mod start_wait;
+mod storage_warning;
 pub mod syslog_listener;
 mod syslog_spill;
 mod syslog_wire;

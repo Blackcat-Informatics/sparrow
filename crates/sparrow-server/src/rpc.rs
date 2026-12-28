@@ -346,6 +346,11 @@ impl Rpc {
         &self.refusals
     }
 
+    /// The store whose free space and segments the accept loop warns of.
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
     /// The pause counters the accept loops and `status` share.
     #[must_use]
     pub fn floor_pause(&self) -> &crate::floor_pause::FloorPause {
