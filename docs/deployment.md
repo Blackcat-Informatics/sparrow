@@ -312,6 +312,39 @@ store files stay owner-only under the unit's `UMask=0077`. Only the administrato
 belong to that group, for the CLI and administration. Producers ingest
 through the ingest-only group socket below, not this socket.
 
+### Storage warnings
+
+The daemon writes a warning to its journal before storage pressure stops intake. It checks each
+second, warns when a condition begins, repeats the warning once an hour while it lasts, and writes
+one line when it ends.
+
+| Condition | Warns | Ends | Writes are refused |
+| --- | --- | --- | --- |
+| Free space on the filesystem of `data_dir`, and on that of `segment_store_path` when it is another one | under twice `min_free_bytes` | at two and a half times `min_free_bytes` | under `min_free_bytes` |
+| Closed segments without an archive copy | over half of the segment budget | at three eighths of it | when the segments fill the budget |
+| Closed segments hold more than an archive pass leaves | after ten minutes | when a pass made room | when the segments fill the budget |
+
+The segment budget is `disk_budget` less `maintenance_reserve`. With the configuration in
+`deploy/config/server.toml.example` the first warning comes under 8 GiB of free space and the second
+over 25 GiB of segments without a copy. While writes are refused because of the free space of
+`data_dir`, the lines of that pause replace the first warning for it. The thresholds have no configuration key.
+
+Archived segments do not fill the budget. Retention deletes the oldest of them when less than the
+size of two full segments, 512 MiB, is free in it. Only a segment with a verified archive copy is
+deleted. When no segment has its copy, nothing can be deleted, and the daemon refuses writes with the
+retryable `STORAGE_PRESSURE` when the budget is full. The second warning names that case.
+
+While the archive is not mounted, a pass copies and deletes nothing, also no segment that has its
+copy. A store that is at its budget then has room for at most 512 MiB. An archive that does not
+answer has the same effect. The third warning names both cases after ten minutes. When that time
+starts, the room can be down to 256 MiB, so a store that takes 256 MiB in ten minutes can refuse
+writes first. With a `check_secs` of ten minutes or more, the warning also comes between two
+healthy passes. The journal also has a warning for each
+pass that ends with a refusal or a failure of the archive, and `status` names the last one. A pass that
+waits for an archive that does not answer has no such line.
+
+To recover, restore the archive or free space on the named filesystem. Intake goes on by itself.
+
 ### Syslog TCP listener install steps
 
 A `[[syslog]]` listener with `transport = "tcp"` keeps the frames it holds at a stop in

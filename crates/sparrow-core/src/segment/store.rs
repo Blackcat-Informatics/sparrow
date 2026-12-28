@@ -35,7 +35,7 @@ use std::{
     fs::File,
     ops::{ControlFlow, Range},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, atomic::Ordering, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -58,7 +58,7 @@ use super::{
     Ordinal, SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentError, SegmentSequence,
     SegmentSource, SegmentWriter, error::chain, layout::check_batch, reader::Envelope, scan,
 };
-use crate::{Error, format::Format};
+use crate::{Error, SpaceFloor, format::Format};
 
 /// The source of the instants a store reads: receipt times, segment sequences and
 /// segment age.
@@ -375,6 +375,7 @@ pub struct SegmentStore {
     catalog: Arc<Mutex<Catalog>>,
     ranges: catalog::Ranges,
     counts: catalog::Counts,
+    held: Arc<catalog::Held>,
     /// Held by the one [`SegmentStore::count_sources`] that reads the segments.
     counting: Mutex<()>,
     /// The rows of the segments read last.
@@ -384,7 +385,33 @@ pub struct SegmentStore {
     clock: Arc<dyn Clock>,
     retention_ms: u64,
     byte_budget: u64,
+    /// The most bytes of closed segments retention leaves, see [`retention_target`].
+    keep_bytes: u64,
+    /// Free space of the filesystem that holds the store, as the writer checks it.
+    floor: SpaceFloor,
     tail: Arc<Tail>,
+}
+
+/// The bytes of the closed segments, and the limits they are held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldBytes {
+    /// The file lengths of all closed segments.
+    pub closed: u64,
+    /// The part of `closed` that has no archive copy, which retention cannot delete.
+    pub unarchived: u64,
+    /// The most bytes a retention pass leaves while archived segments can go. More than this
+    /// for longer than a pass takes means that retention does not make room.
+    pub keep: u64,
+    /// The most bytes the closed and open segments may hold together. A flush past it is refused.
+    pub budget: u64,
+}
+
+/// The closed bytes retention reduces an archived store to, below `byte_budget` by the bytes of
+/// two full segments: one that is open and one that closes before the next pass. A flush is
+/// refused at the budget, so retention has to act before the store reaches it. A small budget
+/// gives up at most a quarter.
+fn retention_target(byte_budget: u64, segment_bytes: u64) -> u64 {
+    byte_budget - segment_bytes.saturating_mul(2).min(byte_budget / 4)
 }
 
 impl fmt::Debug for SegmentStore {
@@ -467,6 +494,7 @@ impl SegmentStore {
         }
         let ranges = catalog.ranges();
         let counts = catalog.counts();
+        let held = catalog.held();
         let catalog = Arc::new(Mutex::new(catalog));
         let stats = Arc::new(SharedStats::default());
         let tail = Arc::new(Tail::default());
@@ -490,8 +518,19 @@ impl SegmentStore {
         // runs: a writer holds an encoder that cannot move between threads.
         let writer_dir = dir.to_path_buf();
         let writer_clock = Arc::clone(&clock);
+        let floor = SpaceFloor::new(dir, config.min_free);
+        let writer_floor = floor.clone();
         let writer = match spawn("sparrow-segment-writer", move || {
-            Core::new(writer_dir, &config, highest, writer_clock, create, wiring).run()
+            Core::new(
+                writer_dir,
+                &config,
+                highest,
+                writer_clock,
+                create,
+                wiring,
+                writer_floor,
+            )
+            .run()
         }) {
             Ok(writer) => writer,
             Err(error) => {
@@ -517,12 +556,15 @@ impl SegmentStore {
             catalog,
             ranges,
             counts,
+            held,
             counting: Mutex::new(()),
             opened: Opened::default(),
             archived: archived::Archived::default(),
             clock,
             retention_ms,
             byte_budget: config.byte_budget,
+            keep_bytes: retention_target(config.byte_budget, config.segment_bytes),
+            floor,
             tail,
         })
     }
@@ -566,7 +608,9 @@ impl SegmentStore {
     }
 
     /// Delete each closed segment that is unpinned, archived at its current length and
-    /// expired by the store's clock, whole. Returns the sequences deleted.
+    /// expired by the store's clock, whole. When the closed segments would leave less room in
+    /// the byte budget than two full segments need, the oldest unpinned archived segments go
+    /// before they expire, so archived segments do not stop intake while this runs. Returns the sequences deleted.
     ///
     /// A segment is expired when its greatest receipt time plus the configured
     /// retention is not after the clock's reading. The open segment is never a
@@ -578,14 +622,32 @@ impl SegmentStore {
     pub fn retain(&self) -> Result<Vec<SegmentSequence>, Error> {
         let now = self.clock.now_ms();
         self.lock_catalog()
-            .retain(now, self.retention_ms, self.byte_budget)
+            .retain(now, self.retention_ms, self.keep_bytes)
     }
 
-    /// The sum of the file lengths of the closed segments. It is a measure of disk
-    /// use, not a limit: the store enforces no budget.
+    /// The sum of the file lengths of the closed segments. With the open segment they are held
+    /// to [`StoreConfig::byte_budget`].
     #[must_use]
     pub fn catalog_bytes(&self) -> u64 {
         self.lock_catalog().bytes()
+    }
+
+    /// The closed segments' bytes against the store's limits. It never waits on the catalogue,
+    /// which a writer can hold across a sync.
+    #[must_use]
+    pub fn held_bytes(&self) -> HeldBytes {
+        HeldBytes {
+            closed: self.held.closed.load(Ordering::Relaxed),
+            unarchived: self.held.unarchived.load(Ordering::Relaxed),
+            keep: self.keep_bytes,
+            budget: self.byte_budget,
+        }
+    }
+
+    /// The free-space floor of the filesystem that holds the store.
+    #[must_use]
+    pub fn space_floor(&self) -> &SpaceFloor {
+        &self.floor
     }
 
     fn lock_catalog(&self) -> MutexGuard<'_, Catalog> {

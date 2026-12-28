@@ -358,8 +358,23 @@ impl SpaceFloor {
         }))
     }
 
+    /// The free space the floor refuses writes under, in bytes.
+    #[must_use]
+    pub fn min_free(&self) -> u64 {
+        self.min_free
+    }
+
+    /// The directory whose filesystem the floor measures.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.place.dir
+    }
+
     /// The free bytes the floor's source reports for its directory.
-    fn free(&self) -> Result<u64, Error> {
+    ///
+    /// # Errors
+    /// Fails when the filesystem cannot be measured.
+    pub fn free(&self) -> Result<u64, Error> {
         self.place.source.free(&self.place.dir)
     }
 }

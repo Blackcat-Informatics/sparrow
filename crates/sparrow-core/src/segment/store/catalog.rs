@@ -11,7 +11,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
@@ -68,6 +71,14 @@ pub(super) type Ranges = Arc<Mutex<BTreeMap<SegmentSequence, Option<(u64, u64)>>
 /// across I/O, so a read never waits on the catalogue.
 pub(super) type Counts = Arc<Mutex<BTreeMap<SegmentSequence, u64>>>;
 
+/// The file lengths of the closed segments, summed: all of them, and those without an archive
+/// copy. Like [`Ranges`], a read never waits on the catalogue.
+#[derive(Debug, Default)]
+pub(super) struct Held {
+    pub(super) closed: AtomicU64,
+    pub(super) unarchived: AtomicU64,
+}
+
 /// The closed segments of one store directory, with their state file.
 #[derive(Debug)]
 pub(super) struct Catalog {
@@ -77,6 +88,7 @@ pub(super) struct Catalog {
     dirty: bool,
     ranges: Ranges,
     counts: Counts,
+    held: Arc<Held>,
 }
 
 impl Catalog {
@@ -110,6 +122,7 @@ impl Catalog {
             dirty: false,
             ranges: Arc::default(),
             counts: Arc::default(),
+            held: Arc::default(),
         };
         catalog.publish();
         let listed: BTreeSet<SegmentSequence> = present.iter().copied().collect();
@@ -262,6 +275,7 @@ impl Catalog {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(sequence, records);
+            self.publish_held();
             self.dirty = true;
             self.save()?;
         }
@@ -271,6 +285,23 @@ impl Catalog {
     /// The sum of the closed segments' file lengths.
     pub(super) fn bytes(&self) -> u64 {
         self.entries.values().map(|entry| entry.bytes).sum()
+    }
+
+    /// Publish the sums of the entries' file lengths for readers without the catalogue lock.
+    fn publish_held(&self) {
+        let unarchived = self
+            .entries
+            .values()
+            .filter(|entry| entry.archive.is_none())
+            .map(|entry| entry.bytes)
+            .sum();
+        self.held.closed.store(self.bytes(), Ordering::Relaxed);
+        self.held.unarchived.store(unarchived, Ordering::Relaxed);
+    }
+
+    /// The handle readers use to read the sums without the catalogue lock.
+    pub(super) fn held(&self) -> Arc<Held> {
+        Arc::clone(&self.held)
     }
 
     /// Set or clear the pin of a closed segment, and save the state.
@@ -318,14 +349,16 @@ impl Catalog {
             ));
         }
         entry.archive = Some(copy);
+        self.publish_held();
         self.dirty = true;
         self.save()
     }
 
     /// Delete each closed segment that is expired, unpinned and archived at its
-    /// current length, whole. The directory is synced after the deletions and the
-    /// state is saved last, so a crash leaves at most an entry whose file is gone,
-    /// which the next load drops.
+    /// current length, whole. While the closed segments then hold more than `keep_bytes`,
+    /// delete the oldest unpinned archived segments too, expired or not. The directory is
+    /// synced after the deletions and the state is saved last, so a crash leaves at most an
+    /// entry whose file is gone, which the next load drops.
     ///
     /// A segment is expired when its greatest receipt time plus `retention_ms` is not
     /// after `now_ms`. A segment with no record has no receipt time and is expired.
@@ -342,7 +375,7 @@ impl Catalog {
         &mut self,
         now_ms: u64,
         retention_ms: u64,
-        byte_budget: u64,
+        keep_bytes: u64,
     ) -> Result<Vec<SegmentSequence>, Error> {
         let highest = self.entries.keys().next_back().copied();
         let eligible = |sequence: &SegmentSequence, entry: &Entry| {
@@ -355,14 +388,14 @@ impl Catalog {
             .filter(|(_, entry)| expired(entry, now_ms, retention_ms))
             .map(|(sequence, _)| *sequence)
             .collect();
-        // Size pass: while the closed segments hold more than the byte budget, the oldest
+        // Size pass: while the closed segments hold more than `keep_bytes`, the oldest
         // archived segments go too, expired or not. An unarchived segment is never a candidate.
         let mut held = self.bytes();
         for sequence in &candidates {
             held = held.saturating_sub(self.entries.get(sequence).map_or(0, |entry| entry.bytes));
         }
         for (sequence, entry) in &self.entries {
-            if held <= byte_budget {
+            if held <= keep_bytes {
                 break;
             }
             if !candidates.contains(sequence) && eligible(sequence, entry) {
@@ -458,6 +491,7 @@ impl Catalog {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(sequence, range);
+        self.publish_held();
     }
 
     /// Drop the entry of `sequence`, its published range and its count.
@@ -471,10 +505,12 @@ impl Catalog {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&sequence);
+        self.publish_held();
     }
 
     /// Rebuild the published ranges and counts from every entry.
     fn publish(&mut self) {
+        self.publish_held();
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         counts.clear();
         for (sequence, entry) in &self.entries {

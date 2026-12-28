@@ -80,6 +80,8 @@ for buffered occurrence IDs reported missing or still unverified.
 
 ## Full disk
 
+The journal warns before this state. [Storage warnings](../docs/deployment.md#storage-warnings)
+
 - Symptom: the journal shows `free space is below the floor` (writes paused
   below `min_free_bytes`; connections are still accepted and reads served),
   write clients get `STORAGE_PRESSURE` with the floor class and hold, `status`

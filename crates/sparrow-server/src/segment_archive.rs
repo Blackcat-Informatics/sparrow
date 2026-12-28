@@ -3,7 +3,7 @@
 
 //! The segment archive worker. On each interval it confirms that the archive directory is on
 //! its own mount, then copies, verifies and records every closed segment the archive lacks,
-//! and deletes the expired archived segments. A pass that fails the mount check copies
+//! and deletes the archived segments that are expired or whose room the store needs. A pass that fails the mount check copies
 //! nothing and deletes nothing.
 
 use crate::archive::{self, ArchiveStatus};
@@ -107,8 +107,13 @@ pub fn pass(store: &SegmentStore, dir: &Path, store_id: &str, status: &ArchiveSt
     }
     match store.archive_pass(&root) {
         Ok(outcome) => {
-            for (sequence, cause) in &outcome.failures {
-                tracing::warn!(%sequence, %cause, "segment archive copy failed");
+            if let Some((sequence, cause)) = outcome.failures.first() {
+                tracing::warn!(
+                    failed = outcome.failures.len(),
+                    %sequence,
+                    %cause,
+                    "segment archive copies failed; the first is named"
+                );
             }
             if outcome.conflicts > 0 {
                 tracing::warn!(

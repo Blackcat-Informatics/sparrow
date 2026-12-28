@@ -269,13 +269,6 @@ fn journal_stall(stall: &Stall) {
         stall.path.display(),
         stall.elapsed.as_secs()
     );
-    tracing::warn!(
-        step = stall.step,
-        path = %stall.path.display(),
-        elapsed_secs = stall.elapsed.as_secs(),
-        timed_out = stall.timed_out,
-        "archive step stalled"
-    );
 }
 
 /// The reason a held record carries in the journal and in status.
@@ -293,15 +286,6 @@ fn journal_held(held: &ArchiveHold) {
         "sparrowd: archive held record={} reason={reason} bytes={} position={} \
          count=unknown bytes_waiting=unknown; the watermark stays behind it",
         held.record_id, held.bytes, held.position
-    );
-    tracing::warn!(
-        record = %held.record_id,
-        reason,
-        bytes = held.bytes,
-        position = %held.position,
-        count = "unknown",
-        bytes_waiting = "unknown",
-        "archive held a record; the watermark stays behind it"
     );
 }
 
@@ -1104,7 +1088,6 @@ impl Coordinator {
                     eprintln!(
                         "sparrowd: archive status could not read the watermark after a failed pass: {secondary}"
                     );
-                    tracing::warn!(%secondary, "archive status could not read the watermark");
                 }
                 if let ArchiveError::Panicked(cause) = error {
                     note_panic(&self.status, cause);
@@ -1161,13 +1144,6 @@ impl Coordinator {
                 eprintln!(
                     "sparrowd: archive prepare shortened selected={} kept={} first_code={} halvings_total={halvings_total}",
                     short.selected, short.kept, short.first_code
-                );
-                tracing::warn!(
-                    selected = short.selected,
-                    kept = short.kept,
-                    first_code = short.first_code,
-                    halvings_total,
-                    "archive prepare returned fewer entries than it selected"
                 );
             }
             let (segment, dir) = self.archive(store, reservation, store_id, segment)?;
@@ -1385,7 +1361,6 @@ fn run(
         let outcome = guarded_pass(status, &mut pass);
         if let Err(cause) = outcome {
             eprintln!("sparrowd: archive pass failed; the watermark did not move: {cause}");
-            tracing::error!(%cause, "archive pass failed; the watermark did not move");
         }
         park_until(Instant::now(), every, stop);
     }
@@ -1461,7 +1436,6 @@ fn note_panic(status: &ArchiveStatus, cause: &str) {
     eprintln!(
         "sparrowd: archive pass panicked; restarting the archive worker restarts={restarts}: {cause}"
     );
-    tracing::error!(%cause, restarts, "archive pass panicked; restarting the archive worker");
 }
 
 #[cfg(test)]
