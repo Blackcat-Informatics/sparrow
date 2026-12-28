@@ -11,7 +11,7 @@
 
 use crate::{
     Access, Rpc, admission::Ceiling, floor_pause::PauseJournal, group_socket::GroupSocket,
-    local_endpoint::LocalEndpoint,
+    local_endpoint::LocalEndpoint, storage_warning::StorageWarnings,
 };
 use std::{error::Error, future::Future, sync::Arc, time::Duration};
 
@@ -202,6 +202,7 @@ pub async fn serve<T>(
     let floor = rpc.store_floor();
     let mut space = tokio::time::interval(SPACE_CHECK_INTERVAL);
     let mut pause_journal = PauseJournal::default();
+    let mut storage_warnings = StorageWarnings::default();
     let ingest = sockets.ingest;
     let query = sockets.query;
     let mut rpc_slot = None;
@@ -252,10 +253,17 @@ pub async fn serve<T>(
             }
             ended = &mut health => return Ok(Some(ended)),
             _ = space.tick() => {
-                match crate::now().and_then(|now| Ok((now, floor.observe(now)?))) {
-                    Ok((now, shortfall)) => {
+                let observed = crate::now().and_then(|now| {
+                    let shortfall = floor.observe(now)?;
+                    if let Some(line) = pause_journal.observe(shortfall.as_deref(), now, rpc.floor_pause()) {
+                        journal(&line);
+                    }
+                    storage_warnings.observe(rpc.store(), shortfall.is_some(), now)
+                });
+                match observed {
+                    Ok(lines) => {
                         measuring = None;
-                        if let Some(line) = pause_journal.observe(shortfall.as_deref(), now, rpc.floor_pause()) {
+                        for line in lines {
                             journal(&line);
                         }
                     }
@@ -631,6 +639,26 @@ mod tests {
             fixture.wire_counts(&client).await;
             fixture.stop.take().unwrap().send(()).unwrap();
             fixture.served.await.unwrap().unwrap();
+        })
+        .await;
+    }
+
+    /// INVARIANT: the accept loop writes a warning while free space is still above the floor, so
+    /// it reaches the operator before a write is refused.
+    #[tokio::test(start_paused = true)]
+    async fn the_observer_tick_warns_of_low_space_before_writes_are_refused() {
+        on_local_set(async {
+            let mut fixture = fixture().await;
+            let floor = fixture.floor.min_free();
+            fixture.free.set(floor + floor / 2);
+            tokio::time::sleep(SPACE_CHECK_INTERVAL * 2).await;
+            {
+                let lines = fixture.lines.borrow();
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].contains("free space is low"), "{lines:?}");
+            }
+            assert!(!fixture.floor.paused());
+            fixture.stop.take().unwrap().send(()).unwrap();
         })
         .await;
     }

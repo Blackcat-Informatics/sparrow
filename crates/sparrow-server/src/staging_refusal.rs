@@ -34,14 +34,6 @@ fn write_line(out: &mut impl Write, line: &str) {
 pub fn install(store: &Store) -> Result<(), Error> {
     store.observe_staging_refusals(Arc::new(|refusal, total| {
         write_line(&mut std::io::stderr().lock(), &journal_line(refusal, total));
-        tracing::warn!(
-            limit = refusal.limit,
-            source = %refusal.source,
-            graph = %refusal.graph,
-            anticipated_bytes = refusal.bytes,
-            refusals_total = total,
-            "rdf staging refused"
-        );
     }))
 }
 

@@ -214,7 +214,8 @@ The segment route's wire contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76). The
 default bounds in section 10 are provisional.
 The store keeps a catalogue of its closed segments, with pins, archive marks and
-retention (section 4). It enforces no disk budget: the catalogue reports the bytes.
+retention (section 4). The closed and open segments are held to a byte budget: a flush past it is
+refused as retryable pressure, and retention makes room before that.
 
 ## 2. Directory and lock
 
@@ -376,6 +377,16 @@ sequence still yields a higher sequence.
   an archive mark whose length equals the file's current length; and it is expired. A
   segment is expired when its greatest receipt time plus the retention (section 10) is
   not after the clock's reading. A segment with no record is expired.
+- `retain` also makes room for intake. When the closed segments hold more than the byte budget
+  less the file length of two full segments (section 10), it deletes the oldest unpinned archived
+  segments, expired or not, until they do not. A small budget gives up at most a quarter in place
+  of the two segments. One of the two is the open segment, and the other closes before the next
+  pass. The records of a segment deleted this way are read from the archive, except by
+  `recordsContext`, which reads local segments only.
+- A segment without an archive mark is never deleted to make room. When such segments, or pinned
+  ones, fill the budget, each flush is refused with the retryable `STORAGE_PRESSURE` until the
+  archive has their copies and `retain` runs. The daemon warns before that
+  ([Deployment](deployment.md#storage-warnings)).
 - A segment of unknown durability has no archive mark, so it is never deleted.
 - The highest catalogued segment is never deleted. Its sequence is the floor that keeps
   sequences from being reused after a restart (section 3), so the store keeps it until a
@@ -388,15 +399,17 @@ sequence still yields a higher sequence.
   created (section 7), so those bytes return then rather than at the deletion.
 - `catalog_bytes` is the sum of the file lengths of the catalogued closed segments. It
   excludes the open segment and a rolled segment whose close has not yet recorded it. It
-  measures disk use; it does not limit it.
+  measures disk use. `held_bytes` gives the same sum, the part of it without an archive mark, and the two
+  limits, and never waits on the catalogue.
 
 ### 4.3 Archive copy
 
-An archive pass copies each closed segment whose archive copy is missing or no longer matches
+An archive pass runs `retain` first and after each recorded copy, so a full store gets room before
+a long backlog is copied. It copies each closed segment whose archive copy is missing or no longer matches
 its length. The copy is written as `<name>.partial`, synced, renamed to `<name>` in the archive
 directory, read back, and checked against the BLAKE3 digest of the source. Only a verified copy
 is recorded with its length and digest, and retention then deletes the local segment once it
-has expired. An archive file that already holds the same bytes is adopted without a second copy.
+has expired or the store needs its room. An archive file that already holds the same bytes is adopted without a second copy.
 An archive file with different bytes is a conflict: neither file is changed and the segment stays
 local. A `.partial` file from an interrupted copy is overwritten by the next pass. A pass refuses
 to run when the archive directory is not on its own mount, and then copies and deletes nothing.
@@ -614,7 +627,7 @@ each start of the daemon, so a zero says nothing about the segments written befo
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
 - It does not replay the live tail from a record identity.
 - It does not archive segments or verify an archive copy; the caller verifies a copy
-  before it marks one. It enforces no disk budget. Its daemon paths are the scratch
+  before it marks one. Its daemon paths are the scratch
   inline intake in section 1 and the `sequenceRead` method, which reads its segments.
 
 ## 12. Compatibility, migration and rollback

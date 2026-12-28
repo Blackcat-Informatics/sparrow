@@ -28,13 +28,14 @@ pub struct ArchivePass {
     /// Segments whose copy could not be made or did not verify, each with its cause. The copy
     /// is removed and the segment stays local, to be tried again by the next pass.
     pub failures: Vec<(SegmentSequence, String)>,
-    /// Segments retention deleted after this pass.
+    /// Segments retention deleted during this pass.
     pub retired: Vec<SegmentSequence>,
 }
 
 impl SegmentStore {
     /// Copy every closed segment that lacks a current archive copy into `root`, verify each
-    /// copy, record it, and then delete the expired archived segments.
+    /// copy and record it. [`SegmentStore::retain`] runs first and after each recorded copy, so
+    /// a full store gets room before a long backlog is copied.
     ///
     /// The copy is written as `<name>.partial`, synced, renamed to `<name>`, and read back
     /// before it is recorded. A leftover `.partial` from an interrupted pass is overwritten.
@@ -53,22 +54,34 @@ impl SegmentStore {
             ));
         }
         let mut pass = ArchivePass::default();
+        // A retention failure does not stop the copies. The pass reports it and does not try again.
+        let mut retention = Ok(());
+        let mut retain = |retired: &mut Vec<SegmentSequence>| {
+            if retention.is_ok() {
+                match self.retain() {
+                    Ok(deleted) => retired.extend(deleted),
+                    Err(error) => retention = Err(error),
+                }
+            }
+        };
+        retain(&mut pass.retired);
         for (sequence, source) in self.archive_candidates() {
             match archive_one(root, &source, sequence) {
                 Ok(Placed::Copied(copy)) => {
                     self.record_archive_copy(sequence, copy)?;
                     pass.copied += 1;
+                    retain(&mut pass.retired);
                 }
                 Ok(Placed::Adopted(copy)) => {
                     self.record_archive_copy(sequence, copy)?;
                     pass.adopted += 1;
+                    retain(&mut pass.retired);
                 }
                 Ok(Placed::Conflict) => pass.conflicts += 1,
                 Err(error) => pass.failures.push((sequence, error.to_string())),
             }
         }
-        pass.retired = self.retain()?;
-        Ok(pass)
+        retention.map(|()| pass)
     }
 }
 

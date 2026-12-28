@@ -548,6 +548,7 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
         clock,
         faulty_create(&plan),
         wiring,
+        crate::SpaceFloor::new(dir.path(), config.min_free),
     );
     let flush = |core: &mut Core, lines: &[&str]| {
         let (reply, answer) = mpsc::channel();
@@ -1449,6 +1450,38 @@ fn a_segment_directory_keeps_the_identity_it_was_first_given() {
         fs::read_to_string(dir.join("identity")).expect("the identity file"),
         "store store:first\nrole production\n"
     );
+}
+
+/// INVARIANT: a store whose segments have their archive copies never stops intake at its byte
+/// budget. Retention makes room before a flush is refused, whatever the age of the segments.
+#[test]
+fn intake_goes_on_past_the_byte_budget_while_segments_are_archived() {
+    let budget = 400_000;
+    let fixture = Fixture::new(StoreConfig {
+        byte_budget: budget,
+        ..retention_config()
+    });
+    let mut stored = 0;
+    for _ in 0..20 {
+        let sequence = seq(&fixture.append_incompressible(60_000));
+        let bytes = file_len(fixture.dir.path(), sequence);
+        stored += bytes;
+        wait_for("the segment to close", || {
+            let candidates = fixture.store.archive_candidates();
+            candidates.iter().any(|(closed, _)| *closed == sequence)
+        });
+        let copy = ArchiveCopy {
+            bytes,
+            digest: "sha256-test".to_owned(),
+        };
+        fixture
+            .store
+            .record_archive_copy(sequence, copy)
+            .expect("marked");
+        fixture.store.retain().expect("retains");
+        assert!(fixture.store.catalog_bytes() <= budget);
+    }
+    assert!(stored > 2 * budget, "the test did not pass the budget");
 }
 
 /// INVARIANT: a flush that would take the closed and open segments past the byte budget is

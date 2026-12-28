@@ -32,6 +32,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - `expected_store_id` in `server.toml` names the one store the daemon opens. A start with an empty
   `data_dir` or with another store is refused; it creates no store and changes no record. An earlier
   image refuses a configuration with this key.
+- The daemon warns in its journal before storage pressure stops intake: when free space falls under
+  twice `min_free_bytes`, when segments without an archive copy hold over half of the segment
+  budget, and when retention makes no room in a full store, for example because the archive does not
+  answer. It repeats a warning once an hour while it lasts, and reports its end.
 - `deploy/activate-sources.sh` enables the producers of a group one after the other and waits for a
   record of each source in the store. It stops at the first source that has none, names it, and starts
   no later unit.
@@ -236,6 +240,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- A segment store no longer stops intake at its budget while its segments have their archive
+  copies. Retention deletes the oldest archived segments when the room of two full segments is not
+  free. It began only above the budget, which a flush could not pass, so writes were
+  refused until the oldest segment was 30 days old.
+- The daemon's own warnings reach its journal. Only those of the storage library did, so a failed or
+  unmounted segment archive was shown in `status` alone, and an operation that held its place for more
+  than one second was not shown at all.
 - A producer whose spool is on a slow disk sends a batch once. The time limit for an answer also
   covered the sync of the spool, so a sync longer than the limit made the batch leave and time out
   at once. The producer then sent it again, and a segment store held it twice.
