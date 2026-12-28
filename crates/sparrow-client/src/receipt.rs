@@ -443,7 +443,7 @@ impl ArtifactReceipt {
             || receipt
                 .payload_id
                 .strip_prefix("blake3:")
-                .and_then(purrdf_hash::hex::decode_32_canonical)
+                .and_then(thin_rust_hex::decode_32_canonical)
                 .is_none()
         {
             return Err(Error::Protocol(
@@ -513,7 +513,7 @@ impl<'a> ExpectedArtifact<'a> {
             byte_length: bytes.len() as u64,
             payload_id: format!(
                 "blake3:{}",
-                purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+                thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
             ),
             durability,
             record_count,

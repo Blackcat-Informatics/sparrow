@@ -22,7 +22,7 @@ fn render_declaration(value: wire::tail_declaration::Reader<'_>) -> crate::Agent
         .with("watch_revision", value.get_watch_revision().to_string())
         .with(
             "relative_path_hex",
-            purrdf_hash::hex::encode(value.get_relative_path()?),
+            thin_rust_hex::encode(value.get_relative_path()?),
         )
         .with("source", value.get_source()?.to_str()?)
         .with("format", format)

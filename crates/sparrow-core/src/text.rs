@@ -73,10 +73,9 @@ pub(crate) fn facts(
     json: Option<&Value>,
     opaque: bool,
 ) -> Result<Value, Error> {
-    let mut envelope = Object::new().with("profile", PROFILE).with(
-        "analyzer",
-        purrdf_hash::hex::encode(&analyzer.fingerprint()),
-    );
+    let mut envelope = Object::new()
+        .with("profile", PROFILE)
+        .with("analyzer", thin_rust_hex::encode(&analyzer.fingerprint()));
     if opaque {
         return Ok(envelope
             .with("state", "not_applicable")

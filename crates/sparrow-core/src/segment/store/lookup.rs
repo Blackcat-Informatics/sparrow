@@ -10,8 +10,8 @@ use crate::{
     Error,
     segment::{Ordinal, SegmentSequence, receipts},
 };
-use purrdf_hash::hex;
 use std::{collections::BTreeSet, fs, ops::Range, path::Path};
+use thin_rust_hex as hex;
 
 /// The identity a lookup searches for.
 #[derive(Clone, Debug, PartialEq, Eq)]

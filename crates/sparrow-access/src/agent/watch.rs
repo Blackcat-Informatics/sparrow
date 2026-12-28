@@ -126,7 +126,7 @@ impl Input {
                         if hex.len() > 4096 {
                             return Err(invalid("claim path exceeds 2048 bytes"));
                         }
-                        let path = purrdf_hash::hex::decode_canonical(hex)
+                        let path = thin_rust_hex::decode_canonical(hex)
                             .map_err(|e| invalid(e.to_string()))?;
                         sparrow_core::validate_consumption_path(watch, &path)
                             .map_err(|e| invalid(e.to_string()))?;
@@ -456,7 +456,7 @@ fn claims(
                 .with("claim_id", claim.get_claim_id()?.to_str()?)
                 .with("watch", watch)
                 .with("state", name)
-                .with("relative_path_hex", purrdf_hash::hex::encode(path))
+                .with("relative_path_hex", thin_rust_hex::encode(path))
                 .with("first_seen", clock_text(claim.get_first_seen()?)?)
                 .with("age_ms", age)
                 .with("attempts", u64::from(claim.get_attempts()))
@@ -486,7 +486,7 @@ pub(super) fn retired_claim(value: wire::retired_claim::Reader<'_>) -> Result<Va
         .with("state", "retired-unrecoverable")
         .with(
             "relative_path_hex",
-            purrdf_hash::hex::encode(value.get_relative_path()?),
+            thin_rust_hex::encode(value.get_relative_path()?),
         )
         .with("retired_at", super::instant(value.get_retired_at()?)?)
         .with("caller", value.get_caller()?.to_str()?)

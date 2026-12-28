@@ -270,7 +270,7 @@ mod tests {
         input.set_byte_length(bytes.len() as u64);
         input.set_payload_id(format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+            thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
         ));
         let begun = begin.send().promise.await.unwrap();
         let staging = match begun.get().unwrap().get_result().unwrap().which().unwrap() {

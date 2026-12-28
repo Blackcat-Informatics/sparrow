@@ -145,7 +145,7 @@ impl DeliveryConfig {
     /// One source owns one spool. Set an explicit directory for simultaneous instances.
     pub fn configured(endpoint: crate::Endpoint, source: impl Into<String>) -> Self {
         let source = source.into();
-        let id = purrdf_hash::hex::encode(purrdf_hash::blake3::hash(source.as_bytes()).as_bytes());
+        let id = thin_rust_hex::encode(thin_rust_blake3::hash(source.as_bytes()).as_bytes());
         let path = crate::quarantine::default_dir()
             .parent()
             .map_or_else(PathBuf::new, |parent| parent.join("spool").join(id));
@@ -1396,7 +1396,7 @@ impl Shared {
             VecDeque::new()
         };
         Arc::new(Self {
-            request_prefix: format!("events:{}:", purrdf_hash::hex::encode(&instance)),
+            request_prefix: format!("events:{}:", thin_rust_hex::encode(&instance)),
             scan: spool.as_ref().map(|log| log.progress.clone()),
             spool: spool.map(|log| Arc::new(Mutex::new(log))),
             intake_work: Condvar::new(),
@@ -1984,7 +1984,7 @@ impl Shared {
             batches.push(EventBatch {
                 request_id: format!(
                     "events:{}:queued-{:020}",
-                    purrdf_hash::hex::encode(&self.instance),
+                    thin_rust_hex::encode(&self.instance),
                     first.sequence
                 ),
                 source,

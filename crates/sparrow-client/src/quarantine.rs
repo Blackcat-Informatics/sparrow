@@ -270,7 +270,7 @@ fn save_with(
         .with("source", batch.source.clone())
         .with(
             "client_instance",
-            purrdf_hash::hex::encode(&batch.client_instance),
+            thin_rust_hex::encode(&batch.client_instance),
         )
         .with("events", batch.events.len() as u64)
         .with("first_sequence", first.sequence)

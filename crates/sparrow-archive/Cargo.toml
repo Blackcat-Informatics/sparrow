@@ -28,9 +28,10 @@ purrdf.workspace = true
 purrdf-lex.workspace = true
 
 [dev-dependencies]
-purrdf-hash.workspace = true
 sparrow-test-support = { path = "../sparrow-test-support" }
 tempfile = "3"
+thin-rust-blake3.workspace = true
+thin-rust-hex.workspace = true
 
 [lints]
 workspace = true

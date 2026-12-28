@@ -311,7 +311,7 @@ mod tests {
             raw.len() as u64,
             &format!(
                 "blake3:{}",
-                purrdf_hash::hex::encode(purrdf_hash::blake3::hash(raw).as_bytes())
+                thin_rust_hex::encode(thin_rust_blake3::hash(raw).as_bytes())
             ),
             &crate::projection::json_profile().unwrap(),
         )

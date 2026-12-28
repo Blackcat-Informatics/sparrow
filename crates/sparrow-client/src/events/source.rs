@@ -19,7 +19,7 @@ impl EventBatch {
     ) -> Result<Vec<u8>, Error> {
         let batch = self;
         batch.validate_with_limits(limits)?;
-        let instance = purrdf_hash::hex::encode(&batch.client_instance);
+        let instance = thin_rust_hex::encode(&batch.client_instance);
         let mut bytes = String::new();
         for event in &batch.events {
             let value = event_value(&instance, event);
@@ -37,7 +37,7 @@ impl EventBatch {
     /// The same canonical event lines as [`Self::source_bytes`] without its expansion bound,
     /// so a quarantined batch is always written whole, whatever refused it.
     pub(crate) fn quarantine_bytes(&self) -> Vec<u8> {
-        let instance = purrdf_hash::hex::encode(&self.client_instance);
+        let instance = thin_rust_hex::encode(&self.client_instance);
         let mut bytes = String::new();
         for event in &self.events {
             json::write_into(
@@ -111,7 +111,7 @@ fn field(field: &EventField) -> Value {
         FieldValue::Unsigned(value) => ("u64", Value::from(*value)),
         FieldValue::Signed128(value) => ("i128", Value::from(*value)),
         FieldValue::Unsigned128(value) => ("u128", Value::from(*value)),
-        FieldValue::Bytes(value) => ("bytes_hex", Value::from(purrdf_hash::hex::encode(value))),
+        FieldValue::Bytes(value) => ("bytes_hex", Value::from(thin_rust_hex::encode(value))),
         FieldValue::Debug(value) => ("debug", Value::from(value.clone())),
         FieldValue::Error(value) => ("error", Value::from(value.clone())),
         FieldValue::Float64Bits(bits) => {

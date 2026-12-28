@@ -698,7 +698,7 @@ pub(crate) fn payload_id(
     buffer: &mut [u8],
 ) -> Result<String, Error> {
     let length = staged.length();
-    let mut digest = purrdf_hash::blake3::Hasher::new();
+    let mut digest = thin_rust_blake3::Hasher::new();
     let mut remaining = length;
     while remaining != 0 {
         let count = remaining.min(buffer.len() as u64) as usize;
@@ -708,7 +708,7 @@ pub(crate) fn payload_id(
     }
     Ok(format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(digest.finalize().as_bytes())
+        thin_rust_hex::encode(digest.finalize().as_bytes())
     ))
 }
 

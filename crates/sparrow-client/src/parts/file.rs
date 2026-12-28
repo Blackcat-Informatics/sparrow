@@ -32,7 +32,7 @@ pub enum FileImport {
 }
 
 fn key(request: &str) -> String {
-    purrdf_hash::hex::encode(purrdf_hash::blake3::hash(request.as_bytes()).as_bytes())
+    thin_rust_hex::encode(thin_rust_blake3::hash(request.as_bytes()).as_bytes())
 }
 
 /// Import a completed file intact or publish it as a durable ordered part set.
@@ -78,11 +78,11 @@ pub async fn import_file_or_set(
         let mut bytes = vec![0; size];
         input.read_at(&mut bytes, 0)?;
         input.unchanged()?;
-        let mut hasher = purrdf_hash::blake3::Hasher::new();
+        let mut hasher = thin_rust_blake3::Hasher::new();
         hasher.update(&bytes);
         let digest = format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(hasher.finalize().as_bytes())
+            thin_rust_hex::encode(hasher.finalize().as_bytes())
         );
         if input
             .payload_hint()

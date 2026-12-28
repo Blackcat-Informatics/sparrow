@@ -69,7 +69,7 @@ fn verify(lexicons: &Path, expected: &str, name: &str) -> Result<(), String> {
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(&path)
         .map_err(|error| format!("cannot read bundled lexicon {name}: {error}"))?;
-    let actual = purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&bytes).as_bytes());
+    let actual = thin_rust_hex::encode(thin_rust_blake3::hash(&bytes).as_bytes());
     if actual != expected {
         return Err(format!(
             "bundled lexicon {name} does not match its BLAKE3 digest in the manifest"

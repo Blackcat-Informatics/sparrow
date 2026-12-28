@@ -125,8 +125,8 @@ pub(super) struct Journal {
 
 impl Journal {
     pub(super) fn open(root: &Path, initial: State) -> io::Result<Self> {
-        let key = purrdf_hash::blake3::hash(initial.id.as_bytes());
-        let dir = root.join(purrdf_hash::hex::encode(key.as_bytes()));
+        let key = thin_rust_blake3::hash(initial.id.as_bytes());
+        let dir = root.join(thin_rust_hex::encode(key.as_bytes()));
         crate::quarantine::create_dir(&dir)?;
         let lock = OpenOptions::new()
             .read(true)

@@ -312,7 +312,7 @@ pub(crate) async fn begin_import(
     let input = name.as_bytes();
     let payload = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let mut request = client.import_begin_request();
     let mut begin = request.get().init_request();
@@ -656,7 +656,7 @@ impl EventRelayState {
 
     pub(crate) fn corrupt(&self, mut artifact: wire::artifact::Builder<'_>, enabled: bool) {
         if enabled {
-            artifact.set_payload_id(format!("blake3:{}", purrdf_hash::hex::encode(&[0; 32])));
+            artifact.set_payload_id(format!("blake3:{}", thin_rust_hex::encode(&[0; 32])));
         }
     }
 }
@@ -3896,7 +3896,7 @@ pub(crate) fn set_part_request(
 pub(crate) fn stage_draft(harness: &SetHarness, request: &str, bytes: &[u8], now: u64) {
     let payload = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
     );
     let draft = harness
         .store

@@ -59,7 +59,7 @@ impl StagedInput for Input<'_> {
 fn set_id(state: &State) -> String {
     format!(
         "bulk:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(state.id.as_bytes()).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(state.id.as_bytes()).as_bytes())
     )
 }
 

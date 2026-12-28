@@ -355,7 +355,7 @@ WHERE {{
         query.as_bytes(),
         encoded.as_bytes(),
     ] {
-        purrdf_hash::frame::frame_le_with(part, &mut |chunk| {
+        thin_rust_frame::frame_le_with(part, &mut |chunk| {
             digest.update(chunk);
         });
     }

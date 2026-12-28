@@ -249,13 +249,13 @@ fn input_digests(lengths: &[u64]) -> io::Result<Option<Vec<String>>> {
     let mut input = io::stdin().lock();
     let mut digests = Vec::with_capacity(lengths.len());
     for &length in lengths {
-        let mut digest = purrdf_hash::blake3::Hasher::new();
+        let mut digest = thin_rust_blake3::Hasher::new();
         if io::copy(&mut (&mut input).take(length), &mut digest)? != length {
             return Ok(None);
         }
         digests.push(format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(digest.finalize().as_bytes())
+            thin_rust_hex::encode(digest.finalize().as_bytes())
         ));
     }
     Ok((input.read(&mut [0])? == 0).then_some(digests))

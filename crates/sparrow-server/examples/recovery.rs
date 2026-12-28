@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut rows = Vec::new();
     for (id, length, expected) in targets {
-        let mut hash = purrdf_hash::blake3::Hasher::new();
+        let mut hash = thin_rust_blake3::Hasher::new();
         let mut offset = 0;
         // A zero-byte read still checks retention and complete-file eligibility.
         store.bytes(id, 0, 0, now)?;
@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let payload = format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(hash.finalize().as_bytes())
+            thin_rust_hex::encode(hash.finalize().as_bytes())
         );
         if expected
             .as_ref()

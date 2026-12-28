@@ -25,7 +25,6 @@ sparrow-access = { path = "crates/sparrow-access" }
 sparrow-limits = { path = "crates/sparrow-limits", version = "0.3.0" }
 rocksdb = { version = "0.25", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 purrdf = "=5"
-purrdf-hash = "=5"
 purrdf-lex = "=5"
 purrdf-ed25519 = "=5"
 purrdf-core = "=5"
@@ -49,6 +48,11 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-std", "io-util", "process"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+thin-rust-blake3 = "0.1.1"
+thin-rust-block = "0.1.2"
+thin-rust-frame = "0.1.1"
+thin-rust-hex = "0.1.1"
+thin-rust-mix = "0.1.1"
 
 [workspace.lints.rust]
 unreachable_pub = "deny"

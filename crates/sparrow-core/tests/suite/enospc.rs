@@ -81,7 +81,7 @@ fn a_full_disk_latch_clears_once_space_returns() {
     };
     df("after fill");
     // Incompressible and different every time: the store keeps identical chunks once.
-    let mut seed = purrdf_hash::mix::GOLDEN_GAMMA;
+    let mut seed = thin_rust_mix::GOLDEN_GAMMA;
     let mut payload = |size: usize| -> Vec<u8> {
         (0..size)
             .map(|_| {

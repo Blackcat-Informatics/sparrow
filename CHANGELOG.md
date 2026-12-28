@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
-## 0.6.0 - unreleased
+## 0.6.0 - 2026-12-28
 
 ### Added
 
@@ -44,6 +44,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   no later unit.
 
 ### Changed
+
+- Sparrow uses thin-rust for BLAKE3, hexadecimal encoding and decoding,
+  length framing, TCP secret buffers, and deterministic test data.
 
 - A new client gets its discovery from a daemon in which ordinary work holds every operation permit.
   Discovery waited for such a permit, so a client could time out before its first answer. It now has

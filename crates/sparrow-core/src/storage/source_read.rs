@@ -112,7 +112,7 @@ pub struct SourceSummary {
 pub(super) fn source_iri(source: &str) -> String {
     format!(
         "urn:sparrow:source:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(source.as_bytes()).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(source.as_bytes()).as_bytes())
     )
 }
 impl SourceSummary {

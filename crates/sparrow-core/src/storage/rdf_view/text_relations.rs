@@ -126,7 +126,7 @@ impl TextScope {
         store_id: &str,
         sequence: u64,
     ) -> Self {
-        let analyzer_id = purrdf_hash::hex::encode(&analyzer.fingerprint());
+        let analyzer_id = thin_rust_hex::encode(&analyzer.fingerprint());
         Self {
             analyzer,
             analyzer_id,

@@ -11,12 +11,12 @@ use purrdf::gts::v2::{
     SegmentVerifier, compact, read as read_gts,
 };
 use purrdf_core::canonical_labelling::{LabellingCapacity, Limit};
-use purrdf_hash::mix::splitmix64_next;
 use sparrow_core::format::Format;
 use sparrow_core::{
     Config, Error, NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentEndState, SegmentError,
     SegmentRead, SegmentSequence, SegmentSource, SegmentWriter, Store, read_segment,
 };
+use thin_rust_mix::splitmix64_next;
 
 const SEQUENCE: SegmentSequence = SegmentSequence::new(1_700_000_000_123);
 

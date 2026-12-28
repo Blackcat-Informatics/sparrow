@@ -1722,7 +1722,7 @@ mod tests {
             .unwrap()
             .set_len(length - 16 * 1024)
             .unwrap();
-        let mut seed = purrdf_hash::mix::GOLDEN_GAMMA;
+        let mut seed = thin_rust_mix::GOLDEN_GAMMA;
         let mut failed = None;
         for attempt in 0..480 {
             let payload: Vec<u8> = (0..256 * 1024)
@@ -1868,7 +1868,7 @@ mod tests {
             };
             let digest = format!(
                 "blake3:{}",
-                purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+                thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
             );
             let now = crate::now().unwrap();
             let staged = store
