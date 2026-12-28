@@ -176,7 +176,13 @@ pub(super) async fn query(
             match reply {
                 Err(error) => failure(out, &error),
                 Ok(mut reply) => match explanation_page(out.reborrow().init_ok(), &reply.page) {
-                    Ok(()) => reply.delivered = true,
+                    Ok(()) => {
+                        count_run(match &reply.page.body.captured().outcome {
+                            Ok((_, evidence)) => Ok(evidence.governors.tripped.is_some()),
+                            Err(error) => Err(error),
+                        });
+                        reply.delivered = true;
+                    }
                     Err(error) => failure(out, &error),
                 },
             }
@@ -192,7 +198,10 @@ pub(super) fn deliver(
     match reply {
         Err(error) => failure(out, &error),
         Ok(mut reply) => match page(out.reborrow().init_ok(), &reply.page) {
-            Ok(()) => reply.delivered = true,
+            Ok(()) => {
+                count_run(reply.page.body.captured().outcome.as_ref().map(|_| false));
+                reply.delivered = true;
+            }
             Err(error) => failure(out, &error),
         },
     }
@@ -614,13 +623,37 @@ fn receipt<Body, Outcome>(
     Ok(())
 }
 
-fn native_failure(
-    mut target: wire::failure::Builder<'_>,
-    error: &FallibleSparqlError<
-        sparrow_core::RdfReadError,
-        GovernedEvidence<sparrow_core::RdfReadEvidence>,
-    >,
-) -> Result<(), Error> {
+/// The code a query or an explanation that reached one of its limits counts under. Its answer is a
+/// partial result, an explanation that names the limit, or a failure with `RESOURCE_LIMIT`.
+const QUERY_STOPPED: &str = "QUERY_STOPPED";
+/// The code a query that the SPARQL engine rejects counts under. The answer carries the engine's
+/// own diagnostic code, which is not one of a fixed set.
+const QUERY_REJECTED: &str = "QUERY_REJECTED";
+
+type RunError = FallibleSparqlError<
+    sparrow_core::RdfReadError,
+    GovernedEvidence<sparrow_core::RdfReadEvidence>,
+>;
+
+/// Count a run that failed or that a limit stopped, which `Ok(true)` states. The caller counts it
+/// once, when it has written the first page. A later page of the same result reports the same
+/// outcome and counts nothing.
+fn count_run(outcome: Result<bool, &RunError>) {
+    let code = match outcome {
+        Ok(false) => return,
+        Ok(true) => QUERY_STOPPED,
+        Err(FallibleSparqlError::BudgetExhausted { .. }) => QUERY_STOPPED,
+        Err(FallibleSparqlError::Query { .. }) => QUERY_REJECTED,
+        Err(FallibleSparqlError::Operational { error, .. }) => error.code,
+        Err(FallibleSparqlError::AllocationFailed { .. }) => "RESOURCE_LIMIT",
+        Err(FallibleSparqlError::ControlFailure { failure, .. }) => failure.diagnostic_code(),
+        // The page encoder refuses a variant it cannot name, and that refusal counts instead.
+        Err(_) => return,
+    };
+    crate::refusals::count(code, false);
+}
+
+fn native_failure(mut target: wire::failure::Builder<'_>, error: &RunError) -> Result<(), Error> {
     target.set_retryable(false);
     match error {
         FallibleSparqlError::BudgetExhausted { .. } => {

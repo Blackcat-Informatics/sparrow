@@ -200,12 +200,13 @@ longer than 60 seconds, such as a `records` walk with a large `--scan-budget`, e
 that named close; a smaller budget or a narrower window keeps it within the lease.
 
 An intake operation (ingest, events, imports,
-flush, pins, discovery) that finds every storage permit taken waits for one, in
+flush, pins) that finds every storage permit taken waits for one, in
 arrival order, for at most 3 seconds, then receives the retryable
 `RESOURCE_LIMIT`. About a quarter of the permits (rounded up, none when there is
 only one) are reserved: queries and status reads may hold the rest, so a query
 storm cannot starve ingest, and a read beyond its share is refused at once. These
-are separate finite resource budgets; `status` reports each wait.
+are separate finite resource budgets. Discovery takes no storage permit. It has places of its own,
+and one more waits for one for at most 3 seconds. `status` reports each wait.
 
 Identify the installed daemon without touching it. Resolve the `sparrowd` link
 to its revision-qualified image name, compare `sha256sum` of that image with the

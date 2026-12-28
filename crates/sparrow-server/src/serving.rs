@@ -268,6 +268,9 @@ pub async fn serve<T>(
                         }
                     }
                 }
+                if let Some(line) = rpc.refusals().report(tokio::time::Instant::now()) {
+                    journal(&line);
+                }
                 // A socket name removed while the daemon runs is bound again (#447).
                 for endpoint in std::iter::once(sockets.private).chain(ingest.into_iter().chain(query).map(|(endpoint, _)| endpoint)) {
                     if let Some(line) = endpoint.restore_name().await {
@@ -350,6 +353,8 @@ mod tests {
         stop: Option<oneshot::Sender<()>>,
         served: tokio::task::JoinHandle<Result<(), Box<dyn Error>>>,
         lines: Rc<RefCell<Vec<String>>>,
+        /// The operation permits, which a test takes to saturate the daemon.
+        permits: Arc<Semaphore>,
     }
 
     /// Start the accept loop over a fresh store on the current `LocalSet`.
@@ -364,8 +369,9 @@ mod tests {
             .open_store_with(free.options())
             .unwrap();
         let connections = Ceiling::new("RPC connection ceiling", 8);
-        let rpc = Rpc::new(store.clone(), Arc::new(Semaphore::new(8)), 100)
-            .with_connections(connections.clone());
+        let permits = Arc::new(Semaphore::new(8));
+        let rpc =
+            Rpc::new(store.clone(), permits.clone(), 100).with_connections(connections.clone());
         let listener = LocalEndpoint::bind(&socket, &store).await.unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let lines = Rc::new(RefCell::new(Vec::new()));
@@ -403,6 +409,7 @@ mod tests {
             stop: Some(stop),
             served,
             lines,
+            permits,
         }
     }
 
@@ -631,6 +638,45 @@ mod tests {
             fixture.wire_counts(&client).await;
             fixture.stop.take().unwrap().send(()).unwrap();
             fixture.served.await.unwrap().unwrap();
+        })
+        .await;
+    }
+
+    /// INVARIANT: while other work holds every operation permit, a client that connects now still
+    /// gets its discovery and the status, and the status names each refused operation with its code
+    /// and its exact count.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_client_reads_discovery_and_the_refusal_counts_of_a_saturated_daemon() {
+        guarded(async {
+            let mut fixture = fixture().await;
+            let stored = fixture
+                .store
+                .ingest("stored", "source", "log", b"kept\n", crate::now().unwrap())
+                .unwrap();
+            let _held = fixture.permits.clone().try_acquire_many_owned(8).unwrap();
+            // Connecting runs discovery.
+            let client = sparrow_client::Client::connect(&fixture.socket)
+                .await
+                .expect("a new client discovers a saturated daemon");
+            for _ in 0..2 {
+                let refused = client.artifact(&stored.id).await.unwrap_err();
+                assert!(refused.retryable(), "{refused}");
+            }
+            let request = client.capability().status_request();
+            let response = request.send().promise.await.unwrap();
+            let result = response.get().unwrap().get_result().unwrap();
+            let wire::result::Ok(status) = result.which().unwrap() else {
+                panic!("status was refused");
+            };
+            let status = status.unwrap();
+            let rows = status.get_refusals().unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = rows.get(0);
+            assert_eq!(row.get_operation().unwrap(), "artifact_get");
+            assert_eq!(row.get_code().unwrap(), "RESOURCE_LIMIT");
+            assert!(row.get_retryable());
+            assert_eq!(row.get_count(), 2);
+            fixture.stop.take().unwrap().send(()).unwrap();
         })
         .await;
     }

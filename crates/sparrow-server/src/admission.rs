@@ -13,6 +13,8 @@
 //!   the semaphore closing at shutdown) and on the shutdown signal;
 //! - the accept loop waits on its connection semaphore (a connection closing, which includes
 //!   its lease expiring);
+//! - a discovery waits on its own semaphore (a place released by a finished discovery) and on
+//!   the shutdown signal, for at most the writer's bound;
 //! - the timers are the bound on a writer's wait, [`WRITER_PERMIT_WAIT`], and the same-sized
 //!   bound on a begin-import's wait for a journal slot, [`IMPORT_SLOT_WAIT`]. It is not a retry
 //!   interval: nothing is retried on it. It exists because the client gives up after its
@@ -238,6 +240,8 @@ pub enum HolderClass {
     Writer,
     /// A status read, holding a status slot only.
     Status,
+    /// A fresh discovery, holding a discovery slot only.
+    Discovery,
 }
 
 impl HolderClass {
@@ -248,6 +252,7 @@ impl HolderClass {
             Self::Reader => "reader",
             Self::Writer => "writer",
             Self::Status => "status",
+            Self::Discovery => "discovery",
         }
     }
 }
@@ -348,23 +353,28 @@ pub struct Admitted {
 /// One semaphore (`operations`, `max_concurrent_requests` permits) is the whole budget; the
 /// consume workers and the syslog listeners draw from it directly, as writers. RPC callers
 /// come in two classes:
-/// - a **writer** (the intake path: ingest, events, imports, flush, discovery, pins) waits for
+/// - a **writer** (the intake path: ingest, events, imports, flush, pins) waits for
 ///   a permit, FIFO, for at most [`WRITER_PERMIT_WAIT`];
 /// - a **reader** (queries and gets) takes a permit only if one is free, and is first
 ///   limited to `max - writer_reserve` slots, so readers can never hold the last
 ///   `writer_reserve` permits. A query storm therefore cannot starve ingest (#91). A reader
 ///   never waits: it would sit in the writers' FIFO and be served ahead of a later writer.
 ///
-/// Status has a separate budget so it can report either kind of saturation. Teardown drains
-/// both budgets after intake workers stop.
+/// Status has a separate budget so it can report either kind of saturation. Discovery has one too,
+/// so a new client gets its first answer from a saturated daemon; it waits its turn, because many
+/// producers connect at once after a restart. Teardown drains every budget after intake workers
+/// stop.
 pub struct Admission {
     operations: Arc<Semaphore>,
     readers: Arc<Semaphore>,
     /// Status reads in flight at once, as many as readers, none of them taking an operation permit.
     diagnostics: Arc<Semaphore>,
+    /// Fresh discoveries in flight at once, as many as readers, none taking an operation permit.
+    discoveries: Arc<Semaphore>,
     reader_slots: u32,
     reserve: u32,
     writer_waits: Arc<Waits>,
+    discovery_waits: Arc<Waits>,
     import_waits: Arc<Waits>,
     reader_refusals: AtomicU64,
     import_freed: tokio::sync::Notify,
@@ -402,9 +412,11 @@ impl Admission {
             operations,
             readers: Arc::new(Semaphore::new(reader_slots as usize)),
             diagnostics: Arc::new(Semaphore::new(reader_slots as usize)),
+            discoveries: Arc::new(Semaphore::new(reader_slots as usize)),
             reader_slots,
             reserve,
             writer_waits: Waits::new("writer operation permit"),
+            discovery_waits: Waits::new("discovery place"),
             import_waits: Waits::new("import journal slot"),
             reader_refusals: AtomicU64::new(0),
             import_freed: tokio::sync::Notify::new(),
@@ -419,7 +431,7 @@ impl Admission {
         self.closing.send_replace(true);
     }
 
-    /// Stop storage dispatch, wait for all native holders and permanently close both budgets.
+    /// Stop storage dispatch, wait for all native holders and permanently close every budget.
     /// The caller joins owned intake before this barrier so it can still complete its work.
     ///
     /// # Errors
@@ -447,8 +459,19 @@ impl Admission {
                     format!("RPC diagnostic admission drain failed: {error}"),
                 )
             })?;
+        let _discoveries = self
+            .discoveries
+            .acquire_many(self.reader_slots)
+            .await
+            .map_err(|error| {
+                sparrow_core::Error::new(
+                    "STORAGE_FAILURE",
+                    format!("RPC discovery admission drain failed: {error}"),
+                )
+            })?;
         self.operations.close();
         self.diagnostics.close();
+        self.discoveries.close();
         Ok(())
     }
 
@@ -573,34 +596,74 @@ impl Admission {
         deadline: Instant,
         site: &'static Location<'static>,
     ) -> Result<Admitted, Refusal> {
+        let permit = self
+            .wait_for(
+                &self.operations,
+                &self.writer_waits,
+                deadline,
+                "RPC operation concurrency is at its configured limit; the wait for a permit ended, retry",
+            )
+            .await?;
+        Ok(Admitted::writer(
+            permit,
+            self.holders.hold(HolderClass::Writer, site),
+        ))
+    }
+
+    /// The place for one fresh discovery, which takes no operation permit. When every place is
+    /// taken it waits its turn for at most the writer wait bound.
+    ///
+    /// # Errors
+    /// The refusal to answer the caller with.
+    pub async fn discovery(&self, site: &'static Location<'static>) -> Result<Admitted, Refusal> {
+        let slot = self
+            .wait_for(
+                &self.discoveries,
+                &self.discovery_waits,
+                Instant::now() + self.wait,
+                "discoveries are at their configured limit; the wait for a place ended, retry",
+            )
+            .await?;
+        Ok(Admitted {
+            _holder: self.holders.hold(HolderClass::Discovery, site),
+            _operation: None,
+            _reader: Some(slot),
+        })
+    }
+
+    /// One place of `budget`: at once if one is free, else after waiting in turn until `deadline`.
+    async fn wait_for(
+        &self,
+        budget: &Arc<Semaphore>,
+        waits: &Arc<Waits>,
+        deadline: Instant,
+        limit: &'static str,
+    ) -> Result<OwnedSemaphorePermit, Refusal> {
         self.require_open()?;
-        let permit = match self.operations.clone().try_acquire_owned() {
+        let permit = match budget.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(TryAcquireError::Closed) => return Err(SHUTTING_DOWN),
             Err(TryAcquireError::NoPermits) => {
                 self.require_open()?;
-                let mut waiter = self.writer_waits.enter();
+                let mut waiter = waits.enter();
                 let mut closing = self.closing.subscribe();
                 tokio::select! {
                     biased;
                     _ = closing.wait_for(|closing| *closing) => return Err(SHUTTING_DOWN),
-                    permit = self.operations.clone().acquire_owned() => permit.map_err(|_| SHUTTING_DOWN)?,
+                    permit = budget.clone().acquire_owned() => permit.map_err(|_| SHUTTING_DOWN)?,
                     () = tokio::time::sleep_until(deadline) => {
                         self.require_open()?;
                         waiter.timed_out();
                         return Err(Refusal {
                             code: "RESOURCE_LIMIT",
-                            message: "RPC operation concurrency is at its configured limit; the wait for a permit ended, retry",
+                            message: limit,
                         });
                     }
                 }
             }
         };
         self.require_open()?;
-        Ok(Admitted::writer(
-            permit,
-            self.holders.hold(HolderClass::Writer, site),
-        ))
+        Ok(permit)
     }
 
     /// A permit for a reader, only if a reader slot and an operation permit are free now.
@@ -845,6 +908,10 @@ impl Admission {
         encode_wait(
             out.reborrow().init_writer_permit_wait(),
             self.writer_waits(),
+        );
+        encode_wait(
+            out.reborrow().init_discovery_wait(),
+            self.discovery_waits.snapshot(),
         );
         out.set_reader_refusals(self.reader_refusals());
         encode_wait(

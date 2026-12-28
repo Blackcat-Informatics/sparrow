@@ -155,6 +155,7 @@ pub async fn run(
         intake_label,
         private,
         archive: archive_filesystem,
+        refusals: crate::refusals::Refusals::default(),
     };
     let config = &process.config;
     let mut session = session::Session::prepare(store, &process).await?;
@@ -259,6 +260,10 @@ pub async fn run(
         }
     }
     .await;
+    // Every session has drained, so no answer follows this line.
+    if let Some(line) = process.refusals.last_report() {
+        eprintln!("{line}");
+    }
     shutdown::cleanup(outcome, &endpoints)
 }
 

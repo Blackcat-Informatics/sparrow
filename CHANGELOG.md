@@ -21,6 +21,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   records. The query and page gain fields after the last existing ordinal; schema 77 is
   unchanged. The CLI `payload` takes `--request-id`, `--attempt`, `--from-ms` and
   `--to-ms`, and the MCP `payload_lookup` tool takes the same fields.
+- `Status.refusals` counts the error answers of the daemon by operation, code and retryable flag since
+  it started. The journal gets the new counts in one line, at most once a minute, and the rest at a stop.
+  Status had a few totals, and no count for each operation.
 - `Status.receiptFailures` counts the accepted batches whose receipt could not be written to the
   sidecar of their segment, and names the latest segment and the cause. `deploy/check.sh` fails
   while the count is above zero. Such a batch was only logged, or not reported at all, and a
@@ -38,6 +41,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- A new client gets its discovery from a daemon in which ordinary work holds every operation permit.
+  Discovery waited for such a permit, so a client could time out before its first answer. It now has
+  places of its own, as many as status has, and waits up to 3 seconds for one.
 - `recordsSearch` on a segment store takes a field constraint without a path, which holds when any
   JSON value of the record equals it, and takes several constraints that must hold on one record. A
   request identifier in a producer event is now found by its exact value; its place in the event

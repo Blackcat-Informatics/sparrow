@@ -202,6 +202,7 @@ pub(super) async fn execute(client: &wire::sparrow::Client) -> Result<Value> {
                 .transpose()?
                 .unwrap_or(Value::Null),
         )
+        .with("refusals", refusals(value.get_refusals()?)?)
         .with(
             "staging_refusals",
             staging_refusals(value.get_staging_refusals()?)?,
@@ -608,6 +609,22 @@ fn named_record(record_id: &str, reason: &str) -> Value {
     }
 }
 
+/// The error answers by operation and code; empty from a daemon that does not count them.
+fn refusals(
+    rows: capnp::struct_list::Reader<'_, wire::operation_refusals::Owned>,
+) -> capnp::Result<Vec<Value>> {
+    rows.iter()
+        .map(|row| {
+            Ok(Object::new()
+                .with("operation", row.get_operation()?.to_str()?)
+                .with("code", row.get_code()?.to_str()?)
+                .with("retryable", row.get_retryable())
+                .with("count", row.get_count().to_string())
+                .into())
+        })
+        .collect()
+}
+
 /// RDF staging refusals and the latest one (#340); a daemon that predates them reports zeros.
 fn staging_refusals(status: wire::staging_refusal_status::Reader<'_>) -> capnp::Result<Value> {
     Ok(Object::new()
@@ -665,6 +682,7 @@ fn admission(status: wire::admission_status::Reader<'_>) -> capnp::Result<Value>
             u64::from(status.get_writer_wait_limit_ms()),
         )
         .with("writer_permit_wait", wait(status.get_writer_permit_wait()?))
+        .with("discovery_wait", wait(status.get_discovery_wait()?))
         .with("reader_refusals", status.get_reader_refusals().to_string())
         .with("import_slot_wait", wait(status.get_import_slot_wait()?))
         .with(

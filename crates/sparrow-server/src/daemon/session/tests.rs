@@ -79,6 +79,7 @@ async fn recovery_replaces_the_store_session_without_rebinding_its_listeners() {
         intake_label: "false",
         private: None,
         archive: None,
+        refusals: crate::refusals::Refusals::default(),
     };
     let mut session = Session::prepare(store.clone(), &process).await.unwrap();
     let buffered = store

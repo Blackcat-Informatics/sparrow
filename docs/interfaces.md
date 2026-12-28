@@ -1249,6 +1249,34 @@ reports the accepted batches whose receipt is not in the sidecar of their segmen
 CLI and MCP status render it as `receipt_failures`, and `deploy/check.sh` fails while the count is
 above zero.
 
+### Error answers by operation
+
+`Status.refusals` (field 73, additive; a reader that does not know it sees no change) counts the error
+answers of the daemon since its process started, one row for each combination that occurred. A restart
+starts the counts again. An in-process store reopen keeps them.
+
+| Field | Meaning |
+| --- | --- |
+| `operation` | The method in snake case, such as `ingest` or `discover` |
+| `code` | The error code of the answer, or one of the two codes below for a SPARQL query |
+| `retryable` | Whether the answer said that a retry can succeed. `false` is a permanent refusal. |
+| `count` | The number of such answers |
+
+A SPARQL query or explanation that reaches one of its limits counts as `QUERY_STOPPED`, also when its
+answer holds a partial result, or a failure with `RESOURCE_LIMIT`. It counts once, with its first page;
+`result_next` adds nothing for the later pages. One that the engine rejects counts as `QUERY_REJECTED`,
+and the answer to the client carries the engine's own code.
+
+A row counts answers and not records. A producer keeps a batch that was refused with a retryable
+answer, so its count is not a loss. An answer that did not reach the client is counted, and the
+client sees that attempt as uncertain. An error of a capability that a call returned, such as a live
+tail or a session, is not counted there; a session counts its own operations. Calls that end with an
+exception of the protocol, such as a method the daemon does not have, are not counted.
+
+The daemon writes the new counts to its journal as one line, at most once a minute, and the rest when it
+stops. The line and the
+rows name no caller, source or payload. CLI and MCP status render the rows as `refusals`.
+
 ### Archive prepare halvings and the daemon's library warnings
 
 `Status.archiveHalvings` (field 63, additive; a reader that does not know it sees no
@@ -4210,7 +4238,7 @@ the rest of this section.
 Three limits that used to refuse at once now wait, and every wait is counted.
 
 - Operation permits. `max_concurrent_requests` is the whole budget. A writer (the
-  intake path: ingest, events, imports, flush, discovery, pins and handoffs, and the
+  intake path: ingest, events, imports, flush, pins and handoffs, and the
   daemon's own consume and syslog workers) that finds none free waits in arrival
   order, as Tokio's fair semaphore queue serves, for 3 seconds, which is inside the
   client's default `rpc_timeout` of 5 seconds, then receives the same retryable
@@ -4221,8 +4249,11 @@ Three limits that used to refuse at once now wait, and every wait is counted.
   writer; beyond its share it is refused at once and counted. `status` is the exception
   to the permit rule: it takes no operation permit (as many status reads run at once
   as readers may, one more is refused and counted), so a budget saturated by writers
-  still answers the counters that explain it. Teardown drains this diagnostic
-  budget as well because a status task can revalidate and synchronize a
+  still answers the counters that explain it. `discover` takes no operation permit
+  either, so a new client gets its first answer from a saturated daemon. It has as many
+  places as status has. Many producers connect at once after a restart, so one more waits
+  its turn, for at most the same 3 seconds, and then receives `RESOURCE_LIMIT`. Teardown
+  drains both budgets as well because their tasks can revalidate and synchronize a
   poisoned writer. The UDP syslog
   listener keeps its instant try, which it counts as a refusal, because it must keep
   reading its socket: a wait there lets the kernel drop datagrams uncounted. The
@@ -4265,11 +4296,11 @@ Three limits that used to refuse at once now wait, and every wait is counted.
   backlog has no per-peer count in status.
 
 `status.admission` reports
-`writerReserve`, `readerSlots`, `writerWaitLimitMs`, `writerPermitWait`,
+`writerReserve`, `readerSlots`, `writerWaitLimitMs`, `writerPermitWait`, `discoveryWait`,
 `readerRefusals`, `importSlotWait`, `importSlotWaitLimitMs` and `rpcConnections`
 (the private Unix `maxConnections`, `activeConnections`, `ceilingWait` and
 `leaseExpiries`). It also reports `publicTcpConnections`.
-`holders` lists each admission permit in use: `class` (`reader`, `writer` or `status`),
+`holders` lists each admission permit in use: `class` (`reader`, `writer`, `status` or `discovery`),
 `site` (the source location of the RPC call that took the permit, as `file:line:column`)
 and `ageMs`. An entry is removed when its permit is released. The status reply carries
 it as ordinal 9 of `AdmissionStatus`; a server that predates it sends no list.

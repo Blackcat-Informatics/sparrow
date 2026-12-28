@@ -689,13 +689,21 @@ async fn native_graph_queries_preserve_forms_certificates_and_leases_over_tcp_cl
         let measured = baseline["structuredContent"]["native_governor"]["resources"][0]["consumed"].as_str().unwrap().parse::<u64>().unwrap();
         assert!(measured<=1024,"tiny MINUS fixture exceeded finite fuel-cut qualification admission");
         sparrow_client::release_result(client.capability(),&store,baseline["structuredContent"]["snapshot_id"].as_str().unwrap()).await.unwrap();
-        let mut saw_upper_bound = false;
+        let mut saw_upper_bound = false; let mut stopped = 2_u64;
         for fuel in 0..measured {
+            stopped += 1;
             let reply = mcp.tool(39,"sparql_query",Object::new().with("store_id",store.clone()).with("query",minus).with("limits",Object::new().with("fuel",fuel.to_string())).into()).await;
             assert_eq!(reply["isError"].as_bool(),Some(false),"{reply:?}");let receipt=&reply["structuredContent"];
             sparrow_client::release_result(client.capability(),&store,receipt["snapshot_id"].as_str().unwrap()).await.unwrap();
             if receipt["answer_certainty"].as_str()==Some("at_most") { assert!(receipt.get("rows").is_none());assert!(receipt.get("candidates").is_some());saw_upper_bound=true;break; }
         }
+        // Three certain rows on pages of one row: a later page repeats the outcome and counts nothing.
+        let cut = Object::new().with("store_id",store.clone()).with("query","SELECT ?n WHERE { VALUES ?n { 1 2 3 4 5 } }").with("page_size",1_u32).with("limits",Object::new().with("answer_rows","3"));
+        let cut = mcp.tool(41,"sparql_query",cut.into()).await; let cut = &cut["structuredContent"]; stopped += 1;
+        assert_eq!(cut["execution_status"].as_str(),Some("partial"),"{cut:?}");
+        let later = cli(&endpoint,&["result-next",&store,cut["next_cursor"].as_str().unwrap()]);
+        assert_eq!(later["execution_status"].as_str(),Some("partial"),"{later:?}");
+        sparrow_client::release_result(client.capability(),&store,cut["snapshot_id"].as_str().unwrap()).await.unwrap();
         assert!(saw_upper_bound,"MINUS did not expose the native at-most candidate certificate");
         let failed = mcp.tool(40,"sparql_query",Object::new().with("store_id",store.clone()).with("query","SELECT WHERE {").into()).await;
         assert_eq!(failed["isError"].as_bool(),Some(true),"{failed:?}");
@@ -709,7 +717,10 @@ async fn native_graph_queries_preserve_forms_certificates_and_leases_over_tcp_cl
         let mut nodes = query.reborrow().init_terms(1); let mut triple = nodes.reborrow().get(0).init_triple();triple.set_subject(0);triple.set_predicate(0);triple.set_object(0);
         let mut binding = query.init_bindings(1).get(0);binding.set_name("x");binding.set_term(0);
         let response = bad.send().promise.await.unwrap(); match response.get().unwrap().get_result().unwrap().which().unwrap() { wire::result::Error(error)=>{ let error = error.unwrap(); assert_eq!(error.get_code().unwrap().to_str().unwrap(),"INVALID_ARGUMENT"); assert!(error.get_message().unwrap().to_str().unwrap().contains("earlier nodes")); },_=>panic!("cyclic wire term was admitted") }
-        let status = client.capability().status_request().send().promise.await.unwrap(); assert_eq!(rpc_ok(status.get().unwrap().get_result().unwrap()).get_sparql_read_handles(),0);
+        let status = client.capability().status_request().send().promise.await.unwrap(); let status = rpc_ok(status.get().unwrap().get_result().unwrap()); assert_eq!(status.get_sparql_read_handles(),0);
+        // A run that the engine rejects or a limit stops has no error answer, and it counts as well.
+        let counted = |code: &str| status.get_refusals().unwrap().iter().filter(|row| row.get_code().unwrap() == code).map(|row| (row.get_operation().unwrap().to_string().unwrap(),row.get_count())).collect::<Vec<_>>();
+        assert_eq!(counted("QUERY_REJECTED"),[("sparql_query".to_owned(),2)]); assert_eq!(counted("QUERY_STOPPED"),[("sparql_query".to_owned(),stopped)]);
     }).await;
 }
 
@@ -947,7 +958,12 @@ async fn native_explanation_preserves_measured_work_over_tcp_cli_mcp_and_continu
         assert_eq!(invalid["execution_status"].as_str(), Some("failed"));
         assert!(invalid.get("answer_certainty").is_none());
         assert!(invalid.get("diagnostic").is_some());
-        assert_eq!(cli(&socket, &["status"])["sparql_read_handles"].as_str(), Some("0"));
+        let status = cli(&socket, &["status"]);
+        assert_eq!(status["sparql_read_handles"].as_str(), Some("0"));
+        // The measured runs and their later pages count nothing.
+        let refusals = status["refusals"].as_array().unwrap().iter()
+            .map(|row| ["operation", "code", "count"].map(|key| row[key].as_str().unwrap())).collect::<Vec<_>>();
+        assert_eq!(refusals, [["sparql_explain", "QUERY_REJECTED", "1"], ["sparql_explain", "QUERY_STOPPED", "1"]]);
     }).await;
 }
 
