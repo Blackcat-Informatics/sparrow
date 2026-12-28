@@ -80,8 +80,11 @@ macro_rules! decide {
                     _: sparrow::$refuse_params,
                     mut results: sparrow::$refuse_results,
                 ) -> capnp::Result<()> {
-                    failure(results.get().init_result(), &self.policy.refusal());
-                    Ok(())
+                    let refusals = self.gate.rpc().refusals().clone();
+                    refusals.during(stringify!($refuse), async move {
+                        failure(results.get().init_result(), &self.policy.refusal());
+                        Ok(())
+                    }).await
                 }
             )*
 
@@ -90,12 +93,15 @@ macro_rules! decide {
                 _: sparrow::AuthChallengeParams,
                 mut results: sparrow::AuthChallengeResults,
             ) -> capnp::Result<()> {
-                let out = results.get().init_result();
-                match self.policy.challenge(&self.gate) {
-                    Ok(nonce) => out.init_ok().set_nonce(&nonce),
-                    Err(error) => failure(out, &error),
-                }
-                Ok(())
+                let refusals = self.gate.rpc().refusals().clone();
+                refusals.during("auth_challenge", async move {
+                    let out = results.get().init_result();
+                    match self.policy.challenge(&self.gate) {
+                        Ok(nonce) => out.init_ok().set_nonce(&nonce),
+                        Err(error) => failure(out, &error),
+                    }
+                    Ok(())
+                }).await
             }
 
             async fn authenticate(
@@ -103,12 +109,15 @@ macro_rules! decide {
                 params: sparrow::AuthenticateParams,
                 mut results: sparrow::AuthenticateResults,
             ) -> capnp::Result<()> {
-                let out = results.get().init_result();
-                match self.policy.session(&self.gate, params.get()?.get_response()?) {
-                    Ok(session) => out.init_ok().set_session(session.into_client()),
-                    Err(error) => failure(out, &error),
-                }
-                Ok(())
+                let refusals = self.gate.rpc().refusals().clone();
+                refusals.during("authenticate", async move {
+                    let out = results.get().init_result();
+                    match self.policy.session(&self.gate, params.get()?.get_response()?) {
+                        Ok(session) => out.init_ok().set_session(session.into_client()),
+                        Err(error) => failure(out, &error),
+                    }
+                    Ok(())
+                }).await
             }
 
             /// The removed producer continuity query answers with the reserved ordinal's exception.

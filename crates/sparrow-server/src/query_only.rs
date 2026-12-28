@@ -72,11 +72,14 @@ macro_rules! classify {
                     params: sparrow::$read_params,
                     mut results: sparrow::$read_results,
                 ) -> capnp::Result<()> {
-                    if let Err(error) = self.rpc.require_admission() {
-                        failure(results.get().init_result(), &error);
-                        return Ok(());
-                    }
-                    <crate::Rpc as sparrow::Server>::$read(self.rpc.clone(), params, results).await
+                    let refusals = self.rpc.refusals().clone();
+                    refusals.during(stringify!($read), async move {
+                        if let Err(error) = self.rpc.require_admission() {
+                            failure(results.get().init_result(), &error);
+                            return Ok(());
+                        }
+                        <crate::Rpc as sparrow::Server>::$read(self.rpc.clone(), params, results).await
+                    }).await
                 }
             )*
             $(
@@ -85,11 +88,14 @@ macro_rules! classify {
                     params: sparrow::$write_params,
                     mut results: sparrow::$write_results,
                 ) -> capnp::Result<()> {
-                    if let Err(error) = self.require_writable().and_then(|()| self.rpc.require_admission()) {
-                        failure(results.get().init_result(), &error);
-                        return Ok(());
-                    }
-                    <crate::Rpc as sparrow::Server>::$write(self.rpc.clone(), params, results).await
+                    let refusals = self.rpc.refusals().clone();
+                    refusals.during(stringify!($write), async move {
+                        if let Err(error) = self.require_writable().and_then(|()| self.rpc.require_admission()) {
+                            failure(results.get().init_result(), &error);
+                            return Ok(());
+                        }
+                        <crate::Rpc as sparrow::Server>::$write(self.rpc.clone(), params, results).await
+                    }).await
                 }
             )*
             $(
@@ -98,7 +104,11 @@ macro_rules! classify {
                     params: sparrow::$unsupported_params,
                     results: sparrow::$unsupported_results,
                 ) -> capnp::Result<()> {
-                    <crate::Rpc as sparrow::Server>::$unsupported(self.rpc.clone(), params, results).await
+                    let refusals = self.rpc.refusals().clone();
+                    refusals.during(
+                        stringify!($unsupported),
+                        <crate::Rpc as sparrow::Server>::$unsupported(self.rpc.clone(), params, results),
+                    ).await
                 }
             )*
 
@@ -108,11 +118,14 @@ macro_rules! classify {
                 params: sparrow::BackupParams,
                 mut results: sparrow::BackupResults,
             ) -> capnp::Result<()> {
-                if let Err(error) = self.require_writable() {
-                    failure(results.get().init_result(), &error);
-                    return Ok(());
-                }
-                <crate::Rpc as sparrow::Server>::backup(self.rpc.clone(), params, results).await
+                let refusals = self.rpc.refusals().clone();
+                refusals.during("backup", async move {
+                    if let Err(error) = self.require_writable() {
+                        failure(results.get().init_result(), &error);
+                        return Ok(());
+                    }
+                    <crate::Rpc as sparrow::Server>::backup(self.rpc.clone(), params, results).await
+                }).await
             }
         }
     };

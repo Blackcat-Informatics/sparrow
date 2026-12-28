@@ -30,6 +30,8 @@ pub(super) struct Process {
     pub intake_label: &'static str,
     pub private: Option<PrivateIntake>,
     pub archive: Option<archive::Filesystem>,
+    /// The error answers of the process, which outlive a session.
+    pub refusals: crate::refusals::Refusals,
 }
 
 pub(super) struct Session {
@@ -212,6 +214,7 @@ impl Session {
         .with_admission(self.admission.clone())
         .with_connections(connections.clone())
         .with_watches(self.watches.clone())
+        .with_refusals(process.refusals.clone())
         .with_syslog(syslog);
         if let Some(archive) = config.archive.as_ref() {
             let store_id = self.store.store_id()?;
