@@ -48,7 +48,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - Sparrow uses thin-rust for BLAKE3, hexadecimal encoding and decoding,
   length framing, TCP secret buffers, and deterministic test data.
 - The dependency lock updates Tokio to 1.55.1 and replaces yanked releases of Serde and
-  `pin-project-lite`.
+  `pin-project-lite`. The RocksDB build uses Zstandard 1.5.7.
 
 - A new client gets its discovery from a daemon in which ordinary work holds every operation permit.
   Discovery waited for such a permit, so a client could time out before its first answer. It now has
