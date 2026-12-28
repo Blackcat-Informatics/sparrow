@@ -19,16 +19,19 @@ test-support = []
 sparrow-limits.workspace = true
 rocksdb.workspace = true
 purrdf.workspace = true
-purrdf-hash.workspace = true
 purrdf-lex.workspace = true
 purrdf-core.workspace = true
 getrandom.workspace = true
 tracing.workspace = true
 rustix = { workspace = true, features = ["process"] }
+thin-rust-blake3.workspace = true
+thin-rust-frame.workspace = true
+thin-rust-hex.workspace = true
 
 [dev-dependencies]
 sparrow-test-support = { path = "../sparrow-test-support" }
 tempfile = "3"
+thin-rust-mix.workspace = true
 
 [lints]
 workspace = true

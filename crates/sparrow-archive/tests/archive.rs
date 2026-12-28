@@ -218,7 +218,7 @@ fn extract_writes_an_artifact_above_the_former_ingest_limit_byte_for_byte() {
     // Inline ingestion refuses this size, so the artifact arrives through a staged import.
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&big).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&big).as_bytes())
     );
     let stage = origin
         .import_begin("req-big", "host-b", "log", big.len() as u64, &digest, T1)

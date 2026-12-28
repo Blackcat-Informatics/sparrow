@@ -19,9 +19,9 @@ pub(super) fn capture(
     scope: &QueryScope,
     members: Option<&SelectionMembers>,
 ) -> Result<Value, Error> {
-    let mut digest = purrdf_hash::blake3::Hasher::new();
+    let mut digest = thin_rust_blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
-        purrdf_hash::frame::frame_le_with(bytes, &mut |chunk| {
+        thin_rust_frame::frame_le_with(bytes, &mut |chunk| {
             digest.update(chunk);
         });
     };
@@ -84,7 +84,7 @@ pub(super) fn capture(
     part(&[u8::from(scope.require_complete_index)]);
     let identity = format!(
         "scope:{}",
-        purrdf_hash::hex::encode(digest.finalize().as_bytes())
+        thin_rust_hex::encode(digest.finalize().as_bytes())
     );
     Ok(Object::new()
         .with("profile", QUERY_SCOPE_PROFILE)

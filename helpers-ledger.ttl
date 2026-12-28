@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6cad966110df13fbd2e3ee370193336e67c73b2151765c129c62>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/55cb3071cdad84c0db39ae613a95cd5a8923257ee70cca0f3b2c2102629817f8>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/1> .
@@ -31,6 +31,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/artifact-scalar-header-admission> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/backend-field-witnesses> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/base64> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/blake3> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/bounded-artifact-retirement-envelope> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/bounded-catalog-decode> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/bounded-catalog-expiry> .
@@ -138,6 +139,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/leased-native-sparql-pages> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/legacy-artifact-rdf-test-fixture> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/legacy-storage-format> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/length-frame> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/listing-build> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/log-time-control-wire> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/log-time-pattern-binding> .
@@ -246,6 +248,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scripted-free-space-source> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/scripted-wal-sync-source> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/sealed-producer-publication> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/secret-bytes> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/segment-daemon-test-fixture> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/set-part-artifact-state> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/shared-claimed-descriptor-validation> .
@@ -722,6 +725,14 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/base64> <https://blackcatinformatics.ca/raf/report/1#jobId> "base64" .
 <#job/base64> <https://blackcatinformatics.ca/raf/report/1#specRef> "XSD base64Binary canonical lexical form; RFC 4648 section 4." .
 <#job/base64> <https://blackcatinformatics.ca/raf/report/1#summary> "Render exact original bytes in canonical base64 for structured agent responses." .
+<#job/blake3> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "purrdf_hash::blake3::derive_key" .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "purrdf_hash::blake3::keyed_hash" .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "purrdf_hash::blake3::hash" .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#jobId> "blake3" .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#specRef> "BLAKE3 specification." .
+<#job/blake3> <https://blackcatinformatics.ca/raf/report/1#summary> "Use thin-rust-blake3 for one-call and streaming BLAKE3. Compare against the pinned PurRDF bodies." .
 <#job/bounded-artifact-retirement-envelope> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/bounded-artifact-retirement-envelope> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/bounded-artifact-retirement-envelope> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::Writer::artifact_eligible" .
@@ -1819,7 +1830,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_core::storage::scope_receipt::capture" .
 <#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#jobId> "frozen-query-scope" .
 <#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: schema 56/57 frozen scope receipts." .
-<#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#summary> "One membership resolution captures pin revision/deadline and compact logical scope identity using native PurRDF streaming framing and hashing; record/text/key/value staging, native graph results and context captures share one typed transport and agent decoder, with retained native workspace ownership for graph receipts." .
+<#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#summary> "One membership resolution captures pin revision/deadline and compact logical scope identity using streaming length framing and BLAKE3; record/text/key/value staging, native graph results and context captures share one typed transport and agent decoder, with retained native workspace ownership for graph receipts." .
 <#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-access/src/agent/query_receipt.rs" .
 <#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
 <#job/frozen-query-scope> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_consume.rs" .
@@ -1908,7 +1919,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/hex> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "purrdf_hash::hex::encode" .
 <#job/hex> <https://blackcatinformatics.ca/raf/report/1#jobId> "hex" .
 <#job/hex> <https://blackcatinformatics.ca/raf/report/1#specRef> "RFC 4648 section 8 (base16)." .
-<#job/hex> <https://blackcatinformatics.ca/raf/report/1#summary> "Base16: render bytes as lowercase hex, and read hex text back into bytes." .
+<#job/hex> <https://blackcatinformatics.ca/raf/report/1#summary> "Use thin-rust-hex to encode and decode base16. Compare against the pinned PurRDF bodies." .
 <#job/immutable-diagnostic-profile> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/immutable-diagnostic-profile> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/immutable-diagnostic-profile> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::diagnostic::DiagnosticProfile::new" .
@@ -2074,7 +2085,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/lcg64> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "purrdf_hash::mix::lcg64_next" .
 <#job/lcg64> <https://blackcatinformatics.ca/raf/report/1#jobId> "lcg64" .
 <#job/lcg64> <https://blackcatinformatics.ca/raf/report/1#specRef> "Knuth, TAOCP vol. 2, MMIX LCG modulo 2^64." .
-<#job/lcg64> <https://blackcatinformatics.ca/raf/report/1#summary> "The 64-bit linear congruential generator with Knuth's MMIX constants." .
+<#job/lcg64> <https://blackcatinformatics.ca/raf/report/1#summary> "Check for copies of the 64-bit linear congruential generator with the pinned PurRDF body and the MMIX constants." .
 <#job/leased-native-sparql-pages> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/leased-native-sparql-pages> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/leased-native-sparql-pages> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::rdf_view::pages::NativeBody::into_result" .
@@ -2114,6 +2125,13 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/legacy-storage-format> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: schema 21 storage writer fences." .
 <#job/legacy-storage-format> <https://blackcatinformatics.ca/raf/report/1#summary> "One format decoder preserves writer authority and distinguishes required recordless backfill from diagnostic fencing." .
 <#job/legacy-storage-format> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
+<#job/length-frame> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/length-frame> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/length-frame> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "purrdf_hash::frame::frame_le_with" .
+<#job/length-frame> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "purrdf_hash::frame::frame_le" .
+<#job/length-frame> <https://blackcatinformatics.ca/raf/report/1#jobId> "length-frame" .
+<#job/length-frame> <https://blackcatinformatics.ca/raf/report/1#specRef> "Sparrow identity encoding with a little-endian 64-bit length prefix." .
+<#job/length-frame> <https://blackcatinformatics.ca/raf/report/1#summary> "Use thin-rust-frame for little-endian length-prefixed identity parts. Compare against the pinned PurRDF bodies." .
 <#job/listing-build> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/listing-build> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/listing-build> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_core::storage::artifact_read::Store::artifact_build_poll" .
@@ -3559,6 +3577,12 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_producer.rs" .
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_query.rs" .
 <#job/sealed-producer-publication> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-server/tests/suite/rpc_wire.rs" .
+<#job/secret-bytes> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/secret-bytes> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/secret-bytes> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "purrdf_hash::wipe_secret" .
+<#job/secret-bytes> <https://blackcatinformatics.ca/raf/report/1#jobId> "secret-bytes" .
+<#job/secret-bytes> <https://blackcatinformatics.ca/raf/report/1#specRef> "Sparrow TCP credential handling." .
+<#job/secret-bytes> <https://blackcatinformatics.ca/raf/report/1#summary> "Use thin-rust-block to overwrite bounded secret buffers on drop. Compare against the pinned PurRDF overwrite routine." .
 <#job/segment-daemon-test-fixture> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/segment-daemon-test-fixture> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_test_support::add_mounted_archive" .
@@ -3784,7 +3808,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/968220cfc3ea6c
 <#job/splitmix64> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "purrdf_hash::mix::splitmix64_next" .
 <#job/splitmix64> <https://blackcatinformatics.ca/raf/report/1#jobId> "splitmix64" .
 <#job/splitmix64> <https://blackcatinformatics.ca/raf/report/1#specRef> "Steele, Lea and Flood, Fast Splittable Pseudorandom Number Generators (OOPSLA 2014)." .
-<#job/splitmix64> <https://blackcatinformatics.ca/raf/report/1#summary> "SplitMix64: the golden-ratio counter stream and its finaliser." .
+<#job/splitmix64> <https://blackcatinformatics.ca/raf/report/1#summary> "Use thin-rust-mix for SplitMix64 test inputs. Compare against the pinned PurRDF bodies." .
 <#job/staged-import-upload> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/staged-import-upload> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/staged-import-upload> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_client::Client::import_open_file" .

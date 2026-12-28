@@ -273,7 +273,7 @@ impl Journal {
                             "quarantine receipt exceeds checkpoint bound",
                         ));
                     }
-                    Ok((receipt, purrdf_hash::hex::encode(&bytes)))
+                    Ok((receipt, thin_rust_hex::encode(&bytes)))
                 })
                 .await;
             let (receipt, certificate) = match response {
@@ -307,7 +307,7 @@ fn certified(client: &Client, part: &EventBatch, value: &Value) -> Result<Artifa
     let encoded = value
         .as_str()
         .ok_or_else(|| corrupt("invalid receipt checkpoint"))?;
-    let bytes = purrdf_hash::hex::decode_canonical(encoded).map_err(corrupt)?;
+    let bytes = thin_rust_hex::decode_canonical(encoded).map_err(corrupt)?;
     let mut input = bytes.as_slice();
     let message = capnp::serialize::read_message(&mut input, capnp::message::ReaderOptions::new())?;
     if !input.is_empty() {

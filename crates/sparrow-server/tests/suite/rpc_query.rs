@@ -4188,7 +4188,7 @@ async fn client_cut_parts_are_accepted_by_the_daemon_and_one_more_unit_is_refuse
             let stage = |request: &str, bytes: &[u8]| {
                 let payload = format!(
                     "blake3:{}",
-                    purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+                    thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
                 );
                 let manifest = harness
                     .store

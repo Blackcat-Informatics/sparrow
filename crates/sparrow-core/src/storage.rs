@@ -8,10 +8,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use purrdf_hash::{blake3, hex};
 use purrdf_lex::json::record::{DecodeError, Record as JsonRecord};
 use purrdf_lex::json::{self, Object, Value};
 use rocksdb::{DB, IteratorMode, WriteBatch, WriteOptions};
+use thin_rust_blake3 as blake3;
+use thin_rust_hex as hex;
 
 pub(crate) mod archive;
 mod archive_encode;

@@ -64,7 +64,7 @@ fn lossy_progress(stats: &DeliveryStats, max_send_micros: u64, flush: Option<&st
         dropped = dropped.with(key, stats.dropped_by_reason[reason as usize]);
     }
     let mut object = Object::new()
-        .with("instance", purrdf_hash::hex::encode(&stats.client_instance))
+        .with("instance", thin_rust_hex::encode(&stats.client_instance))
         .with("offered", stats.offered_events)
         .with("queued", stats.admitted_events)
         .with("dropped", dropped)

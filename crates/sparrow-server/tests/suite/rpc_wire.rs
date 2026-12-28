@@ -354,8 +354,8 @@ async fn payload_lookup_on_a_segment_store_returns_the_records_of_a_request() {
             );
             let digest = format!(
                 "blake3:{}",
-                purrdf_hash::hex::encode(
-                    purrdf_hash::blake3::hash(b"held once\nheld twice\n").as_bytes()
+                thin_rust_hex::encode(
+                    thin_rust_blake3::hash(b"held once\nheld twice\n").as_bytes()
                 )
             );
             assert_eq!(matches[0]["payload_id"].as_str(), Some(digest.as_str()));
@@ -816,7 +816,7 @@ async fn typed_tail_handoff_retires_original_checkpoint_over_tcp_and_replays_thr
         assert_eq!(cli(&socket, &["watch", "handoff", intent_path.to_str().unwrap()]), rendered);
         let arguments = Object::new().with("store_id", intent.store_id.clone()).with("request_id", intent.request_id.clone())
             .with("watch", intent.watch.clone()).with("watch_revision", intent.watch_revision.to_string())
-            .with("relative_path_hex", purrdf_hash::hex::encode(&intent.relative_path)).with("tail_generation_id", generation.clone())
+            .with("relative_path_hex", thin_rust_hex::encode(&intent.relative_path)).with("tail_generation_id", generation.clone())
             .with("observed", Object::new().with("device", observed.device.to_string()).with("inode", observed.inode.to_string())
                 .with("byte_length", observed.length.to_string()).with("modified_seconds", observed.modified_seconds).with("modified_nanos", observed.modified_nanos)
                 .with("changed_seconds", observed.changed_seconds).with("changed_nanos", observed.changed_nanos));

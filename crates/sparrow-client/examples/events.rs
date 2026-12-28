@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(std::io::Error::other("durability requires buffered or durable").into());
         }
     };
-    let instance = purrdf_hash::hex::decode_canonical(&args[3])?;
+    let instance = thin_rust_hex::decode_canonical(&args[3])?;
     let batch = EventBatch {
         request_id: args[2].clone(),
         source: args[1].clone(),

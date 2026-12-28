@@ -55,7 +55,7 @@ fn value(out: &mut Vec<u8>, field: &FieldValue) -> io::Result<()> {
         FieldValue::Unsigned128(n) => write!(out, "{n}"),
         FieldValue::Float64Bits(bits) => write!(out, "{}", f64::from_bits(*bits)),
         FieldValue::Boolean(flag) => write!(out, "{flag}"),
-        FieldValue::Bytes(bytes) => write!(out, "0x{}", purrdf_hash::hex::encode(bytes)),
+        FieldValue::Bytes(bytes) => write!(out, "0x{}", thin_rust_hex::encode(bytes)),
     }
 }
 

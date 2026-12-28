@@ -377,8 +377,8 @@ renewal, release or reuse of a pin name cannot change a continuation receipt.
 The identity frames the profile, store identity, selection (unique sorted evidence
 IDs or resolved pin ID/revision), optional exact source, unique sorted OR
 alternatives by source/diagnostic dimension, half-open receipt-time interval and
-scope-level `require_complete_index`. PurRDF's native streaming frame and BLAKE3
-helpers own encoding and hashing. The receipt reports `has_exact_source`, alternative
+scope-level `require_complete_index`. The fingerprint hashes frames with BLAKE3. Each frame starts with
+an eight-byte little-endian length. The receipt reports `has_exact_source`, alternative
 and dimension counts, rather than potentially hundreds of KiB of selector values.
 An exact-source selector need not fit a stored source name; it can validly select
 no records. Its full value participates in the fingerprint without enlarging the receipt.

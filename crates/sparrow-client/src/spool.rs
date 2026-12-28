@@ -297,7 +297,7 @@ impl Header {
         let (checksum, body) = bytes
             .split_at_checked(32)
             .ok_or(Error::Protocol("truncated spool checkpoint"))?;
-        if purrdf_hash::blake3::hash(body).as_bytes() != checksum {
+        if thin_rust_blake3::hash(body).as_bytes() != checksum {
             return Err(Error::Protocol("corrupt spool checkpoint checksum"));
         }
         decode::<wire::header::Owned, _>(body, |value| {
@@ -380,7 +380,7 @@ fn read_frame(reader: &mut impl Read) -> Result<Frame, Error> {
             Err(err.into())
         };
     }
-    if purrdf_hash::blake3::hash(&body).as_bytes() != &prefix[12..] {
+    if thin_rust_blake3::hash(&body).as_bytes() != &prefix[12..] {
         return Err(Error::Protocol("corrupt spool frame checksum"));
     }
     let entry = decode::<wire::entry::Owned, _>(&body, |value| {
@@ -658,7 +658,7 @@ impl Log {
             .truncate(true)
             .open(&path)?;
         let body = head.encode();
-        file.write_all(purrdf_hash::blake3::hash(&body).as_bytes())?;
+        file.write_all(thin_rust_blake3::hash(&body).as_bytes())?;
         file.write_all(&body)?;
         file.sync_all()?;
         fs::rename(path, self.config.dir.join("HEADER"))?;
@@ -840,7 +840,7 @@ impl Log {
         frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
         frame.extend_from_slice(b"SP01");
         frame.extend_from_slice(&(!(body.len() as u32)).to_le_bytes());
-        frame.extend_from_slice(purrdf_hash::blake3::hash(&body).as_bytes());
+        frame.extend_from_slice(thin_rust_blake3::hash(&body).as_bytes());
         frame.extend_from_slice(&body);
         let rotate = match self.sizes.last_key_value() {
             Some((_, len)) => {
@@ -938,7 +938,7 @@ impl Log {
         }
         let request_id = format!(
             "events:{}:{:020}",
-            purrdf_hash::hex::encode(&self.head.instance),
+            thin_rust_hex::encode(&self.head.instance),
             self.head.batch
         );
         let mut batch = EventBatch {

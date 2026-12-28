@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-use purrdf_hash::blake3;
+use thin_rust_blake3 as blake3;
 
 use super::types::{Ordinal, SegmentSequence};
 
@@ -60,7 +60,7 @@ impl Entry {
     /// The payload identifier of the batch: `blake3:` and the hexadecimal digest.
     #[must_use]
     pub fn payload_id(&self) -> String {
-        format!("blake3:{}", purrdf_hash::hex::encode(&self.digest))
+        format!("blake3:{}", thin_rust_hex::encode(&self.digest))
     }
 }
 

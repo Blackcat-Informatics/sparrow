@@ -3,20 +3,25 @@
 
 //! The one shared-secret CHAP law for public TCP sessions, used by daemon and clients.
 
-use purrdf_hash::{SecretArray, blake3};
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::{
+    io::{ErrorKind, Read},
+    os::unix::fs::MetadataExt,
+    path::Path,
+};
+use thin_rust_blake3 as blake3;
+use thin_rust_block::SecretBytes;
 
 /// BLAKE3 key-derivation context binding secret-file bytes to this protocol.
 const CONTEXT: &str = "sparrow 2026-10-27 public TCP CHAP session key";
 /// Challenge and response size in bytes.
 pub const CHAP_BYTES: usize = 32;
-const MIN_SECRET_BYTES: u64 = 32;
-const MAX_SECRET_BYTES: u64 = 4096;
+const MIN_SECRET_BYTES: usize = 32;
+const MAX_SECRET_BYTES: usize = 4096;
 
 /// A derived CHAP key read from a private operator-supplied secret file.
 #[derive(Clone)]
 pub struct TcpSecret {
-    key: SecretArray<u8, CHAP_BYTES>,
+    key: SecretBytes<CHAP_BYTES>,
     source: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
@@ -28,7 +33,7 @@ impl TcpSecret {
                 "TCP secret must be a regular file",
             ));
         }
-        let file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(crate::Error::InvalidArgument(
@@ -40,24 +45,28 @@ impl TcpSecret {
                 "TCP secret file must not be group or world accessible (chmod 600)",
             ));
         }
-        if !(MIN_SECRET_BYTES..=MAX_SECRET_BYTES).contains(&metadata.len()) {
+        let length = metadata.len();
+        if !(MIN_SECRET_BYTES as u64..=MAX_SECRET_BYTES as u64).contains(&length) {
             return Err(crate::Error::InvalidArgument(
                 "TCP secret file must contain 32..4096 bytes",
             ));
         }
-        let mut material = Vec::with_capacity(metadata.len() as usize);
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(&file, MAX_SECRET_BYTES + 1),
-            &mut material,
-        )?;
-        if material.len() as u64 != metadata.len() {
-            purrdf_hash::wipe_secret(&mut material);
-            return Err(crate::Error::InvalidArgument(
-                "TCP secret file changed while it was read",
-            ));
+        let length = length as usize;
+        let changed = || crate::Error::InvalidArgument("TCP secret file changed while it was read");
+        let mut material = SecretBytes::<{ MAX_SECRET_BYTES + 1 }>::new();
+        file.read_exact(&mut material[..length]).map_err(|error| {
+            if error.kind() == ErrorKind::UnexpectedEof {
+                changed()
+            } else {
+                error.into()
+            }
+        })?;
+        match file.read_exact(&mut material[length..=length]) {
+            Ok(()) => return Err(changed()),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error.into()),
         }
-        let key = SecretArray::new(blake3::derive_key(CONTEXT, &material));
-        purrdf_hash::wipe_secret(&mut material);
+        let key = SecretBytes::from_array(blake3::derive_key(CONTEXT, &material[..length]));
         Ok(Self { key, source: None })
     }
 
@@ -155,6 +164,10 @@ mod tests {
         assert!(TcpSecret::read(&readable).is_err());
         let short = secret_file(dir.path(), &[7; 31], 0o600);
         assert!(TcpSecret::read(&short).is_err());
+        let largest = secret_file(dir.path(), &[7; MAX_SECRET_BYTES], 0o600);
+        assert!(TcpSecret::read(&largest).is_ok());
+        let too_long = secret_file(dir.path(), &[7; MAX_SECRET_BYTES + 1], 0o600);
+        assert!(TcpSecret::read(&too_long).is_err());
         assert!(TcpSecret::read(dir.path()).is_err());
         let secret = TcpSecret::read(&secret_file(dir.path(), &[7; 32], 0o600)).unwrap();
         let other = TcpSecret::read(&secret_file(dir.path(), &[8; 32], 0o600)).unwrap();

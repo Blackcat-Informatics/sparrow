@@ -197,8 +197,7 @@ segment-id = BLAKE3( frame("sparrow-archive/1")
                    ‖ frame(u64_le(0)) )
 ```
 
-`frame` is PurRDF's `purrdf_hash::frame::frame_le`: an eight-byte little-endian
-length followed by the bytes. Digests are the raw 32 bytes. A segment has one file. The
+`frame` writes an eight-byte little-endian length followed by the bytes. Digests are the raw 32 bytes. A segment has one file. The
 final term is the quarantine count, which is always zero: nothing is quarantined (section 6).
 The identity is not stored in the archive; it is the name a commit uses (section 7). The PurRDF codec is
 byte-deterministic, so the same range of the same store, encoded by the same

@@ -46,9 +46,9 @@ pub(super) fn profile_identity() -> Result<String, Error> {
         crate::projection::json_profile()?.identity().to_hex(),
         crate::projection::markdown_profile()?.contract_id().to_hex(),
         format!("rows={MAX_ROWS};staging={MAX_STAGING};batch={MAX_BATCH};term=65536;depth=16"),
-    ] { purrdf_hash::frame::frame_le(&mut bytes, value.as_bytes()); }
-    Ok(purrdf_hash::hex::encode(
-        purrdf_hash::blake3::hash(&bytes).as_bytes(),
+    ] { thin_rust_frame::frame_le(&mut bytes, value.as_bytes()); }
+    Ok(thin_rust_hex::encode(
+        thin_rust_blake3::hash(&bytes).as_bytes(),
     ))
 }
 
@@ -252,7 +252,7 @@ pub(super) fn term_key(id: u64) -> String {
 pub(super) fn reverse_key(bytes: &[u8]) -> String {
     format!(
         "{REVERSE_PREFIX}{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
     )
 }
 

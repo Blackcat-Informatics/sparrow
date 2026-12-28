@@ -95,7 +95,7 @@ impl SourceTimeProfile {
             path,
             representation.name(),
         ] {
-            purrdf_hash::frame::frame_le(&mut bytes, part.as_bytes());
+            thin_rust_frame::frame_le(&mut bytes, part.as_bytes());
         }
         Ok(Self {
             id: format!(
@@ -124,7 +124,7 @@ impl SourceTimeProfile {
             &capture.group.to_string(),
             representation.name(),
         ] {
-            purrdf_hash::frame::frame_le(&mut bytes, part.as_bytes());
+            thin_rust_frame::frame_le(&mut bytes, part.as_bytes());
         }
         profile.id = format!(
             "time-profile:{}",
@@ -379,7 +379,7 @@ fn validate_profile_id(id: &str) -> Result<(), Error> {
     }
     if id
         .strip_prefix("time-profile:")
-        .and_then(purrdf_hash::hex::decode_32_canonical)
+        .and_then(thin_rust_hex::decode_32_canonical)
         .is_none()
     {
         return Err(Error::new(

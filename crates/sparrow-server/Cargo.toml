@@ -34,7 +34,6 @@ sparrow-archive = { path = "../sparrow-archive" }
 sparrow-client = { path = "../sparrow-client" }
 rustix = { workspace = true, features = ["process", "net"] }
 purrdf-lex.workspace = true
-purrdf-hash.workspace = true
 purrdf.workspace = true
 capnp.workspace = true
 capnp-rpc.workspace = true
@@ -46,6 +45,9 @@ serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+thin-rust-blake3.workspace = true
+thin-rust-frame.workspace = true
+thin-rust-hex.workspace = true
 
 [dev-dependencies]
 # Sub-second delivery timing for tests only; the production dependency above cannot reach it.
@@ -54,6 +56,7 @@ sparrow-test-support = { path = "../sparrow-test-support" }
 # The paused clock proves the watch worker's waits are events, not ticks.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+thin-rust-mix.workspace = true
 
 [lints]
 workspace = true

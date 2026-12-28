@@ -12,8 +12,8 @@
 
 use super::archive::{ArchiveIntent, corrupt};
 use super::{Artifact, Error, Record, Store, Writer, archive_encode, blake3, hex, record_bytes};
-use purrdf_hash::frame::frame_le;
 use rocksdb::{Direction, IteratorMode};
+use thin_rust_frame::frame_le;
 
 /// The horizon never trails `now` by less than this (archive format, section 5).
 const HORIZON_FLOOR_MS: u64 = 10 * 60 * 1000;

@@ -81,7 +81,7 @@ fn publish(
         .rsplit(':')
         .next()
         .ok_or_else(|| failure("payload identity missing"))?;
-    if purrdf_hash::hex::decode_32_canonical(digest).is_none() {
+    if thin_rust_hex::decode_32_canonical(digest).is_none() {
         return Err(failure("producer payload identity invalid"));
     }
     let dataset = rdf_index::metadata(&record, digest, Some(&state), Some(&facts))?;
@@ -182,7 +182,7 @@ fn observation<'a>(record: &Record, facts: &'a Facts<'a>) -> Result<Observation<
         ));
     }
     let instance = facts.text("/client_instance")?;
-    if instance.len() != 32 || purrdf_hash::hex::decode_canonical(instance).is_err() {
+    if instance.len() != 32 || thin_rust_hex::decode_canonical(instance).is_err() {
         return Err(Error::new(
             "PROJECTION_FAILURE",
             "producer instance requires 16 canonical hex bytes",
