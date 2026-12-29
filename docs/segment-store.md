@@ -118,10 +118,9 @@ A daemon without a segment store answers from the database.
 #### Segments in the archive
 
 A segment that retention deleted is read from its archived copy, at its place in the order. This
-holds for `recordsSearch`, `bytesRead` and `sequenceRead`, so a record identity, a cursor and an
-answer stay the same when a segment moves. Retention can delete a segment while a search runs; the
-search then reads the copy. `recordsContext` reads local segments only and ends a direction at the
-oldest one.
+holds for `recordsSearch`, `recordsContext`, `bytesRead` and `sequenceRead`, so a record identity, a
+cursor and an answer stay the same when a segment moves. Retention can delete a segment while a
+search or a context read runs; the read then takes the copy.
 
 A search leaves out an archived segment that cannot hold a record of the requested receipt times.
 The store takes a sequence and the receipt times from one clock, so the times of a segment lie
@@ -149,6 +148,12 @@ begins, also when nothing was deleted, and the local segments in it were searche
 is outside the gap only when the clock was set back before the next segment began. An
 answer with a gap is incomplete. A search fails when an archived segment that it needs cannot be read
 or is gone.
+
+A context read has the same coverage and fails for the same reasons. Its gap is limited to the
+receipt times that the answer depends on: from the furthest neighbor of a direction to the anchor,
+or to the end of the requested interval when the direction did not find its count. A direction that
+found its count in the anchor's own segment has no gap. An anchor that is not local needs the
+archive, and the read fails with `STORAGE_FAILURE` when the archive cannot be read.
 
 `keysList`, `valuesSearch`, `textSearch`, `sparqlQuery`, `sparqlExplain` and `correlate` read the
 database, which holds no record of a segment store. On an instance with a segment store they are
@@ -203,14 +208,13 @@ kept. Damage that leaves the modification time alone, such as a fault of the dis
 pages an answer needs. Elsewhere in the file it is found by the next read of the whole file, and
 a search answered from kept rows does not report it.
 
-A context read decodes whole segments. It walks outward from the anchor's segment in each
-direction, one whole segment file at a time. The anchor's segment is read once for both
-directions. Every record of a page shares its source and receipt time, so the walk selects whole pages and copies only the
-records it returns. A closed segment whose catalogued receipt range misses the scope's interval
-is not read. Each direction reads at most the scope's scan budget of segment files and stops at
-the retention floor. The anchor's segment stays in memory while one other segment is read, so
-its memory is bounded by two of the largest decoded segments and the returned records, and
-its reads by the budget, not by the size of the store.
+A context read walks outward from the anchor's segment in each direction, one segment file at a
+time. It opens the segments that a search of the same receipt interval opens, and uses and adds kept
+rows as a search does. The anchor's segment is read once for both directions. Every record of a page
+shares its source and receipt time, so the walk selects whole pages, decodes only those and copies
+only the records it returns. Each direction reads at most the scope's scan budget of segment files,
+archived ones included. Its memory is bounded by the largest segment file with its rows, one decoded
+page and the returned records, and its reads by the budget, not by the size of the store.
 
 The segment route's wire contract, including its at-least-once
 acceptance, is in [Interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76). The
@@ -420,16 +424,15 @@ although its sequence does not suggest it, which finds records received while th
   less the file length of two full segments (section 10), it deletes the oldest unpinned archived
   segments, expired or not, until they do not. A small budget gives up at most a quarter in place
   of the two segments. One of the two is the open segment, and the other closes before the next
-  pass. The records of a segment deleted this way are read from the archive, except by
-  `recordsContext`, which reads local segments only.
+  pass. The records of a segment deleted this way are read from the archive.
 - A segment without an archive mark is never deleted to make room. When such segments, or pinned
   ones, fill the budget, each flush is refused with the retryable `STORAGE_PRESSURE` until the
   archive has their copies and `retain` runs. The daemon warns before that
   ([Deployment](deployment.md#storage-warnings)).
 - The segment store's own pin keeps a segment local until it is released; no daemon interface sets it. A
   read that has opened the file reads on from its descriptor. A listing or read that uses the archive and
-  finds the file gone reads the archive copy. `recordsContext` and an unscoped `sourcesList` read local
-  segments only: a segment that retention deletes during their walk is left out, and the walk reports it.
+  finds the file gone reads the archive copy. An unscoped `sourcesList` reads local segments only: a
+  segment that retention deletes during its walk is left out.
 - The [roll-set catalogue](#42-roll-set-catalogue) takes no part in retention. Its entries are derived and can be
   missing or not compared yet, so they decide only which files a read leaves out. What may be deleted
   comes from the state file and from the copy read in the archive.

@@ -21,6 +21,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `recordsContext` on a segment store reads the segments that retention deleted from their archived copies.
+  It read local segments only and could step over a deleted one, and still called its answer exact.
+  `archiveCoverage` names what was not read, and `stop` tells a spent budget from an archive gap.
 - Retention looks for the archive copy of a segment, by name, length and digest, before it deletes the local
   file. A segment whose copy is gone stays and is copied again. One whose copy differs from the verified
   copy stays and is reported as a conflict, and one whose copy cannot be read stays and is reported as a

@@ -55,6 +55,15 @@ impl Input {
             .with("anchor", render_record(value.get_anchor()?)?)
             .with("before", render_side(value.get_before()?)?)
             .with("after", render_side(value.get_after()?)?)
+            .with(
+                "archive_coverage",
+                super::records::archive_coverage(
+                    value
+                        .has_archive_coverage()
+                        .then(|| value.get_archive_coverage())
+                        .transpose()?,
+                )?,
+            )
             .into())
     }
 }
@@ -123,13 +132,39 @@ pub(super) fn render_record(value: wire::record::Reader<'_>) -> Result<Value> {
         .into())
 }
 
+/// Why the walk of a side ended. A daemon that gives no `stop` states it in the frontier, which
+/// is also `scanBudget` for a side with an archive gap.
+fn stop(side: wire::context_side::Reader<'_>) -> Result<wire::ContextFrontier> {
+    Ok(match side.get_stop()? {
+        wire::ContextStop::Unspecified => side.get_frontier()?,
+        wire::ContextStop::RequestedCount => wire::ContextFrontier::RequestedCount,
+        wire::ContextStop::ScopeBoundary => wire::ContextFrontier::ScopeBoundary,
+        wire::ContextStop::ScanBudget => wire::ContextFrontier::ScanBudget,
+    })
+}
+
+/// Why a record can be missing from the answer: a side reached its budget, or, when none did, a
+/// segment of the archive was not read. `None` when no record can be missing.
+fn stop_reason(sides: [wire::context_side::Reader<'_>; 2]) -> Result<Option<&'static str>> {
+    let mut gap = None;
+    for side in sides {
+        if stop(side)? == wire::ContextFrontier::ScanBudget {
+            return Ok(Some("direction_scan_budget"));
+        }
+        if side.get_frontier()? == wire::ContextFrontier::ScanBudget {
+            gap = Some("archive_gap");
+        }
+    }
+    Ok(gap)
+}
+
 fn render_side(value: wire::context_side::Reader<'_>) -> Result<Value> {
     Ok(Object::new()
         .with("visited", value.get_visited().to_string())
         .with("retired", value.get_retired().to_string())
         .with(
             "frontier",
-            match value.get_frontier()? {
+            match stop(value)? {
                 wire::ContextFrontier::RequestedCount => "requested_count",
                 wire::ContextFrontier::ScopeBoundary => "scope_boundary",
                 wire::ContextFrontier::ScanBudget => "scan_budget",
@@ -162,8 +197,7 @@ fn capture_receipt(value: wire::context::Reader<'_>) -> Result<Value> {
     let out = result
         .as_object_mut()
         .ok_or_else(|| invalid("context receipt must be an object"))?;
-    let limited = value.get_before()?.get_frontier()? == wire::ContextFrontier::ScanBudget
-        || value.get_after()?.get_frontier()? == wire::ContextFrontier::ScanBudget;
+    let stop_reason = stop_reason([value.get_before()?, value.get_after()?])?;
     out.insert("snapshot_id", capture.get_snapshot_id()?.to_str()?);
     out.insert("as_of", instant(capture.get_as_of()?)?);
     out.insert(
@@ -175,16 +209,13 @@ fn capture_receipt(value: wire::context::Reader<'_>) -> Result<Value> {
     );
     out.insert(
         "execution_status",
-        if limited { "partial" } else { "complete" },
-    );
-    out.insert(
-        "stop_reason",
-        if limited {
-            "direction_scan_budget".into()
+        if stop_reason.is_some() {
+            "partial"
         } else {
-            Value::Null
+            "complete"
         },
     );
+    out.insert("stop_reason", stop_reason.map_or(Value::Null, Value::from));
     out.insert(
         "native_governor",
         super::optional_value(capture.get_native_governor()?)?,
@@ -226,4 +257,59 @@ fn capture_receipt(value: wire::context::Reader<'_>) -> Result<Value> {
             ),
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// INVARIANT: a side from a daemon that gives no `stop` is read from its frontier alone, and a
+    /// side with an archive gap, whose frontier is `scanBudget` for clients that do not know
+    /// `stop`, is told apart from one that reached its budget.
+    #[test]
+    fn a_side_is_read_with_and_without_a_stop() {
+        use wire::{ContextFrontier as Frontier, ContextStop as Stop};
+        for (frontier, stop, rendered, reason) in [
+            (Frontier::ScopeBoundary, None, "scope_boundary", None),
+            (
+                Frontier::ScanBudget,
+                None,
+                "scan_budget",
+                Some("direction_scan_budget"),
+            ),
+            (
+                Frontier::ScanBudget,
+                Some(Stop::ScanBudget),
+                "scan_budget",
+                Some("direction_scan_budget"),
+            ),
+            (
+                Frontier::ScanBudget,
+                Some(Stop::ScopeBoundary),
+                "scope_boundary",
+                Some("archive_gap"),
+            ),
+            (
+                Frontier::RequestedCount,
+                Some(Stop::RequestedCount),
+                "requested_count",
+                None,
+            ),
+        ] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut side = message.init_root::<wire::context_side::Builder<'_>>();
+            side.set_frontier(frontier);
+            if let Some(stop) = stop {
+                side.set_stop(stop);
+            }
+            let side = side.into_reader();
+            assert_eq!(
+                render_side(side).unwrap()["frontier"].as_str(),
+                Some(rendered)
+            );
+            let mut other = capnp::message::Builder::new_default();
+            let other = other.init_root::<wire::context_side::Builder<'_>>();
+            assert_eq!(stop_reason([other.into_reader(), side]).unwrap(), reason);
+        }
+    }
 }

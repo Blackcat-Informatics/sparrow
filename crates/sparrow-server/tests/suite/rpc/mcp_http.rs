@@ -372,7 +372,8 @@ fn decode(body: &str) -> Value {
 /// when retention has moved the older record to the archive and the newer one arrived after that.
 /// Protects: the CLI and the MCP tool give the same rows, page cursor and coverage, a longer
 /// identifier that contains the value is no match, a cursor continues from the archived record to
-/// the local one, and an archive that is gone is reported as a gap in an incomplete answer.
+/// the local one, and an archive that is gone is reported as a gap in an incomplete answer, also
+/// for the records around one and to a client that knows only the frontier.
 #[tokio::test(flavor = "current_thread")]
 async fn an_identifier_is_found_across_producers_and_a_moved_segment_by_the_cli_and_mcp() {
     tokio::task::LocalSet::new()
@@ -405,7 +406,7 @@ async fn an_identifier_is_found_across_producers_and_a_moved_segment_by_the_cli_
                 .unwrap()
                 .to_owned();
             drop(daemon);
-            let archived = archive.path().join("segments").join(store);
+            let archived = archive.path().join("segments").join(&store);
             let mut moved = Vec::new();
             for entry in std::fs::read_dir(&segments).unwrap() {
                 let path = entry.unwrap().path();
@@ -480,7 +481,78 @@ async fn an_identifier_is_found_across_producers_and_a_moved_segment_by_the_cli_
                 assert_eq!(answer["receipt"]["certainty"].as_str(), Some("exact"));
             }
 
+            // The records around the local one: both front ends read the earlier ones from the
+            // archive, in their place.
+            let anchor = second["rows"][0]["record_id"].as_str().unwrap();
+            let around = async || {
+                let answer = cli(
+                    &socket,
+                    &[
+                        "context", &store, anchor, "--before", "5", "--after", "5", "--limit", "20",
+                    ],
+                );
+                let mcp = call(
+                    address,
+                    "records_context",
+                    &format!(
+                        r#"{{"store_id":"{store}","id":"{anchor}","before":5,"after":5,"limit":20}}"#
+                    ),
+                )
+                .await;
+                for part in ["before", "after", "archive_coverage"] {
+                    assert_eq!(answer[part], mcp[part], "{part}");
+                }
+                for part in ["certainty", "execution", "execution_status", "stop_reason"] {
+                    assert_eq!(answer["receipt"][part], mcp["receipt"][part], "{part}");
+                }
+                answer
+            };
+            let whole = around().await;
+            assert_eq!(sources(&whole["before"]), ["gateway", "gateway"]);
+            assert_eq!(sources(&whole["after"]), ["worker"]);
+            assert_eq!(whole["receipt"]["certainty"].as_str(), Some("exact"));
+            assert!(whole["receipt"]["stop_reason"].is_null());
+            assert_eq!(
+                whole["archive_coverage"]["origin"].as_str(),
+                Some("local+archive")
+            );
+            assert!(whole["archive_coverage"]["gap"].is_null());
+
             std::fs::remove_dir_all(archive.path()).unwrap();
+            let cut = around().await;
+            assert!(sources(&cut["before"]).is_empty());
+            assert_eq!(sources(&cut["after"]), ["worker"]);
+            assert_eq!(cut["before"]["frontier"].as_str(), Some("scope_boundary"));
+            assert_eq!(cut["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert_eq!(cut["receipt"]["execution_status"].as_str(), Some("partial"));
+            assert_eq!(cut["receipt"]["stop_reason"].as_str(), Some("archive_gap"));
+            assert!(cut["archive_coverage"]["gap"]["before"].as_str().is_some());
+            // What a client that does not know `stop` or `archiveCoverage` reads.
+            let client = sparrow_client::Client::connect(&socket).await.unwrap();
+            let mut request = client.capability().records_context_request();
+            let mut query = request.get().init_query();
+            query.set_before(5);
+            query.set_after(5);
+            let mut reference = query.reborrow().init_anchor();
+            reference.set_store_id(&store);
+            reference.set_id(anchor);
+            let mut scope = query.init_scope();
+            scope.set_schema_version(sparrow_client::SCHEMA_VERSION);
+            scope.set_limit(20);
+            scope.init_received_before().set_unix_millis(u64::MAX);
+            let response = request.send().promise.await.unwrap();
+            let context = super::rpc_ok(response.get().unwrap().get_result().unwrap());
+            assert_eq!(
+                context.get_before().unwrap().get_frontier().unwrap(),
+                wire::ContextFrontier::ScanBudget
+            );
+            let receipt = context.get_receipt().unwrap();
+            assert_eq!(receipt.get_execution().unwrap(), wire::Execution::Limited);
+            assert_eq!(
+                receipt.get_certainty().unwrap(),
+                wire::Certainty::Incomplete
+            );
+
             let partial = find(None).await;
             assert_eq!(sources(&partial), ["worker"], "{partial:?}");
             assert_eq!(partial["receipt"]["certainty"].as_str(), Some("incomplete"));

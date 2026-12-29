@@ -132,7 +132,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "records_context",
-        "Fetch retained neighbors ordered by acceptance time and record ID, from the anchor's source for a record: identity and from every source for a segment: identity; reports observed retirement gaps and unknown producer continuity. While the source-context migration rebuilds the source timeline cache, reads the primary time index instead and returns the same neighbors.",
+        "Fetch retained neighbors ordered by acceptance time and record ID, from the anchor's source for a record: identity and from every source for a segment: identity; reports observed retirement gaps and unknown producer continuity. For a segment: identity, archive_coverage.gap is the interval in which neighbors can be missing because the archive was not read. While the source-context migration rebuilds the source timeline cache, reads the primary time index instead and returns the same neighbors.",
     ),
     (
         "rdf_inspect",

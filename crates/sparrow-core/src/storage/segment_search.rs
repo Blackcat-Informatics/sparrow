@@ -308,17 +308,11 @@ impl Store {
         if let Some(error) = failure {
             return Err(error);
         }
-        let unread_before = match coverage {
-            ArchiveCoverage::Read => {
-                search.archive_read = true;
-                0
-            }
-            ArchiveCoverage::NotConfigured => self.segment_floor_ms,
-            ArchiveCoverage::Unread { before_ms, reason } => {
-                tracing::warn!(%reason, before_ms, "a segment search did not read the archive");
-                before_ms.max(self.segment_floor_ms)
-            }
-        };
+        search.archive_read = coverage == ArchiveCoverage::Read;
+        if let ArchiveCoverage::Unread { before_ms, reason } = &coverage {
+            tracing::warn!(%reason, before_ms, "a segment search did not read the archive");
+        }
+        let unread_before = coverage.unread_before_ms(self.segment_floor_ms);
         let end = scope.received_before.min(unread_before);
         search.gap = (scope.received_from < end).then_some((scope.received_from, end));
         Ok(search)
@@ -380,6 +374,8 @@ pub struct SegmentContextSide {
     pub segments_read: u64,
     /// Why the walk stopped.
     pub frontier: crate::segment::NeighborFrontier,
+    /// Whether a record of this side can be missing because its segment was not read.
+    pub gap: bool,
 }
 
 /// The answer of one segment context: the anchor and its receipt-order neighbors on both sides.
@@ -391,9 +387,14 @@ pub struct SegmentContext {
     pub before: SegmentContextSide,
     /// The records received after the anchor.
     pub after: SegmentContextSide,
-    /// The retention floor in Unix milliseconds: records received before it were retired to the
-    /// archive and are not read.
+    /// The configured retention floor in Unix milliseconds: records received before it were
+    /// retired to the archive.
     pub floor_ms: u64,
+    /// Whether the archive was read for the segments that retention deleted.
+    pub archive_read: bool,
+    /// The receipt interval in Unix milliseconds, half-open, in which a neighbor can be missing
+    /// because its segment was not read, or `None` when there is none.
+    pub gap: Option<(u64, u64)>,
     /// The frozen receipt of the scope that selected the anchor and its neighbors.
     pub scope: super::Value,
     /// The identity of this read.
@@ -406,7 +407,8 @@ pub struct SegmentContext {
 
 impl Store {
     /// Read the records adjacent to the segment record `id` in receipt order across every
-    /// source. The scope's receipt interval, exact source and source alternatives select the
+    /// source. A segment that retention deleted is read from its archived copy, in its place in
+    /// the order; [`SegmentContext::gap`] names what an unread archive can hold. The scope's receipt interval, exact source and source alternatives select the
     /// anchor and its neighbors, `scope.limit` must exceed the requested neighbors, and
     /// `scope.scan_budget` is the most segment files one direction may read.
     ///
@@ -462,23 +464,38 @@ impl Store {
         let scope_receipt = super::scope_receipt::capture(&self.store_id()?, scope, None)?;
         let bounds = crate::segment::NeighborBounds {
             received: scope.received_from..scope.received_before,
-            floor_ms: self.segment_floor_ms,
             max_segments: scope.scan_budget,
         };
         let crate::segment::Neighborhood {
             anchor,
             earlier,
             later,
+            coverage,
         } = segments.neighbors(
             (sequence, ordinal),
             (before, after),
             &bounds,
+            &segments.archive_access(),
             &|source| scope.matches_source(source),
             cancellation,
         )?;
+        if let ArchiveCoverage::Unread { before_ms, reason } = &coverage {
+            tracing::warn!(%reason, before_ms, "a segment context did not read the archive");
+        }
+        let unread_before = coverage.unread_before_ms(self.segment_floor_ms);
+        // What a side answers for before `unread_before` can hold records it did not read.
+        let unread = |side: &crate::segment::NeighborSide| {
+            let end = side.reach.end.min(unread_before);
+            (side.reach.start < end).then_some((side.reach.start, end))
+        };
+        let gap = match (unread(&earlier), unread(&later)) {
+            (Some((from, _)), Some((_, before))) => Some((from, before)),
+            (one, other) => one.or(other),
+        };
         let mut profiles = std::collections::HashMap::new();
         let anchor_event = self.context_event(&mut profiles, &anchor)?;
         let mut rows = |side: crate::segment::NeighborSide| -> Result<SegmentContextSide, Error> {
+            let gap = unread(&side).is_some();
             let mut out = Vec::with_capacity(side.records.len());
             for neighbor in side.records {
                 let event = self.context_event(&mut profiles, &neighbor)?;
@@ -488,6 +505,7 @@ impl Store {
                 rows: out,
                 segments_read: side.segments_read,
                 frontier: side.frontier,
+                gap,
             })
         };
         Ok(SegmentContext {
@@ -498,6 +516,8 @@ impl Store {
             before: rows(earlier)?,
             after: rows(later)?,
             floor_ms: self.segment_floor_ms,
+            archive_read: coverage == ArchiveCoverage::Read,
+            gap,
             scope: scope_receipt,
             snapshot_id: super::random_id("context-read")?,
             limits: crate::ContextLimits {

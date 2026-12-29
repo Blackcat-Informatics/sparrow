@@ -4318,6 +4318,8 @@ async fn a_segment_context_returns_receipt_order_neighbors_across_sources() {
             let socket = data.join("rpc.sock");
             let (config, _segments) =
                 sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            // The archive is mounted, so no record is missing from the answer.
+            let _archive = sparrow_test_support::add_mounted_archive(&config);
             let _daemon = start(&config, &socket).await;
             let client = sparrow_client::Client::connect(&socket).await.unwrap();
             let mut ids = Vec::new();

@@ -74,6 +74,20 @@ pub enum ArchiveCoverage {
     },
 }
 
+impl ArchiveCoverage {
+    /// The time in Unix milliseconds before which a record can be in a segment that the scan did
+    /// not read, or 0 when it read every one. `floor_ms` is the configured retention floor. It
+    /// counts only when the archive was not read.
+    #[must_use]
+    pub fn unread_before_ms(&self, floor_ms: u64) -> u64 {
+        match self {
+            Self::Read => 0,
+            Self::NotConfigured => floor_ms,
+            Self::Unread { before_ms, .. } => (*before_ms).max(floor_ms),
+        }
+    }
+}
+
 impl SegmentStore {
     /// Read the segments that retention deletes from their copies in `dir`. `check` runs at the
     /// start of each read that needs the archive, and its error is the reason the archive is
