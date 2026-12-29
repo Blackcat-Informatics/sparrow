@@ -2431,6 +2431,37 @@ fn an_unreadable_archive_copy_keeps_its_own_segment_only() {
     }
 }
 
+/// INVARIANT: retention ends when a pass has named one segment as failed more than once, as a copy
+/// that cannot be read and a local file that cannot be read both do: the failed segment is skipped,
+/// and nothing else is pending, so the call returns.
+#[test]
+fn retention_ends_when_a_pass_names_one_segment_twice() {
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let archive = tempfile::tempdir().expect("archive dir");
+    assert_eq!(
+        fixture
+            .store
+            .archive_pass(archive.path())
+            .expect("the pass runs")
+            .copied,
+        2
+    );
+    fixture.clock.set(T0 + 60_000);
+    let mut pass = ArchivePass {
+        failures: vec![
+            (older, String::from("the copy cannot be read")),
+            (older, String::from("the local file cannot be read")),
+        ],
+        ..ArchivePass::default()
+    };
+    fixture
+        .store
+        .retain(archive.path(), &mut pass)
+        .expect("retention ends");
+    assert!(pass.retired.is_empty(), "the failed segment is not deleted");
+}
+
 /// INVARIANT: a segment expires by its oldest record. One that also holds a younger record goes
 /// whole, and the archive then holds both.
 #[test]

@@ -671,8 +671,8 @@ impl SegmentStore {
     ///
     /// Each segment's copy is looked for in `root`, the archive directory of the store, by its
     /// name, its length and its digest before the local file is deleted. A segment whose copy is
-    /// gone or differs from the verified copy stays, and loses its archive mark, so the next pass
-    /// copies it again; that pass refuses to overwrite a different file under the name. A segment
+    /// gone or differs from the verified copy stays, and loses its archive mark, so a pass copies it
+    /// again; that pass refuses to overwrite a different file under the name. A segment
     /// whose copy cannot be read stays with its mark and is added to `pass.failures`. A segment
     /// named there is left out, and another makes the room in its place.
     ///
@@ -700,6 +700,7 @@ impl SegmentStore {
             // lock is not held here.
             let mut seen = Vec::with_capacity(candidates.len());
             let mut gone = Vec::new();
+            let failed_before = pass.failures.len();
             for (sequence, copy) in candidates {
                 if verified.get(&sequence) == Some(&copy) {
                     seen.push(sequence);
@@ -714,11 +715,12 @@ impl SegmentStore {
                     Held::Unreadable(cause) => pass.failures.push((sequence, cause)),
                 }
             }
-            if gone.is_empty() && pass.failures.len() == skip.len() {
+            // A turn that names a new failure or loses a mark leaves the next turn fewer candidates, since
+            // retirable skips every failed segment, so the loop ends.
+            if gone.is_empty() && pass.failures.len() == failed_before {
                 pass.retired.extend(self.lock_catalog().retire(&seen)?);
                 return Ok(());
             }
-            // Each turn drops at least one mark or leaves one more segment out, so the loop ends.
             if let Some(first) = gone.first() {
                 tracing::warn!(
                     segments = gone.len(),
