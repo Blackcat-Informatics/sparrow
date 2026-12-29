@@ -26,8 +26,9 @@ pub struct ArchivePass {
     /// Segments whose archive file holds different bytes. Neither file is changed, and the
     /// segment is not recorded, so it stays local.
     pub conflicts: u64,
-    /// Segments whose copy could not be made or did not verify, each with its cause. The copy
-    /// is removed and the segment stays local, to be tried again by the next pass.
+    /// Segments whose copy could not be made or did not verify, and segments whose copy retention
+    /// could not read, each with its cause. A copy that did not verify is removed. The segment stays
+    /// local, to be tried again by the next pass.
     pub failures: Vec<(SegmentSequence, String)>,
     /// Segments retention deleted during this pass.
     pub retired: Vec<SegmentSequence>,
@@ -35,7 +36,7 @@ pub struct ArchivePass {
 
 impl SegmentStore {
     /// Copy every closed segment that lacks a current archive copy into `root`, verify each
-    /// copy and record it. [`SegmentStore::retain`] runs first and after each recorded copy, so
+    /// copy and record it. Retention runs first and after each recorded copy, so
     /// a full store gets room before a long backlog is copied.
     ///
     /// The copy is written as `<name>.partial`, synced, renamed to `<name>`, and read back
@@ -45,8 +46,9 @@ impl SegmentStore {
     ///
     /// # Errors
     /// Fails when `root` is not a directory, when the archive state of a segment cannot be
-    /// recorded, and when retention cannot delete a file. Per-segment copy failures are counted
-    /// in [`ArchivePass::failed`] and do not stop the pass.
+    /// recorded, when `root` stops answering during retention, and when retention cannot delete a
+    /// file. A copy that cannot be made or read is named in [`ArchivePass::failures`] and does not
+    /// stop the pass.
     pub fn archive_pass(&self, root: &Path) -> Result<ArchivePass, Error> {
         if !root.is_dir() {
             return Err(Error::new(
@@ -57,26 +59,23 @@ impl SegmentStore {
         let mut pass = ArchivePass::default();
         // A retention failure does not stop the copies. The pass reports it and does not try again.
         let mut retention = Ok(());
-        let mut retain = |retired: &mut Vec<SegmentSequence>| {
+        let mut retain = |pass: &mut ArchivePass| {
             if retention.is_ok() {
-                match self.retain(root) {
-                    Ok(deleted) => retired.extend(deleted),
-                    Err(error) => retention = Err(error),
-                }
+                retention = self.retain(root, pass);
             }
         };
-        retain(&mut pass.retired);
+        retain(&mut pass);
         for (sequence, source) in self.archive_candidates() {
             match archive_one(root, &source, sequence) {
                 Ok(Placed::Copied(copy)) => {
                     self.record_archive_copy(sequence, copy)?;
                     pass.copied += 1;
-                    retain(&mut pass.retired);
+                    retain(&mut pass);
                 }
                 Ok(Placed::Adopted(copy)) => {
                     self.record_archive_copy(sequence, copy)?;
                     pass.adopted += 1;
-                    retain(&mut pass.retired);
+                    retain(&mut pass);
                 }
                 Ok(Placed::Conflict) => pass.conflicts += 1,
                 Err(error) => pass.failures.push((sequence, error.to_string())),
@@ -84,6 +83,16 @@ impl SegmentStore {
         }
         retention.map(|()| pass)
     }
+}
+
+/// What the archive holds under the name of a segment that retention wants to delete.
+pub(super) enum Held {
+    /// The verified copy, read whole now.
+    Verified,
+    /// No file, or one of another length or digest.
+    Other,
+    /// A file that cannot be read, for this reason, in a directory that can be listed.
+    Unreadable(String),
 }
 
 /// Whether the archive directory `root` still holds the verified copy `copy` under the name of
@@ -94,19 +103,26 @@ impl SegmentStore {
 /// verification cannot be seen by its length.
 ///
 /// # Errors
-/// Fails when `root` is not a directory or the file cannot be read, so an archive that went away is
+/// Fails when the file cannot be read and `root` cannot be listed, so an archive that went away is
 /// not taken for one without the copy.
 pub(super) fn holds(
     root: &Path,
     sequence: SegmentSequence,
     copy: &ArchiveCopy,
-) -> Result<bool, Error> {
+) -> Result<Held, Error> {
     let path = root.join(sequence.file_name());
-    match fs::read(&path) {
-        Ok(bytes) => Ok(bytes.len() as u64 == copy.bytes && digest_of(&bytes) == copy.digest),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && root.is_dir() => Ok(false),
-        Err(error) => Err(io_error(&path, &error)),
+    let error = match fs::read(&path) {
+        Ok(bytes) if bytes.len() as u64 == copy.bytes && digest_of(&bytes) == copy.digest => {
+            return Ok(Held::Verified);
+        }
+        Ok(_) => return Ok(Held::Other),
+        Err(error) => error,
+    };
+    fs::read_dir(root).map_err(|error| io_error(root, &error))?;
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Ok(Held::Other);
     }
+    Ok(Held::Unreadable(io_error(&path, &error).to_string()))
 }
 
 /// The outcome of placing one segment's copy in the archive.

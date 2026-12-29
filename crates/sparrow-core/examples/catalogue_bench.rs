@@ -5,6 +5,8 @@
 //!
 //! ```text
 //! catalogue_bench build DIR SEGMENTS RECORDS   write SEGMENTS closed segments of RECORDS records
+//! catalogue_bench archive DIR                  copy the closed segments to DIR/archive and verify them
+//! catalogue_bench retire DIR                   delete the local files whose copies still verify
 //! catalogue_bench append DIR                   catalogue them, then read the catalogue again
 //! catalogue_bench exhaustive DIR               the questions, answered by reading every segment
 //! catalogue_bench catalogue DIR                the questions, answered through the catalogue
@@ -16,6 +18,10 @@
 //! cache is not dropped. Each segment covers one hour of receipt times. Nine of ten records are of
 //! one source, and one source has records in every tenth segment only. Source times are one day
 //! behind the receipt times.
+//!
+//! After `archive`, every command reads the segments that `retire` deleted from `DIR/archive`, a
+//! directory of synthetic segments on the local filesystem. Reads of it, seen for example with
+//! `strace -y`, are simulated archive reads: they give files and ranges, and no network traffic.
 //!
 //! The questions are the records of the rare source in one hour that has them, in one day, and by
 //! source time in one hour. The answers of the three ways are printed and must be equal.
@@ -38,9 +44,7 @@ use purrdf::{
     gts::{SegmentSetIndex, SegmentSource as SetSource, v2::ReadCapacity},
     sparql::{NativeSparqlEngine, QueryOptions},
 };
-use sparrow_core::{
-    ArchiveAccess, Clock, SegmentSource, SegmentStore, StoreBatch, StoreConfig, format::Format,
-};
+use sparrow_core::{Clock, SegmentSource, SegmentStore, StoreBatch, StoreConfig, format::Format};
 
 type E = Box<dyn std::error::Error>;
 
@@ -82,7 +86,48 @@ fn open(dir: &Path, clock: Arc<Set>) -> Result<SegmentStore, E> {
         segment_bytes: 1 << 40,
         ..StoreConfig::default()
     };
-    Ok(SegmentStore::open(&dir.join("segments"), config, clock)?)
+    let store = SegmentStore::open(&dir.join("segments"), config, clock)?;
+    let archive = dir.join("archive");
+    if archive.exists() {
+        store.read_archive(archive, || Ok(()))?;
+    }
+    Ok(store)
+}
+
+/// One archive pass. With the clock at the first receipt time nothing is expired, so it copies only.
+/// With the clock ten years later every segment is expired, so it deletes what it verified before.
+fn archive_pass(dir: &Path, now_ms: u64) -> Result<(), E> {
+    let archive = dir.join("archive");
+    fs::create_dir_all(&archive)?;
+    let store = open(dir, Arc::new(Set(AtomicU64::new(now_ms))))?;
+    let start = Instant::now();
+    let pass = store.archive_pass(&archive)?;
+    println!(
+        "copied={} adopted={} conflicts={} failures={} retired={} seconds={:.3} peak_kb={}",
+        pass.copied,
+        pass.adopted,
+        pass.conflicts,
+        pass.failures.len(),
+        pass.retired.len(),
+        start.elapsed().as_secs_f64(),
+        status_kb("VmHWM:")?
+    );
+    store.shutdown()?;
+    if pass.copied > 0 {
+        settle(&gts_files(&archive)?)?;
+    }
+    Ok(())
+}
+
+/// Date the files a minute back, as files that no writer changes any more are.
+fn settle(files: &[PathBuf]) -> Result<u64, E> {
+    let mut total = 0;
+    for file in files {
+        let file = fs::File::options().append(true).open(file)?;
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+        total += file.metadata()?.len();
+    }
+    Ok(total)
 }
 
 fn build(dir: &Path, segments: u64, records: u64) -> Result<(), E> {
@@ -126,26 +171,38 @@ fn build(dir: &Path, segments: u64, records: u64) -> Result<(), E> {
         }
     }
     store.shutdown()?;
-    let files: Vec<_> = segment_files(dir)?;
-    let mut total = 0;
-    for file in &files {
-        let file = fs::File::options().append(true).open(file)?;
-        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
-        total += file.metadata()?.len();
-    }
+    let files = segment_files(dir)?;
+    let total = settle(&files)?;
     println!("segments={} segment_bytes={total}", files.len());
     Ok(())
 }
 
+/// The closed segments in sequence order, each from its local file when there is one.
 fn segment_files(dir: &Path) -> Result<Vec<PathBuf>, E> {
+    let mut files = gts_files(&dir.join("segments"))?;
+    let archive = dir.join("archive");
+    if archive.exists() {
+        for copy in gts_files(&archive)? {
+            if !files
+                .iter()
+                .any(|file| file.file_name() == copy.file_name())
+            {
+                files.push(copy);
+            }
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(files)
+}
+
+fn gts_files(dir: &Path) -> Result<Vec<PathBuf>, E> {
     let mut files = Vec::new();
-    for entry in fs::read_dir(dir.join("segments"))? {
+    for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|kind| kind == "gts") {
             files.push(path);
         }
     }
-    files.sort();
     Ok(files)
 }
 
@@ -201,7 +258,7 @@ fn ask(store: &SegmentStore, every: bool) -> Result<(), E> {
         store.scan_located(
             None,
             window,
-            &ArchiveAccess::NotConfigured,
+            &store.archive_access(),
             |source| source == RARE,
             || Ok(()),
             |_, record, at| {
@@ -320,7 +377,7 @@ fn sparql(dir: &Path) -> Result<(), E> {
 
 fn main() -> Result<(), E> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: catalogue_bench build DIR SEGMENTS RECORDS | append|exhaustive|catalogue|sparql DIR";
+    let usage = "usage: catalogue_bench build DIR SEGMENTS RECORDS | archive|retire|append|exhaustive|catalogue|sparql DIR";
     let [command, dir, rest @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -328,6 +385,8 @@ fn main() -> Result<(), E> {
     let clock = Arc::new(Set(AtomicU64::new(START)));
     match (command.as_str(), rest) {
         ("build", [segments, records]) => build(dir, segments.parse()?, records.parse()?),
+        ("archive", []) => archive_pass(dir, START),
+        ("retire", []) => archive_pass(dir, START + 3_650 * DAY),
         ("append", []) => {
             catalogue(dir, &open(dir, clock.clone())?, true)?;
             catalogue(dir, &open(dir, clock)?, true)

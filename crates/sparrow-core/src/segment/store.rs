@@ -29,9 +29,12 @@ mod tail;
 #[cfg(test)]
 mod tests;
 
-use super::{archive, receipts};
+use super::{
+    archive::{self, ArchivePass, Held},
+    receipts,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
     ops::{ControlFlow, Range},
@@ -663,48 +666,67 @@ impl SegmentStore {
     /// Delete each closed segment that is unpinned, archived at its current length and
     /// expired by the store's clock, whole. When the closed segments would leave less room in
     /// the byte budget than two full segments need, the oldest unpinned archived segments go
-    /// before they expire, so archived segments do not stop intake while this runs. Returns the
-    /// sequences deleted.
+    /// before they expire, so archived segments do not stop intake while this runs. The sequences
+    /// deleted are added to `pass.retired`.
     ///
     /// Each segment's copy is looked for in `root`, the archive directory of the store, by its
     /// name, its length and its digest before the local file is deleted. A segment whose copy is
     /// gone or differs from the verified copy stays, and loses its archive mark, so the next pass
-    /// copies it again; that pass refuses to overwrite a different file under the name.
+    /// copies it again; that pass refuses to overwrite a different file under the name. A segment
+    /// whose copy cannot be read stays with its mark and is added to `pass.failures`. A segment
+    /// named there is left out, and another makes the room in its place.
     ///
     /// A segment is expired when its least receipt time plus the configured retention is
     /// not after the clock's reading. The open segment is never a candidate.
     ///
     /// # Errors
-    /// Fails when `root` cannot be read, and then deletes nothing; and when a file cannot be
+    /// Fails when `root` cannot be listed, and then deletes nothing; and when a file cannot be
     /// deleted or the directory or state cannot be synced. The deletions made before that
     /// failure stay made.
-    pub fn retain(&self, root: &Path) -> Result<Vec<SegmentSequence>, Error> {
+    pub(super) fn retain(&self, root: &Path, pass: &mut ArchivePass) -> Result<(), Error> {
         let now = self.clock.now_ms();
+        // Copies read whole in this call. A later turn does not read them again.
+        let mut verified = BTreeMap::new();
         loop {
-            let candidates = self
-                .lock_catalog()
-                .retirable(now, self.retention_ms, self.keep_bytes);
+            let skip: BTreeSet<_> = pass
+                .failures
+                .iter()
+                .map(|(sequence, _)| *sequence)
+                .collect();
+            let candidates =
+                self.lock_catalog()
+                    .retirable(now, self.retention_ms, self.keep_bytes, &skip);
             // The archive can be slow to answer, and a roll takes the catalogue's lock, so the
             // lock is not held here.
             let mut seen = Vec::with_capacity(candidates.len());
             let mut gone = Vec::new();
             for (sequence, copy) in candidates {
-                if archive::holds(root, sequence, &copy)? {
+                if verified.get(&sequence) == Some(&copy) {
                     seen.push(sequence);
-                } else {
-                    gone.push(sequence);
+                    continue;
+                }
+                match archive::holds(root, sequence, &copy)? {
+                    Held::Verified => {
+                        verified.insert(sequence, copy);
+                        seen.push(sequence);
+                    }
+                    Held::Other => gone.push(sequence),
+                    Held::Unreadable(cause) => pass.failures.push((sequence, cause)),
                 }
             }
-            if gone.is_empty() {
-                return self.lock_catalog().retire(&seen);
+            if gone.is_empty() && pass.failures.len() == skip.len() {
+                pass.retired.extend(self.lock_catalog().retire(&seen)?);
+                return Ok(());
             }
-            tracing::warn!(
-                segments = gone.len(),
-                first = %gone[0],
-                "archive copies are gone or differ from the verified copy; their segments stay local and are copied again"
-            );
-            // Each turn drops at least one mark, so the loop ends.
-            self.lock_catalog().forget_archive_copies(&gone)?;
+            // Each turn drops at least one mark or leaves one more segment out, so the loop ends.
+            if let Some(first) = gone.first() {
+                tracing::warn!(
+                    segments = gone.len(),
+                    %first,
+                    "archive copies are gone or differ from the verified copy; their segments stay local, and the pass copies a missing one again and reports a different one as a conflict"
+                );
+                self.lock_catalog().forget_archive_copies(&gone)?;
+            }
         }
     }
 

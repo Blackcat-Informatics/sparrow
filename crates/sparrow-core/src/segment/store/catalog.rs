@@ -396,10 +396,10 @@ impl Catalog {
         self.save()
     }
 
-    /// The segments retention deletes at `now_ms`, each with the length of its archive copy: every
+    /// The segments retention deletes at `now_ms`, each with its archive copy: every
     /// closed segment that is expired, unpinned and archived at its current length, and while the
     /// closed segments then hold more than `keep_bytes`, the oldest unpinned archived segments
-    /// too, expired or not.
+    /// too, expired or not. No segment in `skip` is named or counted as room that is made.
     ///
     /// A segment is expired when its least receipt time plus `retention_ms` is not after `now_ms`.
     /// A segment with no record has no receipt time and is expired.
@@ -412,12 +412,14 @@ impl Catalog {
         now_ms: u64,
         retention_ms: u64,
         keep_bytes: u64,
+        skip: &BTreeSet<SegmentSequence>,
     ) -> Vec<(SegmentSequence, ArchiveCopy)> {
+        let free = |sequence| !skip.contains(&sequence) && self.deletable(sequence);
         let mut candidates: Vec<(SegmentSequence, u64)> = self
             .entries
             .iter()
             .filter(|(_, entry)| expired(entry, now_ms, retention_ms))
-            .filter(|(sequence, _)| self.deletable(**sequence))
+            .filter(|(sequence, _)| free(**sequence))
             .map(|(sequence, entry)| (*sequence, entry.bytes))
             .collect();
         // Size pass: an unarchived segment is never a candidate.
@@ -429,7 +431,7 @@ impl Catalog {
             if held <= keep_bytes {
                 break;
             }
-            if !candidates.iter().any(|(named, _)| named == sequence) && self.deletable(*sequence) {
+            if !candidates.iter().any(|(named, _)| named == sequence) && free(*sequence) {
                 candidates.push((*sequence, entry.bytes));
                 held = held.saturating_sub(entry.bytes);
             }

@@ -22,7 +22,7 @@ use tempfile::TempDir;
 use thin_rust_mix::splitmix64_next;
 
 use super::{
-    AppendReceipt, ArchiveCopy, Clock, SegmentStore, StoreBatch, StoreConfig,
+    AppendReceipt, ArchiveCopy, ArchivePass, Clock, SegmentStore, StoreBatch, StoreConfig,
     catalog::Catalog,
     flush::{Core, Create, Wiring},
     queue::{Queue, Request},
@@ -1323,7 +1323,10 @@ fn retain(store: &SegmentStore, dir: &Path) -> Result<Vec<SegmentSequence>, Erro
             fs::copy(dir.join(&name), archive.path().join(&name)).expect("a copy");
         }
     }
-    store.retain(archive.path())
+    let mut pass = ArchivePass::default();
+    store.retain(archive.path(), &mut pass)?;
+    assert_eq!(pass.failures, []);
+    Ok(pass.retired)
 }
 
 /// The length of a segment file in `dir`.
@@ -2338,10 +2341,10 @@ fn the_held_figures_equal_the_files_across_rolls_copies_and_deletions() {
 }
 
 /// INVARIANT: retention deletes no segment whose copy the archive no longer holds at its name,
-/// length and digest, whatever the state file records. The pass copies the segment again and deletes the
-/// local file only after that.
+/// length and digest, whatever the state file records. The pass copies the segment of a missing copy
+/// again and deletes the local file only after that. A different file is a conflict and stays as it is.
 #[test]
-fn a_segment_whose_archive_copy_is_gone_or_differs_stays_and_is_copied_again() {
+fn a_segment_whose_archive_copy_is_gone_is_copied_again_and_one_that_differs_stays() {
     for damage in ["gone", "short", "replaced"] {
         let fixture = Fixture::new(retention_config());
         let (older, _) = two_closed_segments(&fixture);
@@ -2372,6 +2375,59 @@ fn a_segment_whose_archive_copy_is_gone_or_differs_stays_and_is_copied_again() {
             assert_eq!((next.conflicts, next.retired), (1, vec![]));
             assert!(local.exists());
         }
+    }
+}
+
+/// INVARIANT: a segment whose archive copy cannot be read stays and is named with its cause, and the
+/// segments with sound copies still go: the expired ones, and under the byte budget the next oldest
+/// in its place. It goes once its copy can be read again.
+#[test]
+fn an_unreadable_archive_copy_keeps_its_own_segment_only() {
+    for expired in [true, false] {
+        // Four segments of one length: the budget keeps three quarters of it, so one has to go.
+        let probe = Fixture::new(retention_config());
+        let length = file_len(probe.dir.path(), two_closed_segments(&probe).0);
+        let fixture = Fixture::new(StoreConfig {
+            byte_budget: if expired { u64::MAX } else { length * 5 },
+            ..retention_config()
+        });
+        let made: Vec<_> = (0..4)
+            .map(|_| seq(&fixture.append(&["a"]).expect("appended")))
+            .collect();
+        let dir = fixture.dir.path();
+        wait_for("the closes", || {
+            fixture.store.held_bytes().closed_segments == 4
+        });
+        let archive = tempfile::tempdir().expect("archive dir");
+        for sequence in &made {
+            let name = sequence.file_name();
+            fs::copy(dir.join(&name), archive.path().join(&name)).expect("a copy");
+            let copy = copy_of(dir, *sequence);
+            let marked = fixture.store.record_archive_copy(*sequence, copy);
+            marked.expect("marked");
+        }
+        // A directory under the name is there and cannot be read as a file.
+        let copy = archive.path().join(made[0].file_name());
+        let whole = fs::read(&copy).expect("the copy");
+        fs::remove_file(&copy).expect("removed");
+        fs::create_dir(&copy).expect("an unreadable copy");
+        if expired {
+            fixture.clock.set(T0 + 60_000);
+        }
+
+        let pass = || fixture.store.archive_pass(archive.path());
+        let first = pass().expect("the pass runs");
+        let sound = if expired { &made[1..3] } else { &made[1..2] };
+        assert_eq!(first.retired, sound);
+        let failed: Vec<_> = first.failures.iter().map(|(name, _)| *name).collect();
+        assert_eq!(failed, [made[0]]);
+        assert!(dir.join(made[0].file_name()).exists());
+
+        fs::remove_dir(&copy).expect("removed");
+        fs::write(&copy, whole).expect("readable again");
+        fixture.clock.set(T0 + 60_000);
+        let next = pass().expect("the pass runs");
+        assert!(next.retired.contains(&made[0]) && next.failures.is_empty());
     }
 }
 
@@ -4268,6 +4324,40 @@ mod catalogue {
         assert_eq!(listed.opened(&EVERY, none.as_ref()), 2);
         // The rule by sequence keeps every segment within an hour. The catalogue is exact.
         assert_eq!(listed.opened(&(T0 + 1_000..T0 + 1_001), None), 1);
+    }
+
+    /// INVARIANT: a segment that cannot be read is counted and does not keep the others out of the
+    /// catalogue, both when it has no entry yet and when its file is to be compared with its entry.
+    #[test]
+    fn a_catalogue_pass_counts_an_unreadable_segment_and_goes_on() {
+        for has_entry in [false, true] {
+            let listed = filled();
+            // With entries first, the comparison runs on the copies once they are written, so the
+            // confirmation reaches the unreadable copy.
+            if has_entry {
+                let first = listed
+                    .fixture
+                    .store
+                    .catalogue_pass()
+                    .expect("the pass runs");
+                assert_eq!(first.added, 5);
+            }
+            listed.fixture.clock.set(T0 + 120_000);
+            let moved = listed.archive_pass();
+            listed.settle();
+            let copy = listed.archive().join(moved[0].file_name());
+            fs::remove_file(&copy).expect("removed");
+            fs::create_dir(&copy).expect("an unreadable copy");
+            let store = &listed.fixture.store;
+            let pass = store.catalogue_pass().expect("the pass runs");
+            let others = if has_entry {
+                pass.confirmed
+            } else {
+                pass.added
+            };
+            // The same four files are reached either way: three readable copies and the newest segment.
+            assert_eq!((others, pass.unread), (4, 1));
+        }
     }
 
     /// INVARIANT: the entries are those of the segments' own pages, as the supplier's rebuild

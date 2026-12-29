@@ -205,8 +205,8 @@ impl SegmentStore {
     /// Without [`SegmentStore::keep_catalogue`] it does nothing.
     ///
     /// # Errors
-    /// Fails when the catalogue cannot be written or synced, or when the archive listing cannot be
-    /// read. A segment that cannot be read is skipped and counted in [`CataloguePass::unread`]; the
+    /// Fails when the catalogue cannot be read, written or synced, or when the segment directory or
+    /// the archive cannot be listed. A segment that cannot be read is skipped and counted in [`CataloguePass::unread`]; the
     /// entries made before a failure stay, and the next pass goes on.
     pub fn catalogue_pass(&self) -> Result<CataloguePass, Error> {
         let mut pass = CataloguePass::default();

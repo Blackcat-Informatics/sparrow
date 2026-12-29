@@ -103,6 +103,7 @@ fn catalogue(store: &SegmentStore) {
             confirmed = outcome.confirmed,
             changed = outcome.changed,
             behind = outcome.behind,
+            unread = outcome.unread,
             "segment catalogue pass finished"
         ),
         Err(error) => tracing::warn!(%error, "segment catalogue pass failed"),

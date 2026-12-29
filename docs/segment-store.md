@@ -412,8 +412,9 @@ although its sequence does not suggest it, which finds records received while th
   A segment with no record is expired.
 - Before it deletes a file, `retain` looks for the copy in the archive directory by its name and
   length and digest. A segment whose copy is gone or differs from the verified copy stays and loses its archive mark, so
-  the pass copies it again or reports the conflict. When the archive directory does not answer,
-  `retain` fails and deletes nothing. It does not hold the catalogue lock while it looks, so a slow
+  the pass copies it again or reports the conflict. A segment whose copy cannot be read stays with its
+  mark, the pass reports the failure, and the next oldest segment makes the room in its place. When
+  the archive directory cannot be listed, `retain` fails and deletes nothing. It does not hold the catalogue lock while it looks, so a slow
   archive does not hold intake at a roll; a segment pinned in that time is kept.
 - `retain` also makes room for intake. When the closed segments hold more than the byte budget
   less the file length of two full segments (section 10), it deletes the oldest unpinned archived

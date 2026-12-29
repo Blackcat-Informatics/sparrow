@@ -22,8 +22,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 ### Changed
 
 - Retention looks for the archive copy of a segment, by name, length and digest, before it deletes the local
-  file. A segment whose copy is gone or differs from the verified copy stays and is copied again. It
-  trusted the record of the copy.
+  file. A segment whose copy is gone stays and is copied again. One whose copy differs from the verified
+  copy stays and is reported as a conflict, and one whose copy cannot be read stays and is reported as a
+  failure. It trusted the record of the copy.
 - A segment expires when its oldest record does. It expired with its newest one, so a record could stay
   on the local disk for longer than the retention, by up to the time its segment was open.
 - The example configuration has a `disk_budget` of 50,000,000,000 bytes. An installed
