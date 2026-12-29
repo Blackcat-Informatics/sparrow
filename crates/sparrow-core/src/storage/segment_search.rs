@@ -557,3 +557,130 @@ impl Store {
             .map(|profile| (millis, profile)))
     }
 }
+
+#[cfg(test)]
+mod roll_tests {
+    use crate::query::{QueryScope, QuerySelection, RecordQuery};
+    use crate::segment::{ArchiveScope, SearchQuery, StoreConfig};
+    use crate::{Config, InstanceRole, QueryCancellation, Store};
+
+    use super::segment_record_id;
+
+    /// INVARIANT: pages of a segment search that cross segment rolls, with records written between
+    /// the pages, concatenate to the exhaustive reader's answer over the same segments: each record
+    /// appears once, in order, and no record is skipped at a roll or at a page boundary.
+    #[test]
+    fn a_paged_search_across_rolls_and_writes_equals_the_exhaustive_reader() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let segments = tempfile::tempdir().expect("a directory");
+        let mut store = Store::open(
+            dir.path(),
+            Config {
+                instance_role: Some(InstanceRole::Scratch),
+                ..sparrow_test_support::storage_config!(Config)
+            },
+        )
+        .expect("the store opens");
+        store
+            .open_segment_store(
+                segments.path(),
+                StoreConfig {
+                    segment_records: 7,
+                    ..StoreConfig::default()
+                },
+            )
+            .expect("the segment store opens");
+        let scope = QueryScope {
+            selection: QuerySelection::Live,
+            source: None,
+            sources: None,
+            diagnostics: Default::default(),
+            require_complete_index: false,
+            received_from: 0,
+            received_before: u64::MAX,
+            limit: 4,
+            scan_budget: 100_000,
+        };
+        let query = RecordQuery {
+            text: Some("disk error".into()),
+            ..RecordQuery::default()
+        };
+        let ingest = |round: u64| {
+            let body: String = (0..40_u64)
+                .map(|line| {
+                    if (line + round) % 3 == 0 {
+                        format!("round {round} line {line} disk error on sda\n")
+                    } else {
+                        format!("round {round} line {line} ok\n")
+                    }
+                })
+                .collect();
+            store
+                .ingest(
+                    &format!("paging-{round}"),
+                    "host-a",
+                    "log",
+                    body.as_bytes(),
+                    round + 1,
+                )
+                .expect("the batch is ingested");
+        };
+
+        ingest(0);
+        let mut paged = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = store
+                .segment_search_after(
+                    &scope,
+                    &query,
+                    cursor.as_deref(),
+                    &QueryCancellation::default(),
+                )
+                .expect("the page is read");
+            paged.extend(page.matches.iter().map(|found| found.id.clone()));
+            pages += 1;
+            if pages == 2 {
+                ingest(1);
+            }
+            if pages == 4 {
+                ingest(2);
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        let exhaustive = store
+            .segments
+            .as_ref()
+            .expect("the segment store is open")
+            .search(
+                &SearchQuery {
+                    received_ms: None,
+                    event_ns: None,
+                    literal: Some(b"disk error".to_vec()),
+                    fields: Vec::new(),
+                    after: None,
+                    limit: None,
+                },
+                ArchiveScope::NotConfigured,
+            )
+            .expect("the exhaustive read runs");
+        let expected: Vec<String> = exhaustive
+            .hits
+            .iter()
+            .map(|hit| segment_record_id(hit.sequence, hit.ordinal))
+            .collect();
+        let sequences: std::collections::BTreeSet<_> =
+            exhaustive.hits.iter().map(|hit| hit.sequence).collect();
+        assert!(
+            sequences.len() > 2,
+            "the hits span several segments: {sequences:?}"
+        );
+        assert!(pages > 3, "the walk takes several pages: {pages}");
+        assert_eq!(paged, expected);
+    }
+}

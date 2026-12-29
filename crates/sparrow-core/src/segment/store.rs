@@ -21,7 +21,7 @@ mod queue;
 mod rollset;
 mod seal;
 #[cfg(test)]
-mod search;
+pub(super) mod search;
 mod stats;
 mod syncer;
 mod tail;

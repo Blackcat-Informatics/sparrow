@@ -19,7 +19,10 @@ mod recover;
 mod scan;
 mod sink;
 mod store;
+
 pub(crate) use layout::RECORD_BYTES_MAX;
+#[cfg(test)]
+pub(crate) use store::search::SearchQuery;
 pub(crate) use store::{SourceListing, find};
 mod types;
 mod writer;
