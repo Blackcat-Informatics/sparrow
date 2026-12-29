@@ -73,7 +73,9 @@ a restart, so a restart does not report these duplicates.
 
 A scratch daemon answers `recordsSearch` by a scan of its segment store, one
 segment at a time, with no content index. The scan leaves out each closed segment whose
-catalogued receipt range (section 4.1) misses the receipt interval. Of each segment it visits
+catalogued receipt range (section 4.1) misses the receipt interval. It also leaves out a segment
+whose [roll-set entry](segment-store.md#42-roll-set-catalogue) shows that every record of it has a source time outside
+the event interval; the event coverage does not count the records of such a segment as evaluated. Of each segment it visits
 whose rows are not [kept](#kept-rows), it reads the file, verifies the links, commits and parity
 frames, and decodes the rows that describe its pages. It decodes only the pages whose source and receipt time the query selects.
 A search need not report damage in the bytes of a page it leaves out, a damaged page whose
@@ -371,7 +373,37 @@ sequence still yields a higher sequence.
   and it is not `-`, which a state line reserves for an absent value. `record_archive_copy`
   refuses a segment of unknown durability.
 
-### 4.2 Retention
+### 4.2 Roll-set catalogue
+
+The daemon keeps one [PF-rollset](https://github.com/Blackcat-Informatics/gmeow-gts/blob/main/docs/v2/PF-rollset.md)
+file, `segments.rollset.gts`, in its data directory, outside the segment directory. It lists each
+closed segment, local or archived, under the name `urn:sparrow:segment:<sequence>`:
+
+| Property | Value |
+| --- | --- |
+| Receipt range | The least and greatest receipt time of its records, in Unix milliseconds |
+| Source time range | The least and greatest source time, when every record has one |
+| Records | Their number |
+| Identity | The BLAKE3 digest of the whole file and the identifier of its last frame |
+
+- The file is derived from the segments, and holds no fact that they do not. A file that is missing,
+  cut or damaged is written again from them. It can be deleted while the daemon is stopped. A daemon
+  that does not know it does not read it.
+- It names no location and no pin, and no deletion depends on it. The state file is the authority for both.
+- The archive worker writes it after its copies, on its own thread. Intake never waits for it. An
+  entry needs one read of the whole segment, and no page is decoded. One cycle reads at most 64 MiB of
+  segments, or one segment when that is larger, so a long rebuild takes many cycles. A daemon without an archive
+  keeps no catalogue; its segments are all local, and the state file has their receipt ranges.
+- A segment with no record, or one that is not a whole segment of the writer, has no entry.
+
+A read leaves a segment out by its entry only after the daemon has compared the file with the entry
+since it started, and while the file still has the same length, inode and modification time. The comparison
+covers the digest of the whole file. A segment without an entry, one that is not compared yet, one whose
+file changed, and the open segment are read. A changed file is logged, and is never left out. The other
+direction needs no comparison: an archived segment that the entry places in the receipt interval is read
+although its sequence does not suggest it, which finds records received while the clock was set back.
+
+### 4.3 Retention
 
 - `retain` deletes a closed segment whole when all of these hold: it is unpinned; it has
   an archive mark whose length equals the file's current length; and it is expired. A
@@ -405,10 +437,11 @@ sequence still yields a higher sequence.
   created (section 7), so those bytes return then rather than at the deletion.
 - `catalog_bytes` is the sum of the file lengths of the catalogued closed segments. It
   excludes the open segment and a rolled segment whose close has not yet recorded it. It
-  measures disk use. `held_bytes` gives the same sum, the part of it without an archive mark, and the two
-  limits, and never waits on the catalogue.
+  measures disk use. `held_bytes` gives the same sum, the part of it without an archive mark, the
+  length of the open segment, the oldest receipt times and the two limits. It reads no file and never
+  waits on the catalogue. A segment that closes is counted as open or as closed, never as both.
 
-### 4.3 Archive copy
+### 4.4 Archive copy
 
 An archive pass runs `retain` first and after each recorded copy, so a full store gets room before
 a long backlog is copied. It copies each closed segment whose archive copy is missing or no longer matches

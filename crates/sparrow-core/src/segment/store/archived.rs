@@ -164,7 +164,10 @@ impl SegmentStore {
                 checkpoint()?;
                 let before = index.checked_sub(1).and_then(|index| every.get(index));
                 let after = every.get(index + 1);
-                if misses((before, *sequence, after), received) {
+                // The catalogue knows a segment whose records are not where its sequence puts them.
+                if misses((before, *sequence, after), received)
+                    && !self.rollset.can_hold(*sequence, received)
+                {
                     kept.remove(sequence);
                 }
             }

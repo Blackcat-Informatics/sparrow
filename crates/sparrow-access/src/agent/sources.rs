@@ -17,22 +17,27 @@ impl Input {
             .ok_or_else(|| invalid("sources requires STORE_ID"))?
             .clone();
         let mut query = sparrow_core::SourceRead::default();
+        let (mut from, mut before) = (None, None);
         let mut fields = args[1..].iter();
         while let Some(flag) = fields.next() {
             let value = fields
                 .next()
                 .ok_or_else(|| invalid(format!("missing value for {flag}")))?;
-            if !super::catalog::option(
-                flag,
-                value,
-                &mut query.selector.source,
-                &mut query.cursor,
-                &mut query.page_size,
-                &mut query.scan_budget,
-            )? {
-                return Err(invalid(format!("unknown source list option: {flag}")));
+            match flag.as_str() {
+                "--received-from" => from = Some(value.clone()),
+                "--received-before" => before = Some(value.clone()),
+                _ if super::catalog::option(
+                    flag,
+                    value,
+                    &mut query.selector.source,
+                    &mut query.cursor,
+                    &mut query.page_size,
+                    &mut query.scan_budget,
+                )? => {}
+                _ => return Err(invalid(format!("unknown source list option: {flag}"))),
             }
         }
+        query.selector.received = interval(from.as_deref(), before.as_deref())?;
         Ok(Self { store, query })
     }
     pub(super) async fn execute(&self, client: &wire::sparrow::Client) -> Result<Value> {
@@ -50,12 +55,30 @@ impl Input {
             u32::try_from(self.query.scan_budget)
                 .map_err(|_| invalid("scan-budget exceeds UInt32"))?,
         );
+        if let Some((from, before)) = self.query.selector.received {
+            let mut window = query.init_received();
+            window.reborrow().init_from().set_unix_millis(from);
+            window.init_before().set_unix_millis(before);
+        }
         let response = request.send().promise.await?;
         let page = match response.get()?.get_result()?.which()? {
             wire::result::Ok(value) => value?,
             wire::result::Error(error) => return Err(failure(error?)),
         };
         render(page)
+    }
+}
+
+/// The receipt interval of two RFC 3339 instants, given together or not at all.
+pub(super) fn interval(from: Option<&str>, before: Option<&str>) -> Result<Option<(u64, u64)>> {
+    let instant =
+        |text| sparrow_core::parse_instant(text).map_err(|error| invalid(error.to_string()));
+    match (from, before) {
+        (None, None) => Ok(None),
+        (Some(from), Some(before)) => Ok(Some((instant(from)?, instant(before)?))),
+        _ => Err(invalid(
+            "a source listing takes received-from and received-before together",
+        )),
     }
 }
 
@@ -108,10 +131,42 @@ pub(super) fn render(page: wire::source_list_page::Reader<'_>) -> Result<Value> 
                     optional_value(row.get_diagnostic_profile_id()?)?,
                 )
                 .with("continuity_unknown", row.get_continuity_unknown())
+                .with(
+                    "received",
+                    if row.has_received() {
+                        let held = row.get_received()?;
+                        Object::new()
+                            .with("from", super::instant(held.get_from()?)?)
+                            .with("before", super::instant(held.get_before()?)?)
+                            .into()
+                    } else {
+                        Value::Null
+                    },
+                )
                 .with("watches", Value::array(watches)),
         ));
     }
+    let gaps = if page.has_gaps() {
+        let gaps = page.get_gaps()?;
+        Object::new()
+            .with(
+                "inaccessible",
+                gaps.get_inaccessible()?
+                    .iter()
+                    .map(|name| Ok(name?.to_str()?.to_owned()))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+            .with(
+                "inaccessible_total",
+                gaps.get_inaccessible_total().to_string(),
+            )
+            .with("unread_before", gaps.get_unread_before().to_string())
+            .into()
+    } else {
+        Value::Null
+    };
     Ok(super::catalog::receipt(page.get_receipt()?)?
+        .with("gaps", gaps)
         .with("operation", "sources_list")
         .with("rows", Value::array(rows))
         .with("profile_ids", Value::array(["sparrow-source-catalog-v1"]))

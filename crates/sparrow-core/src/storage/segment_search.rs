@@ -218,10 +218,15 @@ impl Store {
         let mut profiles: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         let received = scope.received_from..scope.received_before;
+        // A segment left out by its source times holds no record without one, so `unknown` still
+        // counts every such record in scope.
+        let events = query
+            .event_interval
+            .map(|window| window.from..window.before);
         let selects = |source: &str| scope.matches_source(source);
         let coverage = segments.scan_located(
             resume,
-            &received,
+            (&received, events.as_ref()),
             &segments.archive_access(),
             selects,
             || cancellation.checkpoint(),

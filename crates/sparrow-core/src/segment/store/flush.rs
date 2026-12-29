@@ -15,7 +15,7 @@ use std::{
 
 use super::{
     AppendReceipt, Clock, StoreConfig,
-    catalog::{Catalog, Counts},
+    catalog::{Catalog, Counts, Held, OpenHolding},
     queue::{Control, Queue, Request, Wake},
     seal::{finish, finish_panicked},
     stats::{ReceiptFailure, ReceiptFailureCause, RollCause, SharedStats},
@@ -110,6 +110,7 @@ pub(super) struct Wiring {
     pub(super) catalog: Arc<Mutex<Catalog>>,
     /// The records of each segment, which the writer thread keeps for the open one.
     pub(super) counts: Counts,
+    pub(super) held: Arc<Held>,
     /// The subscribers that follow the appended flushes.
     pub(super) tail: Arc<Tail>,
 }
@@ -129,6 +130,7 @@ pub(super) struct Core {
     /// The closed segments, recorded by the writer thread as each one closes.
     catalog: Arc<Mutex<Catalog>>,
     counts: Counts,
+    held: Arc<Held>,
     tail: Arc<Tail>,
     /// The highest sequence allocated, including one whose create failed, or
     /// found in the directory.
@@ -156,6 +158,7 @@ impl Core {
             stats,
             catalog,
             counts,
+            held,
             tail,
         } = wiring;
         Self {
@@ -170,6 +173,7 @@ impl Core {
             stats,
             catalog,
             counts,
+            held,
             tail,
             highest: highest.map(SegmentSequence::get),
             open: None,
@@ -367,9 +371,12 @@ impl Core {
             return;
         }
         let incoming = requests.iter().map(|request| request.bytes).sum();
-        let outcome = self
-            .admit(incoming)
-            .and_then(|()| self.place(&requests, now));
+        let admitted = self.admit(incoming);
+        if admitted.is_err() {
+            let refused = u64::try_from(requests.len()).unwrap_or(u64::MAX);
+            self.stats.update(|stats| stats.refused_pressure += refused);
+        }
+        let outcome = admitted.and_then(|()| self.place(&requests, now));
         let appended = outcome.is_ok();
         match outcome {
             Ok(placed) => {
@@ -549,6 +556,14 @@ impl Core {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(open.writer.sequence(), records);
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open = Some(OpenHolding {
+            sequence: open.writer.sequence(),
+            bytes: open.writer.bytes(),
+            first_received_ms: open.first_received_ms,
+        });
         let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
         self.stats.update(|stats| {
             stats.requests += count(size.requests);

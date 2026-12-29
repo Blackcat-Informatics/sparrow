@@ -517,12 +517,22 @@ pub(super) struct Envelope {
     pub(super) received_ms: (u64, u64),
     event_ms: Option<(u64, u64)>,
     first: u64,
-    records: u64,
+    pub(super) records: u64,
     lengths: Option<Vec<u8>>,
     source_times: Option<Vec<i64>>,
 }
 
 impl Envelope {
+    /// The least and greatest source time of the page in Unix milliseconds, when every one of its
+    /// records is known to have a source time.
+    pub(super) fn all_event_ms(&self) -> Option<(u64, u64)> {
+        let every = self
+            .source_times
+            .as_ref()
+            .is_some_and(|times| !times.contains(&NO_SOURCE_TIME_NS));
+        self.event_ms.filter(|_| every)
+    }
+
     /// The memory the envelope holds, about.
     pub(super) fn held_bytes(&self) -> usize {
         size_of::<Self>()

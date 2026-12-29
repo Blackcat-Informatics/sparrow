@@ -32,7 +32,15 @@ pub(super) struct Content {
 impl Content {
     /// The first `length` bytes of `file`, the segment `sequence`, as they are now.
     pub(super) fn of(file: &File, sequence: SegmentSequence, length: u64) -> std::io::Result<Self> {
-        let state = file.metadata()?;
+        Self::at(&file.metadata()?, sequence, length)
+    }
+
+    /// As [`Content::of`], for the file with the metadata `state`.
+    pub(super) fn at(
+        state: &std::fs::Metadata,
+        sequence: SegmentSequence,
+        length: u64,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             sequence,
             length,

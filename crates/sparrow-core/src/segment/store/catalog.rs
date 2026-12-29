@@ -11,10 +11,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
@@ -71,12 +68,47 @@ pub(super) type Ranges = Arc<Mutex<BTreeMap<SegmentSequence, Option<(u64, u64)>>
 /// across I/O, so a read never waits on the catalogue.
 pub(super) type Counts = Arc<Mutex<BTreeMap<SegmentSequence, u64>>>;
 
-/// The file lengths of the closed segments, summed: all of them, and those without an archive
-/// copy. Like [`Ranges`], a read never waits on the catalogue.
-#[derive(Debug, Default)]
-pub(super) struct Held {
-    pub(super) closed: AtomicU64,
-    pub(super) unarchived: AtomicU64,
+/// What the store holds, as sums. Like [`Ranges`], no holder of the lock does I/O, so a read never
+/// waits on the catalogue.
+pub(super) type Held = Mutex<Holdings>;
+
+/// The figures of [`Held`]. One lock covers them all, so a segment that closes is counted either as
+/// open or as closed in every read.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Holdings {
+    pub(super) closed: Tally,
+    /// The closed segments without an archive copy of their current length.
+    pub(super) unarchived: Tally,
+    /// The segment being written, once it holds a flush.
+    pub(super) open: Option<OpenHolding>,
+}
+
+/// A set of closed segments, summed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Tally {
+    pub(super) bytes: u64,
+    pub(super) segments: u64,
+    /// The least receipt time of a record in them.
+    pub(super) oldest_received_ms: Option<u64>,
+}
+
+impl Tally {
+    fn add(&mut self, entry: &Entry) {
+        self.bytes += entry.bytes;
+        self.segments += 1;
+        self.oldest_received_ms = [self.oldest_received_ms, entry.least_received_ms]
+            .into_iter()
+            .flatten()
+            .min();
+    }
+}
+
+/// The open segment as of its last flush.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OpenHolding {
+    pub(super) sequence: SegmentSequence,
+    pub(super) bytes: u64,
+    pub(super) first_received_ms: Option<u64>,
 }
 
 /// The closed segments of one store directory, with their state file.
@@ -287,16 +319,26 @@ impl Catalog {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
 
-    /// Publish the sums of the entries' file lengths for readers without the catalogue lock.
+    /// Publish the sums over the entries for readers without the catalogue lock. An open segment
+    /// that has an entry now is closed.
     fn publish_held(&self) {
-        let unarchived = self
-            .entries
-            .values()
-            .filter(|entry| entry.archive.is_none())
-            .map(|entry| entry.bytes)
-            .sum();
-        self.held.closed.store(self.bytes(), Ordering::Relaxed);
-        self.held.unarchived.store(unarchived, Ordering::Relaxed);
+        let (mut closed, mut unarchived) = (Tally::default(), Tally::default());
+        for entry in self.entries.values() {
+            closed.add(entry);
+            if entry
+                .archive
+                .as_ref()
+                .is_none_or(|copy| copy.bytes != entry.bytes)
+            {
+                unarchived.add(entry);
+            }
+        }
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.closed = closed;
+        held.unarchived = unarchived;
+        held.open = held
+            .open
+            .filter(|open| !self.entries.contains_key(&open.sequence));
     }
 
     /// The handle readers use to read the sums without the catalogue lock.

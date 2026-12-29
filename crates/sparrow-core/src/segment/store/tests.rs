@@ -539,6 +539,7 @@ fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
         stats: Arc::clone(&stats),
         catalog: Arc::clone(&catalog),
         counts,
+        held: Arc::default(),
         tail: Arc::new(super::tail::Tail::default()),
     };
     let mut core = Core::new(
@@ -1529,6 +1530,7 @@ fn a_flush_past_the_byte_budget_is_refused_as_pressure_until_retention_returns_b
         entries_before,
         "a refused flush writes nothing"
     );
+    assert_eq!(fixture.store.stats().refused_pressure, 1);
     assert_eq!(fixture.stored(older).len(), 1, "reads still answer");
 
     let copy = ArchiveCopy {
@@ -2275,6 +2277,56 @@ fn an_archive_pass_copies_a_closed_segment_and_retires_it_once_expired() {
     assert!(!dir.join(older.file_name()).exists());
 }
 
+/// INVARIANT: the held figures follow the files. A segment that rolls while they are read is counted
+/// once, and after the rolls, the copies and the deletions they equal the files that are left.
+#[test]
+fn the_held_figures_equal_the_files_across_rolls_copies_and_deletions() {
+    const ROLLS: u64 = 48;
+    let fixture = Fixture::new(retention_config());
+    let (store, dir) = (&fixture.store, fixture.dir.path());
+    let files = || -> Vec<u64> {
+        let names = entries(dir).into_iter();
+        let segments = names.filter(|name| name.ends_with(".gts"));
+        segments
+            .map(|name| fs::metadata(dir.join(name)).expect("a segment").len())
+            .collect()
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut before = 0;
+            while !done.load(Ordering::Acquire) {
+                let held = store.held_bytes();
+                let sum = held.closed + held.open;
+                assert!(sum >= before, "a roll loses no bytes: {before} then {sum}");
+                assert!(sum <= files().iter().sum(), "a roll counts no bytes twice");
+                assert_eq!(held.unarchived, held.closed);
+                before = sum;
+            }
+        });
+        for _ in 0..ROLLS {
+            fixture.append(&["a"]).expect("appended");
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("the reader");
+    });
+    wait_for("the last roll", || {
+        store.held_bytes().closed_segments == ROLLS
+    });
+    let held = store.held_bytes();
+    assert_eq!((held.closed, held.open), (files().iter().sum(), 0));
+    assert_eq!(held.oldest_unarchived_ms, Some(T0));
+
+    fixture.clock.set(T0 + 60_000);
+    let archive = tempfile::tempdir().expect("archive dir");
+    let pass = store.archive_pass(archive.path()).expect("the pass runs");
+    assert_eq!(pass.retired.len() as u64, ROLLS - 1);
+    let (held, left) = (store.held_bytes(), files());
+    assert_eq!((held.closed, held.closed_segments), (left[0], 1));
+    assert_eq!((held.unarchived, held.unarchived_segments), (0, 0));
+    assert_eq!(held.oldest_unarchived_ms, None);
+}
+
 /// INVARIANT: retention deletes no segment whose copy the archive no longer holds at its name and
 /// length, whatever the state file records. The pass copies the segment again and deletes the
 /// local file only after that.
@@ -2895,7 +2947,7 @@ fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
             .store
             .scan_located(
                 None,
-                &received,
+                (&received, None),
                 &crate::segment::ArchiveAccess::NotConfigured,
                 |_| selected,
                 || Ok(()),
@@ -2959,7 +3011,7 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
             .store
             .scan_located(
                 resume.map(|ordinal| (seq(&receipt), crate::Ordinal::new(ordinal))),
-                &(0..u64::MAX),
+                (&(0..u64::MAX), None),
                 &crate::segment::ArchiveAccess::NotConfigured,
                 |held| selected.is_none_or(|selected| selected == held),
                 || Ok(()),
@@ -3064,7 +3116,7 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
             .store
             .scan_located(
                 None,
-                &(0..u64::MAX),
+                (&(0..u64::MAX), None),
                 &crate::segment::ArchiveAccess::NotConfigured,
                 |_| true,
                 || Ok(()),
@@ -3198,7 +3250,7 @@ fn a_cancelled_scan_visits_no_later_segment() {
         .store
         .scan_located(
             None,
-            &(0..u64::MAX),
+            (&(0..u64::MAX), None),
             &crate::segment::ArchiveAccess::NotConfigured,
             |_| {
                 selections.set(selections.get() + 1);
@@ -3337,7 +3389,7 @@ mod receipt_lookup {
                 let mut visited = Vec::new();
                 let coverage = fixture.store.scan_located(
                     resume,
-                    &received,
+                    (&received, None),
                     access,
                     |_| true,
                     || Ok(()),
@@ -4004,5 +4056,435 @@ mod record_search {
             "{missing:?}"
         );
         store.shutdown().expect("the store shuts down");
+    }
+}
+
+/// The roll-set catalogue against what the segments hold.
+mod catalogue {
+    use super::super::{ArchiveAccess, ArchiveCoverage, CataloguePass, rollset::Window};
+    use super::*;
+    use purrdf::gts::v2::{
+        ReadLimits, SignatureInputs,
+        roll_set::{
+            CatalogueBinding, CatalogueSettings, MemberIdentity, PageVocabulary, SealedMember,
+            read_catalogue, rebuild_catalogue,
+        },
+    };
+    use std::ops::Range;
+
+    const EVERY: Range<u64> = 0..u64::MAX;
+
+    /// A store with an archive and a catalogue, both beside the segment directory.
+    struct Listed {
+        fixture: Fixture,
+        beside: TempDir,
+    }
+
+    impl Listed {
+        fn new() -> Self {
+            let fixture = Fixture::new(retention_config());
+            let beside = tempfile::tempdir().expect("a directory");
+            fs::create_dir(beside.path().join("archive")).expect("the archive");
+            let listed = Self { fixture, beside };
+            let store = &listed.fixture.store;
+            store.keep_catalogue(listed.file()).expect("a catalogue");
+            store
+                .read_archive(listed.archive(), || Ok(()))
+                .expect("an archive");
+            listed
+        }
+
+        fn archive(&self) -> PathBuf {
+            self.beside.path().join("archive")
+        }
+
+        fn file(&self) -> PathBuf {
+            self.beside.path().join("catalogue")
+        }
+
+        /// Close one segment with a record received at `received` for each source time.
+        fn segment(&self, received: u64, source: &str, events: &[Option<u64>]) -> SegmentSequence {
+            self.fixture.clock.set(received);
+            let line = format!("{source} {received}\n");
+            let ends = (1..=events.len()).map(|count| count * line.len()).collect();
+            let times = events
+                .iter()
+                .map(|at| at.map_or(crate::NO_SOURCE_TIME_NS, |ms| ms as i64 * 1_000_000))
+                .collect();
+            let batch = StoreBatch::new(
+                SegmentSource::new(source).expect("a source"),
+                Format::Log,
+                line.repeat(events.len()).into_bytes(),
+                ends,
+            )
+            .with_source_times(times);
+            let appended = self.fixture.store.appender().append(vec![batch]);
+            let sequence = seq(&appended.expect("appended"));
+            wait_for("the close", || {
+                self.fixture
+                    .store
+                    .ranges
+                    .lock()
+                    .unwrap()
+                    .contains_key(&sequence)
+            });
+            sequence
+        }
+
+        /// Give each segment file an age, as it has by the time a pass reads it in service.
+        fn settle(&self) {
+            for dir in [self.fixture.dir.path().to_owned(), self.archive()] {
+                for name in entries(&dir) {
+                    let file = fs::File::options()
+                        .append(true)
+                        .open(dir.join(&name))
+                        .expect("a file");
+                    let written = file.metadata().and_then(|state| state.modified());
+                    // A file that has its age keeps it: another time would be another content.
+                    let age = written.expect("a time").elapsed().unwrap_or_default();
+                    if age < Duration::from_secs(30) {
+                        let then = std::time::SystemTime::now() - Duration::from_secs(60);
+                        file.set_modified(then).expect("aged");
+                    }
+                }
+            }
+        }
+
+        fn pass(&self) -> CataloguePass {
+            self.settle();
+            self.fixture.store.catalogue_pass().expect("the pass runs")
+        }
+
+        fn archive_pass(&self) -> Vec<SegmentSequence> {
+            let pass = self.fixture.store.archive_pass(&self.archive());
+            pass.expect("the pass runs").retired
+        }
+
+        /// The segments that a read of the window opens.
+        fn opened(&self, received: &Range<u64>, events: Option<&Range<u64>>) -> usize {
+            let window = Window {
+                received: Some(received),
+                events,
+            };
+            let store = &self.fixture.store;
+            let access = store.archive_access();
+            let selected = store.selected(None, window, &access, &mut || Ok(()));
+            selected.expect("selected").segments.len()
+        }
+
+        /// The records received and, with `events`, written in the ranges, and those of them
+        /// without a source time.
+        fn read(&self, received: &Range<u64>, events: Option<&Range<u64>>) -> Vec<(u64, Vec<u8>)> {
+            let store = &self.fixture.store;
+            let mut found = Vec::new();
+            store
+                .scan_located(
+                    None,
+                    (received, events),
+                    &store.archive_access(),
+                    |_| true,
+                    || Ok(()),
+                    |sequence, record, at| {
+                        let inside = events.is_none_or(|events| {
+                            at.is_none_or(|ns| events.contains(&(ns as u64 / 1_000_000)))
+                        });
+                        if inside {
+                            found.push((sequence.get(), record.bytes.clone()));
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    },
+                )
+                .expect("a scan");
+            found
+        }
+    }
+
+    /// Segments with overlapping receipt and source times, one of them with a record without a
+    /// source time and one without any.
+    fn filled() -> Listed {
+        let listed = Listed::new();
+        listed.segment(T0, "a", &[Some(100), Some(900)]);
+        listed.segment(T0 + 1_000, "b", &[Some(5_000)]);
+        listed.segment(T0 + 2_000, "a", &[Some(800), None]);
+        listed.segment(T0 + 3_000, "c", &[None]);
+        listed.segment(T0 + 4_000, "b", &[Some(850), Some(6_000)]);
+        listed
+    }
+
+    /// INVARIANT: a read by receipt and source time ranges gives the same records with the
+    /// catalogue as without it, before and after segments move to the archive, and opens no
+    /// segment that the catalogue shows to hold nothing for it.
+    #[test]
+    fn a_read_by_the_catalogue_gives_what_an_exhaustive_read_gives() {
+        let listed = filled();
+        let receipts = [EVERY, T0..T0 + 1, T0 + 1..T0 + 3_001, T0 + 4_001..u64::MAX];
+        let events = [
+            None,
+            Some(0..100),
+            Some(0..101),
+            Some(900..5_000),
+            Some(850..901),
+        ];
+        let read_all = || -> Vec<_> {
+            let pairs = receipts
+                .iter()
+                .flat_map(|received| events.iter().map(move |events| (received, events.as_ref())));
+            pairs
+                .map(|(received, events)| listed.read(received, events))
+                .collect()
+        };
+        let exhaustive = read_all();
+        let none = Some(10_000..10_001);
+        assert_eq!(listed.opened(&EVERY, none.as_ref()), 5);
+
+        assert_eq!(listed.pass().added, 5);
+        assert_eq!(read_all(), exhaustive);
+        // Only the two segments that hold a record without a source time are opened.
+        assert_eq!(listed.opened(&EVERY, none.as_ref()), 2);
+
+        listed.fixture.clock.set(T0 + 120_000);
+        assert_eq!(listed.archive_pass().len(), 4);
+        listed.settle();
+        // The four copies are not compared yet. The newest segment is still local.
+        assert_eq!(read_all(), exhaustive);
+        assert_eq!(listed.opened(&EVERY, none.as_ref()), 4);
+        assert_eq!(listed.pass().confirmed, 4);
+        assert_eq!(read_all(), exhaustive);
+        assert_eq!(listed.opened(&EVERY, none.as_ref()), 2);
+        // The rule by sequence keeps every segment within an hour. The catalogue is exact.
+        assert_eq!(listed.opened(&(T0 + 1_000..T0 + 1_001), None), 1);
+    }
+
+    /// INVARIANT: the entries are those of the segments' own pages, as the supplier's rebuild
+    /// derives them, for the segments whose every record has a source time.
+    #[test]
+    fn the_catalogue_agrees_with_a_rebuild_by_the_supplier() {
+        let listed = Listed::new();
+        let made = [
+            listed.segment(T0, "a", &[Some(100), Some(900)]),
+            listed.segment(T0 + 1_000, "b", &[Some(5_000)]),
+        ];
+        assert_eq!(listed.pass().added, 2);
+        let files = made.map(|sequence| {
+            fs::read(listed.fixture.dir.path().join(sequence.file_name())).expect("a segment")
+        });
+        let units = made
+            .iter()
+            .zip(&files)
+            .enumerate()
+            .map(|(index, (sequence, bytes))| SealedMember {
+                identity: MemberIdentity::new(&format!("urn:sparrow:segment:{sequence}"))
+                    .expect("an identity"),
+                ordinal: index as u64 + 1,
+                bytes,
+            });
+        let predicate = |name: &str| format!("{}{name}", crate::RDF_VOCABULARY_NAMESPACE);
+        let vocabulary = PageVocabulary::new(
+            &predicate("receivedFrom"),
+            &predicate("receivedTo"),
+            &predicate("records"),
+            1_000_000,
+        )
+        .and_then(|names| names.with_events(&predicate("eventFrom"), &predicate("eventTo")))
+        .expect("a vocabulary");
+        let rebuilt = rebuild_catalogue(
+            units,
+            CatalogueSettings::new(
+                "urn:sparrow:segments",
+                "urn:sparrow:vocab:receivedMs",
+                Some([
+                    "urn:sparrow:vocab:eventFromMs",
+                    "urn:sparrow:vocab:eventToMs",
+                ]),
+            )
+            .expect("settings"),
+            &vocabulary,
+            CatalogueBinding::Bytes,
+            ReadLimits::default(),
+            &SignatureInputs::default(),
+            None,
+        )
+        .expect("the supplier rebuilds");
+        assert_eq!(fs::read(listed.file()).expect("the catalogue"), rebuilt);
+        read_catalogue(
+            &rebuilt,
+            ReadLimits::default(),
+            &SignatureInputs::default(),
+            None,
+        )
+        .expect("it reads");
+    }
+
+    /// INVARIANT: a catalogue goes on after a restart, and one that is cut, damaged or gone is
+    /// written again with the same entries. Reads give the same records meanwhile.
+    #[test]
+    fn a_catalogue_that_is_cut_damaged_or_gone_is_written_again() {
+        let listed = filled();
+        assert_eq!(listed.pass().added, 5);
+        let whole = fs::read(listed.file()).expect("the catalogue");
+        let exhaustive = listed.read(&EVERY, None);
+        let reopen = |listed: Listed| {
+            let Listed { fixture, beside } = listed;
+            let Fixture {
+                dir,
+                clock,
+                plan,
+                store,
+            } = fixture;
+            store.shutdown().expect("the store shuts down");
+            let store = SegmentStore::open(dir.path(), retention_config(), clock.clone())
+                .expect("the store reopens");
+            let fixture = Fixture {
+                dir,
+                clock,
+                plan,
+                store,
+            };
+            let listed = Listed { fixture, beside };
+            let store = &listed.fixture.store;
+            store.keep_catalogue(listed.file()).expect("a catalogue");
+            store
+                .read_archive(listed.archive(), || Ok(()))
+                .expect("an archive");
+            listed
+        };
+        let mut listed = reopen(listed);
+        let resumed = listed.pass();
+        assert_eq!((resumed.added, resumed.confirmed), (0, 5));
+        assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);
+
+        let mut flipped = whole.clone();
+        flipped[whole.len() / 2] ^= 1;
+        for damaged in [Some(&whole[..whole.len() - 7]), Some(&flipped[..]), None] {
+            listed = reopen(listed);
+            match damaged {
+                Some(bytes) => fs::write(listed.file(), bytes).expect("damaged"),
+                None => fs::remove_file(listed.file()).expect("removed"),
+            }
+            assert_eq!(listed.read(&EVERY, None), exhaustive);
+            assert_eq!(listed.pass().added, 5);
+            assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);
+        }
+        listed.segment(T0 + 5_000, "d", &[Some(1)]);
+        assert_eq!(listed.pass().added, 1, "it goes on after the new catalogue");
+    }
+
+    /// INVARIANT: an entry leaves out no file that is not the catalogued one: such a file is opened.
+    #[test]
+    fn a_changed_segment_file_is_opened_whatever_its_entry_says() {
+        let listed = Listed::new();
+        let sequence = listed.segment(T0, "a", &[Some(100)]);
+        listed.segment(T0 + 1_000, "b", &[Some(100)]);
+        listed.fixture.clock.set(T0 + 120_000);
+        assert_eq!(listed.archive_pass(), [sequence]);
+        assert_eq!(listed.pass().added, 2);
+        let elsewhere = Some(500..600);
+        assert_eq!(listed.opened(&EVERY, elsewhere.as_ref()), 0);
+
+        let copy = listed.archive().join(sequence.file_name());
+        let mut bytes = fs::read(&copy).expect("the copy");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&copy, bytes).expect("changed");
+        assert_eq!(listed.opened(&EVERY, elsewhere.as_ref()), 1);
+        assert_eq!(listed.pass().changed, 1);
+        assert_eq!(listed.opened(&EVERY, elsewhere.as_ref()), 1);
+    }
+
+    /// INVARIANT: a listing of an interval counts each record once, wherever its segment is, gives
+    /// the interval the records cover, and names the segments it could not read.
+    #[test]
+    fn a_source_listing_counts_once_through_a_move_and_names_what_it_cannot_read() {
+        let listed = filled();
+        listed.pass();
+        let store = &listed.fixture.store;
+        let list = |received: &Range<u64>| {
+            store
+                .list_sources(None, received, 10, || Ok(()))
+                .expect("a listing")
+        };
+        let rows = |listing: &crate::segment::SourceListing| -> Vec<_> {
+            let rows = listing.sources.iter();
+            rows.map(|(source, span)| (source.clone(), span.records, span.first_ms, span.last_ms))
+                .collect()
+        };
+        let whole = [
+            ("a".to_owned(), 4, T0, T0 + 2_000),
+            ("b".to_owned(), 3, T0 + 1_000, T0 + 4_000),
+            ("c".to_owned(), 1, T0 + 3_000, T0 + 3_000),
+        ];
+        assert_eq!(rows(&list(&EVERY)), whole);
+        assert_eq!(
+            rows(&list(&(T0 + 1..T0 + 1_001))),
+            [("b".to_owned(), 1, T0 + 1_000, T0 + 1_000)]
+        );
+
+        listed.fixture.clock.set(T0 + 120_000);
+        let retired = listed.archive_pass();
+        assert_eq!(retired.len(), 4);
+        let moved = list(&EVERY);
+        assert_eq!(rows(&moved), whole);
+        assert_eq!(
+            (moved.inaccessible, moved.coverage),
+            (vec![], ArchiveCoverage::Read)
+        );
+
+        fs::remove_file(listed.archive().join(retired[1].file_name())).expect("lost");
+        fs::write(listed.archive().join(retired[3].file_name()), b"damaged").expect("damaged");
+        let gone = list(&EVERY);
+        assert_eq!(gone.inaccessible, [retired[1], retired[3]]);
+        assert_eq!(rows(&gone).len(), 2);
+        assert_eq!(
+            store
+                .list_sources(None, &EVERY, 1, || Ok(()))
+                .expect_err("over the limit")
+                .code,
+            "RESOURCE_LIMIT"
+        );
+        assert!(matches!(
+            store.archive_access(),
+            ArchiveAccess::Directory(_)
+        ));
+    }
+
+    /// INVARIANT: when the archive does not answer, the listing names every archived segment that
+    /// the catalogue places in the interval, and no other.
+    #[test]
+    fn a_source_listing_names_the_archived_segments_of_an_archive_that_is_away() {
+        let fixture = Fixture::new(retention_config());
+        let beside = tempfile::tempdir().expect("a directory");
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::clone(&away);
+        fixture
+            .store
+            .keep_catalogue(beside.path().join("catalogue"))
+            .expect("a catalogue");
+        let archive = beside.path().join("archive");
+        fs::create_dir(&archive).expect("the archive");
+        fixture
+            .store
+            .read_archive(archive, move || {
+                if state.load(Ordering::Relaxed) {
+                    Err("not mounted".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+            .expect("an archive");
+        let listed = Listed { fixture, beside };
+        let first = listed.segment(T0, "a", &[None]);
+        listed.segment(T0 + 1_000, "b", &[None]);
+        listed.segment(T0 + 2_000, "b", &[None]);
+        listed.fixture.clock.set(T0 + 120_000);
+        assert_eq!(listed.archive_pass().len(), 2);
+        listed.pass();
+        away.store(true, Ordering::Relaxed);
+        let store = &listed.fixture.store;
+        let listing = store
+            .list_sources(None, &(T0..T0 + 1), 10, || Ok(()))
+            .expect("a listing");
+        assert_eq!(listing.inaccessible, [first]);
+        assert!(matches!(listing.coverage, ArchiveCoverage::Unread { .. }));
+        assert!(listing.sources.is_empty());
     }
 }
