@@ -43,7 +43,7 @@ pub(super) async fn run(
     Ok(Object::new()
         .with(
             "client_instance",
-            purrdf_hash::hex::encode(&proof.client_instance),
+            thin_rust_hex::encode(&proof.client_instance),
         )
         .with("required_sequence", proof.required_sequence.to_string())
         .with("durable_sequence", proof.durable_sequence.to_string())

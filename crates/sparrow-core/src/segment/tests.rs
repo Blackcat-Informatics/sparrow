@@ -1053,7 +1053,7 @@ mod recovery {
             .bytes();
         let mut state = 1_u64;
         let noise =
-            std::iter::repeat_with(|| purrdf_hash::mix::splitmix64_next(&mut state).to_le_bytes())
+            std::iter::repeat_with(|| thin_rust_mix::splitmix64_next(&mut state).to_le_bytes())
                 .flatten()
                 .take(600)
                 .collect::<Vec<u8>>();

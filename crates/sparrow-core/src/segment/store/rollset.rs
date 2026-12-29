@@ -284,7 +284,7 @@ impl SegmentStore {
                 received,
                 events,
                 summary.records,
-                *purrdf_hash::blake3::hash(&bytes).as_bytes(),
+                *thin_rust_blake3::hash(&bytes).as_bytes(),
             )
             .map_err(|error| failed(error.to_string()))?;
             writer

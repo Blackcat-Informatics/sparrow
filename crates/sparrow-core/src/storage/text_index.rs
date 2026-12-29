@@ -66,21 +66,26 @@ pub(super) fn text_metadata(
     })
 }
 
-/// The original corpus preimage, streamed through the native framing owner.
+/// The original corpus preimage, with each part length-prefixed.
 pub(super) fn corpus_identity<'a>(
     store_id: &str,
     analyzer: &[u8; 32],
     documents: impl IntoIterator<Item = (&'a str, u64)>,
     mut checkpoint: impl FnMut() -> Result<(), Error>,
 ) -> Result<String, Error> {
-    let mut digest = purrdf_hash::blake3::Hasher::new();
+    let mut digest = thin_rust_blake3::Hasher::new();
+    let mut frame = |bytes: &[u8]| {
+        thin_rust_frame::frame_le_with(bytes, &mut |chunk| {
+            digest.update(chunk);
+        });
+    };
     for part in [
         store_id.as_bytes(),
         crate::text::PROFILE.as_bytes(),
         purrdf::text::RANKING_PROFILE_ID.as_bytes(),
         analyzer,
     ] {
-        purrdf_hash::frame::frame_le_into(&mut digest, part);
+        frame(part);
     }
     let mut previous = None;
     for (id, length) in documents {
@@ -92,10 +97,10 @@ pub(super) fn corpus_identity<'a>(
             ));
         }
         previous = Some(id);
-        purrdf_hash::frame::frame_le_into(&mut digest, id.as_bytes());
-        purrdf_hash::frame::frame_le_into(&mut digest, &length.to_be_bytes());
+        frame(id.as_bytes());
+        frame(&length.to_be_bytes());
     }
-    Ok(purrdf_hash::hex::encode(digest.finalize().as_bytes()))
+    Ok(thin_rust_hex::encode(digest.finalize().as_bytes()))
 }
 
 /// Preserve the original source/native failure or the context's governor stop.

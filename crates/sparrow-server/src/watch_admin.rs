@@ -322,10 +322,10 @@ impl Action {
                 expected,
                 definition,
             } => {
-                purrdf_hash::frame::frame_le(&mut framed, b"watch-put/1");
+                thin_rust_frame::frame_le(&mut framed, b"watch-put/1");
                 let body = toml::to_string(definition)
                     .map_err(|error| failure("INVALID_ARGUMENT", &error))?;
-                purrdf_hash::frame::frame_le(&mut framed, body.as_bytes());
+                thin_rust_frame::frame_le(&mut framed, body.as_bytes());
                 (request_id, expected)
             }
             Self::Remove {
@@ -333,8 +333,8 @@ impl Action {
                 expected,
                 id,
             } => {
-                purrdf_hash::frame::frame_le(&mut framed, b"watch-remove/1");
-                purrdf_hash::frame::frame_le(&mut framed, id.as_bytes());
+                thin_rust_frame::frame_le(&mut framed, b"watch-remove/1");
+                thin_rust_frame::frame_le(&mut framed, id.as_bytes());
                 (request_id, expected)
             }
         };
@@ -344,10 +344,10 @@ impl Action {
                 "watch mutation request identity requires 1..128 bytes",
             ));
         }
-        purrdf_hash::frame::frame_le(&mut framed, &expected.to_le_bytes());
+        thin_rust_frame::frame_le(&mut framed, &expected.to_le_bytes());
         Ok((
             id,
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&framed).as_bytes()),
+            thin_rust_hex::encode(thin_rust_blake3::hash(&framed).as_bytes()),
         ))
     }
 }

@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         receipt.id,
         watermark.durable_sequence,
         watermark.durable_events,
-        purrdf_hash::hex::encode(&watermark.client_instance)
+        thin_rust_hex::encode(&watermark.client_instance)
     );
     Ok(())
 }

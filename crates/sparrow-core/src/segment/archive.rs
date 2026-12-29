@@ -7,12 +7,13 @@
 
 use super::{store::ArchiveCopy, store::SegmentStore, types::SegmentSequence};
 use crate::Error;
-use purrdf_hash::{blake3, hex};
 use std::{
     fs::{self, File},
     io::Write,
     path::Path,
 };
+use thin_rust_blake3 as blake3;
+use thin_rust_hex as hex;
 
 /// What one archive pass did, one count per segment outcome.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

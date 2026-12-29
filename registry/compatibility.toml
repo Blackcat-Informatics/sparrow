@@ -4,11 +4,11 @@
 # Use this source revision for the census and the test lexicons.
 # Record the reason and run make check when advancing it.
 manifest_version = 2
-recorded = "2026-11-21"
+recorded = "2026-12-28"
 
 [supplier.purrdf]
-version = "5.1.4"
-git_revision = "37586908e186bc5cf301f154eaab86ed8110124d"
+version = "5.1.5"
+git_revision = "e0ea31265de0ffb4b3ffca57185ca67a228790bd"
 repository = "../purrdf"
 role = "Reference tree for structural helper discovery and PurRDF-owned ledger jobs."
 
@@ -83,3 +83,9 @@ date = "2026-12-26"
 supplier = "purrdf"
 revision = "37586908e186bc5cf301f154eaab86ed8110124d"
 reason = "Align the runtime lock, text lexicon bundle and helper census with the released PurRDF 5.1.4 source. A query that a ceiling stops returns an incomplete outcome and no error. The lexicon artifacts are the bytes of 5.1.2. Cargo.lock resolves 5.1.4 from crates.io with no git, path or patch source."
+
+[[event]]
+date = "2026-12-28"
+supplier = "purrdf"
+revision = "e0ea31265de0ffb4b3ffca57185ca67a228790bd"
+reason = "Align the runtime lock, text lexicon bundle and helper census with PurRDF 5.1.5. The release fixes evaluation of merged graphs in FROM clauses and retains EXISTS preparations for the whole evaluation. The lexicon artifact bytes match PurRDF 5.1.4."

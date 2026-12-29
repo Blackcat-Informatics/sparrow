@@ -94,11 +94,11 @@ impl DiagnosticProfile {
         }
         let mut framed = Vec::new();
         for value in ["sparrow-diagnostic-decoded-exact-v1", source] {
-            purrdf_hash::frame::frame_le(&mut framed, value.as_bytes());
+            thin_rust_frame::frame_le(&mut framed, value.as_bytes());
         }
         for (dimension, path) in &mappings {
-            purrdf_hash::frame::frame_le(&mut framed, dimension.name().as_bytes());
-            purrdf_hash::frame::frame_le(&mut framed, path.as_bytes());
+            thin_rust_frame::frame_le(&mut framed, dimension.name().as_bytes());
+            thin_rust_frame::frame_le(&mut framed, path.as_bytes());
         }
         Ok(Self {
             id: format!(
@@ -221,7 +221,7 @@ impl DiagnosticSnapshot {
             id != &super::syslog::syslog_profile_id()
                 && id
                     .strip_prefix("diagnostic-profile:")
-                    .and_then(purrdf_hash::hex::decode_32_canonical)
+                    .and_then(thin_rust_hex::decode_32_canonical)
                     .is_none()
         }) {
             return Err(Error::new(

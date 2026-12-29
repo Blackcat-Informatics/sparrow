@@ -21,7 +21,7 @@ pub(super) fn scope_receipt(
     if profile != sparrow_core::QUERY_SCOPE_PROFILE
         || !id
             .strip_prefix("scope:")
-            .is_some_and(|hash| purrdf_hash::hex::decode_32_canonical(hash).is_some())
+            .is_some_and(|hash| thin_rust_hex::decode_32_canonical(hash).is_some())
         || direct.is_null() != live
         || expanded.is_null() != live
         || matches!(&pin, wire::optional_captured_pin::Value(_)) != pin_selected

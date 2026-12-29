@@ -8,13 +8,13 @@
 use std::borrow::Cow;
 
 use purrdf::gts::v2::{Line, RdfFold, SegmentWriter as Encoder, Term, TypedValue};
-use purrdf_hash::mix::splitmix64_next;
 use sparrow_core::format::Format;
 use sparrow_core::{
     Error, FramingFault, PageFault, RowFault, SegmentBatch, SegmentDamage, SegmentError,
     SegmentSequence, SegmentSource, SegmentStore, SegmentWriter, StoreConfig, SystemClock,
     read_segment,
 };
+use thin_rust_mix::splitmix64_next;
 
 const SEQUENCE: SegmentSequence = SegmentSequence::new(42);
 const STRING: &str = "http://www.w3.org/2001/XMLSchema#string";

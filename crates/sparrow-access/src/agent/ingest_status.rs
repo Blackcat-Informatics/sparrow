@@ -194,7 +194,7 @@ impl Input {
                     .with("watch", o.get_watch()?.to_str()?)
                     .with(
                         "relative_path_hex",
-                        purrdf_hash::hex::encode(o.get_relative_path()?),
+                        thin_rust_hex::encode(o.get_relative_path()?),
                     )
                     .with("source", o.get_source()?.to_str()?)
                     .with("format", sparrow_client::format_label(o.get_format()?))

@@ -403,7 +403,7 @@ mod tests {
                 std::fs::write(&path, &input).unwrap();
                 let payload = format!(
                     "blake3:{}",
-                    purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+                    thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
                 );
                 tokio::time::advance(Duration::from_secs(30)).await;
                 let mut begin = client.capability().import_begin_request();

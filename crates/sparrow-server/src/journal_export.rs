@@ -627,7 +627,7 @@ impl Parts<'_> {
             })));
         }
         let total = u64::try_from(message_bytes.len()).unwrap_or(u64::MAX);
-        let digest = purrdf_hash::hex::encode(purrdf_hash::blake3::hash(message_bytes).as_bytes());
+        let digest = thin_rust_hex::encode(thin_rust_blake3::hash(message_bytes).as_bytes());
         let extra = [
             EventField {
                 name: "message_truncated".to_owned(),
@@ -1101,8 +1101,8 @@ mod tests {
             .expect("digest field");
         assert_eq!(
             digest.value,
-            FieldValue::Text(purrdf_hash::hex::encode(
-                purrdf_hash::blake3::hash(message.as_bytes()).as_bytes()
+            FieldValue::Text(thin_rust_hex::encode(
+                thin_rust_blake3::hash(message.as_bytes()).as_bytes()
             ))
         );
         assert!(forwarded.event.admission_bytes().is_ok());

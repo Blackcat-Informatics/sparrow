@@ -36,7 +36,6 @@ bench = false
 
 [dependencies]
 purrdf.workspace = true
-purrdf-hash.workspace = true
 purrdf-lex.workspace = true
 sparrow-access.workspace = true
 sparrow-client.workspace = true
@@ -46,8 +45,10 @@ sparrow-server.workspace = true
 sparrow-ship = { path = "../../sparrow-ship" }
 tokio.workspace = true
 tracing.workspace = true
+thin-rust-hex.workspace = true
 
 [dev-dependencies]
+thin-rust-blake3.workspace = true
 capnp.workspace = true
 capnp-rpc.workspace = true
 futures.workspace = true

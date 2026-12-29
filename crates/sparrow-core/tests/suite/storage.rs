@@ -966,7 +966,7 @@ fn retention_metrics_account_shared_pinned_expired_empty_and_private_ownership()
     let input = b"private\n";
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let stage = store
         .import_begin(
@@ -1008,7 +1008,7 @@ fn retention_metrics_refuse_native_reference_and_payload_corruption() {
             .unwrap();
         drop(store);
         let db = catalog_db(dir.path()).unwrap();
-        let digest = purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"one\n").as_bytes());
+        let digest = thin_rust_hex::encode(thin_rust_blake3::hash(b"one\n").as_bytes());
         match corruption {
             "counter" => db
                 .put(format!("ref:{digest}"), 1_u64.to_be_bytes())
@@ -4010,7 +4010,7 @@ fn staged_diagnostics_capture_absence_once_and_format_upgrade_preserves_fences()
     let bytes = &b"{\"svc\":\"worker\"}\n".repeat(257)[..];
     let payload = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
     );
     let stage = store
         .import_begin(
@@ -6160,7 +6160,7 @@ fn floor_retirement_stops_at_the_bound() {
         .map(|at| {
             let line = (0..256 * 1024_u64)
                 .map(|index| {
-                    let hashed = index.wrapping_mul(purrdf_hash::mix::GOLDEN_GAMMA)
+                    let hashed = index.wrapping_mul(thin_rust_mix::GOLDEN_GAMMA)
                         ^ at.wrapping_mul(0xD6E8_FEB8_6659_FD93);
                     b'a' + ((hashed >> 33) % 26) as u8
                 })
@@ -7013,7 +7013,7 @@ fn forced_compaction_family_sizes_include_blob_file_bytes() {
     };
     // Random letters in one line: log text the projection accepts, and too dense for blob
     // compression to shrink the four 64 KiB chunks (the 256 KiB payload) below the bound asserted.
-    let mut seed = purrdf_hash::mix::GOLDEN_GAMMA;
+    let mut seed = thin_rust_mix::GOLDEN_GAMMA;
     let payload: Vec<u8> = (0..256 * 1024)
         .map(|_| {
             seed ^= seed << 13;
@@ -7492,7 +7492,7 @@ fn staged_import_pressure_and_impossible_writes_have_distinct_admission_outcomes
     let input = b"import\n";
     let payload_id = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     assert_eq!(
         store
@@ -8022,7 +8022,7 @@ fn consumption_retire_moves_only_an_unpublished_claim_out_of_pending() {
         .unwrap();
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let manifest = store
         .import_begin(&published.request_id, "source", "log", 4, &digest, DAY)
@@ -8159,7 +8159,7 @@ fn claim_listing_reports_each_claims_final_state_and_history() {
     };
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     // Reserve, claim and publish; `stalls` attempts are left pending before completion.
     let complete = |path: &[u8], inode, stalls: &[u64], done: u64| {
@@ -8345,7 +8345,7 @@ fn retiring_a_claim_with_a_begun_import_frees_its_slot_and_staged_chunks() {
     let digest = |bytes: &[u8]| {
         format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+            thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
         )
     };
     let generation = ConsumptionGeneration {
@@ -8461,7 +8461,7 @@ fn the_import_slot_waker_runs_only_when_a_journal_is_deleted() {
     let input = b"one\n";
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let cancels = std::sync::Arc::new(AtomicU64::new(0));
     store.set_import_reclaim_waker(Some(std::sync::Arc::new({
@@ -8541,7 +8541,7 @@ fn a_reclaim_pass_that_left_work_asks_for_the_next_pass_until_the_journal_is_gon
     let digest = |bytes: &[u8]| {
         format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+            thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
         )
     };
     // 130 chunks: a pass frees 128, the next frees the last 2 and deletes the journal.
@@ -8630,7 +8630,7 @@ fn consumption_recovery_preserves_original_publication_beyond_retry_and_retentio
     );
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let observed = ConsumptionGeneration {
         device: 1,
@@ -9217,7 +9217,7 @@ fn consumption_missing_publication_receipt_is_a_hard_failure_without_republicati
     let store = Store::open(dir.path(), config()).unwrap();
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"one\n").as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(b"one\n").as_bytes())
     );
     let observation = ConsumptionGeneration {
         device: 1,
@@ -9834,7 +9834,7 @@ fn oversized_jsonl_fixture() -> Vec<u8> {
         .chunks_mut(sparrow_core::IMPORT_CHUNK_BYTES)
         .enumerate()
     {
-        let marker = purrdf_hash::hex::encode(&(index as u64).to_le_bytes());
+        let marker = thin_rust_hex::encode(&(index as u64).to_le_bytes());
         chunk[..marker.len()].copy_from_slice(marker.as_bytes());
     }
     input.extend_from_slice(b"\"}\n{}\n");
@@ -9859,7 +9859,7 @@ fn layout_fixture(
 ) -> Result<sparrow_core::ImportManifest, sparrow_core::Error> {
     let payload = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let manifest = store
         .import_begin(
@@ -10283,8 +10283,8 @@ fn oversized_raw_record_refuses_missing_normalized_bytes_without_publishing() {
     }
     drop(store);
     let db = catalog_db(dir.path()).unwrap();
-    let digest = purrdf_hash::hex::encode(
-        purrdf_hash::blake3::hash(&input[3..3 + sparrow_core::IMPORT_CHUNK_BYTES]).as_bytes(),
+    let digest = thin_rust_hex::encode(
+        thin_rust_blake3::hash(&input[3..3 + sparrow_core::IMPORT_CHUNK_BYTES]).as_bytes(),
     );
     db.delete_cf(db.cf_handle("payload").unwrap(), digest)
         .unwrap();
@@ -10319,7 +10319,7 @@ fn buffered_and_streamed_ingestion_share_request_identity() {
     let input = b"one\ntwo\n";
     let payload = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let buffered = store
         .ingest("buffered-first", "copy", "log", input, 0)
@@ -10442,7 +10442,7 @@ fn prepared_import_publishes_native_records_atomically_and_retries_after_cleanup
         &b"{\"timestamp\":\"2026-09-27T00:13:37.406Z\",\"message\":\"alpha\"}\n".repeat(257)[..];
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let journal = store
         .import_begin(
@@ -10597,7 +10597,7 @@ fn completed_staging_releases_admission_before_expiry_without_releasing_evidence
     let input = b"{}\n";
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let mut receipts = Vec::new();
     for index in 0..32 {
@@ -10715,7 +10715,7 @@ fn canceled_native_preparation_releases_only_its_own_dependencies() {
         .unwrap();
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let journal = store
         .import_begin(
@@ -10766,7 +10766,7 @@ fn import_publication_refuses_missing_prepared_payload_without_publishing_a_pref
     let input = b"one\n";
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let store = Store::open(dir.path(), config()).unwrap();
     let journal = store
@@ -10820,13 +10820,13 @@ fn exhausted_chunk_cleanup_budget_defers_later_native_preparation_retirement() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let block = vec![b'x'; IMPORT_CHUNK_BYTES];
-    let mut hash = purrdf_hash::blake3::Hasher::new();
+    let mut hash = thin_rust_blake3::Hasher::new();
     for _ in 0..130 {
         hash.update(&block);
     }
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(hash.finalize().as_bytes())
+        thin_rust_hex::encode(hash.finalize().as_bytes())
     );
     let mut journals = Vec::new();
     for request in ["budget-first", "budget-second"] {
@@ -10887,7 +10887,7 @@ fn native_import_publishes_files_above_buffered_limit_without_a_whole_file_batch
     );
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
     );
     let journal = store
         .import_begin(
@@ -10913,7 +10913,7 @@ fn native_import_publishes_files_above_buffered_limit_without_a_whole_file_batch
     assert_eq!(artifact.byte_length, input.len() as u64);
     assert_eq!(artifact.payload_id, digest);
     assert_eq!(artifact.record_ids.len(), 2);
-    let mut reconstructed = purrdf_hash::blake3::Hasher::new();
+    let mut reconstructed = thin_rust_blake3::Hasher::new();
     for (index, expected) in input.chunks(1024 * 1024).enumerate() {
         let bytes = store
             .bytes(
@@ -10929,7 +10929,7 @@ fn native_import_publishes_files_above_buffered_limit_without_a_whole_file_batch
     assert_eq!(
         format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(reconstructed.finalize().as_bytes())
+            thin_rust_hex::encode(reconstructed.finalize().as_bytes())
         ),
         digest
     );
@@ -10988,7 +10988,7 @@ fn bounded_staging_ranges_preserve_exact_binary_bytes_and_committed_frontiers() 
         .collect();
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
     );
     let store = Store::open(dir.path(), config()).unwrap();
     let journal = store
@@ -11081,7 +11081,7 @@ fn streaming_layout_preserves_cross_chunk_delimiters_long_records_and_pages() {
     input.extend_from_slice(b"\0unterminated");
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
     );
     let journal = store
         .import_begin(
@@ -11128,7 +11128,7 @@ fn streaming_layout_preserves_cross_chunk_delimiters_long_records_and_pages() {
             row.payload_id,
             format!(
                 "blake3:{}",
-                purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+                thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
             )
         );
         offset = row.byte_end;
@@ -11173,7 +11173,7 @@ fn streaming_layout_record_limits_leave_recoverable_private_pages() {
     let input = vec![b'\n'; IMPORT_LAYOUT_PAGE_RECORDS + 1];
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
     );
     let journal = store
         .import_begin(
@@ -11225,7 +11225,7 @@ fn streaming_layout_record_limits_leave_recoverable_private_pages() {
     assert_eq!(store.import_reclaim(1).unwrap(), 3);
     let empty_digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"").as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(b"").as_bytes())
     );
     for format in ["log", "jsonl", "json", "markdown", "opaque"] {
         let journal = store
@@ -11252,7 +11252,7 @@ fn broken_staging_layouts_refuse_reads_and_remain_reclaimable() {
     let input = b"one\ntwo\n";
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let store = Store::open(dir.path(), config()).unwrap();
     let journal = store
@@ -11302,7 +11302,7 @@ fn streaming_journal_recovers_after_owned_writer_sigkill() {
     input.extend_from_slice(b"final\r\n");
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
     );
     if let Some(path) = std::env::var_os("SPARROW_TEST_IMPORT_CRASH_STORE") {
         // Each completed step prints a phase line, so a parent that times out names the step
@@ -11433,7 +11433,7 @@ fn streaming_journal_recovers_exact_offsets_and_never_publishes_partial_evidence
     input.extend_from_slice(b"\r\n\0\xffunfinished");
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes())
     );
     let store = Store::open(dir.path(), config()).unwrap();
     let journal = store
@@ -11553,13 +11553,13 @@ fn streaming_journal_bounds_recovery_metadata_and_reclaims_in_resumable_batches(
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), config()).unwrap();
     let block = vec![b'a'; IMPORT_CHUNK_BYTES];
-    let mut hash = purrdf_hash::blake3::Hasher::new();
+    let mut hash = thin_rust_blake3::Hasher::new();
     for _ in 0..130 {
         hash.update(&block);
     }
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(hash.finalize().as_bytes())
+        thin_rust_hex::encode(hash.finalize().as_bytes())
     );
     let journal = store
         .import_begin(
@@ -11592,7 +11592,7 @@ fn streaming_journal_bounds_recovery_metadata_and_reclaims_in_resumable_batches(
     assert_eq!(store.import_reclaim(10).unwrap(), 0);
     let empty_digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"").as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(b"").as_bytes())
     );
     for index in 0..16 {
         store
@@ -14216,7 +14216,7 @@ fn persisted_json_rdf_matches_native_projection_and_all_six_indexes() {
         inspection["metadata_graph"],
         store.rdf_inspect(&second.record_ids[0], 2).unwrap()["metadata_graph"]
     );
-    let digest = purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes());
+    let digest = thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes());
     let source = format!("urn:sparrow:payload:{digest}");
     let native = purrdf::json::encode(
         purrdf::json::SourceDocument { id: &source, bytes },
@@ -14298,7 +14298,7 @@ fn persisted_json_rdf_matches_native_projection_and_all_six_indexes() {
                 ProjectionTerm::from_canonical_json(&bytes, limits).unwrap();
                 let reverse = format!(
                     "rdf:reverse:{}",
-                    purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&bytes).as_bytes())
+                    thin_rust_hex::encode(thin_rust_blake3::hash(&bytes).as_bytes())
                 );
                 assert_eq!(
                     db.get_cf(db.cf_handle("rdf_reverse").unwrap(), reverse)
@@ -15424,7 +15424,7 @@ fn direct_syslog_import_above_one_packet_is_refused_at_begin() {
     let store = Store::open(dir.path(), config()).unwrap();
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"syslog").as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(b"syslog").as_bytes())
     );
 
     let refused = store
@@ -16719,7 +16719,7 @@ fn legacy_time_absence_is_explicit_and_broken_declared_profiles_refuse_queries()
         .unwrap();
     let profile_key = format!(
         "source-time:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"known").as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(b"known").as_bytes())
     );
     let saved = db.get(&profile_key).unwrap().unwrap();
     db.delete(&profile_key).unwrap();
@@ -16905,7 +16905,7 @@ fn an_input_bound_refusal_is_not_retryable_while_occupancy_stays_retryable() {
     let digest = |bytes: &[u8]| {
         format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+            thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
         )
     };
     let bound = 32_768_usize;
@@ -22294,7 +22294,7 @@ fn source_listing_follows_every_lifecycle_step() {
     let bytes = b"{}\n{}\n{}\n";
     let payload = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
     );
     let stage = store
         .import_begin(
@@ -22611,7 +22611,7 @@ fn negative_or_missing_source_counter_is_a_storage_failure() {
     drop(store);
     let key = format!(
         "source-summary:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(b"counted").as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(b"counted").as_bytes())
     );
     let db = catalog_db(dir.path()).unwrap();
     let saved = db.get(&key).unwrap().unwrap();
@@ -23517,7 +23517,7 @@ fn manifest_key(journal: &sparrow_core::ConsumptionJournal) -> String {
 fn single_staging(store: &Store, journal: &sparrow_core::ConsumptionJournal, content: &[u8]) {
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(content).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(content).as_bytes())
     );
     store
         .import_begin(
@@ -23663,7 +23663,7 @@ fn stray_readers_of_a_recorded_set_claim_are_refused_typed() {
     store.consumption_publish_set(&journal.import_id).unwrap();
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(content).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(content).as_bytes())
     );
     let id = &journal.import_id;
     for refused in [
@@ -23899,7 +23899,7 @@ fn lapsed_reclaimed_part_begins_again_under_the_same_request_id() {
     let input = b"part bytes\n";
     let digest = format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(input).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(input).as_bytes())
     );
     let publish = |now: u64| {
         let manifest = store
@@ -23946,7 +23946,7 @@ fn a_part_of_a_claim_keeps_its_saved_receipt_until_its_artifact_is_evicted() {
     let digest_of = |bytes: &[u8]| {
         format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+            thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
         )
     };
     let begin = |bytes: &[u8], now: u64| {
@@ -24101,7 +24101,7 @@ fn part_request_of(claim: &sparrow_core::ConsumptionJournal, index: u64) -> Stri
 fn digest_of(bytes: &[u8]) -> String {
     format!(
         "blake3:{}",
-        purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+        thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
     )
 }
 
@@ -24918,7 +24918,7 @@ fn a_scratch_store_refuses_a_new_staged_publish_and_replays_an_earlier_one() {
         let bytes: &[u8] = b"{\"a\":1}\n";
         let payload = format!(
             "blake3:{}",
-            purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+            thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
         );
         let stage = store
             .import_begin(request, "events", "jsonl", bytes.len() as u64, &payload, 0)
@@ -25875,7 +25875,7 @@ fn json_document(
     let start = input.len();
     input.resize(size - 3, b'x');
     for (index, piece) in input[start..].chunks_mut(chunk).enumerate() {
-        let marker = purrdf_hash::hex::encode(&(index as u64).to_le_bytes());
+        let marker = thin_rust_hex::encode(&(index as u64).to_le_bytes());
         piece[..marker.len()].copy_from_slice(marker.as_bytes());
     }
     input.extend_from_slice(b"\"}\n");

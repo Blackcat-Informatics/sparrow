@@ -190,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let digest = format!(
                 "blake3:{}",
-                purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&bytes).as_bytes())
+                thin_rust_hex::encode(thin_rust_blake3::hash(&bytes).as_bytes())
             );
             if receipt.payload_id != digest {
                 return Err("accepted artifact content identity differs".into());

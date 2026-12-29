@@ -18,8 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use purrdf_hash::mix::splitmix64_next;
 use tempfile::TempDir;
+use thin_rust_mix::splitmix64_next;
 
 use super::{
     AppendReceipt, ArchiveCopy, Clock, SegmentStore, StoreBatch, StoreConfig,
@@ -3277,7 +3277,7 @@ mod receipt_lookup {
 
     fn identified(lines: &[&str], request_id: &str, attempt: Option<(u64, u64)>) -> StoreBatch {
         let batch = batch(lines);
-        let digest = *purrdf_hash::blake3::hash(lines.join("\n").as_bytes()).as_bytes();
+        let digest = *thin_rust_blake3::hash(lines.join("\n").as_bytes()).as_bytes();
         batch.with_identity(Identity {
             request_id: request_id.to_owned(),
             attempt: attempt.map(|(first, last)| ReceiptAttempt {
@@ -3523,7 +3523,7 @@ mod receipt_lookup {
             .records_received_between(0, u64::MAX)
             .expect("the scan runs");
         for (lines, id, attempt) in requests {
-            let digest = *purrdf_hash::blake3::hash(lines.join("\n").as_bytes()).as_bytes();
+            let digest = *thin_rust_blake3::hash(lines.join("\n").as_bytes()).as_bytes();
             let mut keys = vec![
                 ReceiptKey::Request(id.to_owned()),
                 ReceiptKey::Digest(digest),
@@ -3627,7 +3627,7 @@ mod receipt_lookup {
     fn each_identity_finds_its_batch_and_only_its_batch() {
         let fixture = Fixture::new(config());
         two_requests(&fixture);
-        let digest = *purrdf_hash::blake3::hash(b"alpha\nbeta").as_bytes();
+        let digest = *thin_rust_blake3::hash(b"alpha\nbeta").as_bytes();
         for key in [
             ReceiptKey::Request("request-1".to_owned()),
             ReceiptKey::Digest(digest),

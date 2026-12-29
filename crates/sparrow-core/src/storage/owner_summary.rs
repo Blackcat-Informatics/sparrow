@@ -38,9 +38,9 @@
 use super::manifest_retire;
 use super::store_counters::Reader;
 use super::{Catalog, Error, Record, durability, parse, source_summary::failure};
-use purrdf_hash::hex;
 use rocksdb::{DB, WriteBatch};
 use std::collections::BTreeMap;
+use thin_rust_hex as hex;
 
 /// The key family.
 pub(super) const PREFIX: &[u8] = b"owner-summary:";

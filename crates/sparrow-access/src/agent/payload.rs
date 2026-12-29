@@ -34,7 +34,7 @@ fn parse_attempt(text: &str) -> Result<([u8; 16], u64)> {
         return Err(bad());
     }
     let mut bytes = [0_u8; 16];
-    purrdf_hash::hex::decode_canonical_to_slice(instance, &mut bytes).map_err(|_| bad())?;
+    thin_rust_hex::decode_canonical_to_slice(instance, &mut bytes).map_err(|_| bad())?;
     let sequence = sequence.parse().map_err(|_| bad())?;
     Ok((bytes, sequence))
 }
@@ -126,7 +126,7 @@ impl Input {
             for record in item.get_records()? {
                 records.push(Value::from(String::from_utf8_lossy(record?).as_ref()));
             }
-            let instance = purrdf_hash::hex::encode(item.get_attempt_instance()?);
+            let instance = thin_rust_hex::encode(item.get_attempt_instance()?);
             found.push(Value::from(
                 Object::new()
                     .with("sequence", item.get_sequence().to_string())

@@ -147,7 +147,7 @@ impl Operation {
                                     "handoff raw path exceeds 2048 bytes",
                                 ));
                             }
-                            purrdf_hash::hex::decode_canonical(&text).map_err(DecodeError::custom)
+                            thin_rust_hex::decode_canonical(&text).map_err(DecodeError::custom)
                         })?,
                         generation: file_observation(&observed)?,
                         tail_generation_id: fields.optional("tail_generation_id")?,

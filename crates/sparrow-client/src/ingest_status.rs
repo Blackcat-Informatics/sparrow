@@ -25,7 +25,7 @@ impl IngestSelector {
             || (matches!(self, Self::Import(_))
                 && id
                     .strip_prefix("import:")
-                    .and_then(purrdf_hash::hex::decode_32_canonical)
+                    .and_then(thin_rust_hex::decode_32_canonical)
                     .is_none())
         {
             return Err(Error::InvalidArgument(
@@ -294,7 +294,7 @@ impl IngestStatus {
                 || ownership.is_none()
                 || request
                     .strip_prefix("consume:")
-                    .and_then(purrdf_hash::hex::decode_32_canonical)
+                    .and_then(thin_rust_hex::decode_32_canonical)
                     .is_none())
         {
             return Err(Error::Protocol(

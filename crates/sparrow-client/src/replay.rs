@@ -122,7 +122,7 @@ fn replay_parts(
 ) -> Result<Vec<EventBatch>, Error> {
     let mut material = batch.client_instance.to_vec();
     material.extend_from_slice(batch.request_id.as_bytes());
-    let key = purrdf_hash::blake3::derive_key("sparrow.client.quarantine.replay/1", &material);
+    let key = thin_rust_blake3::derive_key("sparrow.client.quarantine.replay/1", &material);
     let mut client_instance = [0; 16];
     client_instance.copy_from_slice(&key[..16]);
     let part = |index: usize, events: Vec<ProducerEvent>| EventBatch {
@@ -152,9 +152,7 @@ fn replay_parts(
 }
 
 fn checkpoint_digest(change: &Value) -> String {
-    purrdf_hash::hex::encode(
-        purrdf_hash::blake3::hash(json::write_compact(change).as_bytes()).as_bytes(),
-    )
+    thin_rust_hex::encode(thin_rust_blake3::hash(json::write_compact(change).as_bytes()).as_bytes())
 }
 
 fn corrupt(message: impl std::fmt::Display) -> Error {
@@ -270,7 +268,7 @@ fn parse(file: &[u8]) -> Result<Parsed, Error> {
             .map(str::to_owned)
             .ok_or_else(|| corrupt(format!("header lacks {name}")))
     };
-    let client_instance: [u8; 16] = purrdf_hash::hex::decode_canonical(&text("client_instance")?)
+    let client_instance: [u8; 16] = thin_rust_hex::decode_canonical(&text("client_instance")?)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| corrupt("client_instance is not 16 hex bytes"))?;
@@ -440,7 +438,7 @@ fn field(value: &Value) -> Result<EventField, Error> {
                 .map_err(number_error)?,
         ),
         "bytes_hex" => FieldValue::Bytes(
-            purrdf_hash::hex::decode_canonical(&string(value, "value")?).map_err(corrupt)?,
+            thin_rust_hex::decode_canonical(&string(value, "value")?).map_err(corrupt)?,
         ),
         other => return Err(corrupt(format!("unknown field kind {other}"))),
     };

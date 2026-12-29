@@ -748,7 +748,7 @@ async fn cli_drains_only_an_existing_inactive_producer_spool() {
             assert_eq!(proof["durable_sequence"].as_str(), Some("1"));
             assert_eq!(
                 proof["client_instance"].as_str(),
-                Some(purrdf_hash::hex::encode(&accepted.client_instance).as_str())
+                Some(thin_rust_hex::encode(&accepted.client_instance).as_str())
             );
         }
         let calls = state.calls.borrow();
@@ -1271,7 +1271,7 @@ async fn opened_completed_file_upload_keeps_claimed_generation_and_replacement_p
                 receipt.payload_id,
                 format!(
                     "blake3:{}",
-                    purrdf_hash::hex::encode(purrdf_hash::blake3::hash(bytes).as_bytes())
+                    thin_rust_hex::encode(thin_rust_blake3::hash(bytes).as_bytes())
                 )
             );
             identity.require(&file).unwrap();
@@ -2832,7 +2832,7 @@ async fn typed_upload_resumes_chunks_and_native_preparation_after_daemon_crashes
         input[sparrow_core::IMPORT_CHUNK_BYTES - 1] = b'\n';
         *input.last_mut().unwrap() = b'\n';
         input.extend_from_slice(b"last\n");
-        let payload = format!("blake3:{}", purrdf_hash::hex::encode(purrdf_hash::blake3::hash(&input).as_bytes()));
+        let payload = format!("blake3:{}", thin_rust_hex::encode(thin_rust_blake3::hash(&input).as_bytes()));
         let mut request = client.import_begin_request();
         let mut begin = request.get().init_request();
         begin.set_request_id("crash-upload"); begin.set_source("streamed"); begin.set_format(wire::Format::Log);
