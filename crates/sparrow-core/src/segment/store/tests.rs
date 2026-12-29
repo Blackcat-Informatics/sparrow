@@ -2642,11 +2642,12 @@ fn an_interrupted_copy_is_replaced_by_the_next_pass() {
 
 /// INVARIANT: the neighbors of a record are the records adjacent to it in receipt order across
 /// every source, oldest first, from the anchor's own segment and the segments around it; a walk
-/// stops at the boundary of the store, at its segment budget, at the retention floor, and at the
-/// receipt window, and reports which.
+/// stops at the boundary of the store, at its segment budget and at the receipt window, and
+/// reports which. A segment that retention deleted is read from the archive at its place in the
+/// order, and is named as not read when the archive cannot be.
 #[test]
 fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
-    use crate::segment::{NeighborBounds, NeighborFrontier};
+    use crate::segment::{ArchiveAccess, ArchiveCoverage, NeighborBounds, NeighborFrontier};
     let fixture = Fixture::new(StoreConfig {
         segment_records: 2,
         ..config()
@@ -2675,7 +2676,6 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
     }
     let open = NeighborBounds {
         received: 0..u64::MAX,
-        floor_ms: 0,
         max_segments: 16,
     };
     let text = |side: &crate::segment::NeighborSide| -> Vec<String> {
@@ -2696,6 +2696,7 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
                 anchor,
                 counts,
                 bounds,
+                &ArchiveAccess::NotConfigured,
                 &|_| true,
                 &crate::QueryCancellation::default(),
             )
@@ -2744,29 +2745,7 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
         earlier.records.is_empty(),
         "the anchor's segment holds no record before r2"
     );
-    assert_eq!(earlier.frontier, NeighborFrontier::Limited);
-
-    // The retention floor stops the walk before the records it retired.
-    let floored = NeighborBounds {
-        floor_ms: T0 + 1,
-        ..open.clone()
-    };
-    let (earlier, _) = walk(anchors[2], (3, 0), &floored);
-    assert_eq!(text(&earlier), ["r1"]);
-    assert_eq!(
-        earlier.frontier,
-        NeighborFrontier::Limited,
-        "r0 was retired"
-    );
-
-    // A page before the anchor that lies below the floor does not end the later walk.
-    let above_r2 = NeighborBounds {
-        floor_ms: T0 + 3,
-        ..open.clone()
-    };
-    let (_, later) = walk(anchors[3], (0, 1), &above_r2);
-    assert_eq!(text(&later), ["r4"]);
-    assert_eq!(later.frontier, NeighborFrontier::RequestedCount);
+    assert_eq!(earlier.frontier, NeighborFrontier::ScanBudget);
 
     // A record outside the receipt window is neither returned nor counted.
     let windowed = NeighborBounds {
@@ -2795,6 +2774,7 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
             anchors[2],
             (3, 3),
             &open,
+            &ArchiveAccess::NotConfigured,
             &|source| source == "a",
             &crate::QueryCancellation::default(),
         )
@@ -2807,6 +2787,7 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
             anchors[3],
             (1, 1),
             &open,
+            &ArchiveAccess::NotConfigured,
             &|source| source == "a",
             &crate::QueryCancellation::default(),
         )
@@ -2824,6 +2805,7 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
                 anchor,
                 (1, 1),
                 &open,
+                &ArchiveAccess::NotConfigured,
                 &|_| true,
                 &crate::QueryCancellation::default(),
             )
@@ -2831,17 +2813,127 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
         assert_eq!(error.code, "NOT_FOUND");
     }
 
-    // Once the retention pass has deleted the segments below the floor, a walk that runs out
-    // of segments while its interval reaches below the floor reports the retired records.
-    fs::remove_file(fixture.dir.path().join(anchors[0].0.file_name())).expect("retired");
-    let (earlier, _) = walk(anchors[2], (3, 0), &floored);
-    assert!(earlier.records.is_empty());
-    assert_eq!(earlier.frontier, NeighborFrontier::Limited);
-    let (earlier, _) = walk(anchors[2], (3, 0), &open);
-    assert_eq!(
-        earlier.frontier,
-        NeighborFrontier::ScopeBoundary,
-        "without a floor the store's boundary is the scope's"
+    // Each side answers for the receipt times up to its furthest neighbor, or to the end of the
+    // interval when it did not find its count, and for none when the anchor's segment was enough.
+    let (earlier, later) = walk(anchors[2], (1, 1), &open);
+    assert_eq!((earlier.reach, later.reach), (T0 + 1..T0 + 3, 0..0));
+    let (earlier, later) = walk(anchors[2], (3, 3), &open);
+    assert_eq!((earlier.reach, later.reach), (0..T0 + 3, T0 + 2..u64::MAX));
+
+    // Retention moves the middle segment, which holds the anchor, and then the first one.
+    let archive = tempfile::tempdir().expect("a directory");
+    let read = ArchiveAccess::Directory(archive.path().to_owned());
+    let around = |anchor, access: &ArchiveAccess| {
+        fixture.store.neighbors(
+            anchor,
+            (3, 3),
+            &open,
+            access,
+            &|_| true,
+            &crate::QueryCancellation::default(),
+        )
+    };
+    let before = around(anchors[2], &read).expect("neighbors");
+    let far = around(anchors[4], &read).expect("neighbors");
+    for sequence in [anchors[2].0, anchors[0].0] {
+        let name = sequence.file_name();
+        let local = fixture.dir.path().join(&name);
+        fs::copy(&local, archive.path().join(&name)).expect("archived");
+        fs::remove_file(&local).expect("deleted");
+        assert_eq!(around(anchors[2], &read).expect("neighbors"), before);
+        assert_eq!(around(anchors[4], &read).expect("neighbors"), far);
+    }
+    assert_eq!(before.coverage, ArchiveCoverage::Read);
+    assert_eq!(text(&far.earlier), ["r1", "r2", "r3"]);
+
+    // An archive that is not mounted leaves the deleted records out and says so. An anchor in it
+    // cannot be read.
+    let unread = ArchiveAccess::Unreadable("not mounted".to_owned());
+    let partial = around(anchors[4], &unread).expect("neighbors");
+    assert!(partial.earlier.records.is_empty());
+    assert!(matches!(partial.coverage, ArchiveCoverage::Unread { .. }));
+    let error = around(anchors[2], &unread).expect_err("the anchor is in the archive");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+
+    // A listed copy that cannot be read fails the walk; it is not passed over.
+    let copy = archive.path().join(anchors[2].0.file_name());
+    fs::write(copy, b"damaged").expect("damaged");
+    let error = around(anchors[4], &read).expect_err("the copy is damaged");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+}
+
+/// INVARIANT: after the clock steps back, a side that passed an unread segment does not answer
+/// exact. Receipt times are not ordered along the walk, so the records the segment held can fall
+/// anywhere in the receipt window.
+#[test]
+fn a_clock_step_back_leaves_a_side_that_passed_an_unread_segment_partial() {
+    use crate::segment::{ArchiveAccess, ArchiveCoverage, NeighborBounds};
+    let fixture = Fixture::new(StoreConfig {
+        segment_records: 2,
+        ..config()
+    });
+    // The clock steps back before the second segment, so its records are received earlier than
+    // the first segment's.
+    let times = [T0 + 10_000, T0 + 10_001, T0, T0 + 1, T0 + 2, T0 + 3, T0 + 4];
+    let mut anchors = Vec::new();
+    for (index, received) in times.iter().enumerate() {
+        fixture.clock.set(*received);
+        let batch = StoreBatch::new(
+            SegmentSource::new("a").expect("a valid source"),
+            Format::Log,
+            format!("r{index}\n").into_bytes(),
+            vec![3],
+        );
+        let receipt = fixture
+            .store
+            .appender()
+            .append(vec![batch])
+            .expect("appended");
+        anchors.push((
+            seq(&receipt),
+            crate::segment::Ordinal::new(receipt.ranges[0].start.get()),
+        ));
+        fixture.store.tick();
+    }
+    // The middle segment, which holds r2 and r3, is deleted and no archive is mounted.
+    fs::remove_file(fixture.dir.path().join(anchors[2].0.file_name())).expect("deleted");
+    let open = NeighborBounds {
+        received: 0..u64::MAX,
+        max_segments: 16,
+    };
+    let unread = ArchiveAccess::Unreadable("not mounted".to_owned());
+    let walk = |anchor: usize, (before, after): (usize, usize)| {
+        fixture
+            .store
+            .neighbors(
+                anchors[anchor],
+                (before, after),
+                &open,
+                &unread,
+                &|_| true,
+                &crate::QueryCancellation::default(),
+            )
+            .expect("neighbors")
+    };
+
+    // r4 has r3 before it, but r3 was deleted. The walk reaches r1 in the first segment, so
+    // the earlier side must still say that records may be missing.
+    let found = walk(4, (1, 0));
+    assert_eq!(found.earlier.records.len(), 1);
+    assert!(
+        found.earlier.reach.contains(&(T0 + 1)),
+        "the deleted r3, received at T0 + 1, lies in the earlier side's reach: {:?}",
+        found.earlier.reach
+    );
+    assert!(matches!(found.coverage, ArchiveCoverage::Unread { .. }));
+
+    // r1 has r4 after it, but r2 was deleted, and r2 was received before r1.
+    let found = walk(1, (0, 1));
+    assert_eq!(found.later.records.len(), 1);
+    assert!(
+        found.later.reach.contains(&T0),
+        "the deleted r2, received at T0, lies in the later side's reach: {:?}",
+        found.later.reach
     );
 }
 
@@ -2875,7 +2967,6 @@ fn a_neighbors_walk_does_not_wait_on_the_catalogue_lock() {
     }
     let open = NeighborBounds {
         received: 0..u64::MAX,
-        floor_ms: 0,
         max_segments: 16,
     };
     let held = fixture.store.lock_catalog();
@@ -2888,6 +2979,7 @@ fn a_neighbors_walk_does_not_wait_on_the_catalogue_lock() {
                     anchors[2],
                     (1, 1),
                     &open,
+                    &crate::segment::ArchiveAccess::NotConfigured,
                     &|_| true,
                     &crate::QueryCancellation::default(),
                 )

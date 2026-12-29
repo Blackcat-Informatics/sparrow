@@ -231,14 +231,15 @@ impl Input {
     }
 }
 
-/// The segment route's archive coverage: whether the archive was read, the retention floor and,
+/// The segment route's archive coverage of a search or a context: whether the archive was read, the retention floor and,
 /// when a part of the scope was not searched, that receipt interval. `null` on the database route,
 /// which sets none.
-fn archive_coverage(found: wire::records_results::Reader<'_>) -> Result<Value> {
-    if !found.has_archive_coverage() {
+pub(super) fn archive_coverage(
+    coverage: Option<wire::archive_coverage::Reader<'_>>,
+) -> Result<Value> {
+    let Some(coverage) = coverage else {
         return Ok(Value::Null);
-    }
-    let coverage = found.get_archive_coverage()?;
+    };
     let gap = if coverage.get_gap() {
         Object::new()
             .with("from", instant(coverage.get_gap_from()?)?)
@@ -323,7 +324,12 @@ pub(super) fn render(found: wire::records_results::Reader<'_>) -> Result<Value> 
         })
         .collect::<Result<Vec<Value>>>()?;
     let coverage = found.get_event_coverage()?;
-    let archive = archive_coverage(found)?;
+    let archive = archive_coverage(
+        found
+            .has_archive_coverage()
+            .then(|| found.get_archive_coverage())
+            .transpose()?,
+    )?;
     let page = super::catalog::page(found.get_page()?)?;
     Ok(Object::new()
         .with("operation", "records_search")

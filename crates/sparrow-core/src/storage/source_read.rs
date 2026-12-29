@@ -946,13 +946,7 @@ impl Store {
                 .map(|sequence| sequence.file_name())
                 .collect(),
             inaccessible_total: listing.inaccessible.len() as u64,
-            unread_before_ms: match &listing.coverage {
-                crate::segment::ArchiveCoverage::Read => 0,
-                crate::segment::ArchiveCoverage::NotConfigured => self.segment_floor_ms,
-                crate::segment::ArchiveCoverage::Unread { before_ms, .. } => {
-                    (*before_ms).max(self.segment_floor_ms)
-                }
-            },
+            unread_before_ms: listing.coverage.unread_before_ms(self.segment_floor_ms),
         }
     }
 }

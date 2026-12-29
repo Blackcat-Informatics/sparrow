@@ -845,13 +845,19 @@ struct TextSearchPage { page @0 :CatalogReadReceipt; result @1 :TextResults; }
 struct TextResults { receipt @0 :Receipt; ranking @1 :TextRanking; coverage @2 :TextCoverage; rows @3 :List(TextMatch); }
 enum ContextOrder { receivedAtRecordId @0; }
 enum ContextFrontier { requestedCount @0; scopeBoundary @1; scanBudget @2; }
+enum ContextStop { unspecified @0; requestedCount @1; scopeBoundary @2; scanBudget @3; }
 struct ContextQuery {
   anchor @0 :RecordRef; scope @1 :Scope; ordering @2 :ContextOrder;
   before @3 :UInt32 = 10; after @4 :UInt32 = 10;
 }
 struct ContextSide {
   rows @0 :List(Record); visited @1 :UInt64; retired @2 :UInt64;
+  # `scanBudget` for every side from which a record can be missing, whatever the cause. `stop`
+  # and `Context.archiveCoverage` name the cause.
   frontier @3 :ContextFrontier;
+  # Schema 77 additive: why the walk of this side ended. `unspecified` on the database route and
+  # from a daemon that does not know this field; `frontier` is then the only reason given.
+  stop @4 :ContextStop;
 }
 struct ContextLimits {
   directionVisits @0 :UInt64; catalogBytes @1 :UInt64; responseBytes @2 :UInt64;
@@ -867,6 +873,9 @@ struct ContextCapture {
 struct Context {
   receipt @0 :Receipt; anchor @1 :Record; before @2 :ContextSide; after @3 :ContextSide;
   ordering @4 :ContextOrder; continuityUnknown @5 :Bool = true; capture @6 :ContextCapture;
+  # Schema 77 additive: as in `RecordsResults`. `gap` is the interval in which a neighbor can be
+  # missing because its segment was not read. Absent on the database route.
+  archiveCoverage @7 :ArchiveCoverage;
 }
 enum ProjectionState { complete @0; failed @1; notApplicable @2; }
 struct RdfInspection {

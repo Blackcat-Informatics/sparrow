@@ -68,24 +68,12 @@ pub(crate) fn records_results(
         Some(next) => page.reborrow().init_next_cursor().set_value(next),
         None => page.reborrow().init_next_cursor().set_absent(()),
     }
-    let mut coverage = out.reborrow().init_archive_coverage();
-    coverage.set_origin(if search.archive_read {
-        "local+archive"
-    } else {
-        "local"
-    });
-    coverage
-        .reborrow()
-        .init_floor()
-        .set_unix_millis(search.floor_ms);
-    if let Some((from, before)) = search.gap {
-        coverage.set_gap(true);
-        coverage.reborrow().init_gap_from().set_unix_millis(from);
-        coverage
-            .reborrow()
-            .init_gap_before()
-            .set_unix_millis(before);
-    }
+    archive_coverage(
+        out.reborrow().init_archive_coverage(),
+        search.archive_read,
+        search.floor_ms,
+        search.gap,
+    );
     let mut rows = out.reborrow().init_rows(search.matches.len() as u32);
     for (index, found) in search.matches.iter().enumerate() {
         let mut row = rows.reborrow().get(index as u32);
@@ -173,19 +161,44 @@ fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search
         .set_membership_complete(!search.truncated);
 }
 
+/// Encode where an answer was read, the retention floor and the interval that was not read.
+fn archive_coverage(
+    mut out: wire::archive_coverage::Builder<'_>,
+    archive_read: bool,
+    floor_ms: u64,
+    gap: Option<(u64, u64)>,
+) {
+    out.set_origin(if archive_read {
+        "local+archive"
+    } else {
+        "local"
+    });
+    out.reborrow().init_floor().set_unix_millis(floor_ms);
+    if let Some((from, before)) = gap {
+        out.set_gap(true);
+        out.reborrow().init_gap_from().set_unix_millis(from);
+        out.init_gap_before().set_unix_millis(before);
+    }
+}
+
+/// Whether a record can be missing from `side`: its walk reached the budget, or a segment that
+/// can hold a record of it was not read.
+fn cut(side: &SegmentContextSide) -> bool {
+    side.gap || side.frontier == sparrow_core::NeighborFrontier::ScanBudget
+}
+
 /// Encode a segment context answer for `scope`, answered at `now` by the store `store_id`.
 ///
 /// The anchor and each neighbor are rows of the same shape as a search row. Execution is
 /// limited, and the certainty incomplete, when a direction stopped at its segment budget or
-/// at the retention floor: nearer records may then be missing.
+/// could not read a segment that can hold a record of it.
 pub(crate) fn context_results(
     mut out: wire::context::Builder<'_>,
     store_id: &str,
     now: u64,
     context: &sparrow_core::SegmentContext,
 ) -> capnp::Result<()> {
-    let limited = [context.before.frontier, context.after.frontier]
-        .contains(&sparrow_core::NeighborFrontier::Limited);
+    let limited = cut(&context.before) || cut(&context.after);
     out.set_ordering(wire::ContextOrder::ReceivedAtRecordId);
     out.set_continuity_unknown(true);
     crate::rpc::context_capture(
@@ -222,6 +235,12 @@ pub(crate) fn context_results(
     row(out.reborrow().init_anchor(), store_id, &context.anchor)?;
     side(out.reborrow().init_before(), store_id, &context.before)?;
     side(out.reborrow().init_after(), store_id, &context.after)?;
+    archive_coverage(
+        out.init_archive_coverage(),
+        context.archive_read,
+        context.floor_ms,
+        context.gap,
+    );
     Ok(())
 }
 
@@ -236,11 +255,27 @@ fn side(
     }
     out.set_visited(side.rows.len() as u64);
     out.set_retired(0);
-    out.set_frontier(match side.frontier {
-        sparrow_core::NeighborFrontier::RequestedCount => wire::ContextFrontier::RequestedCount,
-        sparrow_core::NeighborFrontier::ScopeBoundary => wire::ContextFrontier::ScopeBoundary,
-        sparrow_core::NeighborFrontier::Limited => wire::ContextFrontier::ScanBudget,
+    let (frontier, stop) = match side.frontier {
+        sparrow_core::NeighborFrontier::RequestedCount => (
+            wire::ContextFrontier::RequestedCount,
+            wire::ContextStop::RequestedCount,
+        ),
+        sparrow_core::NeighborFrontier::ScopeBoundary => (
+            wire::ContextFrontier::ScopeBoundary,
+            wire::ContextStop::ScopeBoundary,
+        ),
+        sparrow_core::NeighborFrontier::ScanBudget => (
+            wire::ContextFrontier::ScanBudget,
+            wire::ContextStop::ScanBudget,
+        ),
+    };
+    // A client that does not know `stop` takes the frontier alone for the state of this side.
+    out.set_frontier(if side.gap {
+        wire::ContextFrontier::ScanBudget
+    } else {
+        frontier
     });
+    out.set_stop(stop);
     Ok(())
 }
 

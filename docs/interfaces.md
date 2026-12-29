@@ -3162,7 +3162,8 @@ row. Context does not perform JSON projection, text scoring or a native governor
 query, so its receipt identifies host admission without inventing those profiles.
 
 A direction scan frontier reports execution_status=partial and
-stop_reason=direction_scan_budget. Otherwise execution_status=complete and
+stop_reason=direction_scan_budget. On the segment route an archive gap reports
+execution_status=partial and stop_reason=archive_gap. Otherwise execution_status=complete and
 stop_reason=null. This describes host traversal only; it does not relabel
 incomplete diagnostic membership or producer continuity as a native-certified
 answer. A snapshot ID identifies this captured reply, not an investigation pin.
@@ -3724,12 +3725,22 @@ answers `NOT_FOUND`. A selection other than the live store, a diagnostic scope f
 `requireCompleteIndex` are refused with `INVALID_ARGUMENT`, and `before + after + 1` must not
 exceed the scope's limit. `scope.scanBudget` is the most segment files one direction reads;
 a closed segment whose catalogued receipt range misses the scope's interval is skipped without
-being read or counted. A direction that reaches that budget or a record before the retention
-floor, an earlier direction that runs out of segments while the scope's interval starts before
-the floor, and a direction that finds a segment retired during the read report the `scanBudget`
-frontier. The receipt then reports limited execution and incomplete certainty, since nearer
-records may be missing from the answer. A segment or record the store does not hold answers
-`NOT_FOUND`. The
+being read or counted. A segment that retention deleted is read from its archived copy, at its
+place in the order, and counts toward the budget.
+`Context.archiveCoverage` (field 7) has the type and meaning it has in `RecordsResults`; its gap is
+the interval in which a neighbor can be missing because its segment was not read.
+`ContextSide.stop` (field 4) says why the walk of a side ended: `requestedCount`, `scopeBoundary`
+or `scanBudget`. `ContextSide.frontier` is `scanBudget` for every side from which a record can be
+missing, by the budget or by an archive gap, and equals `stop` for the others. The receipt then
+reports limited execution and incomplete certainty.
+Both fields are additions to schema 77, whose number is unchanged. A client that does not know them
+reads the frontier and the receipt, and so takes an answer with a gap as partial. A daemon that does
+not know them leaves `stop` as `unspecified` and the coverage absent; the client then reads the
+frontier alone. The database route sets neither field.
+The agent's `context` and `records_context` output renders `stop` as each side's `frontier`, and
+the coverage as `archive_coverage`. The receipt's `stop_reason` is `direction_scan_budget`, or
+`archive_gap` when only the archive was not read.
+A segment or record that neither the store nor its archive holds answers `NOT_FOUND`. The
 capture's `directionVisits` is that segment budget; its catalog, reply and membership
 allowances are zero because the walk reads no catalog and admits no selection. Each row's
 record and artifact identity is the segment record identity, and its event time is the
