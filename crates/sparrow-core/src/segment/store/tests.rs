@@ -1333,9 +1333,6 @@ fn file_len(dir: &Path, sequence: SegmentSequence) -> u64 {
         .len()
 }
 
-/// Wait until the catalogue holds `bytes` of closed segments. The writer thread records a
-/// close after the writer has handed the segment over, so a test reads the catalogue
-/// only once it has that segment's entry.
 /// The archive copy of the local segment `sequence` in `dir`: its length and digest as the archive
 /// verifies them. Retention checks the digest, so a placeholder is not a copy.
 fn copy_of(dir: impl AsRef<std::path::Path>, sequence: SegmentSequence) -> ArchiveCopy {
@@ -1346,6 +1343,9 @@ fn copy_of(dir: impl AsRef<std::path::Path>, sequence: SegmentSequence) -> Archi
     }
 }
 
+/// Wait until the catalogue holds `bytes` of closed segments. The writer thread records a
+/// close after the writer has handed the segment over, so a test reads the catalogue
+/// only once it has that segment's entry.
 fn wait_for_catalog(store: &SegmentStore, bytes: u64) {
     wait_for("the writer thread to record its close", || {
         store.catalog_bytes() == bytes
@@ -2337,8 +2337,8 @@ fn the_held_figures_equal_the_files_across_rolls_copies_and_deletions() {
     assert_eq!(held.oldest_unarchived_ms, None);
 }
 
-/// INVARIANT: retention deletes no segment whose copy the archive no longer holds at its name and
-/// length, whatever the state file records. The pass copies the segment again and deletes the
+/// INVARIANT: retention deletes no segment whose copy the archive no longer holds at its name,
+/// length and digest, whatever the state file records. The pass copies the segment again and deletes the
 /// local file only after that.
 #[test]
 fn a_segment_whose_archive_copy_is_gone_or_differs_stays_and_is_copied_again() {

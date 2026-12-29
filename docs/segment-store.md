@@ -411,7 +411,7 @@ although its sequence does not suggest it, which finds records received while th
   not after the clock's reading. Its younger records go with it and are read from the archive.
   A segment with no record is expired.
 - Before it deletes a file, `retain` looks for the copy in the archive directory by its name and
-  length. A segment whose copy is gone or has another length stays and loses its archive mark, so
+  length and digest. A segment whose copy is gone or differs from the verified copy stays and loses its archive mark, so
   the pass copies it again or reports the conflict. When the archive directory does not answer,
   `retain` fails and deletes nothing. It does not hold the catalogue lock while it looks, so a slow
   archive does not hold intake at a roll; a segment pinned in that time is kept.
@@ -454,7 +454,7 @@ local. A `.partial` file from an interrupted copy is overwritten by the next pas
 to run when the archive directory is not on its own mount, and then copies and deletes nothing.
 A scratch-role daemon runs the pass into `segments/<store id>` under its archive directory.
 
-### 4.4 Intake contracts
+### 4.5 Intake contracts
 
 The tail of a file keeps one fact per file: how far it has read. The offset is stored beside
 the tail's own state and is written only after the segment write that covers it. It is not part

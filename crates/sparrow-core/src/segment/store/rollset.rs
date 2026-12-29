@@ -78,7 +78,8 @@ pub struct CataloguePass {
     pub changed: u64,
     /// Whether the pass reached its bound with segments left for the next one.
     pub behind: bool,
-    /// Listed segments that could not be read this pass; the next pass tries them again.
+    /// Segments that could not be read this pass, listed or awaiting an entry; the next pass tries
+    /// them again.
     pub unread: u64,
 }
 
@@ -204,8 +205,9 @@ impl SegmentStore {
     /// Without [`SegmentStore::keep_catalogue`] it does nothing.
     ///
     /// # Errors
-    /// Fails when the catalogue cannot be written or synced, and when a segment or the archive
-    /// cannot be read. The entries made before the failure stay, and the next pass goes on.
+    /// Fails when the catalogue cannot be written or synced, or when the archive listing cannot be
+    /// read. A segment that cannot be read is skipped and counted in [`CataloguePass::unread`]; the
+    /// entries made before a failure stay, and the next pass goes on.
     pub fn catalogue_pass(&self) -> Result<CataloguePass, Error> {
         let mut pass = CataloguePass::default();
         let Some(path) = self.rollset.path.get() else {
@@ -359,7 +361,18 @@ impl SegmentStore {
         let bytes = fs::read(path).map_err(|error| catalogue_failure(path, &error.to_string()))?;
         let catalogue = read(&bytes).map_err(|cause| catalogue_failure(path, &cause))?;
         for (sequence, ordinal) in open {
-            if left == 0 {
+            // The same bound as `advance`: the pass reads at most PASS_BYTES, except that one segment
+            // above the bound goes through when the pass has read nothing yet.
+            let length = match self.segment_file(sequence, || access.clone()) {
+                Ok(Some((_, length))) => length,
+                Ok(None) => continue,
+                Err(error) => {
+                    pass.unread += 1;
+                    tracing::warn!(%sequence, %error, "a segment cannot be compared for the catalogue; the next pass tries it again");
+                    continue;
+                }
+            };
+            if left < PASS_BYTES && length > left {
                 pass.behind = true;
                 break;
             }

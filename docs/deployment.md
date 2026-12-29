@@ -332,7 +332,7 @@ over 24.9 GB of segments without a copy. While writes are refused because of the
 
 Archived segments do not fill the budget. Retention deletes the oldest of them when less than the
 size of two full segments, 512 MiB, is free in it. Only a segment with a verified archive copy is
-deleted, and only after the pass has seen that copy at its name and length again. When no segment has its copy, nothing can be deleted, and the daemon refuses writes with the
+deleted, and only after the pass has seen that copy at its name, length and digest again. When no segment has its copy, nothing can be deleted, and the daemon refuses writes with the
 retryable `STORAGE_PRESSURE` when the budget is full. The second warning names that case.
 
 While the archive is not mounted, a pass copies and deletes nothing, also no segment that has its
