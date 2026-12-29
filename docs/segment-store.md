@@ -426,6 +426,13 @@ although its sequence does not suggest it, which finds records received while th
   ones, fill the budget, each flush is refused with the retryable `STORAGE_PRESSURE` until the
   archive has their copies and `retain` runs. The daemon warns before that
   ([Deployment](deployment.md#storage-warnings)).
+- The segment store's own pin keeps a segment local until it is released; no daemon interface sets it. A
+  read that has opened the file reads on from its descriptor. A listing or read that uses the archive and
+  finds the file gone reads the archive copy. `recordsContext` and an unscoped `sourcesList` read local
+  segments only: a segment that retention deletes during their walk is left out, and the walk reports it.
+- The [roll-set catalogue](#42-roll-set-catalogue) takes no part in retention. Its entries are derived and can be
+  missing or not compared yet, so they decide only which files a read leaves out. What may be deleted
+  comes from the state file and from the copy read in the archive.
 - A segment of unknown durability has no archive mark, so it is never deleted.
 - The highest catalogued segment is never deleted. Its sequence is the floor that keeps
   sequences from being reused after a restart (section 3), so the store keeps it until a
@@ -446,10 +453,12 @@ although its sequence does not suggest it, which finds records received while th
 
 An archive pass runs `retain` first and after each recorded copy, so a full store gets room before
 a long backlog is copied. It copies each closed segment whose archive copy is missing or no longer matches
-its length. The copy is written as `<name>.partial`, synced, renamed to `<name>` in the archive
-directory, read back, and checked against the BLAKE3 digest of the source. Only a verified copy
-is recorded with its length and digest, and retention then deletes the local segment once it
-has expired or the store needs its room. An archive file that already holds the same bytes is adopted without a second copy.
+its length. The copy is written as `<name>.partial` in the archive directory, synced, read back, and
+checked against the length and BLAKE3 digest of the source. Only a partial that matches is renamed to
+`<name>`; another is removed, the pass reports the failure, and the next pass copies the segment again.
+After the rename the directory is synced and the copy is recorded with its length and digest. Retention
+then deletes the local segment once it has expired or the store needs its room, and reads the
+file under `<name>` whole before it does. An archive file that already holds the same bytes is adopted without a second copy.
 An archive file with different bytes is a conflict: neither file is changed and the segment stays
 local. A `.partial` file from an interrupted copy is overwritten by the next pass. A pass refuses
 to run when the archive directory is not on its own mount, and then copies and deletes nothing.

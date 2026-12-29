@@ -27,8 +27,8 @@ pub struct ArchivePass {
     /// segment is not recorded, so it stays local.
     pub conflicts: u64,
     /// Segments whose copy could not be made or did not verify, and segments whose copy retention
-    /// could not read, each with its cause. A copy that did not verify is removed. The segment stays
-    /// local, to be tried again by the next pass.
+    /// could not read, each with its cause. A copy that did not verify never gets the segment's
+    /// name. The segment stays local, to be tried again by the next pass.
     pub failures: Vec<(SegmentSequence, String)>,
     /// Segments retention deleted during this pass.
     pub retired: Vec<SegmentSequence>,
@@ -39,8 +39,9 @@ impl SegmentStore {
     /// copy and record it. Retention runs first and after each recorded copy, so
     /// a full store gets room before a long backlog is copied.
     ///
-    /// The copy is written as `<name>.partial`, synced, renamed to `<name>`, and read back
-    /// before it is recorded. A leftover `.partial` from an interrupted pass is overwritten.
+    /// The copy is written as `<name>.partial`, synced and read back. Only a partial with the length
+    /// and digest of the segment is renamed to `<name>` and recorded. A leftover `.partial` from
+    /// an interrupted pass is overwritten.
     /// An existing `<name>` with the same bytes is adopted; one with other bytes is a conflict
     /// and is left alone. The caller checks that `root` is on its own mount before the pass.
     ///
@@ -135,16 +136,17 @@ enum Placed {
 /// Copy `source` to `root/<name>`, or adopt an identical file already there, and verify it.
 fn archive_one(root: &Path, source: &Path, sequence: SegmentSequence) -> Result<Placed, Error> {
     let bytes = fs::read(source).map_err(|error| io_error(source, &error))?;
-    let digest = digest_of(&bytes);
     let copy = ArchiveCopy {
         bytes: bytes.len() as u64,
-        digest: digest.clone(),
+        digest: digest_of(&bytes),
     };
     let target = root.join(sequence.file_name());
     let partial = root.join(format!("{}.partial", sequence.file_name()));
     match fs::read(&target) {
         Ok(existing) if existing == bytes => {
             remove_if_present(&partial)?;
+            // The rename that a crash cut short of its directory sync is made durable here.
+            sync_dir(root)?;
             archive_receipts(root, source, sequence);
             return Ok(Placed::Adopted(copy));
         }
@@ -153,22 +155,33 @@ fn archive_one(root: &Path, source: &Path, sequence: SegmentSequence) -> Result<
         Err(error) => return Err(io_error(&target, &error)),
     }
     write_synced(&partial, &bytes)?;
-    fs::rename(&partial, &target).map_err(|error| io_error(&target, &error))?;
-    sync_dir(root)?;
-    let read_back = fs::read(&target).map_err(|error| io_error(&target, &error))?;
-    if digest_of(&read_back) != digest {
-        remove_if_present(&target)?;
-        return Err(Error::new(
-            "STORAGE_FAILURE",
-            format!("archive copy {} did not verify", target.display()),
-        ));
-    }
+    publish(root, &partial, &target, &copy)?;
     archive_receipts(root, source, sequence);
     Ok(Placed::Copied(copy))
 }
 
+/// Give the synced file `partial` the name `target` in `root`, once it reads back as `copy`. A partial
+/// that does not is removed, and `target` is not touched.
+pub(super) fn publish(
+    root: &Path,
+    partial: &Path,
+    target: &Path,
+    copy: &ArchiveCopy,
+) -> Result<(), Error> {
+    let read_back = fs::read(partial).map_err(|error| io_error(partial, &error))?;
+    if read_back.len() as u64 != copy.bytes || digest_of(&read_back) != copy.digest {
+        remove_if_present(partial)?;
+        return Err(Error::new(
+            "STORAGE_FAILURE",
+            format!("archive copy {} did not verify", partial.display()),
+        ));
+    }
+    fs::rename(partial, target).map_err(|error| io_error(target, &error))?;
+    sync_dir(root)
+}
+
 /// Copy the receipt sidecar of `sequence` next to its archived segment, with the same
-/// partial, sync, rename and read-back steps. The sidecar is advisory: a missing sidecar is
+/// partial, sync, read-back and rename steps. The sidecar is advisory: a missing sidecar is
 /// nothing to copy, and a failed copy is reported and leaves the segment's archive record
 /// unaffected. A sidecar already archived with the same bytes is left as it is.
 fn archive_receipts(root: &Path, source: &Path, sequence: SegmentSequence) {
@@ -186,18 +199,11 @@ fn archive_receipts(root: &Path, source: &Path, sequence: SegmentSequence) {
         }
         let partial = root.join(format!("{name}.partial"));
         write_synced(&partial, &bytes)?;
-        fs::rename(&partial, &target).map_err(|error| io_error(&target, &error))?;
-        sync_dir(root)?;
-        let read_back = fs::read(&target).map_err(|error| io_error(&target, &error))?;
-        if read_back == bytes {
-            Ok(())
-        } else {
-            remove_if_present(&target)?;
-            Err(Error::new(
-                "STORAGE_FAILURE",
-                format!("archive copy {} did not verify", target.display()),
-            ))
-        }
+        let copy = ArchiveCopy {
+            bytes: bytes.len() as u64,
+            digest: digest_of(&bytes),
+        };
+        publish(root, &partial, &target, &copy)
     })();
     if let Err(error) = result {
         tracing::warn!(%sequence, %error, "a receipt sidecar was not archived");

@@ -333,7 +333,7 @@ failed is included.
 - The byte extent of each page in the file.
 - A substring filter per page. The shard target places a GTS `string_index` frame
   over each clear page, as stated under [Shard pages](#shard-pages). The pinned
-  PurRDF writer has no operation that writes one, so the writer adds none and a
+  PurRDF has the operations that write and probe one. The segment writer adds none, so a
   substring search decodes and scans every page.
 
 A fact that belongs to a page and not to a record needs a new predicate and joins
