@@ -156,9 +156,13 @@ impl SegmentStore {
                     .to_owned(),
             };
         }
+        let unread = match &coverage {
+            ArchiveCoverage::Unread { before_ms, .. } => Some(*before_ms),
+            ArchiveCoverage::Read | ArchiveCoverage::NotConfigured => None,
+        };
         Ok(Neighborhood {
-            earlier: earlier.finish(found.received_at_ms),
-            later: later.finish(found.received_at_ms),
+            earlier: earlier.finish(anchor, found.received_at_ms, unread),
+            later: later.finish(anchor, found.received_at_ms, unread),
             anchor: found,
             coverage,
         })
@@ -361,12 +365,30 @@ impl<'a> Walk<'a> {
     }
 
     /// The side of an anchor received at `anchor_ms`, once no segment is left to read.
-    fn finish(mut self, anchor_ms: u64) -> NeighborSide {
+    ///
+    /// `unread` is the `before_ms` of an unread archive. Retention deleted only segments older
+    /// than the newest local one, so an unread side can miss records wherever a deleted segment
+    /// lies on it: the earlier side always, the later side only when the anchor is older than the
+    /// newest local segment. Receipt times are not ordered along the walk, so such a side keeps
+    /// the whole window, not the span to its furthest record.
+    fn finish(
+        mut self,
+        anchor: (SegmentSequence, Ordinal),
+        anchor_ms: u64,
+        unread: Option<u64>,
+    ) -> NeighborSide {
         let frontier = self.frontier.unwrap_or(NeighborFrontier::ScopeBoundary);
         let full = frontier == NeighborFrontier::RequestedCount;
         let furthest = self.records.last().filter(|_| full);
+        let within_anchor = full && self.segments_read == 1;
+        let may_miss = unread.is_some_and(|before| match self.side {
+            Side::Earlier => true,
+            Side::Later => anchor.0.get().saturating_add(1) < before,
+        }) && !within_anchor;
         let reach = match (furthest, self.side) {
             _ if self.wanted == 0 => 0..0,
+            _ if unread.is_some() && !may_miss => 0..0,
+            _ if may_miss => self.bounds.received.clone(),
             (Some(found), _) if found.sequence == self.anchor.0 => 0..0,
             (Some(found), Side::Earlier) => found.received_at_ms..anchor_ms.saturating_add(1),
             (Some(found), Side::Later) => anchor_ms..found.received_at_ms.saturating_add(1),

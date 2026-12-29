@@ -149,11 +149,12 @@ is outside the gap only when the clock was set back before the next segment bega
 answer with a gap is incomplete. A search fails when an archived segment that it needs cannot be read
 or is gone.
 
-A context read has the same coverage and fails for the same reasons. Its gap is limited to the
-receipt times that the answer depends on: from the furthest neighbor of a direction to the anchor,
-or to the end of the requested interval when the direction did not find its count. A direction that
-found its count in the anchor's own segment has no gap. An anchor that is not local needs the
-archive, and the read fails with `STORAGE_FAILURE` when the archive cannot be read.
+A context read has the same coverage and fails for the same reasons. When the archive is not read,
+the earlier direction of the anchor has a gap, and so has the later direction unless the anchor is in
+the newest local segment. The gap ends where the newest local segment begins, as for search, because
+receipt times do not increase along the segments. A direction that found its count in the anchor's own
+segment has no gap. An anchor that is not local needs the archive, and the read fails with
+`STORAGE_FAILURE` when the archive cannot be read.
 
 `keysList`, `valuesSearch`, `textSearch`, `sparqlQuery`, `sparqlExplain` and `correlate` read the
 database, which holds no record of a segment store. On an instance with a segment store they are
