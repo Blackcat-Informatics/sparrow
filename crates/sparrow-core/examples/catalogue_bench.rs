@@ -10,6 +10,8 @@
 //! catalogue_bench append DIR                   catalogue them, then read the catalogue again
 //! catalogue_bench exhaustive DIR               the questions, answered by reading every segment
 //! catalogue_bench catalogue DIR                the questions, answered through the catalogue
+//! catalogue_bench sources DIR                  the source listing of one hour, one day and all time
+//! catalogue_bench count DIR                    the same counts, from every record of every segment
 //! catalogue_bench sparql DIR                   the questions, as SPARQL over the page rows
 //! ```
 //!
@@ -28,6 +30,7 @@
 
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     fs,
     io::Cursor,
     ops::{ControlFlow, Range},
@@ -44,7 +47,9 @@ use purrdf::{
     gts::{SegmentSetIndex, SegmentSource as SetSource, v2::ReadCapacity},
     sparql::{NativeSparqlEngine, QueryOptions},
 };
-use sparrow_core::{Clock, SegmentSource, SegmentStore, StoreBatch, StoreConfig, format::Format};
+use sparrow_core::{
+    Clock, Config, SegmentSource, SegmentStore, StoreBatch, StoreConfig, format::Format,
+};
 
 type E = Box<dyn std::error::Error>;
 
@@ -279,6 +284,80 @@ fn ask(store: &SegmentStore, every: bool) -> Result<(), E> {
     Ok(())
 }
 
+/// The intervals a source listing is measured for.
+fn intervals() -> [(&'static str, Range<u64>); 3] {
+    let [(_, hour, _), (_, day, _), _] = questions();
+    [
+        ("hour", hour),
+        ("day", day),
+        ("all", 0..START + 3_650 * DAY),
+    ]
+}
+
+/// The listing a client asks for, with its pages followed to the end.
+fn sources(dir: &Path) -> Result<(), E> {
+    let config = sparrow_test_support::storage_config!(Config);
+    let mut store = sparrow_core::Store::open(dir.join("database"), config)?;
+    store.open_segment_store(&dir.join("segments"), StoreConfig::default())?;
+    let segments = store.segment_store().ok_or("no segment store")?;
+    if dir.join("archive").exists() {
+        segments.read_archive(dir.join("archive"), || Ok(()))?;
+    }
+    catalogue(dir, segments, false)?;
+    println!("catalogued peak_kb={}", status_kb("VmHWM:")?);
+    for (name, received) in intervals() {
+        let (before, start) = (read_bytes()?, Instant::now());
+        let (mut query, mut rows, mut pages) = (sparrow_core::SourceRead::default(), vec![], 0);
+        query.selector.received = Some((received.start, received.end));
+        query.page_size = 2;
+        loop {
+            let page = store.source_read(&query, START, &[])?;
+            pages += 1;
+            let found = page.body.sources.into_iter();
+            rows.extend(found.map(|row| (row.source_id, row.retained_records as u64)));
+            query.cursor = page.next_cursor;
+            if query.cursor.is_none() {
+                break;
+            }
+        }
+        println!(
+            "listing={name} sources={rows:?} pages={pages} seconds={:.4} read_bytes={} peak_kb={}",
+            start.elapsed().as_secs_f64(),
+            read_bytes()? - before,
+            status_kb("VmHWM:")?
+        );
+    }
+    Ok(())
+}
+
+fn count(store: &SegmentStore) -> Result<(), E> {
+    for (name, received) in intervals() {
+        let (before, start) = (read_bytes()?, Instant::now());
+        let mut rows = BTreeMap::<String, u64>::new();
+        store.scan_located(
+            None,
+            (&(0..u64::MAX), None),
+            &store.archive_access(),
+            |_| true,
+            || Ok(()),
+            |_, record, _| {
+                if received.contains(&record.received_at_ms) {
+                    *rows.entry(record.source.to_string()).or_default() += 1;
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
+        println!(
+            "listing={name} sources={:?} seconds={:.4} read_bytes={} peak_kb={}",
+            rows.into_iter().collect::<Vec<_>>(),
+            start.elapsed().as_secs_f64(),
+            read_bytes()? - before,
+            status_kb("VmHWM:")?
+        );
+    }
+    Ok(())
+}
+
 struct Files {
     paths: Vec<PathBuf>,
     read: Arc<AtomicU64>,
@@ -377,7 +456,7 @@ fn sparql(dir: &Path) -> Result<(), E> {
 
 fn main() -> Result<(), E> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: catalogue_bench build DIR SEGMENTS RECORDS | archive|retire|append|exhaustive|catalogue|sparql DIR";
+    let usage = "usage: catalogue_bench build DIR SEGMENTS RECORDS | archive|retire|append|exhaustive|catalogue|sources|count|sparql DIR";
     let [command, dir, rest @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -397,6 +476,8 @@ fn main() -> Result<(), E> {
             catalogue(dir, &store, false)?;
             ask(&store, false)
         }
+        ("sources", []) => sources(dir),
+        ("count", []) => count(&open(dir, clock)?),
         ("sparql", []) => sparql(dir),
         _ => Err(usage.into()),
     }

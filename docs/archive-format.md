@@ -25,8 +25,10 @@ against storage before relying on it to exclude files.
 2. Sync and verify size and file digest, publish the destination atomically
    and persist the directory change. Reuse an existing identical copy.
    Stop on an identity conflict.
-3. Commit verified placement, then retire the local file once readers release
-   it. A crash between steps may leave two copies. Return each record once.
+3. Commit verified placement, read the destination back, then retire the local
+   file. A pin of the segment store keeps the file. An active read does not: it finishes from the file
+   it opened, whose bytes return to the disk when it closes. A crash between
+   steps may leave two copies. Return each record once.
 4. If the mount or verification fails, retain the local copy, report lag
    and retry. At the safe capacity limit refuse new writes explicitly and
    count losses. Never delete unverified data to make space.

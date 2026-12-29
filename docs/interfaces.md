@@ -4778,8 +4778,11 @@ the archive:
   [roll-set catalogue](segment-store.md#42-roll-set-catalogue) and from failed reads. A nonzero
   `unread_before` states that the archive was not listed: records received before it can be missing, also
   from segments that the catalogue does not list yet.
-- It pages as any other listing does. More than 10,000 sources in the interval are refused with
-  `RESOURCE_LIMIT`; a shorter interval or one `source` lists them.
+- It pages as any other listing does, at most 15 rows a page, from one capture that later arrivals do not
+  change. The capture is bounded by its 2 MiB, which hold about 2,400 sources with names of 32 bytes and
+  1,100 with names of 512 bytes. More are refused with `RESOURCE_LIMIT`; a shorter interval or one `source`
+  lists them. What other sources declare takes none of the 2 MiB, but its entries count against
+  `scan_budget`.
 
 An instance without a segment store refuses the interval with `INVALID_ARGUMENT`. Status does not
 contain any of it.

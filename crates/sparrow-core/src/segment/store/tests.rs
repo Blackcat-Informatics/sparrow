@@ -2538,6 +2538,37 @@ fn an_interrupted_archive_copy_is_overwritten_and_the_segment_is_copied_whole() 
     );
 }
 
+/// INVARIANT: a partial that reads back with other bytes never gets the segment's name: it is
+/// removed, a copy that is there stays, and the next pass copies the segment whole.
+#[test]
+fn a_partial_that_does_not_verify_is_never_published() {
+    use crate::segment::archive::publish;
+    let fixture = Fixture::new(retention_config());
+    let (older, _) = two_closed_segments(&fixture);
+    let archive = tempfile::tempdir().expect("archive dir");
+    let target = archive.path().join(older.file_name());
+    let partial = archive
+        .path()
+        .join(format!("{}.partial", older.file_name()));
+    let copy = copy_of(fixture.dir.path(), older);
+    let whole = fs::read(fixture.dir.path().join(older.file_name())).expect("the segment");
+    let mut flipped = whole.clone();
+    flipped[0] ^= 0xff;
+    let refused = |bad: &[u8]| {
+        fs::write(&partial, bad).expect("a bad partial");
+        publish(archive.path(), &partial, &target, &copy).expect_err("refused");
+        assert!(!partial.exists());
+    };
+    refused(&flipped);
+    refused(&whole[..whole.len() - 1]);
+    assert!(!target.exists());
+
+    let pass = fixture.store.archive_pass(archive.path());
+    assert_eq!(pass.expect("the pass runs").copied, 2);
+    refused(&flipped);
+    assert_eq!(fs::read(&target).expect("the copy"), whole);
+}
+
 /// INVARIANT: an archive file that already holds a segment's bytes, left by a crash between
 /// the placement and the record, is adopted and not copied again.
 #[test]

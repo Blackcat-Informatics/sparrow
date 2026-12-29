@@ -185,10 +185,11 @@ fn admit_source<'a>(
     rows: &'a mut BTreeMap<String, SourceSummary>,
     source: &str,
     capacity: &mut usize,
+    capture_bytes: usize,
 ) -> Result<&'a mut SourceSummary, Error> {
     if !rows.contains_key(source) {
         let planned = 512 + source.len() * 2 + 128;
-        if rows.len() >= MAX_ITEMS || *capacity + planned > CAPTURE_BYTES {
+        if rows.len() >= MAX_ITEMS || *capacity + planned > capture_bytes {
             return Err(Error::new(
                 "RESOURCE_LIMIT",
                 "source capture exceeds item/capacity admission",
@@ -351,8 +352,14 @@ impl Store {
             self.unlocked.db.get(key.as_bytes()).map_err(Error::from)
         })? != super::source_summary::Progress::Complete;
         if !pending && self.segments.is_none() {
-            let snapshot =
-                self.source_capture(query, now, (configured, intakes), cancellation, None)?;
+            let snapshot = self.source_capture(
+                query,
+                now,
+                (configured, intakes),
+                cancellation,
+                CAPTURE_BYTES,
+                None,
+            )?;
             return self.publish_sources(snapshot, now, cancellation);
         }
         // The capture reads what an unfinished source-summary migration owes, or every segment
@@ -369,6 +376,7 @@ impl Store {
                     now,
                     (&configured, &intakes),
                     &worker.cancellation(),
+                    CAPTURE_BYTES,
                     Some(worker),
                 )
             })?;
@@ -497,13 +505,15 @@ impl Store {
 
     /// Capture every source row from one snapshot, including what the unfinished
     /// source-summary migration owes. Run as a build, it reports to `worker` each catalog
-    /// entry the owed pass reads and how many it reads in all.
+    /// entry the owed pass reads and how many it reads in all. The rows take at most
+    /// `capture_bytes`.
     fn source_capture(
         &self,
         query: &SourceRead,
         now: u64,
         (configured, intakes): (&[SourceWatchBinding], &[SourceSyslogBinding]),
         cancellation: &crate::QueryCancellation,
+        capture_bytes: usize,
         worker: Option<&listing_build::Worker<Captured>>,
     ) -> Result<Captured, Error> {
         let expires_at = now
@@ -527,6 +537,14 @@ impl Store {
                 (segments.count_sources(wanted, MAX_ITEMS, checkpoint)?, None)
             }
             (None, _) => (BTreeMap::new(), None),
+        };
+        // A listing of an interval holds only the sources with records in it: what other sources
+        // declare takes none of its capture.
+        let listed = |source: &str| {
+            wanted.is_none_or(|wanted| wanted == source)
+                && listing
+                    .as_ref()
+                    .is_none_or(|listing| listing.sources.contains_key(source))
         };
         // The registries are single bounded rows; read them, and take the snapshot every
         // other row is read from, at one instant under the writer lock. The lock is then
@@ -619,7 +637,11 @@ impl Store {
                     Error::new("STORAGE_FAILURE", "per-source count exceeds address space")
                 })
             };
-            let row = admit_source(rows, &counts.source, capacity)?;
+            if !listed(&counts.source) {
+                counted.insert(counts.source);
+                return Ok(());
+            }
+            let row = admit_source(rows, &counts.source, capacity, capture_bytes)?;
             row.complete_artifacts = wide(counts.complete_artifacts)?;
             row.fragment_parents = wide(counts.fragment_parents)?;
             row.retained_records = wide(counts.retained_records)?;
@@ -683,7 +705,7 @@ impl Store {
             }
         }
         for (source, held) in segment_counts {
-            let row = admit_source(&mut rows, &source, &mut capacity)?;
+            let row = admit_source(&mut rows, &source, &mut capacity, capture_bytes)?;
             row.retained_records = usize::try_from(held.records)
                 .ok()
                 .and_then(|records| row.retained_records.checked_add(records))
@@ -701,15 +723,10 @@ impl Store {
         let mut watch_ids = std::collections::BTreeSet::new();
         for binding in intakes {
             admission.entry(binding.source.len() + binding.listener_id.len())?;
-            if query
-                .selector
-                .source
-                .as_ref()
-                .is_none_or(|wanted| wanted == &binding.source)
-            {
-                let row = admit_source(&mut rows, &binding.source, &mut capacity)?;
+            if listed(&binding.source) {
+                let row = admit_source(&mut rows, &binding.source, &mut capacity, capture_bytes)?;
                 let planned = binding.listener_id.len() + std::mem::size_of::<String>();
-                if capacity + planned > CAPTURE_BYTES {
+                if capacity + planned > capture_bytes {
                     return Err(Error::new(
                         "RESOURCE_LIMIT",
                         "syslog listener references exceed source capture capacity",
@@ -726,7 +743,7 @@ impl Store {
                     })?;
                 row.syslog_listener_ids.push(binding.listener_id.clone());
                 capacity += row.capacity() - before;
-                if capacity > CAPTURE_BYTES {
+                if capacity > capture_bytes {
                     return Err(Error::new(
                         "RESOURCE_LIMIT",
                         "allocated syslog listener references exceed source capture capacity",
@@ -738,15 +755,16 @@ impl Store {
         for generation in super::tail::decode_registry(&tail_registry)? {
             admission.entry(0)?;
             if generation.expires_at.is_none_or(|deadline| deadline > now)
-                && query
-                    .selector
-                    .source
-                    .as_ref()
-                    .is_none_or(|wanted| wanted == &generation.declaration.source)
+                && listed(&generation.declaration.source)
             {
-                let row = admit_source(&mut rows, &generation.declaration.source, &mut capacity)?;
+                let row = admit_source(
+                    &mut rows,
+                    &generation.declaration.source,
+                    &mut capacity,
+                    capture_bytes,
+                )?;
                 let planned = generation.id.capacity() + std::mem::size_of::<String>();
-                if capacity + planned > CAPTURE_BYTES {
+                if capacity + planned > capture_bytes {
                     return Err(Error::new(
                         "RESOURCE_LIMIT",
                         "tail generation references exceed source capture capacity",
@@ -763,7 +781,7 @@ impl Store {
                     })?;
                 row.tail_generation_ids.push(generation.id);
                 capacity += row.capacity() - before;
-                if capacity > CAPTURE_BYTES {
+                if capacity > capture_bytes {
                     return Err(Error::new(
                         "RESOURCE_LIMIT",
                         "allocated tail generation references exceed source capture capacity",
@@ -785,15 +803,10 @@ impl Store {
                 ));
             }
             admission.entry(0)?;
-            if query
-                .selector
-                .source
-                .as_ref()
-                .is_none_or(|wanted| wanted == &binding.source)
-            {
-                let row = admit_source(&mut rows, &binding.source, &mut capacity)?;
+            if listed(&binding.source) {
+                let row = admit_source(&mut rows, &binding.source, &mut capacity, capture_bytes)?;
                 let planned = 256 + binding.watch_id.len();
-                if capacity + planned > CAPTURE_BYTES {
+                if capacity + planned > capture_bytes {
                     return Err(Error::new(
                         "RESOURCE_LIMIT",
                         "source watch bindings exceed capture capacity",
@@ -837,15 +850,10 @@ impl Store {
                         "source declaration registry identity mismatch",
                     ));
                 }
-                if query
-                    .selector
-                    .source
-                    .as_ref()
-                    .is_none_or(|wanted| wanted == &source)
-                {
-                    let row = admit_source(&mut rows, &source, &mut capacity)?;
+                if listed(&source) {
+                    let row = admit_source(&mut rows, &source, &mut capacity, capture_bytes)?;
                     capacity += id.capacity();
-                    if capacity > CAPTURE_BYTES {
+                    if capacity > capture_bytes {
                         return Err(Error::new(
                             "RESOURCE_LIMIT",
                             "source mappings exceed capture capacity",
@@ -888,11 +896,10 @@ impl Store {
             }
             probe.status()?;
         }
-        let gaps = match listing {
+        let gaps = match &listing {
             Some(listing) => {
-                rows.retain(|source, _| listing.sources.contains_key(source));
                 for (source, span) in &listing.sources {
-                    let row = admit_source(&mut rows, source, &mut capacity)?;
+                    let row = admit_source(&mut rows, source, &mut capacity, capture_bytes)?;
                     (row.complete_artifacts, row.fragment_parents) = (0, 0);
                     row.retained_records = usize::try_from(span.records).map_err(|_| {
                         Error::new("STORAGE_FAILURE", "per-source count exceeds address space")
@@ -900,7 +907,7 @@ impl Store {
                     row.retained_payload_bytes = 0;
                     row.received = Some((span.first_ms, span.last_ms));
                 }
-                Some(self.listing_gaps(&listing))
+                Some(self.listing_gaps(listing))
             }
             None => None,
         };
@@ -954,7 +961,13 @@ impl Store {
 mod tests {
     use super::*;
     use crate::Config;
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
 
     fn listing(cursor: Option<String>) -> SourceRead {
         SourceRead {
@@ -1014,5 +1027,120 @@ mod tests {
             2,
             "the store's handle and this one"
         );
+    }
+
+    /// The receipt time that the test sets, in Unix milliseconds.
+    #[derive(Clone, Default)]
+    struct Receipt(Arc<AtomicU64>);
+    impl crate::segment::Clock for Receipt {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    const T0: u64 = 1_700_000_000_000;
+
+    /// A store with `sources` sources of two records each, one received from `T0` and one from
+    /// `T0 + 1000`, a millisecond apart.
+    fn filled(dir: &std::path::Path, segments: &std::path::Path, sources: u64) -> (Store, Receipt) {
+        let receipt = Receipt::default();
+        receipt.0.store(T0, Ordering::SeqCst);
+        let mut store = Store::open(dir, sparrow_test_support::storage_config!(Config)).unwrap();
+        let held = crate::segment::SegmentStore::open(
+            segments,
+            Default::default(),
+            Arc::new(receipt.clone()),
+        );
+        store.segments = Some(Arc::new(held.unwrap()));
+        for at in [T0, T0 + 1_000] {
+            for n in 0..sources {
+                receipt.0.store(at + n, Ordering::SeqCst);
+                let source = format!("source-{n:02}");
+                let id = format!("{source}-{at}");
+                store.ingest(&id, &source, "log", b"a\n", at + n).unwrap();
+            }
+        }
+        (store, receipt)
+    }
+
+    /// INVARIANT: the pages of an interval listing give each source of the interval once, in order,
+    /// with its count and covered interval, and later arrivals do not change a page.
+    #[test]
+    fn an_interval_listing_pages_every_source_once_from_one_capture() {
+        let (dir, segments) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (store, receipt) = filled(dir.path(), segments.path(), 20);
+        let mut query = listing(None);
+        query.page_size = 1000;
+        query.selector.received = Some((T0 + 1_002, T0 + 1_019));
+        let mut rows = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = store.source_read(&query, T0 + 5_000, &[]).unwrap();
+            assert_eq!(page.total_items, 17);
+            assert!(
+                page.body.sources.len() <= <SourcePageBody as catalog_lease::PageBody>::PAGE_ITEMS
+            );
+            assert_eq!(page.body.gaps, Some(SourceListingGaps::default()));
+            rows.extend(
+                page.body
+                    .sources
+                    .into_iter()
+                    .map(|row| (row.source_id, row.retained_records, row.received)),
+            );
+            if pages == 0 {
+                receipt.0.store(T0 + 1_010, Ordering::SeqCst);
+                store
+                    .ingest("late", "source-00", "log", b"a\n", T0 + 1_010)
+                    .unwrap();
+            }
+            pages += 1;
+            query.cursor = page.next_cursor;
+            if query.cursor.is_none() {
+                break;
+            }
+        }
+        let expected: Vec<_> = (2..19)
+            .map(|n| {
+                (
+                    format!("source-{n:02}"),
+                    1,
+                    Some((T0 + 1_000 + n, T0 + 1_000 + n)),
+                )
+            })
+            .collect();
+        assert_eq!((pages, rows), (2, expected));
+    }
+
+    /// INVARIANT: a declaration of a source without records in the interval takes none of the
+    /// capture of an interval listing.
+    #[test]
+    fn declarations_outside_the_interval_take_no_capture() {
+        let (dir, segments) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (store, _) = filled(dir.path(), segments.path(), 1);
+        let idle: Vec<_> = (0..8)
+            .map(|n| SourceWatchBinding {
+                source: format!("{n}{}", "x".repeat(511)),
+                watch_id: n.to_string(),
+                revision: 1,
+                enabled: true,
+            })
+            .collect();
+        let capture = |received| {
+            let mut query = listing(None);
+            query.selector.received = received;
+            let cancellation = crate::QueryCancellation::default();
+            store.source_capture(
+                &query,
+                T0 + 5_000,
+                (&idle, &[]),
+                &cancellation,
+                8 * 1024,
+                None,
+            )
+        };
+        let bounded = capture(Some((T0, T0 + 2_000))).unwrap();
+        assert_eq!(bounded.body.sources.len(), 1);
+        assert_eq!(bounded.body.sources[0].retained_records, 2);
+        assert_eq!(capture(None).err().unwrap().code, "RESOURCE_LIMIT");
     }
 }
