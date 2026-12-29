@@ -412,7 +412,7 @@ impl Catalog {
         now_ms: u64,
         retention_ms: u64,
         keep_bytes: u64,
-    ) -> Vec<(SegmentSequence, u64)> {
+    ) -> Vec<(SegmentSequence, ArchiveCopy)> {
         let mut candidates: Vec<(SegmentSequence, u64)> = self
             .entries
             .iter()
@@ -434,7 +434,16 @@ impl Catalog {
                 held = held.saturating_sub(entry.bytes);
             }
         }
+        // Every candidate is deletable, so it holds the archive mark that the pass checks.
         candidates
+            .into_iter()
+            .filter_map(|(sequence, _)| {
+                self.entries
+                    .get(&sequence)
+                    .and_then(|entry| entry.archive.clone())
+                    .map(|copy| (sequence, copy))
+            })
+            .collect()
     }
 
     /// Whether `sequence` can be deleted once its archive copy has been seen: it is not the highest

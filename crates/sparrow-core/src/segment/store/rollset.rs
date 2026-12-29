@@ -78,6 +78,8 @@ pub struct CataloguePass {
     pub changed: u64,
     /// Whether the pass reached its bound with segments left for the next one.
     pub behind: bool,
+    /// Listed segments that could not be read this pass; the next pass tries them again.
+    pub unread: u64,
 }
 
 /// The catalogue of one store.
@@ -96,8 +98,6 @@ struct Author {
     writer: Option<CatalogueWriter<'static, File>>,
     /// Segments that have no entry because they hold no record or are not one sound segment.
     left_out: BTreeSet<SegmentSequence>,
-    /// Every archived segment has an entry, so the archive needs no listing.
-    archive_done: bool,
 }
 
 /// How a read of a segment that is about to start can be left out.
@@ -218,10 +218,7 @@ impl SegmentStore {
             .unwrap_or_else(PoisonError::into_inner);
         let mut writer = match author.writer.take() {
             Some(writer) => writer,
-            None => {
-                author.archive_done = false;
-                self.open_catalogue(path)?
-            }
+            None => self.open_catalogue(path)?,
         };
         let outcome = self.advance(path, &mut writer, &mut author, &mut pass);
         // A writer that refused an append takes no other, and the next pass reads the file again.
@@ -247,10 +244,10 @@ impl SegmentStore {
             .keys()
             .copied()
             .collect();
-        if !author.archive_done {
-            let (archived, _) = self.archived_segments(&access, &local, None, || Ok(()))?;
-            every.extend(archived);
-        }
+        // Listed on every pass: a segment that an archive pass copied and retention then deleted has
+        // left the local listing, and only the archive still names it.
+        let (archived, _) = self.archived_segments(&access, &local, None, || Ok(()))?;
+        every.extend(archived);
         let mut left = PASS_BYTES;
         let mut next = self.rollset.lock().len() as u64 + 1;
         let missing: Vec<_> = every
@@ -259,12 +256,30 @@ impl SegmentStore {
             .filter(|sequence| self.rollset.member(*sequence).is_none())
             .collect();
         for sequence in missing {
-            if left == 0 {
+            // A pass reads at most PASS_BYTES. A segment longer than what is left waits for the next
+            // pass, unless this pass has read nothing yet, so one segment above the bound still goes.
+            let length = match self.segment_file(sequence, || access.clone()) {
+                Ok(Some((_, length))) => length,
+                Ok(None) => continue,
+                Err(error) => {
+                    pass.unread += 1;
+                    tracing::warn!(%sequence, %error, "a segment cannot be read for the catalogue; the next pass tries it again");
+                    continue;
+                }
+            };
+            if left < PASS_BYTES && length > left {
                 pass.behind = true;
                 break;
             }
-            let Some((content, bytes)) = self.whole_segment(sequence, &access)? else {
-                continue;
+            // A segment that cannot be read is skipped, so the others still get entries.
+            let (content, bytes) = match self.whole_segment(sequence, &access) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(error) => {
+                    pass.unread += 1;
+                    tracing::warn!(%sequence, %error, "a segment cannot be read for the catalogue; the next pass tries it again");
+                    continue;
+                }
             };
             left = left.saturating_sub(bytes.len() as u64);
             let Some(summary) = scan::summary(&bytes, sequence) else {
@@ -305,7 +320,6 @@ impl SegmentStore {
             next += 1;
             pass.added += 1;
         }
-        author.archive_done = !pass.behind && matches!(access, ArchiveAccess::Directory(_));
         if pass.added > 0 {
             File::open(path)
                 .and_then(|file| file.sync_data())
@@ -349,8 +363,14 @@ impl SegmentStore {
                 pass.behind = true;
                 break;
             }
-            let Some((content, bytes)) = self.whole_segment(sequence, access)? else {
-                continue;
+            let (content, bytes) = match self.whole_segment(sequence, access) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(error) => {
+                    pass.unread += 1;
+                    tracing::warn!(%sequence, %error, "a segment cannot be compared for the catalogue; the next pass tries it again");
+                    continue;
+                }
             };
             left = left.saturating_sub(bytes.len() as u64);
             if !content.is_settled() {

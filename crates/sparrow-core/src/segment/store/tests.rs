@@ -1336,6 +1336,16 @@ fn file_len(dir: &Path, sequence: SegmentSequence) -> u64 {
 /// Wait until the catalogue holds `bytes` of closed segments. The writer thread records a
 /// close after the writer has handed the segment over, so a test reads the catalogue
 /// only once it has that segment's entry.
+/// The archive copy of the local segment `sequence` in `dir`: its length and digest as the archive
+/// verifies them. Retention checks the digest, so a placeholder is not a copy.
+fn copy_of(dir: impl AsRef<std::path::Path>, sequence: SegmentSequence) -> ArchiveCopy {
+    let bytes = fs::read(dir.as_ref().join(sequence.file_name())).expect("the segment");
+    ArchiveCopy {
+        bytes: bytes.len() as u64,
+        digest: crate::segment::archive::digest_of(&bytes),
+    }
+}
+
 fn wait_for_catalog(store: &SegmentStore, bytes: u64) {
     wait_for("the writer thread to record its close", || {
         store.catalog_bytes() == bytes
@@ -1360,7 +1370,7 @@ fn retention_deletes_an_expired_archived_unpinned_segment_whole() {
             older,
             ArchiveCopy {
                 bytes: older_bytes,
-                digest: "sha256-test".to_owned(),
+                digest: copy_of(dir, older).digest,
             },
         )
         .expect("marked");
@@ -1408,7 +1418,7 @@ fn retention_over_the_byte_budget_deletes_the_oldest_archived_segment_and_keeps_
             oldest,
             ArchiveCopy {
                 bytes: oldest_bytes,
-                digest: "sha256-test".to_owned(),
+                digest: copy_of(dir, oldest).digest,
             },
         )
         .expect("marked");
@@ -1491,7 +1501,7 @@ fn intake_goes_on_past_the_byte_budget_while_segments_are_archived() {
         });
         let copy = ArchiveCopy {
             bytes,
-            digest: "sha256-test".to_owned(),
+            digest: copy_of(fixture.dir.path(), sequence).digest,
         };
         fixture
             .store
@@ -1535,7 +1545,7 @@ fn a_flush_past_the_byte_budget_is_refused_as_pressure_until_retention_returns_b
 
     let copy = ArchiveCopy {
         bytes: older_bytes,
-        digest: "sha256-test".to_owned(),
+        digest: copy_of(fixture.dir.path(), older).digest,
     };
     fixture
         .store
@@ -1575,7 +1585,7 @@ fn retention_keeps_a_segment_that_is_pinned_unarchived_mismatched_or_unexpired()
 
     let copy = |length| ArchiveCopy {
         bytes: length,
-        digest: "sha256-test".to_owned(),
+        digest: copy_of(dir, sequence).digest,
     };
     fixture
         .store
@@ -1631,7 +1641,7 @@ fn the_catalogue_survives_a_restart_with_its_marks_and_receipt_range() {
             sequence,
             ArchiveCopy {
                 bytes,
-                digest: "sha256-test".to_owned(),
+                digest: copy_of(dir.path(), sequence).digest,
             },
         )
         .expect("marked");
@@ -1670,7 +1680,7 @@ fn retention_never_deletes_or_marks_the_open_segment() {
     assert_eq!(store.record_count(), 3);
     let copy = ArchiveCopy {
         bytes: file_len(dir.path(), older),
-        digest: "sha256-test".to_owned(),
+        digest: copy_of(dir.path(), older).digest,
     };
     store
         .record_archive_copy(older, copy.clone())
@@ -1791,7 +1801,7 @@ fn the_highest_closed_segment_is_kept_when_it_is_expired_and_archived() {
                 sequence,
                 ArchiveCopy {
                     bytes: file_len(dir, sequence),
-                    digest: "sha256-test".to_owned(),
+                    digest: copy_of(dir, sequence).digest,
                 },
             )
             .expect("marked");
@@ -2331,8 +2341,8 @@ fn the_held_figures_equal_the_files_across_rolls_copies_and_deletions() {
 /// length, whatever the state file records. The pass copies the segment again and deletes the
 /// local file only after that.
 #[test]
-fn a_segment_whose_archive_copy_is_gone_stays_and_is_copied_again() {
-    for damage in ["gone", "short"] {
+fn a_segment_whose_archive_copy_is_gone_or_differs_stays_and_is_copied_again() {
+    for damage in ["gone", "short", "replaced"] {
         let fixture = Fixture::new(retention_config());
         let (older, _) = two_closed_segments(&fixture);
         let local = fixture.dir.path().join(older.file_name());
@@ -2343,8 +2353,13 @@ fn a_segment_whose_archive_copy_is_gone_stays_and_is_copied_again() {
         let whole = fs::read(&copy).expect("the copy");
         if damage == "gone" {
             fs::remove_file(&copy).expect("the copy is removed");
-        } else {
+        } else if damage == "short" {
             fs::write(&copy, &whole[..whole.len() - 1]).expect("the copy is cut");
+        } else {
+            // Same length, other content, written after the verification: only the digest sees it.
+            let mut other = whole.clone();
+            other[0] ^= 0xff;
+            fs::write(&copy, &other).expect("the copy is replaced");
         }
 
         fixture.clock.set(T0 + 60_000);

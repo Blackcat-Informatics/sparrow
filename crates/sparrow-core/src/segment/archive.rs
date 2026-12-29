@@ -86,15 +86,24 @@ impl SegmentStore {
     }
 }
 
-/// Whether the archive directory `root` holds a file of `bytes` bytes under the name of `sequence`.
+/// Whether the archive directory `root` still holds the verified copy `copy` under the name of
+/// `sequence`: the same length and the same digest as when the archive verified it. A file of the
+/// same length with other content is not the copy, so the local segment is not released for it.
+///
+/// Every retention pass reads the destination whole, because a same-length replacement after the
+/// verification cannot be seen by its length.
 ///
 /// # Errors
-/// Fails when `root` is not a directory or the file cannot be examined, so an archive that went
-/// away is not taken for one without the copy.
-pub(super) fn holds(root: &Path, sequence: SegmentSequence, bytes: u64) -> Result<bool, Error> {
+/// Fails when `root` is not a directory or the file cannot be read, so an archive that went away is
+/// not taken for one without the copy.
+pub(super) fn holds(
+    root: &Path,
+    sequence: SegmentSequence,
+    copy: &ArchiveCopy,
+) -> Result<bool, Error> {
     let path = root.join(sequence.file_name());
-    match fs::metadata(&path) {
-        Ok(found) => Ok(found.is_file() && found.len() == bytes),
+    match fs::read(&path) {
+        Ok(bytes) => Ok(bytes.len() as u64 == copy.bytes && digest_of(&bytes) == copy.digest),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && root.is_dir() => Ok(false),
         Err(error) => Err(io_error(&path, &error)),
     }
@@ -180,7 +189,7 @@ fn archive_receipts(root: &Path, source: &Path, sequence: SegmentSequence) {
 }
 
 /// The digest recorded for an archive copy: the algorithm, a colon, and the hex digest.
-fn digest_of(bytes: &[u8]) -> String {
+pub(super) fn digest_of(bytes: &[u8]) -> String {
     format!("blake3:{}", hex::encode(blake3::hash(bytes).as_bytes()))
 }
 

@@ -104,9 +104,8 @@ fn build(dir: &Path, segments: u64, records: u64) -> Result<(), E> {
                 };
                 let (mut bytes, mut ends, mut times) = (Vec::new(), Vec::new(), Vec::new());
                 for index in 0..count {
-                    state = state
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407);
+                    let _ =
+                        thin_rust_mix::lcg64_next(&mut state, thin_rust_mix::LCG64_MMIX_INCREMENT);
                     bytes.extend_from_slice(
                         format!(
                             "level=info component=worker request={state:016x} item={index} \

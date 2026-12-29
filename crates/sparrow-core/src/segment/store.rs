@@ -667,8 +667,9 @@ impl SegmentStore {
     /// sequences deleted.
     ///
     /// Each segment's copy is looked for in `root`, the archive directory of the store, by its
-    /// name and length before the local file is deleted. A segment whose copy is gone or has
-    /// another length stays, and loses its archive mark, so the next pass copies it again.
+    /// name, its length and its digest before the local file is deleted. A segment whose copy is
+    /// gone or differs from the verified copy stays, and loses its archive mark, so the next pass
+    /// copies it again; that pass refuses to overwrite a different file under the name.
     ///
     /// A segment is expired when its least receipt time plus the configured retention is
     /// not after the clock's reading. The open segment is never a candidate.
@@ -687,8 +688,8 @@ impl SegmentStore {
             // lock is not held here.
             let mut seen = Vec::with_capacity(candidates.len());
             let mut gone = Vec::new();
-            for (sequence, bytes) in candidates {
-                if archive::holds(root, sequence, bytes)? {
+            for (sequence, copy) in candidates {
+                if archive::holds(root, sequence, &copy)? {
                     seen.push(sequence);
                 } else {
                     gone.push(sequence);
@@ -700,7 +701,7 @@ impl SegmentStore {
             tracing::warn!(
                 segments = gone.len(),
                 first = %gone[0],
-                "archive copies are gone; their segments stay local and are copied again"
+                "archive copies are gone or differ from the verified copy; their segments stay local and are copied again"
             );
             // Each turn drops at least one mark, so the loop ends.
             self.lock_catalog().forget_archive_copies(&gone)?;
