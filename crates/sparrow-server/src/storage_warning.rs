@@ -140,6 +140,7 @@ impl StorageWarnings {
             unarchived,
             keep,
             budget,
+            ..
         } = held;
         let mut lines = Vec::new();
         let mark = if self.unarchived.standing.is_some() {
@@ -217,6 +218,7 @@ mod tests {
             unarchived,
             keep: 47 * GIB,
             budget: 48 * GIB,
+            ..HeldBytes::default()
         };
         let mut warnings = StorageWarnings::default();
         assert!(warnings.segments(held(47 * GIB, 24 * GIB), 0).is_empty());

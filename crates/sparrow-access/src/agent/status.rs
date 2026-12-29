@@ -202,6 +202,14 @@ pub(super) async fn execute(client: &wire::sparrow::Client) -> Result<Value> {
                 .transpose()?
                 .unwrap_or(Value::Null),
         )
+        .with(
+            "segment_store",
+            value
+                .has_segment_store()
+                .then(|| value.get_segment_store().map(segment_store))
+                .transpose()?
+                .unwrap_or(Value::Null),
+        )
         .with("refusals", refusals(value.get_refusals()?)?)
         .with(
             "staging_refusals",
@@ -702,6 +710,30 @@ fn receipt_failures(value: wire::receipt_failure_status::Reader<'_>) -> Result<V
             .with("last_cause", value.get_last_cause()?.to_str()?)
             .with("last_at", value.get_last_at().to_string()),
     ))
+}
+
+fn segment_store(value: wire::segment_store_status::Reader<'_>) -> Value {
+    Object::new()
+        .with("closed_bytes", value.get_closed_bytes().to_string())
+        .with("closed_segments", value.get_closed_segments().to_string())
+        .with("open_bytes", value.get_open_bytes().to_string())
+        .with("unarchived_bytes", value.get_unarchived_bytes().to_string())
+        .with(
+            "unarchived_segments",
+            value.get_unarchived_segments().to_string(),
+        )
+        .with(
+            "oldest_received_at",
+            value.get_oldest_received_at().to_string(),
+        )
+        .with(
+            "oldest_unarchived_at",
+            value.get_oldest_unarchived_at().to_string(),
+        )
+        .with("keep_bytes", value.get_keep_bytes().to_string())
+        .with("budget_bytes", value.get_budget_bytes().to_string())
+        .with("refused_pressure", value.get_refused_pressure().to_string())
+        .into()
 }
 
 fn connection_lease(limits: Option<sparrow_client::ConnectionLeaseLimits>) -> Value {

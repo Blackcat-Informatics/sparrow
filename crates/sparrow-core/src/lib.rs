@@ -22,8 +22,8 @@ pub use query::{
     RECORD_QUERY_TEXT_BYTES, RecordQuery,
 };
 pub use segment::{
-    AppendReceipt, ArchiveAccess, ArchiveCoverage, ArchivePass, ArchiveScope, Clock, CompactError,
-    CompactionBudget, CutBack, Delivery, EndsFault, FramingFault, HeldBytes, Lookup,
+    AppendReceipt, ArchiveAccess, ArchiveCoverage, ArchivePass, ArchiveScope, CataloguePass, Clock,
+    CompactError, CompactionBudget, CutBack, Delivery, EndsFault, FramingFault, HeldBytes, Lookup,
     NO_SOURCE_TIME_NS, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood,
     Ordinal, PageFault, ReceiptAttempt, ReceiptEntry, ReceiptFailure, ReceiptFailureCause,
     ReceiptKey, ReceiptMatch, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES,
@@ -124,8 +124,8 @@ pub use storage::segment_search::{
     parse_segment_record_id, segment_record_id,
 };
 pub use storage::source_read::{
-    SourcePageBody, SourceRead, SourceReadPage, SourceSelector, SourceSummary, SourceSyslogBinding,
-    SourceWatchBinding, SourceWatchInfo,
+    SOURCE_LISTING_NAMES, SourceListingGaps, SourcePageBody, SourceRead, SourceReadPage,
+    SourceSelector, SourceSummary, SourceSyslogBinding, SourceWatchBinding, SourceWatchInfo,
 };
 pub use storage::source_time::{
     EventPlacement, EventTime, EventTimeBasis, SourceTimeProfile, TimeRepresentation,

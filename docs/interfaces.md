@@ -1249,6 +1249,26 @@ reports the accepted batches whose receipt is not in the sidecar of their segmen
 CLI and MCP status render it as `receipt_failures`, and `deploy/check.sh` fails while the count is
 above zero.
 
+### The segment store against its limits
+
+`Status.segmentStore` (field 74, additive; a reader that does not know it sees no change) reports what
+the segment store holds on its own disk and how far the archive is behind. It is null on an instance
+without a segment store. The daemon keeps these figures in memory, so a status reads no segment for
+them and waits on no writer.
+
+| Field | Meaning |
+| --- | --- |
+| `closedBytes`, `closedSegments` | The file lengths and the number of the closed segments |
+| `openBytes` | The file length of the open segment after its last flush |
+| `unarchivedBytes`, `unarchivedSegments` | The closed segments without a recorded archive copy. Retention keeps them. |
+| `oldestReceivedAt` | The receipt time of the oldest local record, in Unix milliseconds; 0 when there is none |
+| `oldestUnarchivedAt` | The receipt time of the oldest record in a closed segment without an archive copy; 0 when there is none. Its age is the lag of the archive. |
+| `keepBytes` | What a retention pass reduces the closed segments to while archived segments can go |
+| `budgetBytes` | The disk budget. A write that would take the closed and open segments past it is refused. |
+| `refusedPressure` | The write requests refused for free space or for the budget since the daemon started |
+
+CLI and MCP status render it as `segment_store`.
+
 ### Error answers by operation
 
 `Status.refusals` (field 73, additive; a reader that does not know it sees no change) counts the error
@@ -4742,6 +4762,27 @@ counts catalog entries, not segments. A later page of the same listing reads no 
 so a batch accepted during the listing may be absent. A segment record counts until
 retention deletes its segment. It is not an artifact, so `complete_artifacts` and
 `fragment_parents` do not include it.
+
+On such a store a listing can be bounded by receipt time: `received` on the wire, `--received-from` and
+`--received-before` on the CLI, `received_from` and `received_before` in MCP, given together. It lists only
+the sources with segment records received in that half-open interval, in local segments and in
+the archive:
+
+- `retained_records` counts those records, and `received` on the row runs from the receipt time of the first
+  to just after the last. The artifact counts are zero, and `retained_payload_bytes` is null.
+- Each segment is counted once, also when it moves to the archive during the listing. Only the rows that
+  describe the pages are used. No page is decoded, but a segment whose rows are not
+  [kept](segment-store.md#kept-rows) is read whole, from the archive where it is there.
+- `gaps` states what was not read. `inaccessible` names up to 100 segments that can hold records of the
+  interval and could not be read, and `inaccessible_total` counts them. They come from the
+  [roll-set catalogue](segment-store.md#42-roll-set-catalogue) and from failed reads. A nonzero
+  `unread_before` states that the archive was not listed: records received before it can be missing, also
+  from segments that the catalogue does not list yet.
+- It pages as any other listing does. More than 10,000 sources in the interval are refused with
+  `RESOURCE_LIMIT`; a shorter interval or one `source` lists them.
+
+An instance without a segment store refuses the interval with `INVALID_ARGUMENT`. Status does not
+contain any of it.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF

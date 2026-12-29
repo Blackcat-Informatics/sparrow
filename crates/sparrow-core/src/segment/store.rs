@@ -18,6 +18,7 @@ mod lookup;
 mod neighbors;
 mod opened;
 mod queue;
+mod rollset;
 mod seal;
 #[cfg(test)]
 mod search;
@@ -28,14 +29,17 @@ mod tail;
 #[cfg(test)]
 mod tests;
 
-use super::receipts;
+use super::{
+    archive::{self, ArchivePass, Held},
+    receipts,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
     ops::{ControlFlow, Range},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -43,6 +47,7 @@ use std::{
 pub use self::archived::{ArchiveAccess, ArchiveCoverage};
 pub use self::lookup::{ArchiveScope, Lookup, ReceiptKey, ReceiptMatch};
 pub use self::neighbors::{Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood};
+pub use self::rollset::CataloguePass;
 pub use self::stats::{ReceiptFailure, ReceiptFailureCause, RollCounts, StoreStats};
 pub use self::tail::{Delivery, SUBSCRIBER_HELD_BYTES, Subscription, TailFlush, TailRecord};
 use self::{
@@ -50,6 +55,7 @@ use self::{
     flush::{CloseResult, Core, Create, Wiring},
     opened::{Content, Opened},
     queue::{Queue, Request},
+    rollset::Window,
     stats::SharedStats,
     syncer::SyncCommand,
     tail::Tail,
@@ -114,7 +120,7 @@ pub struct StoreConfig {
     /// The most bytes of records one flush takes from the queue, unless one request
     /// holds more.
     pub flush_bytes: usize,
-    /// How long a closed segment is kept after its greatest receipt time, once it is
+    /// How long a closed segment is kept after its least receipt time, once it is
     /// archived and unpinned. Retention deletes it whole after that.
     pub retention: Duration,
     /// The most bytes the closed and open segments may hold together, header included. A
@@ -366,6 +372,41 @@ pub(crate) struct SourceCounts {
     pub(crate) bytes: u64,
 }
 
+/// The records of one source in a receipt interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceSpan {
+    pub(crate) records: u64,
+    /// The receipt times of the first and the last of them, in Unix milliseconds.
+    pub(crate) first_ms: u64,
+    pub(crate) last_ms: u64,
+}
+
+impl SourceSpan {
+    fn add(&mut self, records: u64, first_ms: u64, last_ms: u64) {
+        self.records += records;
+        self.first_ms = self.first_ms.min(first_ms);
+        self.last_ms = self.last_ms.max(last_ms);
+    }
+}
+
+/// The segments a read opens, and how far they cover the archive.
+#[derive(Debug)]
+struct Selection {
+    /// In sequence order. A local segment has the length it had when it was selected; an archived
+    /// one, or one retention deleted after the listing, has none.
+    segments: Vec<(SegmentSequence, Option<u64>)>,
+    coverage: ArchiveCoverage,
+}
+
+/// The sources with records in a receipt interval, and what the listing could not read.
+#[derive(Debug)]
+pub(crate) struct SourceListing {
+    pub(crate) sources: BTreeMap<String, SourceSpan>,
+    /// The segments that hold or can hold records of the interval and could not be read, in order.
+    pub(crate) inaccessible: Vec<SegmentSequence>,
+    pub(crate) coverage: ArchiveCoverage,
+}
+
 /// A directory of live segments, written by one thread.
 pub struct SegmentStore {
     dir: std::path::PathBuf,
@@ -382,6 +423,8 @@ pub struct SegmentStore {
     opened: Opened,
     /// The archive that holds the segments retention deleted.
     archived: archived::Archived,
+    /// The receipt and source time ranges of the closed segments.
+    rollset: rollset::RollSet,
     clock: Arc<dyn Clock>,
     retention_ms: u64,
     byte_budget: u64,
@@ -392,13 +435,24 @@ pub struct SegmentStore {
     tail: Arc<Tail>,
 }
 
-/// The bytes of the closed segments, and the limits they are held to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the store holds on its own disk, and the limits it is held to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeldBytes {
     /// The file lengths of all closed segments.
     pub closed: u64,
     /// The part of `closed` that has no archive copy, which retention cannot delete.
     pub unarchived: u64,
+    /// The file length of the open segment after its last flush.
+    pub open: u64,
+    /// The number of closed segments.
+    pub closed_segments: u64,
+    /// The number of closed segments without an archive copy.
+    pub unarchived_segments: u64,
+    /// The receipt time of the oldest record held, the open segment included.
+    pub oldest_received_ms: Option<u64>,
+    /// The receipt time of the oldest record in a closed segment without an archive copy: how far
+    /// the archive is behind.
+    pub oldest_unarchived_ms: Option<u64>,
     /// The most bytes a retention pass leaves while archived segments can go. More than this
     /// for longer than a pass takes means that retention does not make room.
     pub keep: u64,
@@ -512,6 +566,7 @@ impl SegmentStore {
             stats: Arc::clone(&stats),
             catalog: Arc::clone(&catalog),
             counts: Arc::clone(&counts),
+            held: Arc::clone(&held),
             tail: Arc::clone(&tail),
         };
         // The writer thread builds the core, and so every segment writer, where it
@@ -560,6 +615,7 @@ impl SegmentStore {
             counting: Mutex::new(()),
             opened: Opened::default(),
             archived: archived::Archived::default(),
+            rollset: rollset::RollSet::default(),
             clock,
             retention_ms,
             byte_budget: config.byte_budget,
@@ -610,19 +666,70 @@ impl SegmentStore {
     /// Delete each closed segment that is unpinned, archived at its current length and
     /// expired by the store's clock, whole. When the closed segments would leave less room in
     /// the byte budget than two full segments need, the oldest unpinned archived segments go
-    /// before they expire, so archived segments do not stop intake while this runs. Returns the sequences deleted.
+    /// before they expire, so archived segments do not stop intake while this runs. The sequences
+    /// deleted are added to `pass.retired`.
     ///
-    /// A segment is expired when its greatest receipt time plus the configured
-    /// retention is not after the clock's reading. The open segment is never a
-    /// candidate.
+    /// Each segment's copy is looked for in `root`, the archive directory of the store, by its
+    /// name, its length and its digest before the local file is deleted. A segment whose copy is
+    /// gone or differs from the verified copy stays, and loses its archive mark, so a pass copies it
+    /// again; that pass refuses to overwrite a different file under the name. A segment
+    /// whose copy cannot be read stays with its mark and is added to `pass.failures`. A segment
+    /// named there is left out, and another makes the room in its place.
+    ///
+    /// A segment is expired when its least receipt time plus the configured retention is
+    /// not after the clock's reading. The open segment is never a candidate.
     ///
     /// # Errors
-    /// Fails when a file cannot be deleted or the directory or state cannot be synced.
-    /// The deletions made before the failure stay made.
-    pub fn retain(&self) -> Result<Vec<SegmentSequence>, Error> {
+    /// Fails when `root` cannot be listed, and then deletes nothing; and when a file cannot be
+    /// deleted or the directory or state cannot be synced. The deletions made before that
+    /// failure stay made.
+    pub(super) fn retain(&self, root: &Path, pass: &mut ArchivePass) -> Result<(), Error> {
         let now = self.clock.now_ms();
-        self.lock_catalog()
-            .retain(now, self.retention_ms, self.keep_bytes)
+        // Copies read whole in this call. A later turn does not read them again.
+        let mut verified = BTreeMap::new();
+        loop {
+            let skip: BTreeSet<_> = pass
+                .failures
+                .iter()
+                .map(|(sequence, _)| *sequence)
+                .collect();
+            let candidates =
+                self.lock_catalog()
+                    .retirable(now, self.retention_ms, self.keep_bytes, &skip);
+            // The archive can be slow to answer, and a roll takes the catalogue's lock, so the
+            // lock is not held here.
+            let mut seen = Vec::with_capacity(candidates.len());
+            let mut gone = Vec::new();
+            let failed_before = pass.failures.len();
+            for (sequence, copy) in candidates {
+                if verified.get(&sequence) == Some(&copy) {
+                    seen.push(sequence);
+                    continue;
+                }
+                match archive::holds(root, sequence, &copy)? {
+                    Held::Verified => {
+                        verified.insert(sequence, copy);
+                        seen.push(sequence);
+                    }
+                    Held::Other => gone.push(sequence),
+                    Held::Unreadable(cause) => pass.failures.push((sequence, cause)),
+                }
+            }
+            // A turn that names a new failure or loses a mark leaves the next turn fewer candidates, since
+            // retirable skips every failed segment, so the loop ends.
+            if gone.is_empty() && pass.failures.len() == failed_before {
+                pass.retired.extend(self.lock_catalog().retire(&seen)?);
+                return Ok(());
+            }
+            if let Some(first) = gone.first() {
+                tracing::warn!(
+                    segments = gone.len(),
+                    %first,
+                    "archive copies are gone or differ from the verified copy; their segments stay local, and the pass copies a missing one again and reports a different one as a conflict"
+                );
+                self.lock_catalog().forget_archive_copies(&gone)?;
+            }
+        }
     }
 
     /// The sum of the file lengths of the closed segments. With the open segment they are held
@@ -632,13 +739,23 @@ impl SegmentStore {
         self.lock_catalog().bytes()
     }
 
-    /// The closed segments' bytes against the store's limits. It never waits on the catalogue,
-    /// which a writer can hold across a sync.
+    /// What the store holds against its limits. It reads no file and never waits on the
+    /// catalogue, which a writer can hold across a sync.
     #[must_use]
     pub fn held_bytes(&self) -> HeldBytes {
+        let held = *self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let open_since = held.open.and_then(|open| open.first_received_ms);
         HeldBytes {
-            closed: self.held.closed.load(Ordering::Relaxed),
-            unarchived: self.held.unarchived.load(Ordering::Relaxed),
+            closed: held.closed.bytes,
+            unarchived: held.unarchived.bytes,
+            open: held.open.map_or(0, |open| open.bytes),
+            closed_segments: held.closed.segments,
+            unarchived_segments: held.unarchived.segments,
+            oldest_received_ms: [held.closed.oldest_received_ms, open_since]
+                .into_iter()
+                .flatten()
+                .min(),
+            oldest_unarchived_ms: held.unarchived.oldest_received_ms,
             keep: self.keep_bytes,
             budget: self.byte_budget,
         }
@@ -840,7 +957,10 @@ impl SegmentStore {
         let received = from_ms..to_ms;
         self.scan_pages(
             None,
-            Some(&received),
+            Window {
+                received: Some(&received),
+                events: None,
+            },
             &ArchiveAccess::NotConfigured,
             |_| true,
             || Ok(()),
@@ -870,7 +990,7 @@ impl SegmentStore {
     pub fn scan(&self, mut visit: impl FnMut(&TailRecord) -> ControlFlow<()>) -> Result<(), Error> {
         self.scan_pages(
             None,
-            None,
+            Window::default(),
             &ArchiveAccess::NotConfigured,
             |_| true,
             || Ok(()),
@@ -906,6 +1026,10 @@ impl SegmentStore {
     /// misses `received` is not read. A listed segment whose copy is gone when it is read fails the
     /// scan.
     ///
+    /// With `events`, a segment is not read when the catalogue shows that every record of it has a
+    /// source time outside that range of Unix milliseconds. The records of the others are visited
+    /// whatever their source time is.
+    ///
     /// `checkpoint` runs before each segment is read and before each page, selected or not, so
     /// a scan whose caller is gone ends within one segment read.
     ///
@@ -914,7 +1038,7 @@ impl SegmentStore {
     pub fn scan_located(
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
-        received: &Range<u64>,
+        (received, events): (&Range<u64>, Option<&Range<u64>>),
         archive: &ArchiveAccess,
         selects: impl Fn(&str) -> bool,
         checkpoint: impl FnMut() -> Result<(), Error>,
@@ -922,7 +1046,10 @@ impl SegmentStore {
     ) -> Result<ArchiveCoverage, Error> {
         self.scan_pages(
             resume,
-            Some(received),
+            Window {
+                received: Some(received),
+                events,
+            },
             archive,
             selects,
             checkpoint,
@@ -971,37 +1098,21 @@ impl SegmentStore {
         Ok(found)
     }
 
-    /// Visit the complete pages of every segment the directory held when the scan began, in
-    /// segment order. Each segment is read only up to the length it had at that moment, so a
-    /// record that intake appends later is not visited, and a segment retention deletes after
-    /// the listing is read from its archived copy, or skipped when `archive` names none.
-    ///
-    /// The segments that `archive` holds and the directory does not are visited too, each at its
-    /// place in the order.
-    ///
-    /// Only the pages received within `received`, when it is given, and whose source `selects`
-    /// accepts are decoded and visited, one at a time. With `resume`, segments below its sequence
-    /// are not read, and the pages of its segment that end before its ordinal are not decoded. A
-    /// closed segment whose catalogued receipt range misses `received` is not read. Damage in the
-    /// bytes of a page that is not visited need not be reported.
-    ///
-    /// `checkpoint` runs before each segment is read and before each page, visited or not; its
-    /// error ends the scan and is returned.
-    fn scan_pages(
+    /// What a read of `window` opens. The parameters are those of [`SegmentStore::scan_pages`].
+    fn selected(
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
-        received: Option<&Range<u64>>,
+        window: Window<'_>,
         archive: &ArchiveAccess,
-        selects: impl Fn(&str) -> bool,
-        mut checkpoint: impl FnMut() -> Result<(), Error>,
-        mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
-    ) -> Result<ArchiveCoverage, Error> {
+        checkpoint: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<Selection, Error> {
+        let received = window.received;
         let mut snapshot = Vec::new();
         // Listed before the archive, so that a segment retired in between is in one of the lists.
         let mut local = directory::segment_sequences(&self.dir)?;
         local.sort_unstable();
         let (archived, coverage) =
-            self.archived_segments(archive, &local, received, &mut checkpoint)?;
+            self.archived_segments(archive, &local, received, &mut *checkpoint)?;
         for sequence in local {
             if resume.is_some_and(|(from, _)| sequence < from)
                 || received.is_some_and(|received| self.misses(sequence, received))
@@ -1030,7 +1141,49 @@ impl SegmentStore {
                 .map(|sequence| (sequence, None)),
         );
         snapshot.sort_unstable_by_key(|(sequence, _)| *sequence);
+        let mut kept = Vec::with_capacity(snapshot.len());
         for (sequence, length) in snapshot {
+            checkpoint()?;
+            let now = || self.content_now(sequence, archive);
+            if !self.rollset.misses(sequence, window, now) {
+                kept.push((sequence, length));
+            }
+        }
+        Ok(Selection {
+            segments: kept,
+            coverage,
+        })
+    }
+
+    /// Visit the complete pages of every segment the directory held when the scan began, in
+    /// segment order. Each segment is read only up to the length it had at that moment, so a
+    /// record that intake appends later is not visited, and a segment retention deletes after
+    /// the listing is read from its archived copy, or skipped when `archive` names none.
+    ///
+    /// The segments that `archive` holds and the directory does not are visited too, each at its
+    /// place in the order.
+    ///
+    /// Only the pages received within the receipt range of `window`, when it has one, and whose source `selects`
+    /// accepts are decoded and visited, one at a time. With `resume`, segments below its sequence
+    /// are not read, and the pages of its segment that end before its ordinal are not decoded. A
+    /// closed segment that `window` cannot select from is not read. Damage in the
+    /// bytes of a page that is not visited need not be reported.
+    ///
+    /// `checkpoint` runs before each segment is read and before each page, visited or not; its
+    /// error ends the scan and is returned.
+    fn scan_pages(
+        &self,
+        resume: Option<(SegmentSequence, Ordinal)>,
+        window: Window<'_>,
+        archive: &ArchiveAccess,
+        selects: impl Fn(&str) -> bool,
+        mut checkpoint: impl FnMut() -> Result<(), Error>,
+        mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
+    ) -> Result<ArchiveCoverage, Error> {
+        let received = window.received;
+        let Selection { segments, coverage } =
+            self.selected(resume, window, archive, &mut checkpoint)?;
+        for (sequence, length) in segments {
             checkpoint()?;
             let first = resume
                 .filter(|(from, _)| *from == sequence)
@@ -1109,38 +1262,132 @@ impl SegmentStore {
         limit: usize,
         mut checkpoint: impl FnMut() -> Result<(), Error>,
     ) -> Result<BTreeMap<String, SourceCounts>, Error> {
-        let _reading = loop {
-            checkpoint()?;
-            match self.counting.try_lock() {
-                Ok(guard) => break guard,
-                // The lock guards no data, so a panicked count leaves nothing inconsistent.
-                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => thread::sleep(COUNT_WAIT),
-            }
-        };
+        let _reading = self.counting_turn(&mut checkpoint)?;
         let mut sources = BTreeMap::<String, SourceCounts>::new();
         let mut stopped = Ok(());
         let selects = |held: &str| source.is_none_or(|source| source == held);
         let local = &ArchiveAccess::NotConfigured;
-        self.scan_pages(None, None, local, selects, checkpoint, |_, page| {
-            let held = page.source.as_str();
-            if !sources.contains_key(held) {
-                if sources.len() == limit {
-                    stopped = Err(Error::new(
-                        "RESOURCE_LIMIT",
-                        format!("the segment store holds more than {limit} sources"),
-                    ));
-                    return ControlFlow::Break(());
+        self.scan_pages(
+            None,
+            Window::default(),
+            local,
+            selects,
+            checkpoint,
+            |_, page| {
+                let held = page.source.as_str();
+                if !sources.contains_key(held) {
+                    if sources.len() == limit {
+                        stopped = Err(Error::new(
+                            "RESOURCE_LIMIT",
+                            format!("the segment store holds more than {limit} sources"),
+                        ));
+                        return ControlFlow::Break(());
+                    }
+                    sources.insert(held.to_owned(), SourceCounts::default());
                 }
-                sources.insert(held.to_owned(), SourceCounts::default());
-            }
-            if let Some(counts) = sources.get_mut(held) {
-                counts.records += page.record_count();
-                counts.bytes += page.bytes().len() as u64;
-            }
-            ControlFlow::Continue(())
-        })?;
+                if let Some(counts) = sources.get_mut(held) {
+                    counts.records += page.record_count();
+                    counts.bytes += page.bytes().len() as u64;
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
         stopped.map(|()| sources)
+    }
+
+    /// Wait until no other count reads the segments. `checkpoint` runs before each try.
+    fn counting_turn(
+        &self,
+        checkpoint: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<MutexGuard<'_, ()>, Error> {
+        loop {
+            checkpoint()?;
+            match self.counting.try_lock() {
+                Ok(guard) => return Ok(guard),
+                // The lock guards no data, so a panicked count leaves nothing inconsistent.
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => thread::sleep(COUNT_WAIT),
+            }
+        }
+    }
+
+    /// The records of each source received within `received`, over the local and the archived
+    /// segments, each segment once. `source` selects one source when it is given.
+    ///
+    /// Only the rows of a segment are used and no page is decoded. A segment that cannot be read is
+    /// named and does not end the listing. The counts take turns as in
+    /// [`SegmentStore::count_sources`].
+    ///
+    /// # Errors
+    /// Fails with `RESOURCE_LIMIT` when more than `limit` sources are found, with the error of
+    /// `checkpoint`, and when the segments cannot be listed.
+    pub(crate) fn list_sources(
+        &self,
+        source: Option<&str>,
+        received: &Range<u64>,
+        limit: usize,
+        mut checkpoint: impl FnMut() -> Result<(), Error>,
+    ) -> Result<SourceListing, Error> {
+        let _reading = self.counting_turn(&mut checkpoint)?;
+        let window = Window {
+            received: Some(received),
+            events: None,
+        };
+        let access = self.archive_access();
+        let Selection { segments, coverage } =
+            self.selected(None, window, &access, &mut checkpoint)?;
+        let visited: Vec<_> = segments.iter().map(|(sequence, _)| *sequence).collect();
+        // A catalogued segment that is in neither place, or in an archive that does not answer.
+        let mut inaccessible = self.rollset.away(&visited, received);
+        let mut sources = BTreeMap::<String, SourceSpan>::new();
+        for (sequence, length) in segments {
+            checkpoint()?;
+            let archive = || access.clone();
+            let read = self.with_held(sequence, length, true, archive, |envelopes, _| {
+                let mut found = BTreeMap::<&str, SourceSpan>::new();
+                for envelope in envelopes {
+                    let held = envelope.source.as_str();
+                    let at = envelope.received_ms.0;
+                    if received.contains(&at) && source.is_none_or(|source| source == held) {
+                        found
+                            .entry(held)
+                            .and_modify(|span| span.add(envelope.records, at, at))
+                            .or_insert(SourceSpan {
+                                records: envelope.records,
+                                first_ms: at,
+                                last_ms: at,
+                            });
+                    }
+                }
+                for (held, span) in found {
+                    if let Some(total) = sources.get_mut(held) {
+                        total.add(span.records, span.first_ms, span.last_ms);
+                    } else if sources.len() == limit {
+                        return Err(Error::new(
+                            "RESOURCE_LIMIT",
+                            format!("more than {limit} sources have records in this interval"),
+                        ));
+                    } else {
+                        sources.insert(held.to_owned(), span);
+                    }
+                }
+                Ok(())
+            });
+            match read {
+                Ok(Some(counted)) => counted?,
+                Ok(None) => inaccessible.push(sequence),
+                Err(error) => {
+                    tracing::warn!(%sequence, %error, "a source listing could not read a segment");
+                    inaccessible.push(sequence);
+                }
+            }
+        }
+        inaccessible.sort_unstable();
+        Ok(SourceListing {
+            sources,
+            inaccessible,
+            coverage,
+        })
     }
 
     /// The counters now.

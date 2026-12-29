@@ -241,6 +241,11 @@ impl Operation {
                 "sources_list" => {
                     let mut query = sparrow_core::SourceRead::default();
                     query.selector.source = fields.optional("source")?;
+                    let from: Option<String> = fields.optional("received_from")?;
+                    let before: Option<String> = fields.optional("received_before")?;
+                    query.selector.received =
+                        super::sources::interval(from.as_deref(), before.as_deref())
+                            .map_err(|error| DecodeError::custom(error.to_string()))?;
                     query.cursor = fields.optional("cursor")?;
                     query.page_size = fields
                         .raw("page_size")?

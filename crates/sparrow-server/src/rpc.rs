@@ -69,6 +69,23 @@ fn encode_receipt_failures(
     }
 }
 
+fn encode_segment_store(
+    mut out: wire::segment_store_status::Builder<'_>,
+    held: &sparrow_core::HeldBytes,
+    stats: &sparrow_core::StoreStats,
+) {
+    out.set_closed_bytes(held.closed);
+    out.set_closed_segments(held.closed_segments);
+    out.set_open_bytes(held.open);
+    out.set_unarchived_bytes(held.unarchived);
+    out.set_unarchived_segments(held.unarchived_segments);
+    out.set_oldest_received_at(held.oldest_received_ms.unwrap_or(0));
+    out.set_oldest_unarchived_at(held.oldest_unarchived_ms.unwrap_or(0));
+    out.set_keep_bytes(held.keep);
+    out.set_budget_bytes(held.budget);
+    out.set_refused_pressure(stats.refused_pressure);
+}
+
 fn encode_durability(
     mut state: wire::durability_status::Builder<'_>,
     durability: &sparrow_core::DurabilityStatus,
@@ -1209,6 +1226,15 @@ fn sources_page(
     page: &sparrow_core::SourceReadPage,
 ) -> capnp::Result<()> {
     catalog_receipt(out.reborrow().init_receipt(), page);
+    if let Some(gaps) = &page.body.gaps {
+        let mut target = out.reborrow().init_gaps();
+        target.set_inaccessible_total(gaps.inaccessible_total);
+        target.set_unread_before(gaps.unread_before_ms);
+        let mut names = target.init_inaccessible(gaps.inaccessible.len() as u32);
+        for (index, name) in gaps.inaccessible.iter().enumerate() {
+            names.set(index as u32, name);
+        }
+    }
     let mut rows = out.init_rows(page.body.sources.len() as u32);
     for (index, summary) in page.body.sources.iter().enumerate() {
         let mut row = rows.reborrow().get(index as u32);
@@ -1217,9 +1243,16 @@ fn sources_page(
         row.set_complete_artifacts(summary.complete_artifacts as u64);
         row.set_fragment_parents(summary.fragment_parents as u64);
         row.set_retained_records(summary.retained_records as u64);
-        row.reborrow()
-            .init_retained_payload_bytes()
-            .set_known(summary.retained_payload_bytes);
+        let mut payload = row.reborrow().init_retained_payload_bytes();
+        match summary.received {
+            Some((first, last)) => {
+                payload.set_unknown(());
+                let mut held = row.reborrow().init_received();
+                held.reborrow().init_from().set_unix_millis(first);
+                held.init_before().set_unix_millis(last.saturating_add(1));
+            }
+            None => payload.set_known(summary.retained_payload_bytes),
+        }
         row.set_continuity_unknown(summary.continuity_unknown);
         sparrow_client::encode_optional(
             row.reborrow().init_time_profile_id(),
@@ -4001,9 +4034,12 @@ impl wire::sparrow::Server for Rpc {
                     out.set_count(count);
                 }
                 if let Some(segments) = self.store.segment_store() {
-                    encode_receipt_failures(
-                        out.reborrow().init_receipt_failures(),
-                        &segments.stats(),
+                    let stats = segments.stats();
+                    encode_receipt_failures(out.reborrow().init_receipt_failures(), &stats);
+                    encode_segment_store(
+                        out.reborrow().init_segment_store(),
+                        &segments.held_bytes(),
+                        &stats,
                     );
                 }
                 match &self.ingest_socket {
@@ -4525,6 +4561,16 @@ impl wire::sparrow::Server for Rpc {
         let query = sparrow_core::SourceRead {
             selector: sparrow_core::SourceSelector {
                 source: optional(input.get_source()?)?,
+                received: input
+                    .has_received()
+                    .then(|| {
+                        let window = input.get_received()?;
+                        Ok::<_, capnp::Error>((
+                            window.get_from()?.get_unix_millis(),
+                            window.get_before()?.get_unix_millis(),
+                        ))
+                    })
+                    .transpose()?,
             },
             cursor: optional(input.get_cursor()?)?,
             page_size: input.get_page_size() as usize,
@@ -5696,7 +5742,8 @@ mod tests {
         let wire::result::Ok(status) = result.which().unwrap() else {
             panic!("status was refused");
         };
-        let failures = status.unwrap().get_receipt_failures().unwrap();
+        let status = status.unwrap();
+        let failures = status.get_receipt_failures().unwrap();
         assert_eq!(failures.get_unrecorded(), 1);
         assert_eq!(
             failures.get_last_segment().unwrap().to_str().unwrap(),
@@ -5706,6 +5753,42 @@ mod tests {
             failures.get_last_cause().unwrap().to_str().unwrap(),
             "no_sidecar"
         );
+        let held = status.get_segment_store().unwrap();
+        let length = |sequence| {
+            let path = segments.path().join(format!("{sequence:020}.gts"));
+            std::fs::metadata(path).unwrap().len()
+        };
+        assert_eq!(held.get_closed_segments(), 1);
+        assert_eq!(held.get_closed_bytes(), length(ahead));
+        assert_eq!(held.get_open_bytes(), length(ahead + 1));
+        assert_eq!(held.get_unarchived_bytes(), held.get_closed_bytes());
+        assert_eq!(held.get_unarchived_segments(), 1);
+        assert_eq!(held.get_oldest_unarchived_at(), ahead);
+        assert!(held.get_oldest_received_at() > 0);
+        assert!(held.get_keep_bytes() < held.get_budget_bytes());
+        assert_eq!(held.get_refused_pressure(), 0);
+
+        // A listing of the first record's instant counts that record and not the second one.
+        let mut listing = client.sources_list_request();
+        let mut query = listing.get().init_query();
+        query.set_store_id(status.get_store_id().unwrap());
+        query.set_schema_version(sparrow_client::SCHEMA_VERSION);
+        let mut window = query.init_received();
+        window.reborrow().init_from().set_unix_millis(ahead);
+        window.init_before().set_unix_millis(ahead + 1);
+        let response = listing.send().promise.await.unwrap();
+        let result = response.get().unwrap().get_result().unwrap();
+        let wire::result::Ok(page) = result.which().unwrap() else {
+            panic!("the listing was refused");
+        };
+        let page = page.unwrap();
+        assert_eq!(page.get_gaps().unwrap().get_inaccessible_total(), 0);
+        let rows = page.get_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.get(0).get_retained_records(), 1);
+        let received = rows.get(0).get_received().unwrap();
+        assert_eq!(received.get_from().unwrap().get_unix_millis(), ahead);
+        assert_eq!(received.get_before().unwrap().get_unix_millis(), ahead + 1);
     }
 
     /// Watch list remains available under saturation and refuses fresh private requests

@@ -116,6 +116,9 @@ pub struct StoreStats {
     /// Requests refused with a retryable `RESOURCE_LIMIT` because the queue
     /// stayed full for the whole admission wait. None of their records is stored.
     pub refused_overloaded: u64,
+    /// Requests refused with a retryable error because free space is under the floor or the byte
+    /// budget has no room for them. None of their records is stored.
+    pub refused_pressure: u64,
     /// Segments failed by a write or an encoding.
     pub failed_writes: u64,
     /// Segments whose close report names a sync failure or covers fewer records

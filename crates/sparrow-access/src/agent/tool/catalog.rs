@@ -68,7 +68,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "sources_list",
-        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, and on a segment store, whose counts come from a scan of every segment, a page may have no rows and a build object (read and total catalog entries): the capture is still being built, answer_certainty is incomplete, and next_cursor resumes it.",
+        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, and on a segment store, whose counts come from a scan of every segment, a page may have no rows and a build object (read and total catalog entries): the capture is still being built, answer_certainty is incomplete, and next_cursor resumes it. With received_from and received_before, given together, a segment store lists only the sources with records received in that interval, local or archived: retained_records counts those records, received is the interval they cover, retained_payload_bytes is null, and gaps names the segments that could not be read.",
     ),
     (
         "artifacts_list",
@@ -361,12 +361,7 @@ pub(crate) fn definitions_for(allowed: impl Fn(&str) -> bool) -> Value {
                 .with("store_id", string())
                 .with("page_size", integer(1000))
                 .with("scan_budget", integer(100000));
-            let fields: &[&str] = if *name == "artifacts_list" {
-                &["source", "received_from", "received_before", "cursor"]
-            } else {
-                &["source", "cursor"]
-            };
-            for &field in fields {
+            for field in ["source", "received_from", "received_before", "cursor"] {
                 properties = properties.with(
                     field,
                     Object::new().with("type", Value::array(["string", "null"])),

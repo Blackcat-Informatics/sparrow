@@ -307,6 +307,10 @@ impl Session {
                 Ok(store_id) => store_id,
                 Err(error) => return self.finish(Err(error.into()), &[]).await,
             };
+            let catalogue = config.data_dir.join(crate::segment_archive::CATALOGUE);
+            if let Err(error) = segments.keep_catalogue(catalogue) {
+                tracing::debug!(%error, "the segment store keeps its catalogue from an earlier start");
+            }
             let worker = crate::segment_archive::Worker::start(
                 Arc::clone(segments),
                 archive.dir.clone(),

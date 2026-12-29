@@ -37,7 +37,7 @@ segment_store_path = "/mnt/xfs-2/sparrow/store-live/segments"
 # The store's own bytes; other programs share the disk, which min_free_bytes guards (default
 # 4 GiB): below it the daemon refuses writes (keeping connections and reads) instead of failing a write.
 # The journal warns under twice min_free_bytes; see docs/deployment.md, "Storage warnings".
-disk_budget = 53687091200
+disk_budget = 50000000000
 maintenance_reserve = 67108864
 min_free_bytes = 4294967296
 

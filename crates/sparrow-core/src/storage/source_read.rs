@@ -14,6 +14,9 @@ use std::{collections::BTreeMap, time::Instant};
 pub struct SourceSelector {
     /// The same exact key accepted by ingestion and source scope filters.
     pub source: Option<String>,
+    /// List only the sources with segment records received in this half-open interval of Unix
+    /// milliseconds. It needs a segment store.
+    pub received: Option<(u64, u64)>,
 }
 impl catalog_lease::Selector for SourceSelector {
     fn capacity(&self) -> usize {
@@ -92,7 +95,8 @@ pub struct SourceSummary {
     /// Exact number of records retained: database entries present and not evicted, and the
     /// records of the segment store where one is open.
     pub retained_records: usize,
-    /// Logical payload bytes of complete artifacts and readable retained fragments.
+    /// Logical payload bytes of complete artifacts and readable retained fragments. A listing of a
+    /// receipt interval reads no payload and leaves this zero.
     pub retained_payload_bytes: u64,
     /// Declared immutable time mapping, or explicit absence.
     pub time_profile_id: Option<String>,
@@ -106,7 +110,26 @@ pub struct SourceSummary {
     pub tail_generation_ids: Vec<String>,
     /// Configured syslog listeners, including those with no retained packets.
     pub syslog_listener_ids: Vec<String>,
+    /// In a listing of a receipt interval, the receipt times of the first and the last of the
+    /// `retained_records`, in Unix milliseconds.
+    pub received: Option<(u64, u64)>,
 }
+
+/// What a listing of a receipt interval did not read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceListingGaps {
+    /// The file names of segments that can hold records of the interval and could not be read, the
+    /// oldest first and at most [`SOURCE_LISTING_NAMES`].
+    pub inaccessible: Vec<String>,
+    /// How many such segments there are.
+    pub inaccessible_total: u64,
+    /// When it is not zero, the archive was not listed, and archived records received before this
+    /// time in Unix milliseconds can be missing without being named.
+    pub unread_before_ms: u64,
+}
+
+/// The most segments a listing names in [`SourceListingGaps::inaccessible`].
+pub const SOURCE_LISTING_NAMES: usize = 100;
 
 /// The native occurrence metadata IRI for an exact intake key.
 pub(super) fn source_iri(source: &str) -> String {
@@ -130,6 +153,7 @@ impl SourceSummary {
             watches: Vec::new(),
             tail_generation_ids: Vec::new(),
             syslog_listener_ids: Vec::new(),
+            received: None,
         }
     }
     fn capacity(&self) -> usize {
@@ -183,6 +207,8 @@ fn admit_source<'a>(
 pub struct SourcePageBody {
     /// Captured source rows, including declared mappings without retained evidence.
     pub sources: Vec<SourceSummary>,
+    /// What the listing of a receipt interval did not read; `None` without an interval.
+    pub gaps: Option<SourceListingGaps>,
 }
 impl catalog_lease::PageBody for SourcePageBody {
     const PAGE_ITEMS: usize = (catalog_lease::PAGE_BYTES - 4096) / 16384;
@@ -196,10 +222,17 @@ impl catalog_lease::PageBody for SourcePageBody {
                 .iter()
                 .map(SourceSummary::capacity)
                 .sum::<usize>()
+            + self.gaps.as_ref().map_or(0, |gaps| {
+                gaps.inaccessible
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>()
+            })
     }
     fn page(&self, start: usize, end: usize) -> Result<Self, Error> {
         Ok(Self {
             sources: self.sources[start..end].to_vec(),
+            gaps: self.gaps.clone(),
         })
     }
 }
@@ -281,6 +314,14 @@ impl Store {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
                 "source reads require an exact 1..512 byte key, page_size 1..1000 and scan_budget 1..100000",
+            ));
+        }
+        if let Some((from, before)) = query.selector.received
+            && (from >= before || self.segments.is_none())
+        {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "a source listing of a receipt interval requires a segment store and a start before its end",
             ));
         }
         cancellation.checkpoint()?;
@@ -413,6 +454,7 @@ impl Store {
                 build: Some(waiter.progress()),
                 body: SourcePageBody {
                     sources: Vec::new(),
+                    gaps: None,
                 },
             });
         };
@@ -470,14 +512,21 @@ impl Store {
         // Segment records have no database row, so their counts come from the segments. The
         // scan costs the size of the store: it runs before the snapshot is taken, which it
         // would otherwise hold open, and outside the entry budget, as the owed pass does.
-        let segment_counts = match &self.segments {
-            Some(segments) => {
-                segments.count_sources(query.selector.source.as_deref(), MAX_ITEMS, || {
-                    cancellation.checkpoint()?;
-                    worker.map_or(Ok(()), listing_build::Worker::checkpoint)
-                })?
+        let checkpoint = || {
+            cancellation.checkpoint()?;
+            worker.map_or(Ok(()), listing_build::Worker::checkpoint)
+        };
+        let wanted = query.selector.source.as_deref();
+        let (segment_counts, listing) = match (&self.segments, query.selector.received) {
+            (Some(segments), Some((from, before))) => {
+                let listing =
+                    segments.list_sources(wanted, &(from..before), MAX_ITEMS, checkpoint)?;
+                (BTreeMap::new(), Some(listing))
             }
-            None => BTreeMap::new(),
+            (Some(segments), None) => {
+                (segments.count_sources(wanted, MAX_ITEMS, checkpoint)?, None)
+            }
+            (None, _) => (BTreeMap::new(), None),
         };
         // The registries are single bounded rows; read them, and take the snapshot every
         // other row is read from, at one instant under the writer lock. The lock is then
@@ -839,6 +888,22 @@ impl Store {
             }
             probe.status()?;
         }
+        let gaps = match listing {
+            Some(listing) => {
+                rows.retain(|source, _| listing.sources.contains_key(source));
+                for (source, span) in &listing.sources {
+                    let row = admit_source(&mut rows, source, &mut capacity)?;
+                    (row.complete_artifacts, row.fragment_parents) = (0, 0);
+                    row.retained_records = usize::try_from(span.records).map_err(|_| {
+                        Error::new("STORAGE_FAILURE", "per-source count exceeds address space")
+                    })?;
+                    row.retained_payload_bytes = 0;
+                    row.received = Some((span.first_ms, span.last_ms));
+                }
+                Some(self.listing_gaps(&listing))
+            }
+            None => None,
+        };
         for row in rows.values_mut() {
             cancellation.checkpoint()?;
             row.tail_generation_ids.sort();
@@ -858,10 +923,30 @@ impl Store {
             scanned,
             body: SourcePageBody {
                 sources: rows.into_values().collect(),
+                gaps,
             },
         };
         drop(view);
         Ok(snapshot)
+    }
+
+    fn listing_gaps(&self, listing: &crate::segment::SourceListing) -> SourceListingGaps {
+        SourceListingGaps {
+            inaccessible: listing
+                .inaccessible
+                .iter()
+                .take(SOURCE_LISTING_NAMES)
+                .map(|sequence| sequence.file_name())
+                .collect(),
+            inaccessible_total: listing.inaccessible.len() as u64,
+            unread_before_ms: match &listing.coverage {
+                crate::segment::ArchiveCoverage::Read => 0,
+                crate::segment::ArchiveCoverage::NotConfigured => self.segment_floor_ms,
+                crate::segment::ArchiveCoverage::Unread { before_ms, .. } => {
+                    (*before_ms).max(self.segment_floor_ms)
+                }
+            },
+        }
     }
 }
 
@@ -873,7 +958,7 @@ mod tests {
 
     fn listing(cursor: Option<String>) -> SourceRead {
         SourceRead {
-            selector: SourceSelector { source: None },
+            selector: SourceSelector::default(),
             cursor,
             page_size: 10,
             scan_budget: 1000,

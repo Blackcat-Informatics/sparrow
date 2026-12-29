@@ -327,12 +327,12 @@ one line when it ends.
 
 The segment budget is `disk_budget` less `maintenance_reserve`. With the configuration in
 `deploy/config/server.toml.example` the first warning comes under 8 GiB of free space and the second
-over 25 GiB of segments without a copy. While writes are refused because of the free space of
+over 24.9 GB of segments without a copy. While writes are refused because of the free space of
 `data_dir`, the lines of that pause replace the first warning for it. The thresholds have no configuration key.
 
 Archived segments do not fill the budget. Retention deletes the oldest of them when less than the
 size of two full segments, 512 MiB, is free in it. Only a segment with a verified archive copy is
-deleted. When no segment has its copy, nothing can be deleted, and the daemon refuses writes with the
+deleted, and only after the pass has seen that copy at its name, length and digest again. When no segment has its copy, nothing can be deleted, and the daemon refuses writes with the
 retryable `STORAGE_PRESSURE` when the budget is full. The second warning names that case.
 
 While the archive is not mounted, a pass copies and deletes nothing, also no segment that has its

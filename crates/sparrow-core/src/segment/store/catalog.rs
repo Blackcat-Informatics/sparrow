@@ -11,10 +11,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
@@ -71,12 +68,47 @@ pub(super) type Ranges = Arc<Mutex<BTreeMap<SegmentSequence, Option<(u64, u64)>>
 /// across I/O, so a read never waits on the catalogue.
 pub(super) type Counts = Arc<Mutex<BTreeMap<SegmentSequence, u64>>>;
 
-/// The file lengths of the closed segments, summed: all of them, and those without an archive
-/// copy. Like [`Ranges`], a read never waits on the catalogue.
-#[derive(Debug, Default)]
-pub(super) struct Held {
-    pub(super) closed: AtomicU64,
-    pub(super) unarchived: AtomicU64,
+/// What the store holds, as sums. Like [`Ranges`], no holder of the lock does I/O, so a read never
+/// waits on the catalogue.
+pub(super) type Held = Mutex<Holdings>;
+
+/// The figures of [`Held`]. One lock covers them all, so a segment that closes is counted either as
+/// open or as closed in every read.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Holdings {
+    pub(super) closed: Tally,
+    /// The closed segments without an archive copy of their current length.
+    pub(super) unarchived: Tally,
+    /// The segment being written, once it holds a flush.
+    pub(super) open: Option<OpenHolding>,
+}
+
+/// A set of closed segments, summed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Tally {
+    pub(super) bytes: u64,
+    pub(super) segments: u64,
+    /// The least receipt time of a record in them.
+    pub(super) oldest_received_ms: Option<u64>,
+}
+
+impl Tally {
+    fn add(&mut self, entry: &Entry) {
+        self.bytes += entry.bytes;
+        self.segments += 1;
+        self.oldest_received_ms = [self.oldest_received_ms, entry.least_received_ms]
+            .into_iter()
+            .flatten()
+            .min();
+    }
+}
+
+/// The open segment as of its last flush.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OpenHolding {
+    pub(super) sequence: SegmentSequence,
+    pub(super) bytes: u64,
+    pub(super) first_received_ms: Option<u64>,
 }
 
 /// The closed segments of one store directory, with their state file.
@@ -287,16 +319,26 @@ impl Catalog {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
 
-    /// Publish the sums of the entries' file lengths for readers without the catalogue lock.
+    /// Publish the sums over the entries for readers without the catalogue lock. An open segment
+    /// that has an entry now is closed.
     fn publish_held(&self) {
-        let unarchived = self
-            .entries
-            .values()
-            .filter(|entry| entry.archive.is_none())
-            .map(|entry| entry.bytes)
-            .sum();
-        self.held.closed.store(self.bytes(), Ordering::Relaxed);
-        self.held.unarchived.store(unarchived, Ordering::Relaxed);
+        let (mut closed, mut unarchived) = (Tally::default(), Tally::default());
+        for entry in self.entries.values() {
+            closed.add(entry);
+            if entry
+                .archive
+                .as_ref()
+                .is_none_or(|copy| copy.bytes != entry.bytes)
+            {
+                unarchived.add(entry);
+            }
+        }
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.closed = closed;
+        held.unarchived = unarchived;
+        held.open = held
+            .open
+            .filter(|open| !self.entries.contains_key(&open.sequence));
     }
 
     /// The handle readers use to read the sums without the catalogue lock.
@@ -354,58 +396,102 @@ impl Catalog {
         self.save()
     }
 
-    /// Delete each closed segment that is expired, unpinned and archived at its
-    /// current length, whole. While the closed segments then hold more than `keep_bytes`,
-    /// delete the oldest unpinned archived segments too, expired or not. The directory is
-    /// synced after the deletions and the state is saved last, so a crash leaves at most an
-    /// entry whose file is gone, which the next load drops.
+    /// The segments retention deletes at `now_ms`, each with its archive copy: every
+    /// closed segment that is expired, unpinned and archived at its current length, and while the
+    /// closed segments then hold more than `keep_bytes`, the oldest unpinned archived segments
+    /// too, expired or not. No segment in `skip` is named or counted as room that is made.
     ///
-    /// A segment is expired when its greatest receipt time plus `retention_ms` is not
-    /// after `now_ms`. A segment with no record has no receipt time and is expired.
+    /// A segment is expired when its least receipt time plus `retention_ms` is not after `now_ms`.
+    /// A segment with no record has no receipt time and is expired.
     ///
-    /// The catalogue's highest segment is never deleted. Its sequence is the floor
-    /// that keeps sequences from being reused after a restart, so the store keeps it
-    /// until a higher segment closes.
-    ///
-    /// # Errors
-    /// Fails when a file cannot be deleted or the directory or state cannot be synced;
-    /// the deletions made before the failure stay made and the state is saved for them.
-    /// The sequences deleted before the failure are logged with it.
-    pub(super) fn retain(
-        &mut self,
+    /// The catalogue's highest segment is never named. Its sequence is the floor that keeps
+    /// sequences from being reused after a restart, so the store keeps it until a higher segment
+    /// closes.
+    pub(super) fn retirable(
+        &self,
         now_ms: u64,
         retention_ms: u64,
         keep_bytes: u64,
-    ) -> Result<Vec<SegmentSequence>, Error> {
-        let highest = self.entries.keys().next_back().copied();
-        let eligible = |sequence: &SegmentSequence, entry: &Entry| {
-            Some(*sequence) != highest && !entry.pinned && self.archived_at_length(*sequence, entry)
-        };
-        let mut candidates: Vec<SegmentSequence> = self
+        skip: &BTreeSet<SegmentSequence>,
+    ) -> Vec<(SegmentSequence, ArchiveCopy)> {
+        let free = |sequence| !skip.contains(&sequence) && self.deletable(sequence);
+        let mut candidates: Vec<(SegmentSequence, u64)> = self
             .entries
             .iter()
-            .filter(|(sequence, entry)| eligible(sequence, entry))
             .filter(|(_, entry)| expired(entry, now_ms, retention_ms))
-            .map(|(sequence, _)| *sequence)
+            .filter(|(sequence, _)| free(**sequence))
+            .map(|(sequence, entry)| (*sequence, entry.bytes))
             .collect();
-        // Size pass: while the closed segments hold more than `keep_bytes`, the oldest
-        // archived segments go too, expired or not. An unarchived segment is never a candidate.
+        // Size pass: an unarchived segment is never a candidate.
         let mut held = self.bytes();
-        for sequence in &candidates {
-            held = held.saturating_sub(self.entries.get(sequence).map_or(0, |entry| entry.bytes));
+        for (_, bytes) in &candidates {
+            held = held.saturating_sub(*bytes);
         }
         for (sequence, entry) in &self.entries {
             if held <= keep_bytes {
                 break;
             }
-            if !candidates.contains(sequence) && eligible(sequence, entry) {
-                candidates.push(*sequence);
+            if !candidates.iter().any(|(named, _)| named == sequence) && free(*sequence) {
+                candidates.push((*sequence, entry.bytes));
                 held = held.saturating_sub(entry.bytes);
             }
         }
-        let mut deleted = Vec::with_capacity(candidates.len());
+        // Every candidate is deletable, so it holds the archive mark that the pass checks.
+        candidates
+            .into_iter()
+            .filter_map(|(sequence, _)| {
+                self.entries
+                    .get(&sequence)
+                    .and_then(|entry| entry.archive.clone())
+                    .map(|copy| (sequence, copy))
+            })
+            .collect()
+    }
+
+    /// Whether `sequence` can be deleted once its archive copy has been seen: it is not the highest
+    /// segment, not pinned, and archived at its current length.
+    fn deletable(&self, sequence: SegmentSequence) -> bool {
+        self.entries.keys().next_back() != Some(&sequence)
+            && self
+                .entries
+                .get(&sequence)
+                .is_some_and(|entry| !entry.pinned && self.archived_at_length(sequence, entry))
+    }
+
+    /// Drop the archive mark of each segment in `gone`, whose copy is no longer in the archive, so
+    /// the next pass copies it again and retention keeps it until then.
+    ///
+    /// # Errors
+    /// Fails when the state cannot be saved. The marks stay dropped in memory.
+    pub(super) fn forget_archive_copies(&mut self, gone: &[SegmentSequence]) -> Result<(), Error> {
+        for sequence in gone {
+            if let Some(entry) = self.entries.get_mut(sequence) {
+                entry.archive = None;
+                self.dirty = true;
+            }
+        }
+        self.publish_held();
+        self.save()
+    }
+
+    /// Delete each segment in `seen`, whose archive copy the caller has just seen, unless it was
+    /// pinned or its mark changed since. The directory is synced after the deletions and the state
+    /// is saved last, so a crash leaves at most an entry whose file is gone, which the next load
+    /// drops.
+    ///
+    /// # Errors
+    /// Fails when a file cannot be deleted or the directory or state cannot be synced. The
+    /// deletions made before the failure stay made, and are logged with it.
+    pub(super) fn retire(
+        &mut self,
+        seen: &[SegmentSequence],
+    ) -> Result<Vec<SegmentSequence>, Error> {
+        let mut deleted = Vec::with_capacity(seen.len());
         let mut outcome = Ok(());
-        for sequence in candidates {
+        for sequence in seen.iter().copied() {
+            if !self.deletable(sequence) {
+                continue;
+            }
             match self.delete(sequence) {
                 Ok(()) => deleted.push(sequence),
                 Err(error) => {
@@ -600,8 +686,8 @@ fn valid_digest(digest: &str) -> bool {
 /// Whether an entry is expired at `now_ms` under `retention_ms`.
 fn expired(entry: &Entry, now_ms: u64, retention_ms: u64) -> bool {
     entry
-        .greatest_received_ms
-        .is_none_or(|greatest| greatest.saturating_add(retention_ms) <= now_ms)
+        .least_received_ms
+        .is_none_or(|least| least.saturating_add(retention_ms) <= now_ms)
 }
 
 /// Remove a temporary state file a crash left; the state file it would replace is

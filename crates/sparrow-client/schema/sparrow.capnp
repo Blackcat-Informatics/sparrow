@@ -95,12 +95,28 @@ struct SourceSummary {
   # Reserved: receiverWindowIds removed; ordinal 12 is not reused. Never written.
   removedReceiverWindowIds @12 :List(Text);
   retainedPayloadBytes @13 :Count;
+  # Additive: in a listing of a receipt interval, from the receipt time of the first of the
+  # `retainedRecords` to just after the last. Null in any other listing.
+  received @14 :EventInterval;
 }
 struct SourceListQuery {
   storeId @0 :Text; schemaVersion @1 :UInt32; source @2 :OptionalText;
   cursor @3 :OptionalText; pageSize @4 :UInt32 = 200; scanBudget @5 :UInt32 = 10000;
+  # Additive: list only the sources with segment records received in this half-open interval, local
+  # or archived. Null lists every source and counts the local segments.
+  received @6 :EventInterval;
 }
-struct SourceListPage { receipt @0 :CatalogReadReceipt; rows @1 :List(SourceSummary); }
+struct SourceListPage {
+  receipt @0 :CatalogReadReceipt; rows @1 :List(SourceSummary);
+  # Additive: what a listing of a receipt interval did not read. Null in any other listing.
+  gaps @2 :SourceListingGaps;
+}
+# `inaccessible` names at most 100 of the `inaccessibleTotal` segments that can hold records of the
+# interval and could not be read, the oldest first. A nonzero `unreadBefore` states that the archive
+# was not listed: records received before that time in Unix milliseconds can be missing.
+struct SourceListingGaps {
+  inaccessible @0 :List(Text); inaccessibleTotal @1 :UInt64; unreadBefore @2 :UInt64;
+}
 struct RecordRef { storeId @0 :Text; id @1 :Text; }
 struct Record {
   storeId @0 :Text; id @1 :Text; artifactId @2 :Text; source @3 :Text;
@@ -352,6 +368,10 @@ struct Status {
   # Additive: the error answers since the process started, one row for each operation, code and
   # retryable flag that occurred. A store reopen in the same process keeps them. A reader that does not know this field sees no change.
   refusals @73 :List(OperationRefusals);
+  # Additive: what the segment store holds on its own disk, against its limits, and how far the
+  # archive is behind. Null on an instance without a segment store. A reader that does not know this
+  # field sees no change.
+  segmentStore @74 :SegmentStoreStatus;
 }
 # What a store is for, fixed at creation from the `instance_role` configuration key. A sender
 # that must refuse the live store reads it from `Discovery`. `unspecified` is a store with no
@@ -1369,6 +1389,24 @@ struct TailFollowStatus { active @0 :UInt32; droppedRecords @1 :UInt64; }
 # `operation` is the method name in snake case, `code` the error code of the answer. `retryable` is the
 # flag the answer carried.
 struct OperationRefusals { operation @0 :Text; code @1 :Text; retryable @2 :Bool; count @3 :UInt64; }
+# Bytes are file lengths. A closed segment is unarchived until its verified archive copy is recorded.
+# The open segment is not part of the closed or unarchived figures. Times are receipt times in Unix
+# milliseconds, and zero when there is no such record: `oldestReceivedAt` covers every local record,
+# `oldestUnarchivedAt` the unarchived segments. `keepBytes` is what a retention pass reduces the
+# closed segments to, `budgetBytes` where writes are refused. `refusedPressure` counts the write
+# requests refused for free space or for the budget since the daemon started.
+struct SegmentStoreStatus {
+  closedBytes @0 :UInt64;
+  closedSegments @1 :UInt64;
+  openBytes @2 :UInt64;
+  unarchivedBytes @3 :UInt64;
+  unarchivedSegments @4 :UInt64;
+  oldestReceivedAt @5 :UInt64;
+  oldestUnarchivedAt @6 :UInt64;
+  keepBytes @7 :UInt64;
+  budgetBytes @8 :UInt64;
+  refusedPressure @9 :UInt64;
+}
 # `unrecorded` is an upper bound: a failed write counts each batch in it. The other fields describe
 # the latest failure and are empty or zero while the count is zero. `lastCause` is `no_sidecar`,
 # `encoding` or `write`; `lastAt` is in Unix milliseconds.

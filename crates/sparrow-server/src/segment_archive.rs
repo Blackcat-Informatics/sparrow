@@ -18,6 +18,9 @@ use std::{
     time::Duration,
 };
 
+/// The file in the data directory that holds the roll-set catalogue of the segments.
+pub const CATALOGUE: &str = "segments.rollset.gts";
+
 /// The longest a stopped worker waits before it notices the stop request.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
@@ -46,6 +49,7 @@ impl Worker {
             .spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
                     pass(&store, &dir, &store_id, &status);
+                    catalogue(&store);
                     let mut waited = Duration::ZERO;
                     while waited < every && !flag.load(Ordering::Relaxed) {
                         let step = STOP_POLL.min(every - waited);
@@ -87,6 +91,23 @@ fn now_ms() -> Option<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+}
+
+/// Bring the catalogue up to the segments. It is derived, and reads open what it does not list, so a
+/// failure is logged and the next cycle goes on.
+fn catalogue(store: &SegmentStore) {
+    match store.catalogue_pass() {
+        Ok(outcome) if outcome == Default::default() => {}
+        Ok(outcome) => tracing::info!(
+            added = outcome.added,
+            confirmed = outcome.confirmed,
+            changed = outcome.changed,
+            behind = outcome.behind,
+            unread = outcome.unread,
+            "segment catalogue pass finished"
+        ),
+        Err(error) => tracing::warn!(%error, "segment catalogue pass failed"),
+    }
 }
 
 /// One pass, which the worker runs each cycle and a proof run may call directly: refuse on an

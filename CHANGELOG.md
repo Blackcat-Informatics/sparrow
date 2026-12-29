@@ -5,6 +5,31 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Status.segmentStore` reports what the segment store holds on its own disk against its limits: closed,
+  open and unarchived bytes, the oldest receipt time, the oldest one without an archive copy, and the writes
+  refused for space. Status read no figure for the lag of the archive.
+- A roll-set catalogue of the closed segments, `segments.rollset.gts` in the data directory. A search by
+  source time leaves out the segments it shows to hold nothing for it. It is derived: a
+  damaged or missing one is written again, and an earlier daemon does not read it.
+- `sourcesList` takes a receipt interval on a segment store: `sources --received-from --received-before`
+  counts the records of each source in it, over local and archived segments, and names the segments it
+  could not read.
+
+### Changed
+
+- Retention looks for the archive copy of a segment, by name, length and digest, before it deletes the local
+  file. A segment whose copy is gone stays and is copied again. One whose copy differs from the verified
+  copy stays and is reported as a conflict, and one whose copy cannot be read stays and is reported as a
+  failure. It trusted the record of the copy.
+- A segment expires when its oldest record does. It expired with its newest one, so a record could stay
+  on the local disk for longer than the retention, by up to the time its segment was open.
+- The example configuration has a `disk_budget` of 50,000,000,000 bytes. An installed
+  `server.toml` keeps its own value.
+
 ## 0.6.0 - 2026-12-28
 
 ### Added

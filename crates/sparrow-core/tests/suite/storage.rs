@@ -13560,6 +13560,7 @@ fn source_discovery_freezes_bounded_syslog_bindings_without_inventing_continuity
     );
     query.selector = SourceSelector {
         source: Some("a".into()),
+        ..Default::default()
     };
     query.page_size = 100;
     let exact = store
@@ -13754,6 +13755,7 @@ fn source_discovery_captures_empty_active_and_terminal_generations_without_retai
     let selected = SourceRead {
         selector: SourceSelector {
             source: Some("z".into()),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -13909,6 +13911,7 @@ fn source_discovery_counts_occurrences_mappings_and_idle_watch_bindings_in_one_c
     let selected = SourceRead {
         selector: SourceSelector {
             source: Some("declared".into()),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -22086,6 +22089,7 @@ fn listed_counts(store: &Store, source: &str, now: u64) -> Option<(usize, usize,
             &SourceRead {
                 selector: SourceSelector {
                     source: Some(source.into()),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -22620,6 +22624,7 @@ fn negative_or_missing_source_counter_is_a_storage_failure() {
                 &sparrow_core::SourceRead {
                     selector: sparrow_core::SourceSelector {
                         source: Some("counted".into()),
+                        ..Default::default()
                     },
                     ..Default::default()
                 },

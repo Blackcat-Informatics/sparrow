@@ -314,6 +314,39 @@ pub(super) fn check(bytes: &[u8], sequence: SegmentSequence) -> Result<Checked, 
     })
 }
 
+/// What the rows of a closed segment say about it as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Summary {
+    /// The identifier of the last frame, to which every frame of the segment is linked.
+    pub(super) head: Digest,
+    /// The records of all pages.
+    pub(super) records: u64,
+    /// The least and greatest receipt time in Unix milliseconds.
+    pub(super) received_ms: (u64, u64),
+    /// The least and greatest source time in Unix milliseconds, when every record has one.
+    pub(super) event_ms: Option<(u64, u64)>,
+}
+
+/// Summarize the closed segment in `bytes` from its rows, decoding no page. `None` when the file
+/// is not one whole, committed segment of the writer with at least one record.
+pub(super) fn summary(bytes: &[u8], sequence: SegmentSequence) -> Option<Summary> {
+    let stored = stored(bytes).filter(|stored| stored.committed)?;
+    let envelopes = envelopes_of(&stored.rdf, sequence).ok()?;
+    let widen = |one: (u64, u64), other: (u64, u64)| (one.0.min(other.0), one.1.max(other.1));
+    Some(Summary {
+        head: stored.head,
+        records: envelopes.iter().map(|page| page.records).sum(),
+        received_ms: envelopes
+            .iter()
+            .map(|page| page.received_ms)
+            .reduce(widen)?,
+        event_ms: envelopes
+            .iter()
+            .map(Envelope::all_event_ms)
+            .reduce(|one, other| Some(widen(one?, other?)))?,
+    })
+}
+
 /// Whether [`check`] checks `bytes` page by page, without the whole read.
 #[cfg(test)]
 pub(super) fn is_paged(bytes: &[u8]) -> bool {
@@ -480,6 +513,10 @@ struct Stored<'a> {
     rdf: RdfFold,
     blobs: HashMap<Digest, Vec<(Range<usize>, FrameEnvelope<'a>)>>,
     registry: std::num::NonZeroU64,
+    /// The identifier of the last frame.
+    head: Digest,
+    /// Whether a commit covers every row and page.
+    committed: bool,
 }
 
 /// Walk the frames of `body`, or return `None` at the first thing that is not a verified frame
@@ -501,6 +538,7 @@ fn stored(body: &[u8]) -> Option<Stored<'_>> {
     let values = ValueStore::default();
     let mut rdf = RdfFold::default();
     let mut blobs = HashMap::<Digest, Vec<(Range<usize>, FrameEnvelope<'_>)>>::new();
+    let mut committed = false;
     let mut rest = body.get(opener.bytes().len()..)?;
     while !rest.is_empty() {
         let at = body.len() - rest.len();
@@ -530,6 +568,7 @@ fn stored(body: &[u8]) -> Option<Stored<'_>> {
         {
             return None;
         }
+        committed = kind == FrameType::Commit || (committed && kind == FrameType::Parity);
         match kind {
             FrameType::Terms => {
                 let decoded = verifier.decode_terms(&checked, &mut formed)?.ok()?;
@@ -561,6 +600,8 @@ fn stored(body: &[u8]) -> Option<Stored<'_>> {
         rdf,
         blobs,
         registry,
+        head: *verifier.head(),
+        committed,
     })
 }
 
