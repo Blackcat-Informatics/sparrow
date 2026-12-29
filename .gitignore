@@ -8,3 +8,5 @@
 /.config/wt.toml
 /config/development.toml
 __pycache__/
+/.agents/skills/raf-discovery/
+/.claude/skills/raf-discovery/

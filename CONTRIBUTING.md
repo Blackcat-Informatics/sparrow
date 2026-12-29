@@ -127,6 +127,26 @@ with `cargo-raf-census dump-ledger --format turtle`. Commit the re-sealed
 ledger with the helper.
 [RAF ledger reference](https://github.com/Blackcat-Informatics/rust-agentic-foundations/blob/v0.10.1/docs/capabilities/census-ledger.md)
 
+### Dependency guidance
+
+`raf-skills.ttl` records the dependency skills that this repository approves and where they are
+installed. It approves none: no direct dependency in `Cargo.lock` ships a skill that Census finds.
+A sync installs the `raf-discovery` skill only, under `.agents/skills` and `.claude/skills`. Git
+ignores both copies.
+
+The command needs Census 0.12.0. `make install-census` installs the older version that the gate
+requires, so keep 0.12.0 in a directory of its own and name it by its path:
+
+```sh
+cargo install --locked --version '=0.12.0' --root "$HOME/.local/raf-census" cargo-raf-census
+RAF_CENSUS="$HOME/.local/raf-census/bin/cargo-raf-census"
+"$RAF_CENSUS" discovery-skills --file PATH --task "goal"
+"$RAF_CENSUS" discovery-skills --sync
+```
+
+After a change to `Cargo.lock`, run the discovery without a file. Open each skill it names by its
+digest and review it before adding the digest to `raf-skills.ttl`.
+
 ### Commit hooks
 
 Run `make install-hooks` once in each checkout. It uses Git 2.54's additive
