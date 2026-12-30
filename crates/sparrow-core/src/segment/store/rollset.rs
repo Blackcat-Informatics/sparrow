@@ -54,7 +54,7 @@ struct Member {
     ordinal: u64,
     /// The least and greatest receipt time, in Unix milliseconds.
     received: Bounds,
-    /// The records the segment held when it was catalogued.
+    /// The records of the segment file that was catalogued, as its entry counts them.
     records: u64,
     /// The least and greatest source time, in Unix milliseconds, when every record has one.
     events: Option<Bounds>,
@@ -103,11 +103,14 @@ struct Author {
     left_out: BTreeSet<SegmentSequence>,
 }
 
-/// How a read of a segment that is about to start can be left out.
+/// How a read of a segment that is about to start can be left out, and what a read must find.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Window<'a> {
     pub(super) received: Option<&'a Range<u64>>,
     pub(super) events: Option<&'a Range<u64>>,
+    /// The segments that the read must find within its span, with the least records of each. A read
+    /// that finds less fails before it visits a record of the segment.
+    pub(super) published: Option<&'a BTreeMap<SegmentSequence, u64>>,
 }
 
 impl RollSet {
@@ -174,6 +177,14 @@ impl RollSet {
             .collect()
     }
 
+    /// The records of each catalogued segment from `from` on.
+    pub(super) fn records_from(&self, from: SegmentSequence) -> BTreeMap<SegmentSequence, u64> {
+        self.lock()
+            .range(from..)
+            .map(|(sequence, member)| (*sequence, member.records))
+            .collect()
+    }
+
     fn member(&self, sequence: SegmentSequence) -> Option<Member> {
         self.lock().get(&sequence).copied()
     }
@@ -197,26 +208,32 @@ fn apart(held: Bounds, wanted: &Range<u64>) -> bool {
 
 impl SegmentStore {
     /// Keep the roll-set catalogue of the closed segments in the file `path`, outside the segment
-    /// directory, and read it now, so reads know what it lists before the first
-    /// [`SegmentStore::catalogue_pass`]. A missing file, or one that is not a whole catalogue, is
-    /// started empty. A file that cannot be read or started is logged, and the next pass tries it
-    /// again.
+    /// directory, and read the entries it has. Call this before the first read of the store, so that
+    /// a listed segment that was lost while the store was closed is known to be missing. A missing
+    /// file, or one that is not a whole catalogue, is started empty, and
+    /// [`SegmentStore::catalogue_pass`] fills it. This reads no segment.
+    ///
+    /// The file is derived, so one that cannot be read or started is no error: it is logged, the
+    /// store has no entries, and the next pass tries it again.
     ///
     /// # Errors
     /// Fails with `INVALID_ARGUMENT` when the store has a catalogue already.
     pub fn keep_catalogue(&self, path: PathBuf) -> Result<(), Error> {
-        self.rollset
-            .path
-            .set(path.clone())
-            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))?;
+        // Taken before the path is set, so no pass reads the file at the same time.
         let mut author = self
             .rollset
             .author
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.rollset
+            .path
+            .set(path.clone())
+            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))?;
         match self.open_catalogue(&path) {
             Ok(writer) => author.writer = Some(writer),
-            Err(error) => tracing::warn!(%error, "the segment catalogue was not loaded"),
+            Err(error) => {
+                tracing::warn!(%error, "the segment catalogue was not loaded; until a pass loads it, segments that only it lists are not known to be missing");
+            }
         }
         Ok(())
     }
@@ -540,11 +557,6 @@ fn resumed(
     String,
 > {
     let catalogue = read(bytes)?;
-    let counts: BTreeMap<u64, u64> = catalogue
-        .members()
-        .iter()
-        .map(|member| (member.ordinal, member.entry_count))
-        .collect();
     let mut members = BTreeMap::new();
     for times in catalogue
         .member_times(RECEIVED, Some(EVENTS))
@@ -565,9 +577,7 @@ fn resumed(
                 ordinal: times.member.ordinal,
                 received: times.receipt,
                 events: times.events,
-                records: *counts
-                    .get(&times.member.ordinal)
-                    .ok_or_else(|| format!("entry {} has no count", times.member.ordinal))?,
+                records: times.member.entry_count,
                 checked: None,
             },
         );

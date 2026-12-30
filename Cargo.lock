@@ -1259,6 +1259,7 @@ name = "sparrow-access"
 version = "0.3.0"
 dependencies = [
  "capnp",
+ "capnp-rpc",
  "futures",
  "http-body-util",
  "hyper",

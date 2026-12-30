@@ -492,6 +492,9 @@ pub struct SegmentStore {
     catalog: Arc<Mutex<Catalog>>,
     ranges: catalog::Ranges,
     counts: catalog::Counts,
+    /// The newest segment at open and the end of the records that its file then held. `counts` keeps
+    /// the published count when that is more.
+    recovered: Option<Position>,
     held: Arc<catalog::Held>,
     /// Held by the one [`SegmentStore::count_sources`] that reads the segments.
     counting: Mutex<()>,
@@ -687,6 +690,7 @@ impl SegmentStore {
             catalog,
             ranges,
             counts,
+            recovered: recovered.map(|(sequence, (_, records))| (sequence, Ordinal::new(records))),
             held,
             counting: Mutex::new(()),
             opened: Opened::default(),
@@ -1110,7 +1114,7 @@ impl SegmentStore {
                 if away {
                     return Err(error);
                 }
-                tracing::warn!(%sequence, %error, "a segment is damaged; the read goes on without it");
+                tracing::warn!(%sequence, %error, "a segment is damaged and could not be read");
                 Ok(SegmentAnswer::Failed(error.message))
             }
         }
@@ -1136,7 +1140,7 @@ impl SegmentStore {
             None,
             Window {
                 received: Some(&received),
-                events: None,
+                ..Window::default()
             },
             &ArchiveAccess::NotConfigured,
             |_| true,
@@ -1219,14 +1223,57 @@ impl SegmentStore {
         archive: &ArchiveAccess,
         selects: impl Fn(&str) -> bool,
         checkpoint: impl FnMut() -> Result<(), Error>,
+        visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
+    ) -> Result<Scanned, Error> {
+        let window = Window {
+            received: Some(received),
+            events,
+            published: None,
+        };
+        self.scan_records(span, window, archive, selects, checkpoint, visit)
+    }
+
+    /// As [`SegmentStore::scan_located`] over all times, for a caller that must not pass over a
+    /// record. `published` has the segments that the scan must find in `span`, with the least
+    /// records of each, whatever their source is.
+    ///
+    /// # Errors
+    /// As [`SegmentStore::scan_located`], and `STORAGE_FAILURE` when a segment of `published` is
+    /// neither local nor in the archive, holds fewer records, or cannot be read or parsed. No record
+    /// after such damage is visited. An archived copy that ends without a commit and has no
+    /// published count is not known to have lost a record: it is read and named in
+    /// [`Scanned::damaged`].
+    pub(crate) fn scan_published(
+        &self,
+        span: &Range<Position>,
+        published: &BTreeMap<SegmentSequence, u64>,
+        selects: impl Fn(&str) -> bool,
+        checkpoint: impl FnMut() -> Result<(), Error>,
+        visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
+    ) -> Result<Scanned, Error> {
+        let window = Window {
+            // Set, so that the rows of a segment are kept for the next batch.
+            received: Some(&(0..u64::MAX)),
+            events: None,
+            published: Some(published),
+        };
+        let archive = self.archive_access();
+        self.scan_records(Some(span), window, &archive, selects, checkpoint, visit)
+    }
+
+    /// Visit the records of the pages that [`SegmentStore::scan_pages`] visits, those in `span`.
+    fn scan_records(
+        &self,
+        span: Option<&Range<Position>>,
+        window: Window<'_>,
+        archive: &ArchiveAccess,
+        selects: impl Fn(&str) -> bool,
+        checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
     ) -> Result<Scanned, Error> {
         self.scan_pages(
             span,
-            Window {
-                received: Some(received),
-                events,
-            },
+            window,
             archive,
             selects,
             checkpoint,
@@ -1415,6 +1462,9 @@ impl SegmentStore {
     /// closed segment that `window` cannot select from is not read. Damage in the
     /// bytes of a page that is not visited need not be reported.
     ///
+    /// A segment that cannot be read in full is named in [`Scanned::damaged`], and the scan goes on.
+    /// With the published records of `window`, damage ends the scan with an error instead.
+    ///
     /// `checkpoint` runs before each segment is read and before each page, visited or not; its
     /// error ends the scan and is returned.
     fn scan_pages(
@@ -1427,6 +1477,8 @@ impl SegmentStore {
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
     ) -> Result<Scanned, Error> {
         let received = window.received;
+        // A read that must find every published record ends at damage and does not go on past it.
+        let strict = window.published.is_some();
         let resume = span.map(|span| span.start);
         let Selection { segments, coverage } =
             self.selected(resume, window, archive, &mut checkpoint)?;
@@ -1436,6 +1488,9 @@ impl SegmentStore {
             coverage,
             archived: archived.map(|listed| listed.sequence),
         };
+        if let (Some(published), Some(span)) = (window.published, span) {
+            self.all_listed(published, span, &segments, archive)?;
+        }
         for listed in segments {
             let sequence = listed.sequence;
             if span.is_some_and(|span| (sequence, Ordinal::new(0)) >= span.end) {
@@ -1451,7 +1506,16 @@ impl SegmentStore {
             // A count of all sources reads every segment, and would only displace the rows that
             // the next answer of a search needs.
             let keep = received.is_some();
+            let least = window
+                .published
+                .and_then(|published| published.get(&sequence))
+                .copied()
+                .unwrap_or_default();
             let read = self.read_listed(listed, keep, archive, |envelopes, page_of| {
+                let records = envelopes.last().map_or(0, Envelope::end);
+                if records < least {
+                    return Err(shortened(sequence, records, least));
+                }
                 let mut broken = None;
                 for (number, envelope) in (0_u64..).zip(envelopes) {
                     checkpoint()?;
@@ -1464,6 +1528,7 @@ impl SegmentStore {
                     // The other pages of the segment are still read.
                     let page = match page_of(number, envelope.clone()) {
                         Ok(page) => page,
+                        Err(error) if strict => return Err(unparsed(sequence, &error)),
                         Err(error) => {
                             broken.get_or_insert_with(|| unparsed(sequence, &error).message);
                             continue;
@@ -1489,13 +1554,60 @@ impl SegmentStore {
                     }
                 }
                 // Without an archive, a segment that retention deletes is gone.
-                SegmentAnswer::Gone => {}
+                SegmentAnswer::Gone if !strict => {}
+                SegmentAnswer::Gone => return Err(lost(sequence)),
+                SegmentAnswer::Failed(reason) if strict => {
+                    return Err(Error::new("STORAGE_FAILURE", reason));
+                }
                 SegmentAnswer::Failed(reason) => scanned
                     .damaged
                     .push(listed.damaged(SegmentFault::Failed(reason))),
             }
         }
         Ok(scanned)
+    }
+
+    /// Fail when a segment of `published` in `span` is not in `segments`, which are in order.
+    fn all_listed(
+        &self,
+        published: &BTreeMap<SegmentSequence, u64>,
+        span: &Range<Position>,
+        segments: &[Listed],
+        archive: &ArchiveAccess,
+    ) -> Result<(), Error> {
+        for sequence in published
+            .range(span.start.0..)
+            .map(|(sequence, _)| *sequence)
+        {
+            if (sequence, Ordinal::new(0)) >= span.end {
+                break;
+            }
+            if segments
+                .binary_search_by_key(&sequence, |listed| listed.sequence)
+                .is_err()
+            {
+                // An archive that cannot be read is the cause that the caller can act on.
+                self.segment_file(sequence, || archive.clone())?;
+                return Err(lost(sequence));
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of the local segments, as [`SegmentStore::end`], and the records that the store
+    /// published of each segment from `from` on, or that the catalogue names when they are more. A
+    /// segment without a record is left out.
+    pub(crate) fn published_from(
+        &self,
+        from: SegmentSequence,
+    ) -> (Option<Position>, BTreeMap<SegmentSequence, u64>) {
+        let mut published = self.rollset.records_from(from);
+        let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        for (sequence, records) in counts.range(from..).filter(|(_, records)| **records > 0) {
+            let least = published.entry(*sequence).or_default();
+            *least = (*least).max(*records);
+        }
+        (end_of(&counts), published)
     }
 
     /// The records of every segment the store holds, the open one included. It reads the
@@ -1516,11 +1628,13 @@ impl SegmentStore {
     /// this position. Every acknowledged record in a local segment is before it. The archive can
     /// hold a higher segment when the local files were moved.
     pub(crate) fn end(&self) -> Option<Position> {
-        self.counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_key_value()
-            .map(|(sequence, records)| (*sequence, Ordinal::new(*records)))
+        end_of(&self.counts.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The segment that was the newest when the store was opened, and the end of the records that its
+    /// file held after the recovery of its tail. `None` when the store had no segment.
+    pub(crate) const fn recovered_end(&self) -> Option<Position> {
+        self.recovered
     }
 
     /// Keep every count waiting until the guard is dropped.
@@ -1621,7 +1735,7 @@ impl SegmentStore {
         let _reading = self.counting_turn(&mut checkpoint)?;
         let window = Window {
             received: Some(received),
-            events: None,
+            ..Window::default()
         };
         let access = self.archive_access();
         let Selection { segments, coverage } =
@@ -1851,6 +1965,28 @@ impl Scanned {
 
 fn gone(sequence: SegmentSequence) -> String {
     format!("segment {sequence} is not local, and its archived copy is gone")
+}
+
+/// The position after the last record that `counts` has.
+fn end_of(counts: &BTreeMap<SegmentSequence, u64>) -> Option<Position> {
+    counts
+        .last_key_value()
+        .map(|(sequence, records)| (*sequence, Ordinal::new(*records)))
+}
+
+fn lost(sequence: SegmentSequence) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!("segment {sequence} is neither local nor in the archive"),
+    )
+}
+
+/// The failure of a segment that holds `records` where at least `least` were published.
+pub(crate) fn shortened(sequence: SegmentSequence, records: u64, least: u64) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!("segment {sequence} holds {records} of at least {least} records"),
+    )
 }
 
 fn unparsed(sequence: SegmentSequence, error: &SegmentError) -> Error {

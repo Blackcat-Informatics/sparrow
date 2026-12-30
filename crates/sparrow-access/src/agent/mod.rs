@@ -15,6 +15,7 @@ mod diagnostic;
 mod durability;
 mod error;
 mod explanation;
+mod follow;
 mod ingest;
 mod ingest_status;
 mod journal;
@@ -40,6 +41,7 @@ mod tail;
 mod tail_finish;
 mod watch;
 pub use error::AgentError;
+pub use follow::run_tail;
 /// Shared result type preserving typed failures across CLI and MCP.
 pub type AgentResult<T> = std::result::Result<T, AgentError>;
 type Result<T> = AgentResult<T>;
@@ -61,6 +63,7 @@ pub(super) const USAGE: &str = concat!(
     " | source-time SOURCE POINTER REPRESENTATION | source-time-define REQUEST.json | source-time-get SOURCE | diagnostic-define SOURCE MAPPINGS.json | diagnostic-get SOURCE | records [--group-by-artifact true|false] [--cursor CURSOR] [--page-size N] [--event-from RFC3339 --event-before RFC3339] [--text TEXT] [--where-file FILE] [--scan-budget N] [--received-from RFC3339 --received-before RFC3339] | context STORE_ID RECORD_ID [--before N] [--after N] | text QUERY [--cursor CURSOR] [--page-size N] | keys | values | result-next STORE_ID CURSOR | result-release STORE_ID SNAPSHOT_ID",
     " [--scope-file FILE] [--source TEXT] [--received-from RFC3339] [--received-before RFC3339] [--limit N] [--scan-budget N] [--require-complete-index true|false];",
     " values also accepts --path POINTER --kind KIND --lexical TEXT --decoded TEXT",
+    "; tail STORE_ID [--after RECORD_ID] [--source TEXT] [--host TEXT]... [--severity-floor LEVEL] [--text TEXT] [--path POINTER] [--kind KIND] [--lexical TEXT] [--decoded TEXT] [--capacity N]",
     "; administration: watch list | watch put REQUEST_ID EXPECTED_REVISION DEFINITION.toml | watch remove REQUEST_ID WATCH_ID EXPECTED_REVISION | watch handoff-prepare REQUEST_ID WATCH_ID REVISION RELATIVE_PATH INTENT.capnp [TAIL_GENERATION_ID] | watch handoff INTENT.capnp | watch handoff-status INTENT.capnp | watch retire-claim WATCH_ID CLAIM_ID REASON | watch claims [--watch WATCH --path-hex HEX] [--since RFC3339] [--until RFC3339]"
 );
 

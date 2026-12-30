@@ -119,6 +119,7 @@ impl SegmentStore {
         let window = Window {
             received: Some(&bounds.received),
             events: None,
+            published: None,
         };
         let selection = self.selected(None, window, archive, &mut || cancellation.checkpoint())?;
         let mut earlier = Walk::new(Side::Earlier, before, anchor, bounds, keep);

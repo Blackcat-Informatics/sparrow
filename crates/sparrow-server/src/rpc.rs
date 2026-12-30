@@ -3091,9 +3091,12 @@ impl wire::sparrow::Server for Rpc {
                     "the live tail needs an instance with a segment store",
                 )
             })?;
-            let filter = request.filter;
-            let matcher = self
-                .lookup(move |store, _| store.tail_matcher(filter))
+            let (filter, after) = (request.filter, request.after.clone());
+            let (matcher, resume) = self
+                .lookup(move |store, _| {
+                    let resume = after.map(|after| store.tail_resume(&after)).transpose()?;
+                    Ok((store.tail_matcher(filter)?, resume))
+                })
                 .await?;
             let callback = input.get_callback().map_err(invalid)?;
             let follow = crate::live_tail::follow(
@@ -3101,16 +3104,26 @@ impl wire::sparrow::Server for Rpc {
                 &self.tail,
                 matcher,
                 request.capacity,
+                resume.map(|resume| {
+                    let gate = crate::live_tail::ReplayGate {
+                        admission: self.admission.clone(),
+                        session: self.session.clone(),
+                    };
+                    (resume, gate)
+                }),
                 callback,
             )?;
-            Ok::<_, Error>((follow, self.store.store_id()?))
+            Ok::<_, Error>((follow, self.store.store_id()?, request.after))
         }
         .await;
         match started {
-            Ok((follow, store_id)) => {
+            Ok((follow, store_id, resumed_after)) => {
                 let mut out = results.get().init_result().init_ok();
                 out.set_store_id(&store_id);
                 out.set_follow(follow);
+                if let Some(after) = resumed_after {
+                    out.init_resumed_after().set_value(&after);
+                }
             }
             Err(error) => failure(results.get().init_result(), &error),
         }

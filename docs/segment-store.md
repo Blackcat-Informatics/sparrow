@@ -207,6 +207,11 @@ and the archive cannot be read or its directory cannot be listed. `bytesRead`, `
 `payloadLookup` have no coverage field: they fail for a segment or page that does not parse, and
 serve what a short segment holds.
 
+The replay of a [resumed live tail](interfaces.md#resume-a-live-tail) does not go on past damage, because its
+caller must not miss a record. It ends with `STORAGE_FAILURE` at a segment that is in neither place,
+cannot be read or parsed, or holds fewer records than published. A copy without a published count that
+does not end at a commit is not known to have lost a record, and the replay reads what it holds.
+
 #### Finding an identifier
 
 To find every record that carries a request or attempt identifier, search for the exact value in a
@@ -441,8 +446,12 @@ closed segment, local or archived, under the name `urn:sparrow:segment:<sequence
 | Identity | The BLAKE3 digest of the whole file and the identifier of its last frame |
 
 - The file is derived from the segments, and holds no fact that they do not. A file that is missing,
-  cut or damaged is written again from them. It can be deleted while the daemon is stopped. A daemon
-  that does not know it does not read it.
+  cut or damaged is written again from them. The daemon reads it before it serves requests, so a listed
+  segment that was lost while the daemon was stopped is known to be missing. A file that cannot be read
+  does not stop the daemon: the failure is logged as a warning, the catalogue has no entries, and each
+  cycle of the archive worker tries the file again. Until one reads it, a segment that only the
+  catalogue lists is not known to be missing. The file can be deleted while the
+  daemon is stopped. A daemon that does not know it does not read it.
 - It names no location and no pin, and no deletion depends on it. The state file is the authority for both.
 - The archive worker writes it after its copies, on its own thread. Intake never waits for it. An
   entry needs one read of the whole segment, and no page is decoded. One cycle reads at most 64 MiB of
@@ -727,7 +736,6 @@ each start of the daemon, so a zero says nothing about the segments written befo
 - It does not make a receipt wait for durability.
 - It does not gather records of quiet sources across flushes. A flush takes what is
   queued, so a quiet source costs small pages. `store_bench` reports pages per record.
-- It does not replay the live tail from a record identity.
 - It does not archive segments or verify an archive copy; the caller verifies a copy
   before it marks one. Its daemon paths are the scratch
   inline intake in section 1 and the `sequenceRead` method, which reads its segments.
