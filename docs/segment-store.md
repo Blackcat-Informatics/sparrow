@@ -98,16 +98,21 @@ identity; its `occurrence`, `sourceStart` and `sourceEnd` are unset, not observe
 segment keeps the time and not the evidence span, so zero there is not a span. A parent binding, a selection
 other than the live store, a diagnostic scope filter, `require_complete_index`, artifact
 grouping are refused with `INVALID_ARGUMENT`. The scope's limit, at most 1000,
-caps the rows; a result over it is cut at the limit, and the page's next cursor is then the
-identity of the first record over the limit. The next cursor is what states that more records
+caps the rows; a result over it is cut at the limit, and the page's next cursor then resumes at the
+first record over the limit. The next cursor is what states that more records
 match. A cut page is complete for the records it covers, so its execution is `complete` and
 its certainty is `exact` unless a gap or an unknown source time makes it incomplete. The scan
 stopped at the cut, so the qualified and eligible counts are unknown, `knownEligibleRecords`
 is the number of records visited, and the diagnostic membership is not complete. The search
 reads no scan budget, so no answer of it is `limited`. A request that repeats the scope and the query with that cursor resumes at
 that record, reads no segment below its sequence and continues the earlier answer without
-repeating or skipping a record; the cursor does not bind the query, and a cursor that is not
-a record identity is refused with `INVALID_ARGUMENT`. The text section names the match:
+repeating or skipping a record. The cursor holds the position of that record, the end of the store at
+the first page, and a digest of the scope and the query. The end is a position and not a time: a sequence
+increases also when the clock is set back, so a record accepted later is after it. The exception is a
+store whose local segment files were removed by hand: when its clock is also behind the highest archived segment,
+a new segment can sort before the end, and a later page can hold its records. The scan reads
+no segment past the end. [Interfaces](interfaces.md) states what a cursor is bound to and
+when it is refused. The text section names the match:
 profile `literal`, analyzer `byte-literal`. `bytesRead` of an artifact identity of the form
 `segment:<sequence>:<ordinal>` returns a range of that record's bytes; the range must lie
 within the record. That read, `sequenceRead` and the records of a `payloadLookup` decode the

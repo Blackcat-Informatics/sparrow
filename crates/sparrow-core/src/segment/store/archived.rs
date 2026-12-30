@@ -92,6 +92,29 @@ impl ArchiveCoverage {
 }
 
 impl SegmentStore {
+    /// Whether segment `sequence` can be read, from its local file or its copy in `archive`.
+    ///
+    /// # Errors
+    /// `STORAGE_FAILURE` when a file cannot be read, and when the segment is not local and the
+    /// archive cannot be read or its directory does not exist.
+    pub(crate) fn holds(
+        &self,
+        sequence: SegmentSequence,
+        archive: &ArchiveAccess,
+    ) -> Result<bool, Error> {
+        let found = self.segment_file(sequence, || archive.clone())?.is_some();
+        match archive {
+            ArchiveAccess::Directory(root) if !found && !root.is_dir() => Err(Error::new(
+                "STORAGE_FAILURE",
+                format!(
+                    "segment {sequence} is not local, and {} does not exist",
+                    root.display()
+                ),
+            )),
+            _ => Ok(found),
+        }
+    }
+
     /// Read the segments that retention deletes from their copies in `dir`. `check` runs at the
     /// start of each read that needs the archive, and its error is the reason the archive is
     /// reported as unread.

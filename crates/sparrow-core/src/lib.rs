@@ -26,7 +26,7 @@ pub use segment::{
     CompactError, CompactionBudget, CutBack, Delivery, EndsFault, FramingFault, HeldBytes, Lookup,
     NO_SOURCE_TIME_NS, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood,
     Ordinal, PageFault, ReceiptAttempt, ReceiptEntry, ReceiptFailure, ReceiptFailureCause,
-    ReceiptKey, ReceiptMatch, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES,
+    ReceiptKey, ReceiptMatch, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES, Scanned,
     SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState,
     SegmentError, SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentRecovery,
     SegmentSequence, SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender,

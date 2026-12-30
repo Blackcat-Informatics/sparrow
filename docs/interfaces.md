@@ -3708,7 +3708,16 @@ part, and the receipt's certainty and the event coverage report the answer as in
 The agent's `records_search` output (CLI and MCP) renders it as `archive_coverage` with
 `origin`, `floor` and `gap` (`null`, or `from` and `before`); the database route renders `null`.
 A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
-repeats the query with that value as the cursor. A caller learns that more records match from
+repeats the query with that value as the cursor. The cursor is opaque. It is bound to the scope and
+the query, and the page size and the scan budget can change between pages. It is also bound to the
+records that the store held at the first page: a record accepted later is in no later page, and a new
+search finds it. The order is the store's receipt order, segments by sequence and records by ordinal,
+so records with one receipt time keep their places. A cursor holds no lease and no memory in the
+daemon, and stays valid over a restart. A cursor of another scope or query answers `INVALID_ARGUMENT`,
+and so does one from a release that wrote another form. When the record at which the next page
+starts is held neither locally nor in the archive, the answer is `RESULT_EXPIRED`: repeat the search
+without a cursor. When its segment is not local and the archive cannot be read, the answer is `STORAGE_FAILURE`,
+and the same cursor works again once the archive can be read. A caller learns that more records match from
 `has_more` or the cursor, not from the receipt: a cut page is `complete`, with its qualified
 and eligible counts unknown. The agent's ingest output renders the
 acceptance's `segmentReceipt` as `segment_receipt` (`sequence`, `received_at`, `first_ordinal`,

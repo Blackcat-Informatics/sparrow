@@ -25458,10 +25458,16 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
         .unwrap();
     assert_eq!((cut.matches.len(), cut.truncated), (5, true));
     assert_eq!(cut.matches, common.matches[..5]);
-    assert_eq!(cut.next.as_deref(), Some(common.matches[5].id.as_str()));
+    assert!(
+        cut.next
+            .as_deref()
+            .is_some_and(|next| next.starts_with("cursor:")),
+        "the next page is a continuation: {:?}",
+        cut.next
+    );
 
-    // Paging by the cursor yields the exhaustive answer once, in order, and a cursor that is
-    // not a record identity is refused.
+    // Paging by the cursor yields the exhaustive answer once, in order, and a text that is not a
+    // cursor is refused.
     let mut paged = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
