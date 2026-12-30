@@ -4644,11 +4644,11 @@ mod catalogue {
         let mut flipped = whole.clone();
         flipped[whole.len() / 2] ^= 1;
         for damaged in [Some(&whole[..whole.len() - 7]), Some(&flipped[..]), None] {
-            listed = reopen(listed);
             match damaged {
                 Some(bytes) => fs::write(listed.file(), bytes).expect("damaged"),
                 None => fs::remove_file(listed.file()).expect("removed"),
             }
+            listed = reopen(listed);
             assert_eq!(listed.read(&EVERY, None), exhaustive);
             assert_eq!(listed.pass().added, 5);
             assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);

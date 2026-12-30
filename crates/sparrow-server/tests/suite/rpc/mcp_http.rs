@@ -1104,3 +1104,92 @@ async fn cli_and_mcp_name_a_damaged_segment_and_keep_the_healthy_records() {
         })
         .await;
 }
+
+/// Value: a restarted daemon does not present an answer without a lost segment as whole, also before
+/// its archive worker has finished a cycle.
+/// Protects: a segment that only the roll-set catalogue lists, removed while the daemon was stopped,
+/// is named by a search and by a source listing of a receipt interval.
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalogued_segment_removed_while_stopped_is_named_before_any_catalogue_pass() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let archive = sparrow_test_support::add_mounted_archive(&config);
+
+            let first = start(&config, &socket).await;
+            let store_id = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            drop(first);
+
+            let open = || {
+                sparrow_core::SegmentStore::open(
+                    &segments,
+                    Default::default(),
+                    std::sync::Arc::new(sparrow_core::SystemClock),
+                )
+                .unwrap()
+            };
+            let written = ["event a\n", "event b\n"].map(|line| {
+                let store = open();
+                let receipt = store
+                    .appender()
+                    .append(vec![sparrow_core::StoreBatch::new(
+                        sparrow_core::SegmentSource::new("restart").unwrap(),
+                        sparrow_core::format::Format::Log,
+                        line.as_bytes().to_vec(),
+                        vec![line.len()],
+                    )])
+                    .unwrap();
+                store.shutdown().unwrap();
+                receipt.sequence.unwrap()
+            });
+            let [lost, healthy] = written;
+            let store = open();
+            store
+                .keep_catalogue(data.join(sparrow_server::segment_archive::CATALOGUE))
+                .unwrap();
+            assert_eq!(store.catalogue_pass().unwrap().added, 2);
+            store.shutdown().unwrap();
+            std::fs::remove_file(segments.join(lost.file_name())).unwrap();
+
+            // A FIFO where the archive worker writes its first copy holds the worker in its archive
+            // pass, so it never reaches a catalogue pass.
+            let archived = archive.path().join("segments").join(&store_id);
+            std::fs::create_dir_all(&archived).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                archived.join(format!("{}.partial", healthy.file_name())),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .unwrap();
+
+            let _daemon = start(&config, &socket).await;
+            let found = cli(&socket, &["records", "--text", "event"]);
+            let (from, before) = ("2020-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+            let interval = ["--received-from", from, "--received-before", before];
+            let listed = cli(&socket, &[&["sources", &store_id], &interval[..]].concat());
+            for (answer, named) in [
+                (&found, &found["archive_coverage"]["damaged"]),
+                (&listed, &listed["gaps"]["inaccessible"]),
+            ] {
+                let named: Vec<_> = named
+                    .as_array()
+                    .unwrap_or_else(|| panic!("no segment is named: {answer:?}"))
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(named, [lost.file_name()], "{answer:?}");
+            }
+            assert_eq!(found["receipt"]["certainty"].as_str(), Some("incomplete"));
+            assert_eq!(listed["answer_certainty"].as_str(), Some("incomplete"));
+        })
+        .await;
+}

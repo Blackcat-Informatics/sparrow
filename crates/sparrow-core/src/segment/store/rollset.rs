@@ -197,21 +197,35 @@ fn apart(held: Bounds, wanted: &Range<u64>) -> bool {
 
 impl SegmentStore {
     /// Keep the roll-set catalogue of the closed segments in the file `path`, outside the segment
-    /// directory. [`SegmentStore::catalogue_pass`] reads and writes it.
+    /// directory, and read it now, so reads know what it lists before the first
+    /// [`SegmentStore::catalogue_pass`]. A missing file, or one that is not a whole catalogue, is
+    /// started empty. A file that cannot be read or started is logged, and the next pass tries it
+    /// again.
     ///
     /// # Errors
     /// Fails with `INVALID_ARGUMENT` when the store has a catalogue already.
     pub fn keep_catalogue(&self, path: PathBuf) -> Result<(), Error> {
         self.rollset
             .path
-            .set(path)
-            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))
+            .set(path.clone())
+            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))?;
+        let mut author = self
+            .rollset
+            .author
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.open_catalogue(&path) {
+            Ok(writer) => author.writer = Some(writer),
+            Err(error) => tracing::warn!(%error, "the segment catalogue was not loaded"),
+        }
+        Ok(())
     }
 
     /// Bring the catalogue up to the closed segments, local and archived, and compare listed files
-    /// with their entries. The first pass reads the file; one that is not a whole catalogue is
-    /// started again. Each segment that needs an entry or a comparison is read whole, one at a time
-    /// and up to a bound per pass, so this belongs on a thread that intake does not wait for.
+    /// with their entries. A pass after a failed load or a failed pass reads the file again; one
+    /// that is not a whole catalogue is started again. Each segment that needs an entry or a
+    /// comparison is read whole, one at a time and up to a bound per pass, so this belongs on a
+    /// thread that intake does not wait for.
     ///
     /// Without [`SegmentStore::keep_catalogue`] it does nothing.
     ///

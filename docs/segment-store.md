@@ -178,8 +178,8 @@ one of these holds:
 - It is an archived copy without a published count and it does not end at a commit.
 - The state file or the roll-set catalogue lists it, and it is neither
   local nor in the archive directory, which can be listed. The state file drops a segment whose
-  file is gone when the store opens, and the roll-set catalogue is read by the first archive cycle
-  after that. A segment that neither lists is not known to be missing.
+  file is gone when the store opens, and the daemon reads the roll-set catalogue before it accepts
+  requests. A segment that neither lists is not known to be missing.
 
 The open segment has no published count. A torn tail in it is left to crash recovery
 ([section 3](#3-sequence-allocation) and the recovery at open) and is not damage. A retired segment
