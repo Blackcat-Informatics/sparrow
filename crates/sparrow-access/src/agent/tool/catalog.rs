@@ -95,6 +95,10 @@ const TOOLS: &[(&str, &str)] = &[
         "Read a declared source timestamp mapping or explicit absence.",
     ),
     (
+        "records_tail",
+        "Follow the records a segment store accepts, in one bounded window. With after set to a held record_id, first return the matching records held after it, then live ones, each once and in store order. Pass next_after as after in the next call. Without after the window starts at the live edge, and so does the next call while next_after is null. gaps names records lost to a full buffer, and its after is the record to resume from to read them again. While replay_complete is false, records held after the last row can still match; use a longer wait_seconds or records_search. A position that is not held is refused. Read a row without data with bytes_read.",
+    ),
+    (
         "records_search",
         "Intersect field predicates within one record before optional native text ranking; explicit acceptance-time scope and native parent bindings.",
     ),
@@ -173,6 +177,7 @@ pub(crate) fn http_read(name: &str) -> bool {
             | "artifacts_list"
             | "artifact_get"
             | "records_search"
+            | "records_tail"
             | "records_context"
             | "record_get"
             | "bytes_read"
@@ -420,6 +425,38 @@ pub(crate) fn definitions_for(allowed: impl Fn(&str) -> bool) -> Value {
                 "cursor",
                 Object::new().with("type", Value::array(["string", "null"])),
             );
+        }
+        if *name == "records_tail" {
+            for field in [
+                "after",
+                "source",
+                "severity_floor",
+                "text",
+                "path",
+                "kind",
+                "lexical",
+                "decoded",
+            ] {
+                properties = properties.with(
+                    field,
+                    Object::new().with("type", Value::array(["string", "null"])),
+                );
+            }
+            properties = properties
+                .with("store_id", string())
+                .with(
+                    "hosts",
+                    Object::new().with("type", "array").with("items", string()),
+                )
+                .with(
+                    "limit",
+                    integer(super::super::follow::MAX_WINDOW_RECORDS.into()),
+                )
+                .with(
+                    "wait_seconds",
+                    integer(super::super::follow::MAX_WAIT_SECONDS.into()),
+                );
+            required.push("store_id");
         }
         if *name == "keys_list" {
             properties = properties.with(

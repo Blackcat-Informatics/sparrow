@@ -673,14 +673,14 @@ impl Store {
 }
 
 #[cfg(test)]
-mod roll_tests {
+pub(super) mod roll_tests {
     use super::{SegmentCursor, SegmentSearch, segment_record_id};
     use crate::query::{QueryScope, QuerySelection, RecordQuery};
     use crate::segment::{ArchiveScope, SearchQuery, StoreConfig};
     use crate::{Config, InstanceRole, QueryCancellation, Store};
 
     /// A store whose segments hold seven records, so that each batch closes one.
-    fn open() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+    pub(in crate::storage) fn open() -> (tempfile::TempDir, tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().expect("a directory");
         let segments = tempfile::tempdir().expect("a directory");
         let store = open_at(dir.path(), segments.path());
@@ -730,7 +730,7 @@ mod roll_tests {
     }
 
     /// Ingest one batch of 40 lines, every third of which holds the phrase.
-    fn ingest(store: &Store, round: u64) {
+    pub(in crate::storage) fn ingest(store: &Store, round: u64) {
         let body: String = (0..40_u64)
             .map(|line| {
                 if (line + round) % 3 == 0 {

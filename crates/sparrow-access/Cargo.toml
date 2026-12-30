@@ -23,6 +23,7 @@ test = false
 
 [dependencies]
 capnp.workspace = true
+capnp-rpc.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

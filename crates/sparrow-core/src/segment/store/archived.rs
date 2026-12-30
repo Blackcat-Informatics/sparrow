@@ -115,6 +115,27 @@ impl SegmentStore {
         }
     }
 
+    /// The first catalogued segment after `sequence` that has neither a local file nor a copy in the
+    /// archive.
+    ///
+    /// # Errors
+    /// `STORAGE_FAILURE` when the segments cannot be listed, and when such a segment is not local and
+    /// the archive cannot be read.
+    pub(crate) fn lost_after(
+        &self,
+        sequence: SegmentSequence,
+    ) -> Result<Option<SegmentSequence>, Error> {
+        let mut local = directory::segment_sequences(&self.dir)?;
+        local.sort_unstable();
+        let access = self.archive_access();
+        for away in self.rollset.away(&local, &(0..u64::MAX)) {
+            if away > sequence && self.segment_file(away, || access.clone())?.is_none() {
+                return Ok(Some(away));
+            }
+        }
+        Ok(None)
+    }
+
     /// Read the segments that retention deletes from their copies in `dir`. `check` runs at the
     /// start of each read that needs the archive, and its error is the reason the archive is
     /// reported as unread.

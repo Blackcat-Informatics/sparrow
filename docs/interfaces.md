@@ -3341,6 +3341,7 @@ present, it must match that HTTP origin.
 | `sources_list` | Filter, cursor, page size | Sources, active stream state, and known gaps. |
 | `artifacts_list` | Scope, cursor, page size | Artifact summaries with byte availability and projection state. |
 | `records_search` | Scope, text and/or filters, cursor, page size | Matching record summaries, text evidence, scores when applicable, and read receipt. |
+| `records_tail` | Store ID, optional `after` record ID, tail filter, limit, wait | One bounded window of held and live records in store order, gaps, and the position for the next window. |
 | `keys_list` | Scope, field/path restriction, cursor, page size | Observed diagnostic fields and JSON pointers, kinds, record-presence counts, and read receipt. |
 | `values_search` | Scope, optional JSON pointer/kind/lexical/decoded text, cursor, page size | Exact matching value occurrences and parent evidence IDs/spans, with read receipt. |
 | `records_context` | Record ID, scope, ordering basis, bounded before/after counts | Retained neighbors (source-local on the database route, across sources on the segment route), gap information, and read receipt. |
@@ -3759,9 +3760,11 @@ its receipt time. A caller reads the record's bytes through `sequenceRead` with 
 sequence and ordinal. The CLI `context` and MCP `records_context` accept a segment
 record identity as the anchor and render the answer as on the database route.
 
-`tailFollow` (method 59) follows the records an instance with a segment store accepts after the call.
-It takes a `TailQuery` (the store id, a `TailFilter` and a `capacity` in records, zero
-for the default of 65,536 and at most 1,048,576) and a `TailCallback` capability, and
+`tailFollow` (method 59) follows the records an instance with a segment store accepts after the call,
+or after a record it already holds.
+It takes a `TailQuery` (the store id, a `TailFilter`, a `capacity` in records, zero
+for the default of 65,536 and at most 1,048,576, and the optional position `after`) and a
+`TailCallback` capability, and
 returns once the follow is subscribed, with a `TailFollow` capability. Calling `end` on
 that capability or releasing it ends the follow, as does a failing callback. Ending
 cancels the callback task even while a delivery is outstanding, so a stalled callback
@@ -3817,19 +3820,70 @@ minutes after its admission. The reply to a delivery counts as bytes from the pe
 delivery the daemon sends does not. A follow with no matching record for 60 seconds, or
 with a callback that holds a delivery that long, therefore loses its connection unless
 the peer sends another request. No `ended` delivery reports such a close; the abort
-reason of the connection names the limit. A new follow delivers only the records accepted
-after its own call.
+reason of the connection names the limit. A new follow without a position delivers only the
+records accepted after its own call.
 
-To read what came between two follows, a client starts the new follow first. It then
-searches by source and receipt time, from the receipt time of the last record it holds,
-or from before the call of its first follow when it holds none, and follows the search
-cursor to the end. The search has no form of every follow filter: its `text` is a byte
-literal, where the follow's `text` is a set of analyzed tokens. The client therefore
-applies its other filters to the records itself. It drops the records it
-already has by their identity, `segment:<sequence>:<ordinal>`, in which the segment
-`sequence` of a batch is padded with zeros to 20 digits. Receipt times come from the
-clock of the host, so after a backward step of that clock a search from a receipt time
-can leave out later records.
+#### Resume a live tail
+
+`TailQuery.after` (field 3) is the identity of a held record, `segment:<sequence>:<ordinal>`, in
+which the segment `sequence` of a batch is padded with zeros to 20 digits. Searches report the
+same identity. The client keeps it with the store id, and no other cursor exists. A follow with a
+position delivers, each once and in store order:
+
+1. the held records strictly after the position that match the filter, in batches of one segment
+   with at most the flush limit;
+2. one `replayed` delivery;
+3. the live records, as a follow without a position does.
+
+The daemon subscribes first and then fixes the end of the replay, so a record accepted in between
+is in both and is delivered from the replay only. The same matcher applies the filter to held and
+live records. The replay reads local segments and the archived copies of deleted ones. Each of its
+reads takes one reader permit, as a search does, and none while the callback is busy. Ending the
+follow ends the replay before the next page.
+
+The subscription fills while the replay runs, within the same bounds. If more is accepted during
+the replay than it holds, the follow reports a `gap` after `replayed`. The lost records are still
+in the store: a follow resumed after the last record before the gap reads them again. A larger
+`capacity` makes room for a longer replay.
+
+A position is refused, and no follow starts, with:
+
+| Code | Cause |
+| --- | --- |
+| `INVALID_ARGUMENT` | The position is not a segment record identity, such as a `record:` identity. |
+| `STORE_MISMATCH` | The store id is not this store's. |
+| `NOT_FOUND` | Neither the store nor its archive holds the record. |
+| `STORAGE_FAILURE` | The record's segment cannot be read, or the segment catalogue names a later segment that is lost or in an archive that cannot be read. |
+| `UNSUPPORTED` | The instance has no segment store, or every local segment is older than the record. |
+
+A replay that cannot go on ends the follow with `ended`: `STORAGE_FAILURE` when a segment cannot be
+read or an unread archive can hold a segment after the position, and a retryable `RESOURCE_LIMIT`
+when no reader permit is free. No record from beyond the failure is delivered. While a configured
+archive cannot be read, a follow therefore resumes only from a record of the newest local segment,
+even when every later segment is local.
+
+`TailStarted.resumedAfter` (field 2) repeats the position. A daemon that does not know `after`
+starts at the live edge and leaves `resumedAfter` absent. A client that sets `after` must require
+the same value back and discard the follow otherwise. These fields and `TailDelivery.replayed` are
+additions to schema 77, whose number is unchanged. A follow without a position never receives
+`replayed`.
+
+`sparrow ENDPOINT tail STORE_ID [--after RECORD_ID]` writes one JSON line for each `record`, `gap`
+and `replayed` until the tail ends. `--source`, `--host` (repeatable), `--severity-floor`, `--text`,
+`--path`, `--kind`, `--lexical` and `--decoded` set the filter, and `--capacity` the buffer. A record
+line has the `record_id` to resume after. The command sends a request every 30 seconds to keep a
+quiet connection open. At the 10 minute limit it fails with `LEASE_EXPIRED`; run it again with the
+last `record_id`.
+
+The MCP tool `records_tail` takes the same filter, with `hosts` as an array, and returns one window
+of at most `limit` records (default 200, at most 1,000) and 2 MiB of rendered rows, or what arrived
+in `wait_seconds` (default 5, at most 20). `stop_reason` is `limit`, `bytes`, `wait` or `ended`.
+Pass `next_after` as `after` in the next call. It is null when the call had no `after` and no record
+arrived; the next window then starts at the live edge again. `replay_complete` is false when the
+window ended before the held records were all examined, so an empty window does not show that none
+matches. Each entry of `gaps` has the `dropped` count and the record before the loss as `after`. A
+record too large for a window has a null `data`; read it with `bytes_read`. Both commands fail with
+`UNSUPPORTED` when the daemon does not confirm the position.
 
 ### Producer contract `sparrow-producer/1`
 

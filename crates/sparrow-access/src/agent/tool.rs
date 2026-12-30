@@ -32,6 +32,7 @@ pub(crate) enum Operation {
     },
     Renew(pin::Renewal),
     PinRead(pin::Read),
+    Tail(Box<super::follow::Window>),
 }
 
 impl Operation {
@@ -193,6 +194,7 @@ impl Operation {
                         .unwrap_or(200),
                 })),
                 "status" => Self::Status,
+                "records_tail" => Self::Tail(Box::new(super::follow::Window::decode(&mut fields)?)),
                 "flush" => Self::Query(Command::Flush(sparrow_client::DurabilityWatermark {
                     store_id: fields.required("store_id")?,
                     session_id: fields.required("session_id")?,
@@ -522,6 +524,7 @@ impl Operation {
                 .ok_or_else(|| invalid("query produced no result")),
             Self::Renew(input) => input.execute(client).await,
             Self::PinRead(input) => input.execute(client).await,
+            Self::Tail(window) => window.execute(client).await,
             Self::Metadata {
                 store,
                 id,

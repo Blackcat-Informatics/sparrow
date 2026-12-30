@@ -11,5 +11,5 @@ mod mcp;
 mod tail_wire;
 mod text_wire;
 
-pub use agent::{AgentError, AgentResult, run_cli};
+pub use agent::{AgentError, AgentResult, run_cli, run_tail};
 pub use mcp::{McpHttp, run_mcp};

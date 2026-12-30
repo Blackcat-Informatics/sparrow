@@ -158,6 +158,11 @@ impl Store {
 }
 
 impl TailMatcher {
+    /// The one source the filter selects, when it names one.
+    pub(super) fn source(&self) -> Option<&str> {
+        self.filter.source.as_deref()
+    }
+
     /// Whether `record` passes the filter.
     ///
     /// A record whose source, host, severity, field or text the filter names but the

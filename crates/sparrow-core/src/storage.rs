@@ -91,6 +91,7 @@ pub(crate) mod tail;
 pub(crate) mod tail_evidence;
 pub(crate) mod tail_filter;
 mod tail_ranges;
+pub(crate) mod tail_resume;
 mod temporal_index;
 mod text_index;
 pub(crate) mod watch_registry;
