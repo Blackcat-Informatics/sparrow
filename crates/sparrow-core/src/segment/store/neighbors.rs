@@ -149,20 +149,14 @@ impl SegmentStore {
         let mut coverage = selection.coverage;
         if (lost_earlier || lost_later) && coverage == ArchiveCoverage::NotConfigured {
             coverage = ArchiveCoverage::Unread {
-                before_ms: segments
-                    .last()
-                    .map_or(u64::MAX, |(newest, _)| newest.get().saturating_add(1)),
+                newest: segments.last().map(|(newest, _)| *newest),
                 reason: "a segment was deleted during the read, and no archive is configured"
                     .to_owned(),
             };
         }
-        let unread = match &coverage {
-            ArchiveCoverage::Unread { before_ms, .. } => Some(*before_ms),
-            ArchiveCoverage::Read | ArchiveCoverage::NotConfigured => None,
-        };
         Ok(Neighborhood {
-            earlier: earlier.finish(anchor, found.received_at_ms, unread),
-            later: later.finish(anchor, found.received_at_ms, unread),
+            earlier: earlier.finish(anchor, found.received_at_ms, &coverage),
+            later: later.finish(anchor, found.received_at_ms, &coverage),
             anchor: found,
             coverage,
         })
@@ -366,8 +360,8 @@ impl<'a> Walk<'a> {
 
     /// The side of an anchor received at `anchor_ms`, once no segment is left to read.
     ///
-    /// `unread` is the `before_ms` of an unread archive. Retention deleted only segments older
-    /// than the newest local one, so an unread side can miss records wherever a deleted segment
+    /// Retention deleted only segments older than the newest local one, so when `coverage` says
+    /// that the archive was not read, a side can miss records wherever a deleted segment
     /// lies on it: the earlier side always, the later side only when the anchor is older than the
     /// newest local segment. Receipt times are not ordered along the walk, so such a side keeps
     /// the whole window, not the span to its furthest record.
@@ -375,19 +369,23 @@ impl<'a> Walk<'a> {
         mut self,
         anchor: (SegmentSequence, Ordinal),
         anchor_ms: u64,
-        unread: Option<u64>,
+        coverage: &ArchiveCoverage,
     ) -> NeighborSide {
         let frontier = self.frontier.unwrap_or(NeighborFrontier::ScopeBoundary);
         let full = frontier == NeighborFrontier::RequestedCount;
         let furthest = self.records.last().filter(|_| full);
         let within_anchor = full && self.segments_read == 1;
-        let may_miss = unread.is_some_and(|before| match self.side {
-            Side::Earlier => true,
-            Side::Later => anchor.0.get().saturating_add(1) < before,
-        }) && !within_anchor;
+        let unread = matches!(coverage, ArchiveCoverage::Unread { .. });
+        let deleted_beyond = match (coverage, self.side) {
+            (ArchiveCoverage::Unread { newest, .. }, Side::Later) => {
+                newest.is_none_or(|newest| anchor.0 < newest)
+            }
+            _ => unread,
+        };
+        let may_miss = deleted_beyond && !within_anchor;
         let reach = match (furthest, self.side) {
             _ if self.wanted == 0 => 0..0,
-            _ if unread.is_some() && !may_miss => 0..0,
+            _ if unread && !may_miss => 0..0,
             _ if may_miss => self.bounds.received.clone(),
             (Some(found), _) if found.sequence == self.anchor.0 => 0..0,
             (Some(found), Side::Earlier) => found.received_at_ms..anchor_ms.saturating_add(1),

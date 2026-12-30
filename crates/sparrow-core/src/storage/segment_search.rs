@@ -423,8 +423,8 @@ impl Store {
             search.next = Some(SegmentCursor { span, request }.encode());
         }
         search.archive_read = coverage == ArchiveCoverage::Read;
-        if let ArchiveCoverage::Unread { before_ms, reason } = &coverage {
-            tracing::warn!(%reason, before_ms, "a segment search did not read the archive");
+        if let ArchiveCoverage::Unread { reason, .. } = &coverage {
+            tracing::warn!(%reason, "a segment search did not read the archive");
         }
         let unread_before = coverage.unread_before_ms(self.segment_floor_ms);
         let end = scope.received_before.min(unread_before);
@@ -593,8 +593,8 @@ impl Store {
             &|source| scope.matches_source(source),
             cancellation,
         )?;
-        if let ArchiveCoverage::Unread { before_ms, reason } = &coverage {
-            tracing::warn!(%reason, before_ms, "a segment context did not read the archive");
+        if let ArchiveCoverage::Unread { reason, .. } = &coverage {
+            tracing::warn!(%reason, "a segment context did not read the archive");
         }
         let unread_before = coverage.unread_before_ms(self.segment_floor_ms);
         // What a side answers for before `unread_before` can hold records it did not read.

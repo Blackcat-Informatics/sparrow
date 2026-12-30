@@ -589,6 +589,151 @@ async fn an_identifier_is_found_across_producers_and_a_moved_segment_by_the_cli_
         .await;
 }
 
+/// A clock that reads the time it was last set to.
+struct SetClock(std::sync::atomic::AtomicU64);
+
+impl sparrow_core::Clock for SetClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Value: when the clock was set back and the archive is gone, the CLI and the MCP tool do not
+/// present an answer without a deleted record as whole.
+/// Protects: a deleted segment can hold a record that was received after the newest local segment
+/// began, and the search and the context of its window name that window as a gap.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deleted_record_received_after_the_newest_local_segment_began_leaves_a_gap() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let archive = sparrow_test_support::add_mounted_archive(&config);
+
+            let start_ms = sparrow_core::Clock::now_ms(&sparrow_core::SystemClock) - 3_600_000;
+            let line = b"{\"fields\":[{\"name\":\"request_id\",\"value\":\"req-9\"}]}\n";
+            let mut written = Vec::new();
+            // Two records a segment, because each opening of the store starts one. The clock is set
+            // back after the first and the second segment.
+            for received in [[0, 10], [1, 11], [2, 3]] {
+                let clock = std::sync::Arc::new(SetClock((start_ms + received[0]).into()));
+                let store = sparrow_core::SegmentStore::open(
+                    &segments,
+                    sparrow_core::StoreConfig::default(),
+                    clock.clone(),
+                )
+                .unwrap();
+                for offset in received {
+                    clock
+                        .0
+                        .store(start_ms + offset, std::sync::atomic::Ordering::SeqCst);
+                    let receipt = store
+                        .appender()
+                        .append(vec![sparrow_core::StoreBatch::new(
+                            sparrow_core::SegmentSource::new("gateway").unwrap(),
+                            sparrow_core::format::Format::Jsonl,
+                            line.to_vec(),
+                            vec![line.len()],
+                        )])
+                        .unwrap();
+                    assert_eq!(receipt.received_at_ms, start_ms + offset);
+                    written.push((receipt.sequence.unwrap(), receipt.ranges[0].start));
+                }
+                store.shutdown().unwrap();
+            }
+            let deleted = written[3].0;
+            assert_eq!(written[2].0, deleted);
+            assert!(written[1].0 < deleted && deleted < written[4].0);
+            assert!(written[5].0.get() < start_ms + 10);
+            std::fs::remove_file(segments.join(deleted.file_name())).unwrap();
+
+            let _daemon = start(&config, &socket).await;
+            std::fs::remove_dir_all(archive.path()).unwrap();
+            let store = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (mut child, address) = serve(&socket).await;
+            let wanted = dir.path().join("wanted.json");
+            let fields = r#"[{"kind":"string","decoded":"req-9"}]"#;
+            std::fs::write(&wanted, fields).unwrap();
+            let file = wanted.to_str().unwrap();
+
+            // The window holds the last record of the first segment and that of the deleted one.
+            let from = sparrow_core::format_instant(start_ms + 10).unwrap();
+            let before = sparrow_core::format_instant(start_ms + 12).unwrap();
+            let window = ["--received-from", &from, "--received-before", &before];
+            let mut args = vec!["records", "--where-file", file];
+            args.extend(window);
+            let bounds = format!(r#""received_from":"{from}","received_before":"{before}""#);
+            let found = [
+                cli(&socket, &args),
+                call(
+                    address,
+                    "records_search",
+                    &format!(r#"{{"fields":{fields},{bounds}}}"#),
+                )
+                .await,
+            ];
+            for answer in &found {
+                assert_eq!(answer["rows"].as_array().unwrap().len(), 1, "{answer:?}");
+                assert_eq!(answer["receipt"]["certainty"].as_str(), Some("incomplete"));
+                let gap = &answer["archive_coverage"]["gap"];
+                assert_eq!(gap["from"].as_str(), Some(from.as_str()));
+                assert_eq!(gap["before"].as_str(), Some(before.as_str()));
+            }
+
+            let anchor = sparrow_core::segment_record_id(written[1].0, written[1].1);
+            let mut args = vec!["context", &store, &anchor, "--before", "5", "--after", "5"];
+            args.extend(window);
+            let around = [
+                cli(&socket, &args),
+                call(
+                    address,
+                    "records_context",
+                    &format!(
+                        r#"{{"store_id":"{store}","id":"{anchor}","before":5,"after":5,{bounds}}}"#
+                    ),
+                )
+                .await,
+            ];
+            for answer in &around {
+                assert!(answer["after"]["rows"].as_array().unwrap().is_empty());
+                assert_eq!(answer["receipt"]["certainty"].as_str(), Some("incomplete"));
+                assert_eq!(
+                    answer["receipt"]["stop_reason"].as_str(),
+                    Some("archive_gap")
+                );
+                let gap = &answer["archive_coverage"]["gap"];
+                assert_eq!(gap["before"].as_str(), Some(before.as_str()));
+            }
+
+            // Without a window the gap ends at the last receipt time that a store can hold, which
+            // both front ends can write.
+            let whole = [
+                cli(&socket, &["records", "--where-file", file]),
+                call(
+                    address,
+                    "records_search",
+                    &format!(r#"{{"fields":{fields}}}"#),
+                )
+                .await,
+            ];
+            for answer in &whole {
+                assert_eq!(answer["rows"].as_array().unwrap().len(), 4, "{answer:?}");
+                assert_eq!(
+                    answer["archive_coverage"]["gap"]["before"].as_str(),
+                    Some("9999-12-31T23:59:59.999Z")
+                );
+            }
+            child.kill().await.unwrap();
+        })
+        .await;
+}
+
 /// One ingested line of the event-window fixture: the source time the profile reads from it
 /// (`None` for a line it cannot read), its record identity and its bytes.
 struct FixtureLine {

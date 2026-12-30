@@ -25640,7 +25640,7 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
     assert_eq!(covered.gap, None);
 
     // An archive that can be read leaves no gap, whatever the floor. One that cannot be read
-    // leaves the time before the newest local segment as a gap, whatever the floor.
+    // leaves the whole request as a gap, whatever the floor.
     let archive = tempfile::tempdir().unwrap();
     let mounted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let check = std::sync::Arc::clone(&mounted);
@@ -25660,7 +25660,13 @@ fn the_segment_search_agrees_with_an_exhaustive_pass_over_the_same_records() {
     let unread = store.segment_search(&all, &text("disk error")).unwrap();
     assert_eq!(
         (unread.archive_read, unread.gap),
-        (false, Some((0, sequence.get() + 1)))
+        (
+            false,
+            Some((
+                0,
+                sparrow_core::parse_instant("9999-12-31T23:59:59.999Z").unwrap()
+            ))
+        )
     );
     assert_eq!(unread.matches, common.matches);
 

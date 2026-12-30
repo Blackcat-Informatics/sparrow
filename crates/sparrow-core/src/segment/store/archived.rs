@@ -8,7 +8,10 @@ use std::{
 };
 
 use super::{ArchiveScope, SegmentStore, directory};
-use crate::{Error, segment::SegmentSequence};
+use crate::{
+    Error,
+    segment::{SegmentSequence, layout::RECEIVED_AT_MS_MAX},
+};
 
 /// Whether the archive can be read now, or the reason it cannot.
 type Check = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
@@ -65,10 +68,9 @@ pub enum ArchiveCoverage {
     Read,
     /// The archive was not read.
     Unread {
-        /// A record received at or after this time, in Unix milliseconds, is in a local segment.
-        /// One received earlier may be in a segment that was not read.
-        /// This does not hold for a record of a segment that was open while the clock was set back.
-        before_ms: u64,
+        /// The newest local segment. Every segment that was not read is older. Its records can have
+        /// been received later, because the clock can have been set back between the two.
+        newest: Option<SegmentSequence>,
         /// Why it was not read.
         reason: String,
     },
@@ -76,14 +78,15 @@ pub enum ArchiveCoverage {
 
 impl ArchiveCoverage {
     /// The time in Unix milliseconds before which a record can be in a segment that the scan did
-    /// not read, or 0 when it read every one. `floor_ms` is the configured retention floor. It
-    /// counts only when the archive was not read.
+    /// not read, or 0 when it read every one. `floor_ms` is the retention floor, which bounds the
+    /// time only when no archive is configured. An archive that was not read gives no bound, so the
+    /// time is the last receipt time that a segment can hold.
     #[must_use]
     pub fn unread_before_ms(&self, floor_ms: u64) -> u64 {
         match self {
             Self::Read => 0,
             Self::NotConfigured => floor_ms,
-            Self::Unread { before_ms, .. } => (*before_ms).max(floor_ms),
+            Self::Unread { .. } => RECEIVED_AT_MS_MAX,
         }
     }
 }
@@ -151,12 +154,8 @@ impl SegmentStore {
         mut checkpoint: impl FnMut() -> Result<(), Error>,
     ) -> Result<(BTreeSet<SegmentSequence>, ArchiveCoverage), Error> {
         let unread = |reason: String| ArchiveCoverage::Unread {
-            // Retention can delete any segment but the newest closed one, in any order, so every
-            // record of a deleted segment was received before the newest segment began.
-            before_ms: local
-                .last()
-                .map_or_else(|| self.clock.now_ms(), |newest| newest.get())
-                .saturating_add(1),
+            // Retention can delete any segment but the newest closed one, in any order.
+            newest: local.last().copied(),
             reason,
         };
         let root = match access {
