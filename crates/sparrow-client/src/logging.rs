@@ -36,8 +36,9 @@ const LIVE_SPANS: usize = 1024;
 /// At most 1024 live span snapshots, each charged at most 16 KiB, are retained.
 /// A failed span update invalidates its context rather than publishing stale fields.
 /// Capture failures enter `Delivery`'s drop counters and prevent a clean flush fence.
-/// An event inside a span that this layer did not capture, because a filter hid the span or
-/// the live span limit was reached, is delivered with the context of the captured spans.
+/// An event inside a span that this layer did not capture, because a filter hid the span, the
+/// live span limit was reached or a field of the new span was over its bound, is delivered with
+/// the context of the captured spans.
 /// User-defined formatters still control their own computation and allocations.
 pub struct TracingLayer {
     output: Output,
@@ -50,17 +51,16 @@ enum Output {
     Console(Console),
 }
 
+/// The snapshot of one span. It holds one of the layer's slots until it is dropped.
 struct SpanCapture {
     owner: Arc<AtomicUsize>,
-    held: bool,
+    /// An update of the span failed, so the snapshot may be stale.
     invalid: AtomicBool,
-    snapshot: Mutex<Option<EventSpan>>,
+    snapshot: Mutex<EventSpan>,
 }
 impl Drop for SpanCapture {
     fn drop(&mut self) {
-        if self.held {
-            self.owner.fetch_sub(1, Ordering::SeqCst);
-        }
+        self.owner.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -164,13 +164,7 @@ impl TracingLayer {
         if !Arc::ptr_eq(&capture.owner, &self.slots) || capture.invalid.load(Ordering::SeqCst) {
             return Err(());
         }
-        Ok(capture
-            .snapshot
-            .try_lock()
-            .map_err(|_| ())?
-            .as_ref()
-            .ok_or(())?
-            .id)
+        Ok(capture.snapshot.try_lock().map_err(|_| ())?.id)
     }
 
     fn lifecycle<S>(&self, id: &Id, kind: EventKind, follows: Option<&Id>, ctx: &Context<'_, S>)
@@ -213,10 +207,7 @@ where
             self.capture_failed();
             return;
         }
-        let snapshot = (|| {
-            if !held {
-                return Err(());
-            }
+        let snapshot: Result<_, ()> = (|| {
             let mut visitor = Fields::default();
             attrs.record(&mut visitor);
             // The nearest captured ancestor: a context is an unbroken parent chain, also when
@@ -246,28 +237,27 @@ where
             check_snapshot(&snapshot)?;
             Ok(snapshot)
         })();
-        let captured = snapshot.is_ok();
+        // A span whose snapshot fails stays without a capture, like one at the limit: nothing
+        // stale can be published, so its events keep the context they have.
+        let Ok(snapshot) = snapshot else {
+            self.slots.fetch_sub(1, Ordering::SeqCst);
+            self.capture_failed();
+            return;
+        };
+        let capture = SpanCapture {
+            owner: self.slots.clone(),
+            invalid: AtomicBool::new(false),
+            snapshot: Mutex::new(snapshot),
+        };
         let mut extensions = span.extensions_mut();
         if extensions.get_mut::<SpanCapture>().is_some() {
-            if held {
-                self.slots.fetch_sub(1, Ordering::SeqCst);
-            }
             self.capture_failed();
             return;
         }
-        extensions.insert(SpanCapture {
-            owner: self.slots.clone(),
-            held,
-            invalid: AtomicBool::new(!captured),
-            snapshot: Mutex::new(snapshot.ok()),
-        });
+        extensions.insert(capture);
         drop(extensions);
         drop(span);
-        if captured {
-            self.lifecycle(id, EventKind::SpanNew, None, &ctx);
-        } else {
-            self.capture_failed();
-        }
+        self.lifecycle(id, EventKind::SpanNew, None, &ctx);
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
@@ -289,7 +279,7 @@ where
                 values.record(&mut visitor);
                 let fields = visitor.finish()?;
                 let mut state = capture.snapshot.try_lock().map_err(|_| ())?;
-                let mut snapshot = state.as_ref().ok_or(())?.clone();
+                let mut snapshot = state.clone();
                 for field in &fields {
                     if let Some(old) = snapshot
                         .fields
@@ -302,7 +292,7 @@ where
                     }
                 }
                 check_snapshot(&snapshot)?;
-                *state = Some(snapshot);
+                *state = snapshot;
                 Ok(fields)
             })();
             if update.is_err() {
@@ -404,7 +394,6 @@ where
                 return Err(());
             }
             let snapshot = capture.snapshot.try_lock().map_err(|_| ())?;
-            let snapshot = snapshot.as_ref().ok_or(())?;
             bytes += snapshot.admission_bytes().map_err(|_| ())?;
             if bytes > crate::MAX_EVENT_BYTES {
                 return Err(());
@@ -706,6 +695,29 @@ mod tests {
         }
     }
 
+    /// A span refused at creation, here for a field over its bound, is one counted capture
+    /// failure. Events in it and in a span below it are delivered, and it holds no slot.
+    #[test]
+    fn a_span_refused_at_creation_costs_its_context_and_no_event() {
+        let delivery = idle_delivery();
+        let layer = TracingLayer::new(delivery.clone());
+        let slots = layer.slots.clone();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            let _outer = tracing::info_span!("outer").entered();
+            let _refused =
+                tracing::info_span!("refused", body = "x".repeat(TEXT_LIMIT + 1)).entered();
+            assert_eq!(slots.load(Ordering::SeqCst), 1);
+            tracing::info!("direct");
+            tracing::info_span!("inner").in_scope(|| tracing::info!("below"));
+        });
+        let events = delivery.queued();
+        let contexts: Vec<_> = events.iter().map(names).collect();
+        assert_eq!(contexts, [vec!["outer"], vec!["outer", "inner"]]);
+        let dropped = delivery.stats().unwrap().dropped_by_reason;
+        assert_eq!(dropped[DropReason::Invalid as usize], 1);
+        assert_eq!(slots.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn formatter_refusal_is_sticky_even_if_user_debug_swallows_the_error() {
         struct Swallows;
@@ -735,7 +747,7 @@ mod tests {
                 let lookup = subscriber.span(&span.id().unwrap()).unwrap();
                 let extensions = lookup.extensions();
                 let capture = extensions.get::<SpanCapture>().unwrap();
-                capture.snapshot.lock().unwrap().as_ref().unwrap().id
+                capture.snapshot.lock().unwrap().id
             })
         };
         let first = capture();
@@ -776,10 +788,14 @@ mod tests {
             drop(entered);
             drop(span);
             assert_eq!(slots.load(Ordering::SeqCst), 0);
+            let before = delivery.stats().unwrap().dropped_by_reason[DropReason::Invalid as usize];
             let spans: Vec<_> = (0..=LIVE_SPANS)
                 .map(|_| tracing::info_span!("capacity"))
                 .collect();
             assert_eq!(slots.load(Ordering::SeqCst), LIVE_SPANS);
+            // The span over the limit is counted.
+            let after = delivery.stats().unwrap().dropped_by_reason[DropReason::Invalid as usize];
+            assert_eq!(after, before + 1);
             // The refused span costs a facade record its context, not its delivery.
             let saturated = spans.last().unwrap().enter();
             let rejected = console.stats().invalid;

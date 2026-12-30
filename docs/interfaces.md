@@ -6231,10 +6231,10 @@ increments the delivery counters, and makes a later flush return an explicit
 drop watermark. Oversized or contended span updates invalidate the snapshot;
 subsequent context capture refuses rather than emitting stale values.
 An event in a span that the layer did not capture is delivered with the context of
-the captured spans in its scope. A filter that hides the span from the layer, or the
-live span limit, leaves a span without a capture. The parent of a captured span is
-its nearest captured ancestor. A span refused at the limit still counts as a capture
-failure.
+the captured spans in its scope. A filter that hides the span from the layer, the
+live span limit, or a field over its bound when the span is created leaves a span
+without a capture. The parent of a captured span is its nearest captured ancestor. A
+span refused at the limit or for a field still counts as a capture failure.
 
 Primitive visitors preserve signed/unsigned 64/128-bit values, booleans, strings,
 bytes and exact float bits. Debug/error renderings are distinct wire variants.
