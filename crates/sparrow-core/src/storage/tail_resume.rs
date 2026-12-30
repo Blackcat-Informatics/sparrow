@@ -8,7 +8,7 @@
 //! end is read from its segment, and every record at or after it reaches the subscription. The
 //! subscription can also hold records before the end, which the caller leaves out.
 
-use std::{ops::ControlFlow, sync::Arc};
+use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
 use super::{Store, segment_search::parse_segment_record_id};
 use crate::{
@@ -27,6 +27,10 @@ const BATCH_BYTES: usize = 16 << 20;
 pub struct TailResume {
     segments: Arc<SegmentStore>,
     after: Position,
+    /// The segments that the replay must find, with the least records of each.
+    expected: BTreeMap<SegmentSequence, u64>,
+    /// The highest segment that only the archive holds.
+    archived: Option<SegmentSequence>,
 }
 
 /// The held records of a tail between its position and the end of the store when it subscribed.
@@ -34,18 +38,53 @@ pub struct TailResume {
 pub struct TailReplay {
     segments: Arc<SegmentStore>,
     next: Position,
+    expected: BTreeMap<SegmentSequence, u64>,
+    edge: TailEdge,
+}
+
+/// Where the replay of a tail ends and its live records begin.
+#[derive(Clone, Copy, Debug)]
+pub struct TailEdge {
+    /// The end of the local segments. Every later append is at or after it.
+    local: Position,
+    /// The end of the replay. It is after `local` when the archive holds a segment above the local
+    /// ones.
     end: Position,
+}
+
+impl TailEdge {
+    /// Whether the record that the subscription delivers at this position is after the replay. A
+    /// record before the replay's end is in the replay.
+    ///
+    /// # Errors
+    /// `UNSUPPORTED` when the record was stored after the replay in a segment numbered below its
+    /// end, so it cannot be delivered in order.
+    pub fn is_live(&self, sequence: SegmentSequence, ordinal: Ordinal) -> Result<bool, Error> {
+        let at = (sequence, ordinal);
+        if at >= self.local && at < self.end {
+            return Err(below_archive(self.end.0));
+        }
+        Ok(at >= self.end)
+    }
+}
+
+fn below_archive(archived: SegmentSequence) -> Error {
+    Error::new(
+        "UNSUPPORTED",
+        format!(
+            "segment {archived} is in the archive only and new records can be stored below it, so they have no place after it"
+        ),
+    )
 }
 
 impl Store {
     /// The position after the record `after`, a [`segment_record_id`](crate::segment_record_id).
     ///
     /// # Errors
-    /// `UNSUPPORTED` when no segment store is open on this instance and when every local segment is
-    /// older than the record; `INVALID_ARGUMENT` when `after` is not a segment record identity;
-    /// `NOT_FOUND` when neither the store nor its archive holds the record; `STORAGE_FAILURE` when
-    /// its segment cannot be read, and when a later segment is known to be lost or in an archive
-    /// that cannot be read.
+    /// `UNSUPPORTED` when no segment store is open on this instance; `INVALID_ARGUMENT` when `after`
+    /// is not a segment record identity; `NOT_FOUND` when neither the store nor its archive holds
+    /// the record; `STORAGE_FAILURE` when its segment cannot be read, and when a later segment is
+    /// known to be lost or in an archive that cannot be read.
     pub fn tail_resume(&self, after: &str) -> Result<TailResume, Error> {
         let segments = self.segments.as_ref().ok_or_else(|| {
             Error::new(
@@ -72,50 +111,63 @@ impl Store {
                 ),
             ));
         }
-        // A new segment is numbered above the local ones only.
-        if segments.end().is_none_or(|(newest, _)| newest < sequence) {
-            return Err(Error::new(
-                "UNSUPPORTED",
-                "the record to resume after is newer than every local segment",
-            ));
-        }
-        if let Some(lost) = segments.lost_after(sequence)? {
-            return Err(Error::new(
-                "STORAGE_FAILURE",
-                format!(
-                    "segment {lost}, after the record to resume after, is neither local nor in the archive"
-                ),
-            ));
-        }
+        let (expected, archived) = segments.expected_from(sequence)?;
         Ok(TailResume {
             segments: Arc::clone(segments),
             after: (sequence, ordinal),
+            expected,
+            archived,
         })
     }
 }
 
 impl TailResume {
-    /// The replay up to the end of the store now. Subscribe to the store before this call: then
-    /// each record is in the replay, in the subscription, or in both.
-    #[must_use]
-    pub fn replay(self) -> TailReplay {
+    /// The replay up to the end of the store now, archived segments above the local ones included.
+    /// Subscribe to the store before this call: then each record is in the replay, in the
+    /// subscription, or in both. It reads no file.
+    ///
+    /// # Errors
+    /// `UNSUPPORTED` when the archive holds a segment above every local one and the next record can
+    /// be stored below it: a tail that passed that segment would never deliver such a record.
+    pub fn replay(self) -> Result<TailReplay, Error> {
         let (sequence, ordinal) = self.after;
         let next = (sequence, Ordinal::new(ordinal.get().saturating_add(1)));
-        // The record can be read a moment before the store's end counts it.
-        let end = self.segments.end().map_or(next, |end| end.max(next));
-        TailReplay {
+        let (end, published) = self.segments.published_from(sequence);
+        let mut expected = self.expected;
+        for (sequence, records) in published {
+            let least = expected.entry(sequence).or_default();
+            *least = (*least).max(records);
+        }
+        let above = self
+            .archived
+            .filter(|archived| end.is_none_or(|(newest, _)| newest < *archived));
+        let edge = if let Some(archived) = above {
+            if self.segments.can_append_below(archived) {
+                return Err(below_archive(archived));
+            }
+            TailEdge {
+                local: end.unwrap_or((SegmentSequence::new(0), Ordinal::new(0))),
+                end: (archived, Ordinal::new(u64::MAX)),
+            }
+        } else {
+            // The record can be read a moment before the store's end counts it.
+            let end = end.map_or(next, |end| end.max(next));
+            TailEdge { local: end, end }
+        };
+        Ok(TailReplay {
             segments: self.segments,
             next,
-            end,
-        }
+            expected,
+            edge,
+        })
     }
 }
 
 impl TailReplay {
-    /// The position of the first record that is not part of the replay.
+    /// Where the live records of the tail begin.
     #[must_use]
-    pub const fn end(&self) -> (SegmentSequence, Ordinal) {
-        self.end
+    pub const fn edge(&self) -> TailEdge {
+        self.edge
     }
 
     /// The next records that `matcher` passes, all in one segment, or `None` at the end of the
@@ -124,6 +176,7 @@ impl TailReplay {
     ///
     /// # Errors
     /// As [`SegmentStore::scan_located`] and [`TailMatcher::matches`], and `STORAGE_FAILURE` when
+    /// a segment of the replay is lost or holds fewer records than were published of it, and when
     /// the archive was not read and can hold a segment of the replay. The records found before the
     /// failure are not returned, so none is delivered from beyond a hole.
     pub fn next_batch(
@@ -131,18 +184,17 @@ impl TailReplay {
         matcher: &mut TailMatcher,
         checkpoint: impl FnMut() -> Result<(), Error>,
     ) -> Result<Option<TailFlush>, Error> {
-        if self.next >= self.end {
+        if self.next >= self.edge.end {
             return Ok(None);
         }
         let source = matcher.source().map(str::to_owned);
         let mut batch: Option<TailFlush> = None;
         let mut bytes = 0;
-        let mut rest = self.end;
+        let mut rest = self.edge.end;
         let mut failure = None;
-        let scanned = self.segments.scan_located(
-            Some(&(self.next..self.end)),
-            (&(0..u64::MAX), None),
-            &self.segments.archive_access(),
+        let scanned = self.segments.scan_published(
+            &(self.next..self.edge.end),
+            &self.expected,
             |held| source.as_deref().is_none_or(|source| source == held),
             checkpoint,
             |sequence, record, _| {
@@ -191,52 +243,176 @@ impl TailReplay {
 
 #[cfg(test)]
 mod tests {
-    use super::super::segment_search::roll_tests::{ingest, open};
-    use crate::{TailFilter, segment_record_id};
+    use std::sync::Arc;
 
-    /// INVARIANT: a tail does not go on over a hole. A later segment that is lost refuses the
-    /// position, and an archive that is not read ends the replay before any record is returned.
-    /// The same position is replayed when nothing is missing, and a position after the hole too.
-    #[test]
-    fn a_replay_never_passes_over_a_segment_it_cannot_read() {
+    use super::super::segment_search::roll_tests::{ingest, open, open_at};
+    use super::{Position, TailReplay};
+    use crate::{
+        Clock, Error, Ordinal, SegmentSequence, SegmentSource, SegmentStore, Store, StoreBatch,
+        StoreConfig, TailFilter, format::Format, segment_record_id,
+    };
+
+    /// A store of three closed segments and the first position of each. They hold 40, 9 and 40
+    /// records, and the middle one has a page for each three, so a cut of it leaves a whole page.
+    fn three() -> (tempfile::TempDir, tempfile::TempDir, Store, [Position; 3]) {
         let (dir, files, store) = open();
-        for round in 0..3 {
-            ingest(&store, round);
+        ingest(&store, 0);
+        for part in 0..3 {
+            store
+                .ingest(&format!("part-{part}"), "host-a", "log", b"a\nb\nc\n", 2)
+                .expect("the batch is ingested");
         }
+        ingest(&store, 2);
         let segments = store.segment_store().expect("a segment store");
         let mut held = segments
             .records_received_between(0, u64::MAX)
             .expect("the held records");
         held.dedup_by_key(|record| record.sequence);
-        let [first, middle, last] = held.as_slice() else {
-            panic!("each round is one segment: {}", held.len());
-        };
-        let after = segment_record_id(first.sequence, first.ordinal);
-        let read = |after: &str| {
-            let mut replay = store.tail_resume(after)?.replay();
-            let mut matcher = store.tail_matcher(TailFilter::default())?;
-            let mut records = 0;
-            while let Some(batch) = replay.next_batch(&mut matcher, || Ok(()))? {
-                records += batch.records.len();
-            }
-            Ok::<_, crate::Error>(records)
-        };
-        segments
-            .keep_catalogue(dir.path().join("catalogue"))
-            .expect("a catalogue");
-        segments.catalogue_pass().expect("the pass runs");
-        assert_eq!(read(&after).expect("nothing is missing"), 39 + 40 + 40);
+        let firsts: Vec<_> = held
+            .iter()
+            .map(|record| (record.sequence, record.ordinal))
+            .collect();
+        let firsts = firsts.try_into().expect("each round is one segment");
+        (dir, files, store, firsts)
+    }
 
-        std::fs::remove_file(files.path().join(middle.sequence.file_name())).expect("removed");
-        let lost = read(&after).expect_err("the middle segment is lost");
+    fn resume(store: &Store, after: Position) -> Result<TailReplay, Error> {
+        store
+            .tail_resume(&segment_record_id(after.0, after.1))?
+            .replay()
+    }
+
+    /// The records of each segment that the replay delivers.
+    fn drain(
+        store: &Store,
+        mut replay: TailReplay,
+    ) -> Result<Vec<(SegmentSequence, usize)>, Error> {
+        let mut matcher = store.tail_matcher(TailFilter::default())?;
+        let mut read = Vec::new();
+        while let Some(batch) = replay.next_batch(&mut matcher, || Ok(()))? {
+            read.push((batch.sequence, batch.records.len()));
+        }
+        Ok(read)
+    }
+
+    /// INVARIANT: a tail does not go on over a hole. A catalogued later segment that is lost refuses
+    /// the position also after a restart, when the store has no count of it. The same position is
+    /// replayed when nothing is missing, and a position after the hole too.
+    #[test]
+    fn a_replay_never_passes_over_a_catalogued_segment_that_is_lost() {
+        let (dir, files, store, [first, middle, last]) = three();
+        let catalogue = |store: &Store| {
+            let segments = store.segment_store().expect("a segment store");
+            segments
+                .keep_catalogue(dir.path().join("catalogue"))
+                .expect("a catalogue");
+            segments.catalogue_pass().expect("the pass runs");
+        };
+        catalogue(&store);
+        let whole = resume(&store, first).and_then(|replay| drain(&store, replay));
+        assert_eq!(
+            whole.expect("nothing is missing"),
+            [(first.0, 39), (middle.0, 9), (last.0, 40)]
+        );
+
+        drop(store);
+        std::fs::remove_file(files.path().join(middle.0.file_name())).expect("removed");
+        let store = open_at(dir.path(), files.path());
+        catalogue(&store);
+        let lost = resume(&store, first).expect_err("the middle segment is lost");
         assert_eq!(lost.code, "STORAGE_FAILURE");
         assert!(
-            lost.message.contains(&middle.sequence.to_string()),
+            lost.message.contains(&middle.0.to_string()),
             "{}",
             lost.message
         );
-        let past = segment_record_id(last.sequence, last.ordinal);
-        assert_eq!(read(&past).expect("the hole is before it"), 39);
+        let past = resume(&store, last).and_then(|replay| drain(&store, replay));
+        assert_eq!(past.expect("the hole is before it"), [(last.0, 39)]);
+    }
+
+    /// INVARIANT: a replay delivers no less than the store published. A later segment that no
+    /// catalogue names and that is gone when the tail resumes, one that goes after that, and one that
+    /// is cut short each end the tail with a failure that names the segment.
+    #[test]
+    fn a_replay_fails_when_a_segment_has_less_than_was_published() {
+        type Damage = fn(&std::path::Path);
+        let gone = |path: &std::path::Path| std::fs::remove_file(path).expect("removed");
+        let cut = |path: &std::path::Path| {
+            let file = std::fs::OpenOptions::new().write(true).open(path);
+            let file = file.expect("opened");
+            let length = file.metadata().expect("a length").len();
+            file.set_len(length / 2).expect("cut");
+        };
+        let cases: [(&str, bool, Damage); 3] = [
+            ("gone before", false, gone),
+            ("gone after", true, gone),
+            ("cut", false, cut),
+        ];
+        for (case, resumed_first, damage) in cases {
+            let (_dir, files, store, [first, middle, _]) = three();
+            let path = files.path().join(middle.0.file_name());
+            let early = resumed_first.then(|| resume(&store, first).expect("nothing is missing"));
+            damage(&path);
+            let failed = early
+                .map_or_else(|| resume(&store, first), Ok)
+                .and_then(|replay| drain(&store, replay))
+                .expect_err(case);
+            assert_eq!(failed.code, "STORAGE_FAILURE", "{case}");
+            assert!(
+                failed.message.contains(&middle.0.to_string()),
+                "{case}: {}",
+                failed.message
+            );
+        }
+    }
+
+    /// INVARIANT: a replay includes a segment that only the archive holds above the local ones. A
+    /// record stored below that segment later ends the tail and is not left out, and the position is
+    /// refused while the clock would number the next segment below it.
+    #[test]
+    fn a_replay_includes_an_archived_segment_above_the_local_ones_or_is_refused() {
+        struct Ahead;
+        impl Clock for Ahead {
+            fn now_ms(&self) -> u64 {
+                1 << 42
+            }
+        }
+        let (dir, files, store, [first, middle, last]) = three();
+        drop(store);
+        let archive = tempfile::tempdir().expect("a directory");
+        let name = last.0.file_name();
+        std::fs::copy(files.path().join(&name), archive.path().join(&name)).expect("copied");
+        std::fs::remove_file(files.path().join(&name)).expect("removed");
+        let store = open_at(dir.path(), files.path());
+        store
+            .segment_store()
+            .expect("a segment store")
+            .read_archive(archive.path().to_owned(), || Ok(()))
+            .expect("an archive");
+
+        let replay = resume(&store, first).expect("the clock is after the archived segment");
+        let edge = replay.edge();
+        assert_eq!(
+            drain(&store, replay).expect("every segment is held"),
+            [(first.0, 39), (middle.0, 9), (last.0, 40)]
+        );
+        let start = Ordinal::new(0);
+        let below = SegmentSequence::new(middle.0.get() + 1).min(last.0);
+        assert!(!edge.is_live(middle.0, start).expect("replayed"));
+        let refused = edge.is_live(below, start).expect_err("out of order");
+        assert_eq!(refused.code, "UNSUPPORTED");
+        let above = SegmentSequence::new(last.0.get() + 1);
+        assert!(edge.is_live(above, start).expect("after the replay"));
+
+        // Its number is far ahead of the clock, as after the clock was set back.
+        let ahead = SegmentStore::open(archive.path(), StoreConfig::default(), Arc::new(Ahead))
+            .expect("a store ahead of the clock");
+        let source = SegmentSource::new("host-a").expect("a source");
+        let batch = StoreBatch::new(source, Format::Log, b"one\n".to_vec(), vec![4]);
+        ahead.appender().append(vec![batch]).expect("appended");
+        ahead.shutdown().expect("closed");
+        let refused = resume(&store, first).expect_err("new records go below it");
+        assert_eq!(refused.code, "UNSUPPORTED");
     }
 
     /// INVARIANT: an archive that cannot be read ends the replay with a failure and no record when
@@ -258,7 +434,7 @@ mod tests {
             .expect("a matcher");
         let mut first_batch = |at: usize| {
             let id = segment_record_id(held[at].sequence, held[at].ordinal);
-            let mut replay = store.tail_resume(&id).expect("a held record").replay();
+            let mut replay = store.tail_resume(&id)?.replay()?;
             replay.next_batch(&mut matcher, || Ok(()))
         };
         assert_eq!(first_batch(0).expect_err("unread").code, "STORAGE_FAILURE");

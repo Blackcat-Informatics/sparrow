@@ -4,7 +4,12 @@
 //! Reads of the segments that retention deleted locally, from their archived copies.
 
 use std::{
-    collections::BTreeSet, fmt, fs, io::ErrorKind, ops::Range, path::PathBuf, sync::OnceLock,
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    io::ErrorKind,
+    ops::Range,
+    path::PathBuf,
+    sync::{OnceLock, PoisonError},
 };
 
 use super::{ArchiveScope, SegmentStore, directory};
@@ -115,25 +120,48 @@ impl SegmentStore {
         }
     }
 
-    /// The first catalogued segment after `sequence` that has neither a local file nor a copy in the
-    /// archive.
+    /// The segments from `from` on that a replay must find, with the least records of each, and the
+    /// highest segment that only the archive holds. They are the segments whose records the store
+    /// published, those the catalogue names and those the archive lists.
     ///
     /// # Errors
-    /// `STORAGE_FAILURE` when the segments cannot be listed, and when such a segment is not local and
-    /// the archive cannot be read.
-    pub(crate) fn lost_after(
+    /// `STORAGE_FAILURE` when the segments cannot be listed, when one of them is neither local nor in
+    /// the archive, and when one is not local and the archive cannot be read.
+    pub(crate) fn expected_from(
         &self,
-        sequence: SegmentSequence,
-    ) -> Result<Option<SegmentSequence>, Error> {
+        from: SegmentSequence,
+    ) -> Result<(BTreeMap<SegmentSequence, u64>, Option<SegmentSequence>), Error> {
+        let (_, mut expected) = self.published_from(from);
+        // Listed before the archive, so that a segment retired in between is in one of the lists.
         let mut local = directory::segment_sequences(&self.dir)?;
         local.sort_unstable();
         let access = self.archive_access();
-        for away in self.rollset.away(&local, &(0..u64::MAX)) {
-            if away > sequence && self.segment_file(away, || access.clone())?.is_none() {
-                return Ok(Some(away));
+        let (archived, _) = self.archived_segments(&access, &local, None, || Ok(()))?;
+        for sequence in expected.keys() {
+            if local.binary_search(sequence).is_err()
+                && !archived.contains(sequence)
+                && self.segment_file(*sequence, || access.clone())?.is_none()
+            {
+                return Err(super::lost(*sequence));
             }
         }
-        Ok(None)
+        for sequence in archived.range(from..) {
+            // The archive states no count, so only the presence of such a segment is checked.
+            expected.entry(*sequence).or_insert(0);
+        }
+        Ok((expected, archived.last().copied()))
+    }
+
+    /// Whether the next record can go to a segment that is not above `sequence`, which is above
+    /// every local segment: into the open one, or into a new one numbered by a clock that is behind.
+    pub(crate) fn can_append_below(&self, sequence: SegmentSequence) -> bool {
+        let open = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .is_some();
+        open || self.clock.now_ms() <= sequence.get()
     }
 
     /// Read the segments that retention deletes from their copies in `dir`. `check` runs at the

@@ -687,7 +687,7 @@ pub(super) mod roll_tests {
         (dir, segments, store)
     }
 
-    fn open_at(dir: &std::path::Path, segments: &std::path::Path) -> Store {
+    pub(in crate::storage) fn open_at(dir: &std::path::Path, segments: &std::path::Path) -> Store {
         let mut store = Store::open(
             dir,
             Config {

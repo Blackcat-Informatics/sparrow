@@ -35,7 +35,7 @@ use std::{
 };
 
 use sparrow_core::{
-    Delivery, Error, Ordinal, QueryAlternatives, SegmentSequence, SegmentStore, Subscription,
+    Delivery, Error, QueryAlternatives, QueryCancellation, SegmentStore, Subscription, TailEdge,
     TailFilter, TailFlush, TailMatcher, TailReplay, TailResume, TailSeverity,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -246,27 +246,53 @@ impl Drop for Handle {
     }
 }
 
+/// What admits the reads of a replay and ends them.
+pub(crate) struct ReplayGate {
+    pub(crate) admission: Arc<Admission>,
+    /// Cancelled when the store session retires, which also ends its searches.
+    pub(crate) session: QueryCancellation,
+}
+
+impl ReplayGate {
+    /// Fail when the follow has ended, the daemon stops or the store session retires.
+    fn checkpoint(&self, events: &mpsc::Sender<Event>) -> Result<(), Error> {
+        if events.is_closed() {
+            return Err(Error::new("CANCELLED", "the live tail ended"));
+        }
+        self.admission.require_open()?;
+        self.session.checkpoint().map_err(|_| {
+            Error::new(
+                "SHUTTING_DOWN",
+                "store session is reopening; retry on a new connection",
+            )
+        })
+    }
+}
+
 /// Subscribe to `segments` once and forward what `matcher` passes to `callback`, after the held
-/// records from `resume` on when it is given. `admission` admits the reads of those records.
+/// records from `resume` on when it is given, whose gate governs the reads of those records.
 ///
 /// Must run inside the connection's `LocalSet`, which drives the callback task.
 ///
 /// # Errors
 /// Returns the store's error when it refuses the capacity, and `RESOURCE_LIMIT` when the
-/// query socket is at its limit or the forwarding thread cannot start.
+/// query socket is at its limit or the forwarding thread cannot start, and the error of
+/// [`TailResume::replay`].
 pub(crate) fn follow(
     segments: &SegmentStore,
     follows: &Follows,
     matcher: TailMatcher,
     capacity: usize,
-    (resume, admission): (Option<TailResume>, &Arc<Admission>),
+    resume: Option<(TailResume, ReplayGate)>,
     callback: wire::tail_callback::Client,
 ) -> Result<wire::tail_follow::Client, Error> {
     let place = follows.place()?;
     let subscription =
         Arc::new(segments.subscribe_counting(capacity, Arc::clone(&follows.counters.dropped))?);
     // Fixed after the subscription, so no record falls between the two.
-    let replay = resume.map(|resume| (resume.replay(), Arc::clone(admission)));
+    let replay = resume
+        .map(|(resume, gate)| Ok::<_, Error>((resume.replay()?, gate)))
+        .transpose()?;
     let (events, mut inbox) = mpsc::channel(1);
     let forwarder = std::thread::Builder::new()
         .name("tail-follow".into())
@@ -326,27 +352,20 @@ pub(crate) fn follow(
     }))
 }
 
-/// Pass the held records of `replay` to the callback task. Returns the position of the first record
-/// after them, or `None` when the follow ended.
+/// Pass the held records of `replay` to the callback task. Returns where the live
+/// records begin, or `None` when the follow ended.
 fn forward_held(
     mut replay: TailReplay,
-    admission: &Admission,
+    gate: &ReplayGate,
     matcher: &mut TailMatcher,
     events: &mpsc::Sender<Event>,
-) -> Option<(SegmentSequence, Ordinal)> {
+) -> Option<TailEdge> {
     loop {
-        let read = admission
+        let read = gate
+            .admission
             .reader(std::panic::Location::caller())
             .map_err(Error::from)
-            .and_then(|_permit| {
-                replay.next_batch(matcher, || {
-                    if events.is_closed() {
-                        Err(Error::new("CANCELLED", "the live tail ended"))
-                    } else {
-                        Ok(())
-                    }
-                })
-            });
+            .and_then(|_permit| replay.next_batch(matcher, || gate.checkpoint(events)));
         let event = match read {
             Ok(Some(flush)) => Event::Batch {
                 selected: (0..flush.records.len()).collect(),
@@ -356,7 +375,7 @@ fn forward_held(
                 return events
                     .blocking_send(Event::Replayed)
                     .is_ok()
-                    .then(|| replay.end());
+                    .then(|| replay.edge());
             }
             Err(error) => {
                 // A closed channel means the follow already ended; nothing is owed.
@@ -376,13 +395,13 @@ fn forward_held(
 fn forward(
     subscription: &Subscription,
     mut matcher: TailMatcher,
-    replay: Option<(TailReplay, Arc<Admission>)>,
+    replay: Option<(TailReplay, ReplayGate)>,
     events: &mpsc::Sender<Event>,
 ) {
-    let mut live_from = None;
-    if let Some((replay, admission)) = replay {
-        live_from = forward_held(replay, &admission, &mut matcher, events);
-        if live_from.is_none() {
+    let mut edge = None;
+    if let Some((replay, gate)) = replay {
+        edge = forward_held(replay, &gate, &mut matcher, events);
+        if edge.is_none() {
             return;
         }
     }
@@ -393,7 +412,7 @@ fn forward(
                 total = total.saturating_add(dropped);
                 Event::Gap { dropped, total }
             }
-            Delivery::Flush(flush) => match select(&mut matcher, &flush, live_from) {
+            Delivery::Flush(flush) => match select(&mut matcher, &flush, edge) {
                 Ok(selected) if selected.is_empty() => continue,
                 Ok(selected) => Event::Batch { flush, selected },
                 Err(error) => {
@@ -409,15 +428,17 @@ fn forward(
     }
 }
 
-/// The records of `flush` that `matcher` passes, without those before `live_from`.
+/// The records of `flush` that `matcher` passes, without those that the replay before `edge` held.
 fn select(
     matcher: &mut TailMatcher,
     flush: &TailFlush,
-    live_from: Option<(SegmentSequence, Ordinal)>,
+    edge: Option<TailEdge>,
 ) -> Result<Vec<usize>, Error> {
     let mut selected = Vec::new();
     for (index, record) in flush.records.iter().enumerate() {
-        if live_from.is_some_and(|from| (flush.sequence, record.ordinal) < from) {
+        if let Some(edge) = edge
+            && !edge.is_live(flush.sequence, record.ordinal)?
+        {
             continue;
         }
         if matcher.matches(record)? {
@@ -507,16 +528,19 @@ mod tests {
 
         let subscription = segments.subscribe(16).expect("a subscription");
         ingest("both", b"both\n");
-        let replay = resume.replay();
+        let replay = resume.replay().expect("a replay");
         ingest("live", b"live\n");
         let matcher = store
             .tail_matcher(TailFilter::default())
             .expect("a matcher");
-        let admission = Admission::new(Arc::new(Semaphore::new(4)));
+        let gate = ReplayGate {
+            admission: Admission::new(Arc::new(Semaphore::new(4))),
+            session: QueryCancellation::default(),
+        };
         let (events, mut inbox) = mpsc::channel(1);
         let mut seen = Vec::new();
         std::thread::scope(|scope| {
-            scope.spawn(|| forward(&subscription, matcher, Some((replay, admission)), &events));
+            scope.spawn(|| forward(&subscription, matcher, Some((replay, gate)), &events));
             for _ in 0..3 {
                 seen.push(match inbox.blocking_recv().expect("an event") {
                     Event::Batch { flush, selected } => selected
@@ -539,5 +563,27 @@ mod tests {
                 vec!["live\n".to_owned()],
             ]
         );
+    }
+
+    /// INVARIANT: a replay in progress stops at its next checkpoint, with an error a client can
+    /// retry, when the daemon stops and when the store session retires.
+    #[test]
+    fn a_replay_stops_when_the_daemon_or_the_store_session_does() {
+        type Stop = fn(&ReplayGate);
+        let stops: [Stop; 2] = [
+            |gate| gate.admission.begin_shutdown(),
+            |gate| gate.session.cancel(),
+        ];
+        for stop in stops {
+            let gate = ReplayGate {
+                admission: Admission::new(Arc::new(Semaphore::new(4))),
+                session: QueryCancellation::default(),
+            };
+            let (events, _inbox) = mpsc::channel(1);
+            gate.checkpoint(&events).expect("the replay goes on");
+            stop(&gate);
+            let stopped = gate.checkpoint(&events).expect_err("the replay stops");
+            assert_eq!(stopped.code, "SHUTTING_DOWN");
+        }
     }
 }

@@ -3838,8 +3838,24 @@ position delivers, each once and in store order:
 The daemon subscribes first and then fixes the end of the replay, so a record accepted in between
 is in both and is delivered from the replay only. The same matcher applies the filter to held and
 live records. The replay reads local segments and the archived copies of deleted ones. Each of its
-reads takes one reader permit, as a search does, and none while the callback is busy. Ending the
-follow ends the replay before the next page.
+reads takes one reader permit, as a search does, and none while the callback is busy. The end of
+the follow, a daemon stop and a reopen of the store session each end the replay before the next page.
+
+The replay ends after the last held record, also when that record is in an archived segment
+numbered above every local one. It checks each segment after the position against the record count
+that the store published for it, or that the segment catalogue states. A segment that retention
+deleted is read from its archived copy and is no loss. A segment that is in neither place, or that
+holds fewer records, ends the replay before any record of it or after it, so `replayed` states that
+nothing known to the store was left out. The store does not know of these losses:
+
+- a segment without a catalogue entry that was removed before the last start;
+- the end of the newest segment, without a catalogue entry, when it was cut before the last start;
+- a shortened archived copy without a catalogue entry;
+- a segment without a catalogue entry that was moved from above the local ones to an archive that
+  cannot be read.
+
+A record stored below an archived segment, after the clock was set back, is before every position in
+that segment. A follow resumed from such a position does not deliver it.
 
 The subscription fills while the replay runs, within the same bounds. If more is accepted during
 the replay than it holds, the follow reports a `gap` after `replayed`. The lost records are still
@@ -3853,13 +3869,17 @@ A position is refused, and no follow starts, with:
 | `INVALID_ARGUMENT` | The position is not a segment record identity, such as a `record:` identity. |
 | `STORE_MISMATCH` | The store id is not this store's. |
 | `NOT_FOUND` | Neither the store nor its archive holds the record. |
-| `STORAGE_FAILURE` | The record's segment cannot be read, or the segment catalogue names a later segment that is lost or in an archive that cannot be read. |
-| `UNSUPPORTED` | The instance has no segment store, or every local segment is older than the record. |
+| `STORAGE_FAILURE` | The record's segment cannot be read, or a later segment that the store published or its catalogue names is lost or in an archive that cannot be read. |
+| `UNSUPPORTED` | The instance has no segment store, or the archive holds a segment numbered above every local one and the next record can be stored below it, because a local segment is open or the clock is behind that number. |
 
 A replay that cannot go on ends the follow with `ended`: `STORAGE_FAILURE` when a segment cannot be
-read or an unread archive can hold a segment after the position, and a retryable `RESOURCE_LIMIT`
-when no reader permit is free. No record from beyond the failure is delivered. While a configured
-archive cannot be read, a follow therefore resumes only from a record of the newest local segment,
+read, is lost or holds fewer records than were published, or when an unread archive can hold a
+segment after the position; a retryable `RESOURCE_LIMIT` when no reader permit is free; and
+`SHUTTING_DOWN` when the daemon stops or the store session reopens. No record from beyond the
+failure is delivered. After `replayed`, a live record stored in a segment below the end of the
+replay ends the follow with `UNSUPPORTED`, because it cannot be delivered in order.
+
+While a configured archive cannot be read, a follow resumes only from a record of the newest local segment,
 even when every later segment is local.
 
 `TailStarted.resumedAfter` (field 2) repeats the position. A daemon that does not know `after`

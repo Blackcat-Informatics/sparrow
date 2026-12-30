@@ -4412,6 +4412,7 @@ mod catalogue {
             let window = Window {
                 received: Some(received),
                 events,
+                published: None,
             };
             let store = &self.fixture.store;
             let access = store.archive_access();

@@ -151,7 +151,7 @@ pub use storage::tail_evidence::{
     MAX_NAMED_UNRECORDED_TAILS, TailRegistryEvidence, UnrecordedTail,
 };
 pub use storage::tail_filter::{TailFilter, TailMatcher, TailSeverity};
-pub use storage::tail_resume::{TailReplay, TailResume};
+pub use storage::tail_resume::{TailEdge, TailReplay, TailResume};
 pub use storage::watch_registry::MAX_WATCH_REGISTRY_BYTES;
 pub use storage::{
     Artifact, Config, Error, INLINE_ARTIFACT_BYTES, INLINE_REQUEST_BYTES, OpenOptions, OpenPhase,

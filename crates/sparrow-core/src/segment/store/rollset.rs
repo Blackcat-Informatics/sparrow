@@ -52,6 +52,8 @@ const PASS_BYTES: u64 = 64 * 1024 * 1024;
 struct Member {
     /// The place of the entry in the file, from 1.
     ordinal: u64,
+    /// The records of the segment.
+    records: u64,
     /// The least and greatest receipt time, in Unix milliseconds.
     received: Bounds,
     /// The least and greatest source time, in Unix milliseconds, when every record has one.
@@ -101,11 +103,14 @@ struct Author {
     left_out: BTreeSet<SegmentSequence>,
 }
 
-/// How a read of a segment that is about to start can be left out.
+/// How a read of a segment that is about to start can be left out, and what a read must find.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Window<'a> {
     pub(super) received: Option<&'a Range<u64>>,
     pub(super) events: Option<&'a Range<u64>>,
+    /// The segments that the read must find within its span, with the least records of each. A read
+    /// that finds less fails before it visits a record of the segment.
+    pub(super) published: Option<&'a BTreeMap<SegmentSequence, u64>>,
 }
 
 impl RollSet {
@@ -160,6 +165,14 @@ impl RollSet {
                 local.binary_search(sequence).is_err() && !apart(member.received, received)
             })
             .map(|(sequence, _)| *sequence)
+            .collect()
+    }
+
+    /// The records of each catalogued segment from `from` on.
+    pub(super) fn records_from(&self, from: SegmentSequence) -> BTreeMap<SegmentSequence, u64> {
+        self.lock()
+            .range(from..)
+            .map(|(sequence, member)| (*sequence, member.records))
             .collect()
     }
 
@@ -313,6 +326,7 @@ impl SegmentStore {
                 sequence,
                 Member {
                     ordinal: next,
+                    records: summary.records,
                     received,
                     events,
                     checked: content.is_settled().then_some(Checked {
@@ -532,6 +546,7 @@ fn resumed(
             sequence,
             Member {
                 ordinal: times.member.ordinal,
+                records: times.member.entry_count,
                 received: times.receipt,
                 events: times.events,
                 checked: None,

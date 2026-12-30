@@ -3099,7 +3099,13 @@ impl wire::sparrow::Server for Rpc {
                 &self.tail,
                 matcher,
                 request.capacity,
-                (resume, &self.admission),
+                resume.map(|resume| {
+                    let gate = crate::live_tail::ReplayGate {
+                        admission: self.admission.clone(),
+                        session: self.session.clone(),
+                    };
+                    (resume, gate)
+                }),
                 callback,
             )?;
             Ok::<_, Error>((follow, self.store.store_id()?, request.after))
