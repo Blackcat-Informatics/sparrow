@@ -54,7 +54,7 @@ text = open(template, encoding="utf-8").read()
 # Each placeholder must occur exactly once in the template, or the generated file is wrong.
 for old, new, expected in (
     ('"/mnt/xfs-2/sparrow/store-live', f'"{store}', 3),
-    ('"/mnt/archive/sparrow-archive"', f'"{archive}"', 1),
+    ('"/<archive-dir>"', f'"{archive}"', 1),
     ('"/usr/local/share/sparrow/lexicons-REV/artifacts"', f'"{lexicons}"', 1),
 ):
     if text.count(old) != expected:

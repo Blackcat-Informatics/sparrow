@@ -164,10 +164,10 @@ and over the kept images in `./bin`.
   ([Ingest socket](../docs/deployment.md#ingest-only-group-socket)), never the private socket; this
   directory does not configure it.
 - Sparrow backs up nothing except the age-out to GTS files on a network share: the archive worker
-  writes aged-out segments under `[archive] dir` (for example `/mnt/archive/sparrow-archive`) and
+  writes aged-out segments under `[archive] dir` (`/<archive-dir>` below) and
   never to a local disk; no Sparrow backup is ever written to a local disk. Sparrow takes no online
   store backup. The daemon refuses to start without an `[archive]` table, and the shipped
-  configuration names `/mnt/archive/sparrow-archive`: set `dir` to a directory inside the mounted
+  configuration has the placeholder `/<archive-dir>`: set `dir` to a directory inside the mounted
   share and grant it in the unit and profile before the first start (see
   [Archive status](../docs/archive-format.md#archive-status)). The worker refuses a directory that
   is on the root filesystem's device, or on a local filesystem of the root's type (an unmounted
@@ -211,7 +211,7 @@ by byte for `--keep-copy`.
 | `/mnt/xfs-2/sparrow/intake-live/NAME` | the member who made it (plain `mkdir`), 0770, ACL `group:sparrow:rwx` | One consume root per watch. |
 | `/run/sparrow-query` | sparrow:sparrow-query, 2750, laid out by tmpfiles | The query socket `query.sock` (0660), when configured. |
 | `/mnt/xfs-2/sparrow/syslog-spill` | sparrow, 0700; only for a TCP syslog listener, see [the install steps](../docs/deployment.md#syslog-tcp-listener-install-steps) | The frames a TCP syslog listener held at a stop. |
-| `/mnt/archive/sparrow-archive` | on the network share (NFSv4), 0700; create it once, owned by the daemon's user | The archive worker's per-store directories and the `STORE_ID` file. |
+| `/<archive-dir>` | on the network share (NFSv4), 0700; create it once, owned by the daemon's user | The archive worker's per-store directories and the `STORE_ID` file. |
 | `/etc/systemd/system/sparrow*.service` | root, 0644 | The units, from `systemd/`. |
 | `/etc/apparmor.d/sparrow` | root, 0644 | The profile, from `apparmor/`. |
 | `/etc/sysusers.d/sparrow.conf`, `/etc/tmpfiles.d/sparrow.conf` | root, 0644 | The user, groups and layout, from `config/`. |
@@ -339,7 +339,7 @@ uses it from there.
 ### 3. Install
 
 ```bash
-sudo deploy/install.sh --archive /mnt/archive/sparrow-archive
+sudo deploy/install.sh --archive /<archive-dir>
 ```
 
 `--archive DIR` names the archive directory: it is written into a new

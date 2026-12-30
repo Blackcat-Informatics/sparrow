@@ -57,7 +57,7 @@ These requirements bind this design:
 - Archiving starts early, at 75% of the retention window or of the data budget.
   A record counts as archived only once its segment is written and verified.
 - The archive directory is set by `[archive] dir`, which is required and has no built-in
-  default; typically a network share such as `/mnt/archive/sparrow-archive`.
+  default; typically a directory inside a network share, written `/<archive-dir>` in the examples.
 - An unreachable archive at startup starts the daemon degraded; it does not refuse to start.
 - When archiving is enabled on an existing store, the whole retained backlog is
   archived before anything is deleted.

@@ -346,7 +346,7 @@ After a store is replaced, a watch refused with `reconciliation required` becaus
   filesystem of the same type as `/`'s (the message names which): the share is not mounted and
   its mount point is an ordinary local directory. The worker wrote, moved and
   deleted nothing. Never create the archive on the local disk instead.
-- Diagnose: `findmnt -T /mnt/archive/sparrow-archive` must show `nfs4` from
+- Diagnose: `findmnt -T /<archive-dir>` must show `nfs4` from
   `nas.example:/export/archive`.
 - Recover: restore the mount. The next pass retries by itself. The default
   unit and profile need explicit access to the configured archive path.

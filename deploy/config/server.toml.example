@@ -57,7 +57,8 @@ text_lexicon_dir = "/usr/local/share/sparrow/lexicons-REV/artifacts"
 # Required: the daemon refuses to start without an archive destination, because evidence is
 # deleted only after a verified archive copy exists. deploy/install.sh --archive DIR writes this
 # dir into the configuration when it creates the file, and writes the unit drop-in and the
-# AppArmor local rules for DIR. Set DIR to a directory inside the mounted network share.
+# AppArmor local rules for DIR. Replace the placeholder with a directory inside the mounted
+# network share.
 # See docs/deployment.md, "Archive and backups", and docs/archive-format.md, "Archive status".
 [archive]
-dir = "/mnt/archive/sparrow-archive"
+dir = "/<archive-dir>"
