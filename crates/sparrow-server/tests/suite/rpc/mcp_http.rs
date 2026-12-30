@@ -1219,6 +1219,16 @@ async fn the_retention_account_of_a_segment_store_agrees_with_its_record_listing
             assert!(empty["oldest_received_at"].is_null(), "{empty:?}");
             assert_eq!(empty["retained_window_ms"].as_str(), Some("0"));
 
+            let mut mcp = Mcp::start(&socket);
+            mcp.initialize(1).await;
+            let arguments = json::Object::new().with("store_id", store_id.as_str());
+            let served = mcp.tool(2, "retention_metrics", arguments.into()).await;
+            assert_eq!(served["isError"].as_bool(), Some(false), "{served:?}");
+            for field in ["live_records", "live_payload_bytes", "retained_window_ms"] {
+                assert_eq!(served["structuredContent"][field], empty[field], "{field}");
+            }
+            assert!(served["structuredContent"]["oldest_received_at"].is_null());
+
             // The last record is longer than one 64 KiB payload chunk.
             let long = format!("{}\n", "x".repeat(70_000));
             let bodies = ["alpha\nbeta\n", "gamma\n", long.as_str()];
@@ -1247,10 +1257,8 @@ async fn the_retention_account_of_a_segment_store_agrees_with_its_record_listing
             // One chunk for each short record and two for the long one.
             assert_eq!(held["payload_chunks"].as_str(), Some("5"));
 
-            let mut mcp = Mcp::start(&socket);
-            mcp.initialize(1).await;
             let arguments = json::Object::new().with("store_id", store_id.as_str());
-            let served = mcp.tool(2, "retention_metrics", arguments.into()).await;
+            let served = mcp.tool(3, "retention_metrics", arguments.into()).await;
             assert_eq!(served["isError"].as_bool(), Some(false), "{served:?}");
             for field in ["live_records", "oldest_received_at", "live_payload_bytes"] {
                 assert_eq!(served["structuredContent"][field], held[field], "{field}");
@@ -1278,12 +1286,27 @@ async fn a_segment_store_over_a_retention_limit_is_refused_by_name() {
                 .await
                 .unwrap();
             let endpoint = socket.to_str().unwrap();
-            for (flag, refused, limit) in [
-                ("--payload-bytes", "10", "payload_bytes"),
-                ("--max-visits", "2", "max_visits"),
+            let mut mcp = Mcp::start(&socket);
+            mcp.initialize(1).await;
+            for (id, flag, refused, limit) in [
+                (2, "--payload-bytes", 10_u32, "payload_bytes"),
+                (3, "--max-visits", 2, "max_visits"),
             ] {
-                let failure =
-                    cli_failure(endpoint, &["retention-metrics", &store_id, flag, refused]);
+                let failure = cli_failure(
+                    endpoint,
+                    &["retention-metrics", &store_id, flag, &refused.to_string()],
+                );
+                let arguments = json::Object::new()
+                    .with("store_id", store_id.as_str())
+                    .with(limit, refused);
+                let served = mcp.tool(id, "retention_metrics", arguments.into()).await;
+                assert_eq!(served["isError"].as_bool(), Some(true), "{served:?}");
+                let error = &served["structuredContent"]["error"];
+                assert_eq!(error["code"].as_str(), Some("RESOURCE_LIMIT"), "{served:?}");
+                let message = error["message"].as_str().expect("a message");
+                for part in ["segment store", limit] {
+                    assert!(message.contains(part), "{part}: {message}");
+                }
                 for part in ["RESOURCE_LIMIT", "segment store", limit] {
                     assert!(failure.contains(part), "{part}: {failure}");
                 }
