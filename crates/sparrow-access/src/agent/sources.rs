@@ -171,8 +171,12 @@ pub(super) fn render(page: wire::source_list_page::Reader<'_>) -> Result<Value> 
         .map(|name| Ok(name?.to_str()?.to_owned()))
         .collect::<Result<Vec<_>>>()?;
     let mut out = super::catalog::receipt(page.get_receipt()?)?;
-    if page.get_damaged_total() > 0 {
-        // Records that a damaged segment lost are in no count.
+    // A damaged or unread segment, or an unlisted archive, can hold records that no count includes.
+    let unread_gap = page.has_gaps() && {
+        let gaps = page.get_gaps()?;
+        gaps.get_inaccessible_total() > 0 || gaps.get_unread_before() > 0
+    };
+    if page.get_damaged_total() > 0 || unread_gap {
         out = super::catalog::completeness(out, false, page.get_receipt()?.get_scanned());
     }
     Ok(out
