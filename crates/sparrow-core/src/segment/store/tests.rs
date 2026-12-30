@@ -3644,7 +3644,7 @@ mod receipt_lookup {
         assert_eq!(
             coverage,
             ArchiveCoverage::Unread {
-                before_ms: c.get() + 1,
+                newest: Some(c),
                 reason: "not mounted".to_owned()
             }
         );

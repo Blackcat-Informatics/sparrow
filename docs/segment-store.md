@@ -138,20 +138,20 @@ The answer's `archiveCoverage` states what was searched:
 | Archive | `origin` | Gap |
 | --- | --- | --- |
 | Configured and read | `local+archive` | None. |
-| Configured and not read | `local` | From the start of the request to the beginning of the newest local segment, or to the retention floor when that is later. Without a local segment it ends at the present. |
+| Configured and not read | `local` | The whole request. The gap of a request without an end stops at 9999-12-31T23:59:59.999Z, the last receipt time that a segment can hold. |
 | Not configured | `local` | From the start of the request to the retention floor `segment_retention_floor_ms`. |
 
 An archive is not read when its directory does not exist, is not on its own mount or does not answer
 within 5 s; the daemon logs the reason. The store keeps no record of the segments it deleted, and can
-delete a segment while it keeps an older one. The gap therefore ends where the newest local segment
-begins, also when nothing was deleted, and the local segments in it were searched. A deleted record
-is outside the gap only when the clock was set back before the next segment began. An
-answer with a gap is incomplete. A search fails when an archived segment that it needs cannot be read
+delete a segment while it keeps an older one. The clock can have been set back after a deleted segment
+was written, so its records can have been received later than the records of the newest local segment.
+The gap therefore covers the whole request, also when nothing was deleted, and the local segments in it
+were searched. An answer with a gap is incomplete. A search fails when an archived segment that it needs cannot be read
 or is gone.
 
 A context read has the same coverage and fails for the same reasons. When the archive is not read,
 the earlier direction of the anchor has a gap, and so has the later direction unless the anchor is in
-the newest local segment. The gap ends where the newest local segment begins, as for search, because
+the newest local segment. The gap covers the whole request, as for search, because
 receipt times do not increase along the segments. A direction that found its count in the anchor's own
 segment has no gap. An anchor that is not local needs the archive, and the read fails with
 `STORAGE_FAILURE` when the archive cannot be read.
