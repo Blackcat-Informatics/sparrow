@@ -9,6 +9,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Added
 
+- A live tail resumes after a record the store holds. `TailQuery.after` takes the record's identity, and
+  the follow delivers the matching records after it, `replayed`, and then the live ones, each once. A
+  position that is not held is refused. `TailStarted.resumedAfter` repeats the position; an earlier daemon
+  leaves it absent and starts at the live edge, so a client must check it.
+- The `tail` command streams a live tail as JSON lines, and the MCP tool `records_tail` returns it in
+  bounded windows. Both take the follow's filter and a position to resume after.
 - `Status.segmentStore` reports what the segment store holds on its own disk against its limits: closed,
   open and unarchived bytes, the oldest receipt time, the oldest one without an archive copy, and the writes
   refused for space. Status read no figure for the lag of the archive.
@@ -21,6 +27,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- A record search, a context read and a source listing on a segment store go on past a segment that is
+  damaged, short of its published record count or gone from the archive, and name it. A short segment
+  was answered as complete, and one that did not parse failed the whole read. `ArchiveCoverage` gains `damaged` and
+  `damagedTotal`, and `SourceListPage` gains the same two fields. A source listing
+  with either set is partial and incomplete.
 - The cursor of a record search on a segment store is bound to its scope and query and to the records held at
   the first page. A changed query is refused, a record accepted between two pages is in neither, and a
   cursor whose record is gone answers `RESULT_EXPIRED`. It was a bare record position, so a changed query

@@ -165,8 +165,24 @@ pub(super) fn render(page: wire::source_list_page::Reader<'_>) -> Result<Value> 
     } else {
         Value::Null
     };
-    Ok(super::catalog::receipt(page.get_receipt()?)?
+    let damaged = page
+        .get_damaged()?
+        .iter()
+        .map(|name| Ok(name?.to_str()?.to_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut out = super::catalog::receipt(page.get_receipt()?)?;
+    // A damaged or unread segment, or an unlisted archive, can hold records that no count includes.
+    let unread_gap = page.has_gaps() && {
+        let gaps = page.get_gaps()?;
+        gaps.get_inaccessible_total() > 0 || gaps.get_unread_before() > 0
+    };
+    if page.get_damaged_total() > 0 || unread_gap {
+        out = super::catalog::completeness(out, false, page.get_receipt()?.get_scanned());
+    }
+    Ok(out
         .with("gaps", gaps)
+        .with("damaged", damaged)
+        .with("damaged_total", page.get_damaged_total().to_string())
         .with("operation", "sources_list")
         .with("rows", Value::array(rows))
         .with("profile_ids", Value::array(["sparrow-source-catalog-v1"]))

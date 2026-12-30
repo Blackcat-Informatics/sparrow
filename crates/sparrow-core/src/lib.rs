@@ -23,16 +23,16 @@ pub use query::{
 };
 pub use segment::{
     AppendReceipt, ArchiveAccess, ArchiveCoverage, ArchivePass, ArchiveScope, CataloguePass, Clock,
-    CompactError, CompactionBudget, CutBack, Delivery, EndsFault, FramingFault, HeldBytes, Lookup,
-    NO_SOURCE_TIME_NS, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood,
-    Ordinal, PageFault, ReceiptAttempt, ReceiptEntry, ReceiptFailure, ReceiptFailureCause,
-    ReceiptKey, ReceiptMatch, RecoverError, RollCounts, RowFault, SUBSCRIBER_HELD_BYTES, Scanned,
-    SegmentBatch, SegmentCloseFailure, SegmentClosed, SegmentDamage, SegmentEnd, SegmentEndState,
-    SegmentError, SegmentPage, SegmentPosition, SegmentRead, SegmentRecords, SegmentRecovery,
-    SegmentSequence, SegmentSource, SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender,
-    StoreBatch, StoreConfig, StoreShutdown, StoreStats, Subscription, SyncReport, SystemClock,
-    TailFlush, TailRecord, compact as compact_segment_bytes, read as read_segment,
-    recover_pages as recover_segment_pages,
+    CompactError, CompactionBudget, CutBack, DamagedSegment, Delivery, EndsFault, FramingFault,
+    HeldBytes, Lookup, NO_SOURCE_TIME_NS, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide,
+    Neighborhood, Ordinal, PageFault, ReceiptAttempt, ReceiptEntry, ReceiptFailure,
+    ReceiptFailureCause, ReceiptKey, ReceiptMatch, RecoverError, RollCounts, RowFault,
+    SUBSCRIBER_HELD_BYTES, Scanned, SegmentBatch, SegmentCloseFailure, SegmentClosed,
+    SegmentDamage, SegmentEnd, SegmentEndState, SegmentError, SegmentFault, SegmentPage,
+    SegmentPosition, SegmentRead, SegmentRecords, SegmentRecovery, SegmentSequence, SegmentSource,
+    SegmentStore, SegmentSyncHandle, SegmentWriter, StoreAppender, StoreBatch, StoreConfig,
+    StoreShutdown, StoreStats, Subscription, SyncReport, SystemClock, TailFlush, TailRecord,
+    compact as compact_segment_bytes, read as read_segment, recover_pages as recover_segment_pages,
 };
 pub use storage::archive::{
     ARCHIVE_MAX_SEGMENT_BYTES, ARCHIVE_MIN_SEGMENT_BYTES, ARCHIVE_SEGMENT_BYTES,
@@ -151,6 +151,7 @@ pub use storage::tail_evidence::{
     MAX_NAMED_UNRECORDED_TAILS, TailRegistryEvidence, UnrecordedTail,
 };
 pub use storage::tail_filter::{TailFilter, TailMatcher, TailSeverity};
+pub use storage::tail_resume::{TailEdge, TailReplay, TailResume};
 pub use storage::watch_registry::MAX_WATCH_REGISTRY_BYTES;
 pub use storage::{
     Artifact, Config, Error, INLINE_ARTIFACT_BYTES, INLINE_REQUEST_BYTES, OpenOptions, OpenPhase,

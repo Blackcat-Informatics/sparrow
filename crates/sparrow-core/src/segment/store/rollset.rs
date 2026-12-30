@@ -54,6 +54,8 @@ struct Member {
     ordinal: u64,
     /// The least and greatest receipt time, in Unix milliseconds.
     received: Bounds,
+    /// The records of the segment file that was catalogued, as its entry counts them.
+    records: u64,
     /// The least and greatest source time, in Unix milliseconds, when every record has one.
     events: Option<Bounds>,
     /// The file that was compared with the entry, and whether it agreed.
@@ -101,11 +103,14 @@ struct Author {
     left_out: BTreeSet<SegmentSequence>,
 }
 
-/// How a read of a segment that is about to start can be left out.
+/// How a read of a segment that is about to start can be left out, and what a read must find.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Window<'a> {
     pub(super) received: Option<&'a Range<u64>>,
     pub(super) events: Option<&'a Range<u64>>,
+    /// The segments that the read must find within its span, with the least records of each. A read
+    /// that finds less fails before it visits a record of the segment.
+    pub(super) published: Option<&'a BTreeMap<SegmentSequence, u64>>,
 }
 
 impl RollSet {
@@ -148,6 +153,15 @@ impl RollSet {
         checked.agrees && content == Some(checked.content)
     }
 
+    /// The records and the receipt bounds listed for `sequence`.
+    pub(super) fn published(&self, sequence: SegmentSequence) -> Option<(u64, (u64, u64))> {
+        let member = self.member(sequence)?;
+        Some((
+            member.records,
+            (member.received.first(), member.received.last()),
+        ))
+    }
+
     /// The catalogued segments that are not in `local` and can hold a record received in `received`.
     pub(super) fn away(
         &self,
@@ -160,6 +174,14 @@ impl RollSet {
                 local.binary_search(sequence).is_err() && !apart(member.received, received)
             })
             .map(|(sequence, _)| *sequence)
+            .collect()
+    }
+
+    /// The records of each catalogued segment from `from` on.
+    pub(super) fn records_from(&self, from: SegmentSequence) -> BTreeMap<SegmentSequence, u64> {
+        self.lock()
+            .range(from..)
+            .map(|(sequence, member)| (*sequence, member.records))
             .collect()
     }
 
@@ -186,21 +208,41 @@ fn apart(held: Bounds, wanted: &Range<u64>) -> bool {
 
 impl SegmentStore {
     /// Keep the roll-set catalogue of the closed segments in the file `path`, outside the segment
-    /// directory. [`SegmentStore::catalogue_pass`] reads and writes it.
+    /// directory, and read the entries it has. Call this before the first read of the store, so that
+    /// a listed segment that was lost while the store was closed is known to be missing. A missing
+    /// file, or one that is not a whole catalogue, is started empty, and
+    /// [`SegmentStore::catalogue_pass`] fills it. This reads no segment.
+    ///
+    /// The file is derived, so one that cannot be read or started is no error: it is logged, the
+    /// store has no entries, and the next pass tries it again.
     ///
     /// # Errors
     /// Fails with `INVALID_ARGUMENT` when the store has a catalogue already.
     pub fn keep_catalogue(&self, path: PathBuf) -> Result<(), Error> {
+        // Taken before the path is set, so no pass reads the file at the same time.
+        let mut author = self
+            .rollset
+            .author
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.rollset
             .path
-            .set(path)
-            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))
+            .set(path.clone())
+            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))?;
+        match self.open_catalogue(&path) {
+            Ok(writer) => author.writer = Some(writer),
+            Err(error) => {
+                tracing::warn!(%error, "the segment catalogue was not loaded; until a pass loads it, segments that only it lists are not known to be missing");
+            }
+        }
+        Ok(())
     }
 
     /// Bring the catalogue up to the closed segments, local and archived, and compare listed files
-    /// with their entries. The first pass reads the file; one that is not a whole catalogue is
-    /// started again. Each segment that needs an entry or a comparison is read whole, one at a time
-    /// and up to a bound per pass, so this belongs on a thread that intake does not wait for.
+    /// with their entries. A pass after a failed load or a failed pass reads the file again; one
+    /// that is not a whole catalogue is started again. Each segment that needs an entry or a
+    /// comparison is read whole, one at a time and up to a bound per pass, so this belongs on a
+    /// thread that intake does not wait for.
     ///
     /// Without [`SegmentStore::keep_catalogue`] it does nothing.
     ///
@@ -315,6 +357,7 @@ impl SegmentStore {
                     ordinal: next,
                     received,
                     events,
+                    records: summary.records,
                     checked: content.is_settled().then_some(Checked {
                         content,
                         agrees: true,
@@ -440,7 +483,12 @@ impl SegmentStore {
         let unread = |source: std::io::Error| super::unread(sequence, &source);
         let file = File::open(&path).map_err(unread)?;
         // Taken before the bytes are read, so a change during the read gives other content.
-        let content = Content::of(&file, sequence, length).map_err(unread)?;
+        let state = file.metadata().map_err(unread)?;
+        // Some file systems give an empty directory the length 0, and a read of no bytes succeeds.
+        if state.is_dir() {
+            return Err(unread(ErrorKind::IsADirectory.into()));
+        }
+        let content = Content::at(&state, sequence, length).map_err(unread)?;
         let bytes = super::prefix_of(&file, length).map_err(unread)?;
         Ok(Some((content, bytes)))
     }
@@ -534,6 +582,7 @@ fn resumed(
                 ordinal: times.member.ordinal,
                 received: times.receipt,
                 events: times.events,
+                records: times.member.entry_count,
                 checked: None,
             },
         );

@@ -73,6 +73,7 @@ pub(crate) fn records_results(
         search.archive_read,
         search.floor_ms,
         search.gap,
+        &search.damaged,
     );
     let mut rows = out.reborrow().init_rows(search.matches.len() as u32);
     for (index, found) in search.matches.iter().enumerate() {
@@ -161,12 +162,14 @@ fn receipt(mut out: wire::receipt::Builder<'_>, store_id: &str, now: u64, search
         .set_membership_complete(!search.truncated);
 }
 
-/// Encode where an answer was read, the retention floor and the interval that was not read.
+/// Encode where an answer was read, the retention floor, the interval that was not read and the
+/// segments that were not read in full.
 fn archive_coverage(
     mut out: wire::archive_coverage::Builder<'_>,
     archive_read: bool,
     floor_ms: u64,
     gap: Option<(u64, u64)>,
+    damaged: &[sparrow_core::SegmentSequence],
 ) {
     out.set_origin(if archive_read {
         "local+archive"
@@ -177,7 +180,13 @@ fn archive_coverage(
     if let Some((from, before)) = gap {
         out.set_gap(true);
         out.reborrow().init_gap_from().set_unix_millis(from);
-        out.init_gap_before().set_unix_millis(before);
+        out.reborrow().init_gap_before().set_unix_millis(before);
+    }
+    out.set_damaged_total(damaged.len() as u64);
+    let shown = damaged.len().min(sparrow_core::SOURCE_LISTING_NAMES);
+    let mut names = out.init_damaged(shown as u32);
+    for (index, sequence) in damaged.iter().take(shown).enumerate() {
+        names.set(index as u32, sequence.file_name());
     }
 }
 
@@ -240,6 +249,7 @@ pub(crate) fn context_results(
         context.archive_read,
         context.floor_ms,
         context.gap,
+        &context.damaged,
     );
     Ok(())
 }

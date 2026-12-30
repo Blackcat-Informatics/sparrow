@@ -68,7 +68,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "sources_list",
-        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, and on a segment store, whose counts come from a scan of every segment, a page may have no rows and a build object (read and total catalog entries): the capture is still being built, answer_certainty is incomplete, and next_cursor resumes it. With received_from and received_before, given together, a segment store lists only the sources with records received in that interval, local or archived: retained_records counts those records, received is the interval they cover, retained_payload_bytes is null, and gaps names the segments that could not be read.",
+        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, and on a segment store, whose counts come from a scan of every segment, a page may have no rows and a build object (read and total catalog entries): the capture is still being built, answer_certainty is incomplete, and next_cursor resumes it. With received_from and received_before, given together, a segment store lists only the sources with records received in that interval, local or archived: retained_records counts those records, received is the interval they cover, retained_payload_bytes is null, and gaps names the segments that could not be read. damaged and damaged_total name the segments that hold less than the store published and, without an interval, those that could not be read or parsed; answer_certainty is then incomplete.",
     ),
     (
         "artifacts_list",
@@ -93,6 +93,10 @@ const TOOLS: &[(&str, &str)] = &[
     (
         "source_time_get",
         "Read a declared source timestamp mapping or explicit absence.",
+    ),
+    (
+        "records_tail",
+        "Follow the records a segment store accepts, in one bounded window. With after set to a held record_id, first return the matching records held after it, then live ones, each once and in store order. Pass next_after as after in the next call. Without after the window starts at the live edge, and so does the next call while next_after is null. gaps names records lost to a full buffer, and its after is the record to resume from to read them again. While replay_complete is false, records held after the last row can still match; use a longer wait_seconds or records_search. A position that is not held is refused. Read a row without data with bytes_read.",
     ),
     (
         "records_search",
@@ -132,7 +136,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "records_context",
-        "Fetch retained neighbors ordered by acceptance time and record ID, from the anchor's source for a record: identity and from every source for a segment: identity; reports observed retirement gaps and unknown producer continuity. For a segment: identity, archive_coverage.gap is the interval in which neighbors can be missing because the archive was not read. While the source-context migration rebuilds the source timeline cache, reads the primary time index instead and returns the same neighbors.",
+        "Fetch retained neighbors ordered by acceptance time and record ID, from the anchor's source for a record: identity and from every source for a segment: identity; reports observed retirement gaps and unknown producer continuity. For a segment: identity, archive_coverage.gap is the interval in which neighbors can be missing because the archive was not read or a segment is damaged, and archive_coverage.damaged and damaged_total name the damaged segments. While the source-context migration rebuilds the source timeline cache, reads the primary time index instead and returns the same neighbors.",
     ),
     (
         "rdf_inspect",
@@ -173,6 +177,7 @@ pub(crate) fn http_read(name: &str) -> bool {
             | "artifacts_list"
             | "artifact_get"
             | "records_search"
+            | "records_tail"
             | "records_context"
             | "record_get"
             | "bytes_read"
@@ -420,6 +425,38 @@ pub(crate) fn definitions_for(allowed: impl Fn(&str) -> bool) -> Value {
                 "cursor",
                 Object::new().with("type", Value::array(["string", "null"])),
             );
+        }
+        if *name == "records_tail" {
+            for field in [
+                "after",
+                "source",
+                "severity_floor",
+                "text",
+                "path",
+                "kind",
+                "lexical",
+                "decoded",
+            ] {
+                properties = properties.with(
+                    field,
+                    Object::new().with("type", Value::array(["string", "null"])),
+                );
+            }
+            properties = properties
+                .with("store_id", string())
+                .with(
+                    "hosts",
+                    Object::new().with("type", "array").with("items", string()),
+                )
+                .with(
+                    "limit",
+                    integer(super::super::follow::MAX_WINDOW_RECORDS.into()),
+                )
+                .with(
+                    "wait_seconds",
+                    integer(super::super::follow::MAX_WAIT_SECONDS.into()),
+                );
+            required.push("store_id");
         }
         if *name == "keys_list" {
             properties = properties.with(

@@ -3341,6 +3341,7 @@ present, it must match that HTTP origin.
 | `sources_list` | Filter, cursor, page size | Sources, active stream state, and known gaps. |
 | `artifacts_list` | Scope, cursor, page size | Artifact summaries with byte availability and projection state. |
 | `records_search` | Scope, text and/or filters, cursor, page size | Matching record summaries, text evidence, scores when applicable, and read receipt. |
+| `records_tail` | Store ID, optional `after` record ID, tail filter, limit, wait | One bounded window of held and live records in store order, gaps, and the position for the next window. |
 | `keys_list` | Scope, field/path restriction, cursor, page size | Observed diagnostic fields and JSON pointers, kinds, record-presence counts, and read receipt. |
 | `values_search` | Scope, optional JSON pointer/kind/lexical/decoded text, cursor, page size | Exact matching value occurrences and parent evidence IDs/spans, with read receipt. |
 | `records_context` | Record ID, scope, ordering basis, bounded before/after counts | Retained neighbors (source-local on the database route, across sources on the segment route), gap information, and read receipt. |
@@ -3705,8 +3706,13 @@ segment store only. `floor` is the daemon's `segment_retention_floor_ms`. When r
 missing from a part of the scope's receipt interval, `gap` is true and `[gapFrom, gapBefore)` is that
 part, and the receipt's certainty and the event coverage report the answer as incomplete.
 [The segment store](segment-store.md#segments-in-the-archive) states when there is a gap.
+`ArchiveCoverage.damaged` (field 5) names up to 100 of the `damagedTotal` (field 6)
+[damaged segments](segment-store.md#damaged-segments) that the answer opened, the oldest first. The
+answer holds what could be read of them, and the gap covers their receipt times. Both fields are
+additions to schema 77, whose number is unchanged; a client that does not know them reads the gap.
 The agent's `records_search` output (CLI and MCP) renders it as `archive_coverage` with
-`origin`, `floor` and `gap` (`null`, or `from` and `before`); the database route renders `null`.
+`origin`, `floor`, `gap` (`null`, or `from` and `before`), `damaged` and `damaged_total`; the
+database route renders `null`.
 A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
 repeats the query with that value as the cursor. The cursor is opaque. It is bound to the scope and
 the query, and the page size and the scan budget can change between pages. It is also bound to the
@@ -3737,10 +3743,12 @@ a closed segment whose catalogued receipt range misses the scope's interval is s
 being read or counted. A segment that retention deleted is read from its archived copy, at its
 place in the order, and counts toward the budget.
 `Context.archiveCoverage` (field 7) has the type and meaning it has in `RecordsResults`; its gap is
-the interval in which a neighbor can be missing because its segment was not read.
+the interval in which a neighbor can be missing because its segment was not read in full, and it
+names [damaged segments](segment-store.md#damaged-segments) as a search does. A context read fails
+with `STORAGE_FAILURE` when the anchor cannot be read from its segment.
 `ContextSide.stop` (field 4) says why the walk of a side ended: `requestedCount`, `scopeBoundary`
 or `scanBudget`. `ContextSide.frontier` is `scanBudget` for every side from which a record can be
-missing, by the budget or by an archive gap, and equals `stop` for the others. The receipt then
+missing, by the budget or by a segment that was not read in full, and equals `stop` for the others. The receipt then
 reports limited execution and incomplete certainty.
 Both fields are additions to schema 77, whose number is unchanged. A client that does not know them
 reads the frontier and the receipt, and so takes an answer with a gap as partial. A daemon that does
@@ -3748,7 +3756,8 @@ not know them leaves `stop` as `unspecified` and the coverage absent; the client
 frontier alone. The database route sets neither field.
 The agent's `context` and `records_context` output renders `stop` as each side's `frontier`, and
 the coverage as `archive_coverage`. The receipt's `stop_reason` is `direction_scan_budget`, or
-`archive_gap` when only the archive was not read.
+else `segment_damage` when a segment is damaged, or else `archive_gap` when the archive was not
+read.
 A segment or record that neither the store nor its archive holds answers `NOT_FOUND`. The
 capture's `directionVisits` is that segment budget; its catalog, reply and membership
 allowances are zero because the walk reads no catalog and admits no selection. Each row's
@@ -3759,9 +3768,11 @@ its receipt time. A caller reads the record's bytes through `sequenceRead` with 
 sequence and ordinal. The CLI `context` and MCP `records_context` accept a segment
 record identity as the anchor and render the answer as on the database route.
 
-`tailFollow` (method 59) follows the records an instance with a segment store accepts after the call.
-It takes a `TailQuery` (the store id, a `TailFilter` and a `capacity` in records, zero
-for the default of 65,536 and at most 1,048,576) and a `TailCallback` capability, and
+`tailFollow` (method 59) follows the records an instance with a segment store accepts after the call,
+or after a record it already holds.
+It takes a `TailQuery` (the store id, a `TailFilter`, a `capacity` in records, zero
+for the default of 65,536 and at most 1,048,576, and the optional position `after`) and a
+`TailCallback` capability, and
 returns once the follow is subscribed, with a `TailFollow` capability. Calling `end` on
 that capability or releasing it ends the follow, as does a failing callback. Ending
 cancels the callback task even while a delivery is outstanding, so a stalled callback
@@ -3817,19 +3828,102 @@ minutes after its admission. The reply to a delivery counts as bytes from the pe
 delivery the daemon sends does not. A follow with no matching record for 60 seconds, or
 with a callback that holds a delivery that long, therefore loses its connection unless
 the peer sends another request. No `ended` delivery reports such a close; the abort
-reason of the connection names the limit. A new follow delivers only the records accepted
-after its own call.
+reason of the connection names the limit. A new follow without a position delivers only the
+records accepted after its own call.
 
-To read what came between two follows, a client starts the new follow first. It then
-searches by source and receipt time, from the receipt time of the last record it holds,
-or from before the call of its first follow when it holds none, and follows the search
-cursor to the end. The search has no form of every follow filter: its `text` is a byte
-literal, where the follow's `text` is a set of analyzed tokens. The client therefore
-applies its other filters to the records itself. It drops the records it
-already has by their identity, `segment:<sequence>:<ordinal>`, in which the segment
-`sequence` of a batch is padded with zeros to 20 digits. Receipt times come from the
-clock of the host, so after a backward step of that clock a search from a receipt time
-can leave out later records.
+#### Resume a live tail
+
+`TailQuery.after` (field 3) is the identity of a held record, `segment:<sequence>:<ordinal>`, in
+which the segment `sequence` of a batch is padded with zeros to 20 digits. Searches report the
+same identity. The client keeps it with the store id, and no other cursor exists. A follow with a
+position delivers, each once and in store order:
+
+1. the held records strictly after the position that match the filter, in batches of one segment
+   with at most the flush limit;
+2. one `replayed` delivery;
+3. the live records, as a follow without a position does.
+
+The daemon subscribes first and then fixes the end of the replay, so a record accepted in between
+is in both and is delivered from the replay only. The same matcher applies the filter to held and
+live records. The replay reads local segments and the archived copies of deleted ones. Each of its
+reads takes one reader permit, as a search does, and none while the callback is busy. The end of
+the follow, a daemon stop and a reopen of the store session each end the replay before the next page.
+
+The replay ends after the last held record, also when that record is in an archived segment
+numbered above every local one. It checks each segment after the position against the record count
+that the store published for it, or that the segment catalogue states. A segment that retention
+deleted is read from its archived copy and is no loss. A segment that is in neither place, or that
+holds fewer records, ends the replay before any record of it or after it, so `replayed` states that
+nothing known to the store was left out. When the segment that was the newest at the last start then
+held fewer records than the state file or the catalogue states, it was cut while the daemon was
+stopped, and a position in it or before it is refused.
+
+The state file keeps the durable record count of each closed segment, so a segment that was cut before
+the last start is known from it or from the segment catalogue. One that was removed before the last
+start is known from the segment catalogue only, which the daemon reads before it serves requests. A
+daemon without a configured `archive` keeps no catalogue, so it does not detect such a removal. A
+catalogue that is missing or damaged at the start is written again from the segments that are left.
+One that cannot be read is logged and has no entries until a later pass of the archive worker reads it.
+
+The store does not know of these losses:
+
+- a segment without a catalogue entry that was removed before the last start;
+- the end of the newest segment when it was cut before the last start and neither the state file nor
+  the catalogue has its count;
+- a shortened archived copy without a catalogue entry;
+- a segment without a catalogue entry that was moved from above the local ones to an archive that
+  cannot be read.
+
+A record stored below an archived segment, after the clock was set back, is before every position in
+that segment. A follow resumed from such a position does not deliver it.
+
+The subscription fills while the replay runs, within the same bounds. If more is accepted during
+the replay than it holds, the follow reports a `gap` after `replayed`. The lost records are still
+in the store: a follow resumed after the last record before the gap reads them again. A larger
+`capacity` makes room for a longer replay.
+
+A position is refused, and no follow starts, with:
+
+| Code | Cause |
+| --- | --- |
+| `INVALID_ARGUMENT` | The position is not a segment record identity, such as a `record:` identity. |
+| `STORE_MISMATCH` | The store id is not this store's. |
+| `NOT_FOUND` | Neither the store nor its archive holds the record. |
+| `STORAGE_FAILURE` | The record's segment cannot be read, or a later segment that the store published or its catalogue names is lost or is in an archive that cannot be read. Or the segment that was the newest at the last start is not before the position and then held fewer records than the state file or its catalogue entry states. |
+| `UNSUPPORTED` | The instance has no segment store, or the archive holds a segment numbered above every local one and the next record can be stored below it, because a local segment is open or the clock is behind that number. |
+
+A replay that cannot go on ends the follow with `ended`: `STORAGE_FAILURE` when a segment cannot be
+read, is lost or holds fewer records than were published, or when an unread archive can hold a
+segment after the position; a retryable `RESOURCE_LIMIT` when no reader permit is free; and
+`SHUTTING_DOWN` when the daemon stops or the store session reopens. No record from beyond the
+failure is delivered. After `replayed`, a live record stored in a segment below the end of the
+replay ends the follow with `UNSUPPORTED`, because it cannot be delivered in order.
+
+While a configured archive cannot be read, a follow resumes only from a record of the newest local segment,
+even when every later segment is local.
+
+`TailStarted.resumedAfter` (field 2) repeats the position. A daemon that does not know `after`
+starts at the live edge and leaves `resumedAfter` absent. A client that sets `after` must require
+the same value back and discard the follow otherwise. These fields and `TailDelivery.replayed` are
+additions to schema 77, whose number is unchanged. A follow without a position never receives
+`replayed`.
+
+`sparrow ENDPOINT tail STORE_ID [--after RECORD_ID]` writes one JSON line for each `record`, `gap`
+and `replayed` until the tail ends. `--source`, `--host` (repeatable), `--severity-floor`, `--text`,
+`--path`, `--kind`, `--lexical` and `--decoded` set the filter, and `--capacity` the buffer. A record
+line has the `record_id` to resume after. The command sends a request every 30 seconds to keep a
+quiet connection open. At the 10 minute limit it fails with `LEASE_EXPIRED`; run it again with the
+last `record_id`.
+
+The MCP tool `records_tail` takes the same filter, with `hosts` as an array, and returns one window
+of at most `limit` records (default 200, at most 1,000) and 2 MiB of rendered rows, or what arrived
+in `wait_seconds` (default 5, at most 20). `stop_reason` is `limit`, `bytes`, `wait` or `ended`.
+Pass `next_after` as `after` in the next call. It is null when the call had no `after` and no record
+arrived; the next window then starts at the live edge again. `replay_complete` is false when the
+window ended before the held records were all examined, so an empty window does not show that none
+matches. Each entry of `gaps` has the `dropped` count and the record before the loss as `after`. A
+record too large for a window has a null `data`; read it with `bytes_read`. Both commands fail with
+`UNSUPPORTED` when the daemon does not confirm the position.
 
 ### Producer contract `sparrow-producer/1`
 
@@ -4806,6 +4900,15 @@ the archive:
 
 An instance without a segment store refuses the interval with `INVALID_ARGUMENT`. Status does not
 contain any of it.
+
+A listing without an interval leaves `gaps` null. `damaged` (field 3) names up to 100 of the
+`damaged_total` (field 4) [damaged segments](segment-store.md#damaged-segments), the oldest first; the
+counts hold what could be read. Without an interval these are the segments that could not be read or
+parsed in full. With an interval they are the segments that were read and hold fewer records than the
+store published; those that could not be read are in `gaps`. When `damaged_total` is not zero, the CLI
+and MCP render `execution_status` as `partial`, `answer_certainty` as `incomplete` and
+`coverage.catalog_complete` as false. A client that does not know these fields sees the counts without
+the damage.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF

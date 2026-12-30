@@ -289,6 +289,9 @@ impl Catalog {
     /// that dropped only a partial frame changes the length, and one that lost whole pages
     /// changes both. The receipt range is unchanged and still covers every record kept.
     ///
+    /// The record count of a durable entry is not lowered. Its file was synced with those records,
+    /// so fewer of them is damage, which reads report against the count.
+    ///
     /// # Errors
     /// Fails when the state file cannot be saved.
     pub(super) fn set_held(
@@ -297,6 +300,19 @@ impl Catalog {
         length: u64,
         records: u64,
     ) -> Result<(), Error> {
+        let records = self.entries.get(&sequence).map_or(records, |entry| {
+            if entry.durable && entry.records > records {
+                tracing::warn!(
+                    %sequence,
+                    published = entry.records,
+                    held = records,
+                    "a closed segment holds fewer records than the store published for it"
+                );
+                entry.records
+            } else {
+                records
+            }
+        });
         if let Some(entry) = self
             .entries
             .get_mut(&sequence)

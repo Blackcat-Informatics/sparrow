@@ -4,7 +4,7 @@
 //! CLI and MCP entry point over the shared generated daemon client.
 
 use purrdf_lex::json;
-use sparrow_access::{McpHttp, run_cli, run_mcp};
+use sparrow_access::{McpHttp, run_cli, run_mcp, run_tail};
 use sparrow_client::{Client, Endpoint};
 mod drain;
 
@@ -32,6 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ => return Err(usage.into()),
                 }
+            } else if let [command, rest @ ..] = args
+                && command == "tail"
+            {
+                let client = Client::connect_endpoint(&endpoint).await?;
+                run_tail(&client, rest, &mut std::io::stdout().lock()).await?;
             } else {
                 let output = match args {
                     [command, rest @ ..] if command == "spool-drain" => {

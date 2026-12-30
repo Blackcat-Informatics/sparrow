@@ -110,6 +110,12 @@ struct SourceListPage {
   receipt @0 :CatalogReadReceipt; rows @1 :List(SourceSummary);
   # Additive: what a listing of a receipt interval did not read. Null in any other listing.
   gaps @2 :SourceListingGaps;
+  # Additive: the segments whose records are not all in the counts. In a listing without a receipt
+  # interval, those that could not be read or parsed in full, or whose file is gone. In a listing of a
+  # receipt interval, those that were read and hold fewer records than the store published; the
+  # segments that could not be read are in `gaps`. `damaged` names at most 100 of the `damagedTotal`
+  # segments, the oldest first.
+  damaged @3 :List(Text); damagedTotal @4 :UInt64;
 }
 # `inaccessible` names at most 100 of the `inaccessibleTotal` segments that can hold records of the
 # interval and could not be read, the oldest first. A nonzero `unreadBefore` states that the archive
@@ -956,8 +962,12 @@ struct RecordsResults {
 # configured receipt time before which segment records were retired to the archive; 0 when none is
 # configured. When `gap` is true, records received in [gapFrom, gapBefore) can be missing, because
 # their segments were not read.
+# Schema 77 additive: `damaged` names at most 100 of the `damagedTotal` segments that were opened and
+# could not be read or parsed in full, the oldest first. The answer holds what could be read of them,
+# and `gap` covers their receipt times.
 struct ArchiveCoverage {
   origin @0 :Text; floor @1 :Instant; gap @2 :Bool; gapFrom @3 :Instant; gapBefore @4 :Instant;
+  damaged @5 :List(Text); damagedTotal @6 :UInt64;
 }
 struct ArtifactMatchGroup { artifactId @0 :Text; capturedMatches @1 :UInt64; pageIndices @2 :List(UInt32); }
 struct OptionalArtifactMatchGroups { union { absent @0 :Void; value @1 :List(ArtifactMatchGroup); } }
@@ -1377,7 +1387,11 @@ struct TailFilter {
 # hand. They are additional to the byte bound, and each is bounded by the flush limit of 65,536
 # records and 16 MiB unless one request is larger. A follow that falls behind loses its oldest
 # flushes and is told how many records in a `gap` delivery.
-struct TailQuery { storeId @0 :Text; filter @1 :TailFilter; capacity @2 :UInt32; }
+# `after` is additive. It names a held record by its identity, `segment:<sequence>:<ordinal>`. The
+# follow then delivers the matching records that the store holds after it, a `replayed` delivery, and
+# the live records. A server that does not know the field starts at the live edge and leaves
+# `TailStarted.resumedAfter` absent, so a client that sets `after` must require that value back.
+struct TailQuery { storeId @0 :Text; filter @1 :TailFilter; capacity @2 :UInt32; after @3 :OptionalText; }
 struct TailRecord {
   ordinal @0 :UInt64; source @1 :Text; format @2 :Format; receivedAt @3 :Instant; bytes @4 :Data;
 }
@@ -1386,12 +1400,15 @@ struct TailBatch { sequence @0 :UInt64; records @1 :List(TailRecord); }
 # `dropped` counts the records lost since the previous delivery, all older than the next batch;
 # `totalDropped` counts every record this follow has lost.
 struct TailGap { dropped @0 :UInt64; totalDropped @1 :UInt64; }
-struct TailDelivery { union { batch @0 :TailBatch; gap @1 :TailGap; ended @2 :Failure; } }
+# `replayed` is delivered once, only to a follow that set `after`: every matching record held when
+# the follow subscribed has been delivered, and what comes next is live.
+struct TailDelivery { union { batch @0 :TailBatch; gap @1 :TailGap; ended @2 :Failure; replayed @3 :Void; } }
 # The follow's last delivery is `ended` when it cannot continue; a store that shuts down ends it
 # with no delivery.
 interface TailCallback { deliver @0 (delivery :TailDelivery) -> (); }
 interface TailFollow { end @0 () -> (); }
-struct TailStarted { storeId @0 :Text; follow @1 :TailFollow; }
+# `resumedAfter` repeats the `after` of the query that the follow goes on from.
+struct TailStarted { storeId @0 :Text; follow @1 :TailFollow; resumedAfter @2 :OptionalText; }
 # Follows since the daemon started: how many run now, and the records they lost, counted as the
 # store drops them, including those a follow ended without taking as a gap.
 struct TailFollowStatus { active @0 :UInt32; droppedRecords @1 :UInt64; }

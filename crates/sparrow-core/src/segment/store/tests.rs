@@ -2855,11 +2855,12 @@ fn neighbors_are_adjacent_in_receipt_order_across_sources_and_segments() {
     let error = around(anchors[2], &unread).expect_err("the anchor is in the archive");
     assert_eq!(error.code, "STORAGE_FAILURE");
 
-    // A listed copy that cannot be read fails the walk; it is not passed over.
+    // A listed copy that cannot be read is named on its side; it is not passed over.
     let copy = archive.path().join(anchors[2].0.file_name());
     fs::write(copy, b"damaged").expect("damaged");
-    let error = around(anchors[4], &read).expect_err("the copy is damaged");
-    assert_eq!(error.code, "STORAGE_FAILURE");
+    let found = around(anchors[4], &read).expect("the walk goes on");
+    assert_eq!(text(&found.earlier), ["r0", "r1"]);
+    assert_eq!(found.earlier.damaged[0].sequence, anchors[2].0);
 }
 
 /// INVARIANT: after the clock steps back, a side that passed an unread segment does not answer
@@ -3186,7 +3187,8 @@ fn a_scan_of_a_receipt_interval_reads_only_the_segments_that_meet_it() {
                     std::ops::ControlFlow::Continue(())
                 },
             )
-            .map(|_| visited)
+            .and_then(|scanned| scanned.whole())
+            .map(|()| visited)
     };
     assert_eq!(
         scan(T0 + 10..T0 + 20, true).expect("the damaged segment is outside"),
@@ -3258,7 +3260,8 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
                     std::ops::ControlFlow::Continue(())
                 },
             )
-            .map(|_| visited)
+            .and_then(|scanned| scanned.whole())
+            .map(|()| visited)
             .map_err(|error| error.code)
     };
     let scan = |selected: Option<&str>| scan_from(None, selected);
@@ -3363,7 +3366,8 @@ fn kept_rows_answer_only_for_the_file_they_were_read_from() {
                     std::ops::ControlFlow::Continue(())
                 },
             )
-            .map(|_| lines)
+            .and_then(|scanned| scanned.whole())
+            .map(|()| lines)
             .map_err(|error| error.code)
     };
     let text = |lines: &[&str]| Ok(lines.iter().map(|line| format!("{line}\n")).collect());
@@ -3648,7 +3652,10 @@ mod receipt_lookup {
                     std::ops::ControlFlow::Continue(())
                 },
             );
-            scanned.map(|scanned| (visited, scanned.coverage))
+            scanned.and_then(|scanned| {
+                scanned.whole()?;
+                Ok((visited, scanned.coverage))
+            })
         };
         let nothing = || ();
         let every = 0..u64::MAX;
@@ -4397,6 +4404,20 @@ mod catalogue {
             }
         }
 
+        /// Give each local segment file a time of modification that is still to come, so that a pass
+        /// takes it for one that can change, however long the test ran before.
+        fn unsettle(&self) {
+            let dir = self.fixture.dir.path();
+            let then = std::time::SystemTime::now() + Duration::from_secs(3_600);
+            for name in entries(dir) {
+                let file = fs::File::options()
+                    .append(true)
+                    .open(dir.join(&name))
+                    .expect("a file");
+                file.set_modified(then).expect("dated");
+            }
+        }
+
         fn pass(&self) -> CataloguePass {
             self.settle();
             self.fixture.store.catalogue_pass().expect("the pass runs")
@@ -4412,6 +4433,7 @@ mod catalogue {
             let window = Window {
                 received: Some(received),
                 events,
+                published: None,
             };
             let store = &self.fixture.store;
             let access = store.archive_access();
@@ -4509,8 +4531,10 @@ mod catalogue {
         for has_entry in [false, true] {
             let listed = filled();
             // With entries first, the comparison runs on the copies once they are written, so the
-            // confirmation reaches the unreadable copy.
+            // confirmation reaches the unreadable copy. The first pass must find every file too new
+            // to be confirmed: one that it confirms is not compared again before a read.
             if has_entry {
+                listed.unsettle();
                 let first = listed
                     .fixture
                     .store
@@ -4604,7 +4628,7 @@ mod catalogue {
         assert_eq!(listed.pass().added, 5);
         let whole = fs::read(listed.file()).expect("the catalogue");
         let exhaustive = listed.read(&EVERY, None);
-        let reopen = |listed: Listed| {
+        let reopen = |listed: Listed, change: &dyn Fn(&Path)| {
             let Listed { fixture, beside } = listed;
             let Fixture {
                 dir,
@@ -4622,6 +4646,7 @@ mod catalogue {
                 store,
             };
             let listed = Listed { fixture, beside };
+            change(&listed.file());
             let store = &listed.fixture.store;
             store.keep_catalogue(listed.file()).expect("a catalogue");
             store
@@ -4629,7 +4654,7 @@ mod catalogue {
                 .expect("an archive");
             listed
         };
-        let mut listed = reopen(listed);
+        let mut listed = reopen(listed, &|_| ());
         let resumed = listed.pass();
         assert_eq!((resumed.added, resumed.confirmed), (0, 5));
         assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);
@@ -4637,11 +4662,10 @@ mod catalogue {
         let mut flipped = whole.clone();
         flipped[whole.len() / 2] ^= 1;
         for damaged in [Some(&whole[..whole.len() - 7]), Some(&flipped[..]), None] {
-            listed = reopen(listed);
-            match damaged {
-                Some(bytes) => fs::write(listed.file(), bytes).expect("damaged"),
-                None => fs::remove_file(listed.file()).expect("removed"),
-            }
+            listed = reopen(listed, &|file| match damaged {
+                Some(bytes) => fs::write(file, bytes).expect("damaged"),
+                None => fs::remove_file(file).expect("removed"),
+            });
             assert_eq!(listed.read(&EVERY, None), exhaustive);
             assert_eq!(listed.pass().added, 5);
             assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);
@@ -4767,5 +4791,211 @@ mod catalogue {
         assert_eq!(listing.inaccessible, [first]);
         assert!(matches!(listing.coverage, ArchiveCoverage::Unread { .. }));
         assert!(listing.sources.is_empty());
+    }
+}
+
+mod damage {
+    use super::*;
+    use crate::segment::{
+        ArchiveAccess, DamagedSegment, NeighborBounds, Ordinal, Scanned, SegmentFault,
+    };
+
+    /// A fixture whose segments close at three records, one flush and so one page each.
+    fn fixture() -> Fixture {
+        Fixture::new(StoreConfig {
+            segment_records: 3,
+            ..config()
+        })
+    }
+
+    /// Append `lines` one flush each, and return their segment and the length its file had after
+    /// the first of them.
+    fn segment(fixture: &Fixture, lines: &[&str]) -> (SegmentSequence, u64) {
+        let mut first = None;
+        for line in lines {
+            let sequence = seq(&fixture.append(&[line]).expect("appended"));
+            first.get_or_insert_with(|| (sequence, file_len(fixture.dir.path(), sequence)));
+        }
+        fixture.store.tick();
+        first.expect("a line")
+    }
+
+    fn truncate(dir: &Path, sequence: SegmentSequence, length: u64) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(sequence.file_name()))
+            .expect("opened")
+            .set_len(length)
+            .expect("truncated");
+    }
+
+    /// Flip one byte of the first frame.
+    fn flip(dir: &Path, sequence: SegmentSequence) {
+        let path = dir.join(sequence.file_name());
+        let mut bytes = fs::read(&path).expect("read");
+        bytes[20] ^= 0xff;
+        fs::write(&path, bytes).expect("written");
+    }
+
+    /// Every record a scan returns, and what it reports.
+    fn scan(store: &SegmentStore, archive: &ArchiveAccess) -> (Vec<String>, Scanned) {
+        let mut records = Vec::new();
+        let scanned = store
+            .scan_located(
+                None,
+                (&(0..u64::MAX), None),
+                archive,
+                |_| true,
+                || Ok(()),
+                |_, record, _| {
+                    records.push(String::from_utf8_lossy(&record.bytes).trim_end().to_owned());
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .expect("the scan goes on past damage");
+        (records, scanned)
+    }
+
+    fn short(damaged: &[DamagedSegment]) -> Vec<SegmentSequence> {
+        damaged
+            .iter()
+            .filter(|segment| matches!(segment.fault, SegmentFault::Short(_)))
+            .map(|segment| segment.sequence)
+            .collect()
+    }
+
+    fn failed(damaged: &[DamagedSegment]) -> Vec<SegmentSequence> {
+        damaged
+            .iter()
+            .filter(|segment| matches!(segment.fault, SegmentFault::Failed(_)))
+            .map(|segment| segment.sequence)
+            .collect()
+    }
+
+    /// INVARIANT: a published segment that lost records is named short, the newest one too, and one
+    /// that does not parse is named failed. The records of every other segment are returned.
+    #[test]
+    fn a_published_segment_that_is_short_or_unreadable_is_named_and_the_others_are_read() {
+        let fixture = fixture();
+        let (unreadable, _) = segment(&fixture, &["a0", "a1", "a2"]);
+        fixture.clock.set(T0 + 10);
+        let (healthy, _) = segment(&fixture, &["b0", "b1", "b2"]);
+        fixture.clock.set(T0 + 20);
+        let (newest, first_page) = segment(&fixture, &["c0", "c1", "c2"]);
+        let (records, scanned) = scan(&fixture.store, &ArchiveAccess::NotConfigured);
+        assert_eq!(records.len(), 9);
+        assert!(scanned.damaged.is_empty(), "a healthy store: {scanned:?}");
+
+        flip(fixture.dir.path(), unreadable);
+        // The cut falls inside the second page, so the file ends in a torn frame.
+        truncate(fixture.dir.path(), newest, first_page + 5);
+        let (records, scanned) = scan(&fixture.store, &ArchiveAccess::NotConfigured);
+        assert_eq!(records, ["b0", "b1", "b2", "c0"]);
+        assert_eq!(failed(&scanned.damaged), [unreadable]);
+        assert_eq!(short(&scanned.damaged), [newest]);
+        // A read that cannot name the damage fails.
+        let refused = fixture.store.scan_literal(b"b1").expect_err("refused");
+        assert_eq!(refused.code, "STORAGE_FAILURE");
+
+        let listing = fixture
+            .store
+            .list_sources(None, &(0..u64::MAX), 8, || Ok(()))
+            .expect("listed");
+        // The short segment was read, so it is no segment that the listing could not read.
+        assert_eq!(listing.inaccessible, [unreadable]);
+        assert_eq!(listing.damaged, [newest]);
+        assert_eq!(listing.sources["unit"].records, 4);
+
+        // A context anchored in the healthy segment keeps what both neighbors still hold.
+        let found = fixture
+            .store
+            .neighbors(
+                (healthy, Ordinal::new(0)),
+                (2, 5),
+                &NeighborBounds {
+                    received: 0..u64::MAX,
+                    max_segments: 8,
+                },
+                &ArchiveAccess::NotConfigured,
+                &|_| true,
+                &crate::QueryCancellation::default(),
+            )
+            .expect("neighbors");
+        assert!(found.earlier.records.is_empty());
+        assert_eq!(failed(&found.earlier.damaged), [unreadable]);
+        assert_eq!(found.later.records.len(), 3);
+        assert_eq!(short(&found.later.damaged), [newest]);
+    }
+
+    /// INVARIANT: the torn tail of the open segment is left to crash recovery. It is not reported
+    /// as damage, and the whole pages are returned.
+    #[test]
+    fn a_torn_tail_of_the_open_segment_is_not_damage() {
+        let fixture = fixture();
+        let (open, first_page) = segment(&fixture, &["a0", "a1"]);
+        truncate(fixture.dir.path(), open, first_page + 5);
+        let (records, scanned) = scan(&fixture.store, &ArchiveAccess::NotConfigured);
+        assert_eq!(records, ["a0"]);
+        assert!(scanned.damaged.is_empty(), "{scanned:?}");
+    }
+
+    /// INVARIANT: opening a store cuts the torn tail of its newest segment and keeps the count the
+    /// store published for a segment it had closed, so the loss is still reported.
+    #[test]
+    fn a_reopened_store_still_names_its_newest_closed_segment_short() {
+        let Fixture {
+            dir, clock, store, ..
+        } = {
+            let fixture = fixture();
+            let (newest, first_page) = segment(&fixture, &["a0", "a1", "a2"]);
+            truncate(fixture.dir.path(), newest, first_page + 5);
+            fixture
+        };
+        drop(store);
+        for _ in 0..2 {
+            let store = SegmentStore::open(dir.path(), config(), clock.clone()).expect("reopened");
+            let (records, scanned) = scan(&store, &ArchiveAccess::NotConfigured);
+            assert_eq!(records, ["a0"]);
+            assert_eq!(short(&scanned.damaged).len(), 1, "{scanned:?}");
+        }
+    }
+
+    /// INVARIANT: a damaged or missing archived copy of a retired segment is named, and the read
+    /// goes on. An archive directory that is gone still fails a read that needs it.
+    #[test]
+    fn a_damaged_or_missing_archived_copy_is_named_and_a_missing_archive_still_fails() {
+        let fixture = fixture();
+        let (retired, first_page) = segment(&fixture, &["a0", "a1", "a2"]);
+        fixture.clock.set(T0 + 10);
+        segment(&fixture, &["b0", "b1", "b2"]);
+        let archive = tempfile::tempdir().expect("a directory");
+        let local = fixture.dir.path().join(retired.file_name());
+        let copy = archive.path().join(retired.file_name());
+        fs::copy(&local, &copy).expect("copied");
+        fs::remove_file(&local).expect("retired");
+        let access = ArchiveAccess::Directory(archive.path().to_owned());
+
+        truncate(archive.path(), retired, first_page);
+        let (records, scanned) = scan(&fixture.store, &access);
+        assert_eq!(records, ["a0", "b0", "b1", "b2"]);
+        assert_eq!(short(&scanned.damaged), [retired]);
+
+        flip(archive.path(), retired);
+        let (records, scanned) = scan(&fixture.store, &access);
+        assert_eq!(records, ["b0", "b1", "b2"]);
+        assert_eq!(failed(&scanned.damaged), [retired]);
+
+        let error = fixture
+            .store
+            .scan_located(
+                None,
+                (&(0..u64::MAX), None),
+                &ArchiveAccess::Directory(copy),
+                |_| true,
+                || Ok(()),
+                |_, _, _| std::ops::ControlFlow::Continue(()),
+            )
+            .expect_err("the archive directory cannot be listed");
+        assert_eq!(error.code, "STORAGE_FAILURE");
     }
 }

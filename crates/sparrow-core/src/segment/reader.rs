@@ -310,7 +310,7 @@ pub(super) struct Whole<'a> {
     pub(super) envelopes: Vec<Envelope>,
     /// The decoded blobs, by digest.
     pub(super) blobs: HashMap<Digest, Cow<'a, [u8]>>,
-    state: SegmentEndState,
+    pub(super) state: SegmentEndState,
     trailing_bytes: usize,
 }
 
@@ -546,8 +546,12 @@ impl Envelope {
 
     /// Whether the page holds a record whose ordinal lies in `ordinals`.
     pub(super) fn holds_any_of(&self, ordinals: &std::ops::Range<u64>) -> bool {
-        let end = self.first.saturating_add(self.records);
-        self.first.max(ordinals.start) < end.min(ordinals.end)
+        self.first.max(ordinals.start) < self.end().min(ordinals.end)
+    }
+
+    /// The ordinal after the last record of the page.
+    pub(super) fn end(&self) -> u64 {
+        self.first.saturating_add(self.records)
     }
 
     /// The page `number` with this envelope and the bytes of its blob.

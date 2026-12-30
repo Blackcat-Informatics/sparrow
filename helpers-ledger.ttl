@@ -1,5 +1,5 @@
 VERSION "1.2"
-BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/55cb3071cdad84c0db39ae613a95cd5a8923257ee70cca0f3b2c2102629817f8>
+BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/179adae2d51cc670c442bcffdce24c3d321c0db07ebf130379f2ab77353dc836>
 <> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#Ledger> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/0> .
 <> <https://blackcatinformatics.ca/raf/report/1#distinct> <#distinct/1> .
@@ -141,6 +141,7 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/55cb3071cdad84
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/legacy-storage-format> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/length-frame> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/listing-build> .
+<> <https://blackcatinformatics.ca/raf/report/1#job> <#job/live-tail-agent-start> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/log-time-control-wire> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/log-time-pattern-binding> .
 <> <https://blackcatinformatics.ca/raf/report/1#job> <#job/logical-retention-account> .
@@ -2147,6 +2148,15 @@ BASE <https://blackcatinformatics.ca/.well-known/genid/raf-report/55cb3071cdad84
 <#job/listing-build> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: per-source counters and artifact index, listing builds." .
 <#job/listing-build> <https://blackcatinformatics.ca/raf/report/1#summary> "One background build owner serves every listing that must first read what the unfinished source-summary migration owes: the first call registers and starts the build on its own thread with its own snapshot, each call waits at most five seconds, an unfinished build answers with no rows, its cursor and its progress, the cursor resumes the same build, and lease expiry or release cancels it (#158). A build the running migration overtakes re-bases onto a fresh snapshot at its next check, judged by one owner, source_summary::Base::overtaken (#176)." .
 <#job/listing-build> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-core/tests/suite/storage.rs" .
+<#job/live-tail-agent-start> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::follow::Window::execute" .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::follow::run_tail" .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#homeSymbol> "sparrow_access::agent::follow::Input::start" .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#jobId> "live-tail-agent-start" .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#specRef> "docs/interfaces.md: Resume a live tail." .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#summary> "One start of a live tail for the CLI and MCP encodes the filter and the resume position and refuses a daemon that does not repeat that position." .
+<#job/live-tail-agent-start> <https://blackcatinformatics.ca/raf/report/1#vectorPath> "crates/sparrow-access/src/agent/follow.rs" .
 <#job/log-time-control-wire> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://blackcatinformatics.ca/raf/report/1#LedgerJob> .
 <#job/log-time-control-wire> <https://blackcatinformatics.ca/raf/report/1#enforced> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
 <#job/log-time-control-wire> <https://blackcatinformatics.ca/raf/report/1#entryPoint> "sparrow_access::agent::source_time::Input::decode" .

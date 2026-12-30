@@ -231,9 +231,9 @@ impl Input {
     }
 }
 
-/// The segment route's archive coverage of a search or a context: whether the archive was read, the retention floor and,
-/// when a part of the scope was not searched, that receipt interval. `null` on the database route,
-/// which sets none.
+/// The segment route's archive coverage of a search or a context: whether the archive was read, the retention floor,
+/// when a part of the scope was not searched, that receipt interval, and the segments that were not read in full.
+/// `null` on the database route, which sets none.
 pub(super) fn archive_coverage(
     coverage: Option<wire::archive_coverage::Reader<'_>>,
 ) -> Result<Value> {
@@ -252,6 +252,15 @@ pub(super) fn archive_coverage(
         .with("origin", coverage.get_origin()?.to_str()?)
         .with("floor", instant(coverage.get_floor()?)?)
         .with("gap", gap)
+        .with(
+            "damaged",
+            coverage
+                .get_damaged()?
+                .iter()
+                .map(|name| Ok(name?.to_str()?.to_owned()))
+                .collect::<Result<Vec<_>>>()?,
+        )
+        .with("damaged_total", coverage.get_damaged_total().to_string())
         .into())
 }
 

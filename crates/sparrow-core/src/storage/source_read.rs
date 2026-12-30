@@ -128,6 +128,15 @@ pub struct SourceListingGaps {
     pub unread_before_ms: u64,
 }
 
+/// The file names of `segments`, at most [`SOURCE_LISTING_NAMES`].
+fn segment_names(segments: &[crate::segment::SegmentSequence]) -> Vec<String> {
+    segments
+        .iter()
+        .take(SOURCE_LISTING_NAMES)
+        .map(|sequence| sequence.file_name())
+        .collect()
+}
+
 /// The most segments a listing names in [`SourceListingGaps::inaccessible`].
 pub const SOURCE_LISTING_NAMES: usize = 100;
 
@@ -208,8 +217,14 @@ fn admit_source<'a>(
 pub struct SourcePageBody {
     /// Captured source rows, including declared mappings without retained evidence.
     pub sources: Vec<SourceSummary>,
-    /// What the listing of a receipt interval did not read; `None` without an interval.
+    /// What a listing of a receipt interval did not read; `None` without an interval.
     pub gaps: Option<SourceListingGaps>,
+    /// Segments whose records are not all counted, at most [`SOURCE_LISTING_NAMES`] file names, the
+    /// oldest first: without a receipt interval, those that could not be read or parsed in full or are
+    /// gone, and with one, those that were read and hold less than the store published.
+    pub damaged: Vec<String>,
+    /// How many such segments there are.
+    pub damaged_total: u64,
 }
 impl catalog_lease::PageBody for SourcePageBody {
     const PAGE_ITEMS: usize = (catalog_lease::PAGE_BYTES - 4096) / 16384;
@@ -229,11 +244,14 @@ impl catalog_lease::PageBody for SourcePageBody {
                     .map(String::capacity)
                     .sum::<usize>()
             })
+            + self.damaged.iter().map(String::capacity).sum::<usize>()
     }
     fn page(&self, start: usize, end: usize) -> Result<Self, Error> {
         Ok(Self {
             sources: self.sources[start..end].to_vec(),
             gaps: self.gaps.clone(),
+            damaged: self.damaged.clone(),
+            damaged_total: self.damaged_total,
         })
     }
 }
@@ -463,6 +481,8 @@ impl Store {
                 body: SourcePageBody {
                     sources: Vec::new(),
                     gaps: None,
+                    damaged: Vec::new(),
+                    damaged_total: 0,
                 },
             });
         };
@@ -527,14 +547,18 @@ impl Store {
             worker.map_or(Ok(()), listing_build::Worker::checkpoint)
         };
         let wanted = query.selector.source.as_deref();
+        let mut damaged = Vec::new();
         let (segment_counts, listing) = match (&self.segments, query.selector.received) {
             (Some(segments), Some((from, before))) => {
-                let listing =
+                let mut listing =
                     segments.list_sources(wanted, &(from..before), MAX_ITEMS, checkpoint)?;
+                damaged = std::mem::take(&mut listing.damaged);
                 (BTreeMap::new(), Some(listing))
             }
             (Some(segments), None) => {
-                (segments.count_sources(wanted, MAX_ITEMS, checkpoint)?, None)
+                let (counts, unread) = segments.count_sources(wanted, MAX_ITEMS, checkpoint)?;
+                damaged = unread.into_iter().map(|segment| segment.sequence).collect();
+                (counts, None)
             }
             (None, _) => (BTreeMap::new(), None),
         };
@@ -931,6 +955,8 @@ impl Store {
             body: SourcePageBody {
                 sources: rows.into_values().collect(),
                 gaps,
+                damaged: segment_names(&damaged),
+                damaged_total: damaged.len() as u64,
             },
         };
         drop(view);
@@ -939,12 +965,7 @@ impl Store {
 
     fn listing_gaps(&self, listing: &crate::segment::SourceListing) -> SourceListingGaps {
         SourceListingGaps {
-            inaccessible: listing
-                .inaccessible
-                .iter()
-                .take(SOURCE_LISTING_NAMES)
-                .map(|sequence| sequence.file_name())
-                .collect(),
+            inaccessible: segment_names(&listing.inaccessible),
             inaccessible_total: listing.inaccessible.len() as u64,
             unread_before_ms: listing.coverage.unread_before_ms(self.segment_floor_ms),
         }
