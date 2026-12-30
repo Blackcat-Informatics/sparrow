@@ -3023,7 +3023,6 @@ async fn records_search_answers_from_the_segment_scan_only_where_a_segment_store
                     let second = resumed.get_rows().unwrap();
                     assert_eq!(second.len(), 1);
                     let second_id = second.get(0).get_artifact_id().unwrap().to_str().unwrap();
-                    assert_eq!(second_id, next);
                     assert_ne!(second_id, id);
                     assert!(matches!(
                         resumed

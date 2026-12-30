@@ -211,7 +211,7 @@ fn archive_receipts(root: &Path, source: &Path, sequence: SegmentSequence) {
 }
 
 /// The digest recorded for an archive copy: the algorithm, a colon, and the hex digest.
-pub(super) fn digest_of(bytes: &[u8]) -> String {
+pub(crate) fn digest_of(bytes: &[u8]) -> String {
     format!("blake3:{}", hex::encode(blake3::hash(bytes).as_bytes()))
 }
 
