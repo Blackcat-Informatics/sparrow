@@ -27,6 +27,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- **Default of `sparrow-client`:** the tracing layer delivers events only. It delivered a record for each
+  span creation, update, enter, exit, close and follows-from as well, about six for one HTTP request of an
+  instrumented client. `TracingLayer::with_span_records()` turns them on, also for `console.layer()`. Events keep
+  their span context. A producer that needs the span records must add the call; `Console::install` and
+  `Console::install_auto` have no setting for it.
+- The tracing layer of `sparrow-client` delivers an event inside a span that it did not capture, for example one that a
+  filter hides from it, with the context of the captured spans. It dropped the event.
 - A record search, a context read and a source listing on a segment store go on past a segment that is
   damaged, short of its published record count or gone from the archive, and name it. A short segment
   was answered as complete, and one that did not parse failed the whole read. `ArchiveCoverage` gains `damaged` and

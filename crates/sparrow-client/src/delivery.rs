@@ -1104,6 +1104,24 @@ impl Delivery {
         }
     }
 
+    /// A delivery without a worker: admitted events stay queued for inspection.
+    #[cfg(test)]
+    pub(crate) fn idle(config: DeliveryConfig) -> Self {
+        Self {
+            shared: Shared::new(config, [1; 16]),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> Vec<ProducerEvent> {
+        let state = self.shared.state.lock().unwrap();
+        state
+            .queue
+            .iter()
+            .map(|queued| queued.event.clone())
+            .collect()
+    }
+
     /// A capture adapter has no caller to reclaim a refused event. Report that loss at its fence.
     /// The client logs while it closes, such as the end of a recovery that the shutdown waits for.
     /// Such a line is not counted: it would report a loss to a program that lost nothing.
