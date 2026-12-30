@@ -2107,7 +2107,7 @@ pub(crate) async fn mcp_exercise(
     mcp.initialize(2).await;
     let tools = mcp.call(3, "tools/list", Object::new().into()).await;
     let definitions = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(definitions.len(), 38);
+    assert_eq!(definitions.len(), 39);
     for (name, read_only) in [
         ("sparql_explain", true),
         ("correlate", true),
@@ -2121,6 +2121,7 @@ pub(crate) async fn mcp_exercise(
         ("result_release", false),
         ("syslog_listener_get", true),
         ("payload_lookup", true),
+        ("records_tail", true),
     ] {
         assert_eq!(
             definitions
