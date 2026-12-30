@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-30
 
 ### Added
 
