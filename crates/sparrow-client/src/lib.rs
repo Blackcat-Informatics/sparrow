@@ -575,7 +575,8 @@ impl Client {
 /// needs a new row for the version that carries it, so a published version keeps the
 /// schema it declares.
 #[cfg(test)]
-const RELEASED_SCHEMAS: &[(&str, u32)] = &[("0.4.0", 74), ("0.5.0", 76), ("0.6.0", 77)];
+const RELEASED_SCHEMAS: &[(&str, u32)] =
+    &[("0.4.0", 74), ("0.5.0", 76), ("0.6.0", 77), ("0.7.0", 77)];
 
 #[cfg(test)]
 #[test]
