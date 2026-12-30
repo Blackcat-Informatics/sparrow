@@ -186,7 +186,8 @@ impl Console {
         })
     }
 
-    /// Capture logs and span context through a subscriber owned by the application.
+    /// Capture logs and span context through a subscriber owned by the application. The layer
+    /// delivers events only; [`TracingLayer::with_span_records`] adds the span records.
     #[must_use]
     pub fn layer(&self) -> TracingLayer {
         TracingLayer::with_console(self.clone())

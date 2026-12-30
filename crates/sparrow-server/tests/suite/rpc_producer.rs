@@ -1610,7 +1610,8 @@ async fn tracing_layer_preserves_types_span_updates_and_durable_drop_accounting(
                 false,
             )
             .unwrap();
-            let subscriber = tracing_subscriber::registry().with(console.layer());
+            let subscriber =
+                tracing_subscriber::registry().with(console.layer().with_span_records());
             let mut stdout_writer = console.writer(sparrow_client::ConsoleStream::Stdout);
             // Separate callback invocations to exercise capture rather than intentionally
             // contending the worker queue. The fence still audits every refused offer.
