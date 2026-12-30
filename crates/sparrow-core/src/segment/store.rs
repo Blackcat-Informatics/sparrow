@@ -1184,8 +1184,8 @@ impl SegmentStore {
                 }
                 ControlFlow::Continue(())
             },
-        )
-        .map(|_| ())
+        )?
+        .whole()
     }
 
     /// Visit the records received within `received` whose source `selects` accepts, in the order
@@ -1199,8 +1199,8 @@ impl SegmentStore {
     ///
     /// With `archive`, the segments that retention deleted are read from their archived copies, in
     /// the same order, and the result states whether they were. One whose sequence shows that it
-    /// misses `received` is not read. A listed segment whose copy is gone when it is read fails the
-    /// scan.
+    /// misses `received` is not read. A listed segment whose copy is gone when it is read is named
+    /// in [`Scanned::damaged`].
     ///
     /// With `events`, a segment is not read when the catalogue shows that every record of it has a
     /// source time outside that range of Unix milliseconds. The records of the others are visited

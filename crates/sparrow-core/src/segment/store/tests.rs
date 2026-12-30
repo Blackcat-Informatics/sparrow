@@ -4877,6 +4877,9 @@ mod damage {
         assert_eq!(failed(&scanned.damaged), [unreadable]);
         assert_eq!(short(&scanned.damaged), [newest]);
         assert_ne!(healthy, newest);
+        // A read that cannot name the damage fails.
+        let refused = fixture.store.scan_literal(b"b1").expect_err("refused");
+        assert_eq!(refused.code, "STORAGE_FAILURE");
 
         let listing = fixture
             .store
