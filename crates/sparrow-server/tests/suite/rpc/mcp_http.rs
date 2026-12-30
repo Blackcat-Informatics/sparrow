@@ -650,8 +650,9 @@ async fn a_deleted_record_received_after_the_newest_local_segment_began_leaves_a
             assert!(written[5].0.get() < start_ms + 10);
             std::fs::remove_file(segments.join(deleted.file_name())).unwrap();
 
-            let _daemon = start(&config, &socket).await;
+            // Removed before the daemon starts, so that its archive pass writes nothing there.
             std::fs::remove_dir_all(archive.path()).unwrap();
+            let _daemon = start(&config, &socket).await;
             let store = cli(&socket, &["status"])["store_id"]
                 .as_str()
                 .unwrap()
