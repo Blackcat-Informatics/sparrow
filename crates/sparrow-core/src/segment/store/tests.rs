@@ -4605,7 +4605,7 @@ mod catalogue {
         assert_eq!(listed.pass().added, 5);
         let whole = fs::read(listed.file()).expect("the catalogue");
         let exhaustive = listed.read(&EVERY, None);
-        let reopen = |listed: Listed| {
+        let reopen = |listed: Listed, change: &dyn Fn(&Path)| {
             let Listed { fixture, beside } = listed;
             let Fixture {
                 dir,
@@ -4623,6 +4623,7 @@ mod catalogue {
                 store,
             };
             let listed = Listed { fixture, beside };
+            change(&listed.file());
             let store = &listed.fixture.store;
             store.keep_catalogue(listed.file()).expect("a catalogue");
             store
@@ -4630,7 +4631,7 @@ mod catalogue {
                 .expect("an archive");
             listed
         };
-        let mut listed = reopen(listed);
+        let mut listed = reopen(listed, &|_| ());
         let resumed = listed.pass();
         assert_eq!((resumed.added, resumed.confirmed), (0, 5));
         assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);
@@ -4638,11 +4639,10 @@ mod catalogue {
         let mut flipped = whole.clone();
         flipped[whole.len() / 2] ^= 1;
         for damaged in [Some(&whole[..whole.len() - 7]), Some(&flipped[..]), None] {
-            listed = reopen(listed);
-            match damaged {
-                Some(bytes) => fs::write(listed.file(), bytes).expect("damaged"),
-                None => fs::remove_file(listed.file()).expect("removed"),
-            }
+            listed = reopen(listed, &|file| match damaged {
+                Some(bytes) => fs::write(file, bytes).expect("damaged"),
+                None => fs::remove_file(file).expect("removed"),
+            });
             assert_eq!(listed.read(&EVERY, None), exhaustive);
             assert_eq!(listed.pass().added, 5);
             assert_eq!(fs::read(listed.file()).expect("the catalogue"), whole);

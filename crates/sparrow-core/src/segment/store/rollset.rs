@@ -199,19 +199,33 @@ fn apart(held: Bounds, wanted: &Range<u64>) -> bool {
 
 impl SegmentStore {
     /// Keep the roll-set catalogue of the closed segments in the file `path`, outside the segment
-    /// directory. [`SegmentStore::catalogue_pass`] reads and writes it.
+    /// directory, and read the entries it has. Call this before the first read of the store, so that
+    /// a listed segment that was lost while the store was closed is known to be missing. A file that
+    /// is not a whole catalogue is started again, and [`SegmentStore::catalogue_pass`] fills it. This
+    /// reads no segment.
     ///
     /// # Errors
-    /// Fails with `INVALID_ARGUMENT` when the store has a catalogue already.
+    /// Fails with `INVALID_ARGUMENT` when the store has a catalogue already, and with
+    /// `STORAGE_FAILURE` when the file cannot be read or started. After a `STORAGE_FAILURE` the next
+    /// pass reads the file again.
     pub fn keep_catalogue(&self, path: PathBuf) -> Result<(), Error> {
-        self.rollset
-            .path
-            .set(path)
-            .map_err(|_| Error::new("INVALID_ARGUMENT", "the store has a catalogue already"))
+        let mut author = self
+            .rollset
+            .author
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.rollset.path.set(path.clone()).is_err() {
+            return Err(Error::new(
+                "INVALID_ARGUMENT",
+                "the store has a catalogue already",
+            ));
+        }
+        author.writer = Some(self.open_catalogue(&path)?);
+        Ok(())
     }
 
     /// Bring the catalogue up to the closed segments, local and archived, and compare listed files
-    /// with their entries. The first pass reads the file; one that is not a whole catalogue is
+    /// with their entries. A pass after a failure reads the file; one that is not a whole catalogue is
     /// started again. Each segment that needs an entry or a comparison is read whole, one at a time
     /// and up to a bound per pass, so this belongs on a thread that intake does not wait for.
     ///

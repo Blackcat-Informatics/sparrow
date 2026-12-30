@@ -308,8 +308,9 @@ impl Session {
                 Err(error) => return self.finish(Err(error.into()), &[]).await,
             };
             let catalogue = config.data_dir.join(crate::segment_archive::CATALOGUE);
+            // Read before the first request, which must know the listed segments that are lost.
             if let Err(error) = segments.keep_catalogue(catalogue) {
-                tracing::debug!(%error, "the segment store keeps its catalogue from an earlier start");
+                tracing::warn!(%error, "the segment catalogue was not read before serving");
             }
             let worker = crate::segment_archive::Worker::start(
                 Arc::clone(segments),

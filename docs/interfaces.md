@@ -3846,7 +3846,17 @@ numbered above every local one. It checks each segment after the position agains
 that the store published for it, or that the segment catalogue states. A segment that retention
 deleted is read from its archived copy and is no loss. A segment that is in neither place, or that
 holds fewer records, ends the replay before any record of it or after it, so `replayed` states that
-nothing known to the store was left out. The store does not know of these losses:
+nothing known to the store was left out. When the catalogue names records after the end of the newest
+segment, that segment was cut while the daemon was stopped, and the position is refused.
+
+The published counts start from the files that the daemon finds when it starts. A loss from before
+that is known from the segment catalogue only, which the daemon reads before it serves requests. A
+daemon without a configured `archive` keeps no catalogue, so it does not detect a segment that was
+removed or cut before its last start. A catalogue that is missing or damaged at the start is written
+again from the segments that are left, and one that cannot be read has no entries until a later pass
+reads it.
+
+The store does not know of these losses:
 
 - a segment without a catalogue entry that was removed before the last start;
 - the end of the newest segment, without a catalogue entry, when it was cut before the last start;
@@ -3869,7 +3879,7 @@ A position is refused, and no follow starts, with:
 | `INVALID_ARGUMENT` | The position is not a segment record identity, such as a `record:` identity. |
 | `STORE_MISMATCH` | The store id is not this store's. |
 | `NOT_FOUND` | Neither the store nor its archive holds the record. |
-| `STORAGE_FAILURE` | The record's segment cannot be read, or a later segment that the store published or its catalogue names is lost or in an archive that cannot be read. |
+| `STORAGE_FAILURE` | The record's segment cannot be read, or a later segment that the store published or its catalogue names is lost, holds fewer records at the last start than its catalogue entry states, or is in an archive that cannot be read. |
 | `UNSUPPORTED` | The instance has no segment store, or the archive holds a segment numbered above every local one and the next record can be stored below it, because a local segment is open or the clock is behind that number. |
 
 A replay that cannot go on ends the follow with `ended`: `STORAGE_FAILURE` when a segment cannot be

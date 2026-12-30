@@ -397,8 +397,9 @@ closed segment, local or archived, under the name `urn:sparrow:segment:<sequence
 | Identity | The BLAKE3 digest of the whole file and the identifier of its last frame |
 
 - The file is derived from the segments, and holds no fact that they do not. A file that is missing,
-  cut or damaged is written again from them. It can be deleted while the daemon is stopped. A daemon
-  that does not know it does not read it.
+  cut or damaged is written again from them. The daemon reads it before it serves requests, so a listed
+  segment that was lost while the daemon was stopped is known to be missing. It can be deleted while the
+  daemon is stopped. A daemon that does not know it does not read it.
 - It names no location and no pin, and no deletion depends on it. The state file is the authority for both.
 - The archive worker writes it after its copies, on its own thread. Intake never waits for it. An
   entry needs one read of the whole segment, and no page is decoded. One cycle reads at most 64 MiB of

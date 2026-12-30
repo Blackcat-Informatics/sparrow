@@ -41,7 +41,6 @@ pub use error::{
 pub use reader::{SegmentEnd, SegmentEndState, SegmentPage, SegmentRead, SegmentRecords, read};
 pub use receipts::{Attempt as ReceiptAttempt, Entry as ReceiptEntry};
 pub use recover::{RecoverError, SegmentRecovery, recover_pages};
-pub(crate) use store::Position;
 pub use store::{
     AppendReceipt, ArchiveAccess, ArchiveCoverage, ArchiveScope, CataloguePass, Clock, Delivery,
     HeldBytes, Lookup, Neighbor, NeighborBounds, NeighborFrontier, NeighborSide, Neighborhood,
@@ -49,6 +48,7 @@ pub use store::{
     SUBSCRIBER_HELD_BYTES, Scanned, SegmentStore, StoreAppender, StoreBatch, StoreConfig,
     StoreShutdown, StoreStats, Subscription, SystemClock, TailFlush, TailRecord,
 };
+pub(crate) use store::{Position, shortened};
 pub use types::{
     NO_SOURCE_TIME_NS, Ordinal, SegmentBatch, SegmentPosition, SegmentSequence, SegmentSource,
 };

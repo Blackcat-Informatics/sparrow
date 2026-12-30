@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 use super::{Store, segment_search::parse_segment_record_id};
 use crate::{
     Error, Ordinal, SegmentSequence, TailFlush, TailMatcher,
-    segment::{ArchiveCoverage, Position, SegmentStore},
+    segment::{ArchiveCoverage, Position, SegmentStore, shortened},
 };
 
 /// The most records of one replayed batch, as for a flush.
@@ -129,6 +129,8 @@ impl TailResume {
     /// # Errors
     /// `UNSUPPORTED` when the archive holds a segment above every local one and the next record can
     /// be stored below it: a tail that passed that segment would never deliver such a record.
+    /// `STORAGE_FAILURE` when the catalogue names records after the end of the store, so the newest
+    /// segment lost its end before the store was opened.
     pub fn replay(self) -> Result<TailReplay, Error> {
         let (sequence, ordinal) = self.after;
         let next = (sequence, Ordinal::new(ordinal.get().saturating_add(1)));
@@ -154,6 +156,18 @@ impl TailResume {
             let end = end.map_or(next, |end| end.max(next));
             TailEdge { local: end, end }
         };
+        // The end was found from the files at open, so records that are missing there are past it, and
+        // a read up to it can be empty. The archive states no count, which is no entry here.
+        if let Some((sequence, least)) = expected.iter().rfind(|(_, least)| **least > 0)
+            && (*sequence, Ordinal::new(*least)) > edge.end
+        {
+            let held = if *sequence == edge.end.0 {
+                edge.end.1.get()
+            } else {
+                0
+            };
+            return Err(shortened(*sequence, held, *least));
+        }
         Ok(TailReplay {
             segments: self.segments,
             next,
@@ -295,30 +309,40 @@ mod tests {
         Ok(read)
     }
 
+    /// Keep the catalogue of `store` in `dir`, as a daemon does before it serves.
+    fn keep_catalogue(dir: &std::path::Path, store: &Store) -> Arc<SegmentStore> {
+        let segments = store.segment_store().expect("a segment store");
+        segments
+            .keep_catalogue(dir.join("catalogue"))
+            .expect("a catalogue");
+        Arc::clone(segments)
+    }
+
+    fn cut_in_half(path: &std::path::Path) {
+        let file = std::fs::OpenOptions::new().write(true).open(path);
+        let file = file.expect("opened");
+        let length = file.metadata().expect("a length").len();
+        file.set_len(length / 2).expect("cut");
+    }
+
     /// INVARIANT: a tail does not go on over a hole. A catalogued later segment that is lost refuses
-    /// the position also after a restart, when the store has no count of it. The same position is
-    /// replayed when nothing is missing, and a position after the hole too.
+    /// the position also after a restart, when the store has no count of it and no catalogue pass has
+    /// run. The same position is replayed when nothing is missing, and a position after the hole too.
     #[test]
     fn a_replay_never_passes_over_a_catalogued_segment_that_is_lost() {
         let (dir, files, store, [first, middle, last]) = three();
-        let catalogue = |store: &Store| {
-            let segments = store.segment_store().expect("a segment store");
-            segments
-                .keep_catalogue(dir.path().join("catalogue"))
-                .expect("a catalogue");
-            segments.catalogue_pass().expect("the pass runs");
-        };
-        catalogue(&store);
+        let segments = keep_catalogue(dir.path(), &store);
+        segments.catalogue_pass().expect("the pass runs");
         let whole = resume(&store, first).and_then(|replay| drain(&store, replay));
         assert_eq!(
             whole.expect("nothing is missing"),
             [(first.0, 39), (middle.0, 9), (last.0, 40)]
         );
 
-        drop(store);
+        drop((segments, store));
         std::fs::remove_file(files.path().join(middle.0.file_name())).expect("removed");
         let store = open_at(dir.path(), files.path());
-        catalogue(&store);
+        keep_catalogue(dir.path(), &store);
         let lost = resume(&store, first).expect_err("the middle segment is lost");
         assert_eq!(lost.code, "STORAGE_FAILURE");
         assert!(
@@ -330,6 +354,51 @@ mod tests {
         assert_eq!(past.expect("the hole is before it"), [(last.0, 39)]);
     }
 
+    /// INVARIANT: the newest closed segment holds what its catalogue entry states. One that was cut
+    /// while the store was stopped refuses a position before it, and the position of its last record
+    /// that is left, after which nothing is held.
+    #[test]
+    fn a_replay_fails_when_the_newest_catalogued_segment_was_cut_before_the_start() {
+        let (dir, files, store) = open();
+        ingest(&store, 0);
+        for part in 0..3 {
+            store
+                .ingest(&format!("part-{part}"), "host-a", "log", b"a\nb\nc\n", 2)
+                .expect("the batch is ingested");
+        }
+        // Every segment is closed after a restart.
+        drop(store);
+        let store = open_at(dir.path(), files.path());
+        let segments = keep_catalogue(dir.path(), &store);
+        assert_eq!(segments.catalogue_pass().expect("the pass runs").added, 2);
+        let ends = |segments: &SegmentStore| {
+            let held = segments
+                .records_received_between(0, u64::MAX)
+                .expect("the held records");
+            [held.first(), held.last()]
+                .map(|record| record.map(|record| (record.sequence, record.ordinal)))
+                .map(|end| end.expect("a record"))
+        };
+        let [_, newest] = ends(&segments);
+        drop((segments, store));
+        cut_in_half(&files.path().join(newest.0.file_name()));
+
+        let store = open_at(dir.path(), files.path());
+        let [first, left] = ends(&keep_catalogue(dir.path(), &store));
+        assert!(left.0 == newest.0 && left.1 < newest.1, "a part is left");
+        for after in [first, left] {
+            let failed = resume(&store, after)
+                .and_then(|replay| drain(&store, replay))
+                .expect_err("the end is missing");
+            assert_eq!(failed.code, "STORAGE_FAILURE");
+            assert!(
+                failed.message.contains(&newest.0.to_string()),
+                "{}",
+                failed.message
+            );
+        }
+    }
+
     /// INVARIANT: a replay delivers no less than the store published. A later segment that no
     /// catalogue names and that is gone when the tail resumes, one that goes after that, and one that
     /// is cut short each end the tail with a failure that names the segment.
@@ -337,16 +406,10 @@ mod tests {
     fn a_replay_fails_when_a_segment_has_less_than_was_published() {
         type Damage = fn(&std::path::Path);
         let gone = |path: &std::path::Path| std::fs::remove_file(path).expect("removed");
-        let cut = |path: &std::path::Path| {
-            let file = std::fs::OpenOptions::new().write(true).open(path);
-            let file = file.expect("opened");
-            let length = file.metadata().expect("a length").len();
-            file.set_len(length / 2).expect("cut");
-        };
         let cases: [(&str, bool, Damage); 3] = [
             ("gone before", false, gone),
             ("gone after", true, gone),
-            ("cut", false, cut),
+            ("cut", false, cut_in_half),
         ];
         for (case, resumed_first, damage) in cases {
             let (_dir, files, store, [first, middle, _]) = three();

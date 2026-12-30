@@ -1263,14 +1263,12 @@ impl SegmentStore {
             let least = window
                 .published
                 .and_then(|published| published.get(&sequence))
-                .map_or(0, |records| end.min(*records));
+                .copied()
+                .unwrap_or_default();
             let flow = self.with_held(sequence, length, keep, access, |envelopes, page_of| {
                 let records = envelopes.last().map_or(0, Envelope::end);
                 if records < least {
-                    return Err(Error::new(
-                        "STORAGE_FAILURE",
-                        format!("segment {sequence} holds {records} of at least {least} records"),
-                    ));
+                    return Err(shortened(sequence, records, least));
                 }
                 for (number, envelope) in (0_u64..).zip(envelopes) {
                     checkpoint()?;
@@ -1677,6 +1675,14 @@ fn lost(sequence: SegmentSequence) -> Error {
     Error::new(
         "STORAGE_FAILURE",
         format!("segment {sequence} is neither local nor in the archive"),
+    )
+}
+
+/// The failure of a segment that holds `records` where at least `least` were published.
+pub(crate) fn shortened(sequence: SegmentSequence, records: u64, least: u64) -> Error {
+    Error::new(
+        "STORAGE_FAILURE",
+        format!("segment {sequence} holds {records} of at least {least} records"),
     )
 }
 
