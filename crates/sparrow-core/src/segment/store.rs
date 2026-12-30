@@ -21,7 +21,7 @@ mod queue;
 mod rollset;
 mod seal;
 #[cfg(test)]
-mod search;
+pub(super) mod search;
 mod stats;
 mod syncer;
 mod tail;
@@ -387,6 +387,18 @@ impl SourceSpan {
         self.first_ms = self.first_ms.min(first_ms);
         self.last_ms = self.last_ms.max(last_ms);
     }
+}
+
+/// The place of a record in the order of the store.
+pub(crate) type Position = (SegmentSequence, Ordinal);
+
+/// What a scan covered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scanned {
+    /// How far the scan covered the segments that retention deleted.
+    pub coverage: ArchiveCoverage,
+    /// The highest segment selected that had no local file.
+    pub archived: Option<SegmentSequence>,
 }
 
 /// The segments a read opens, and how far they cover the archive.
@@ -1013,12 +1025,11 @@ impl SegmentStore {
 
     /// Visit the records received within `received` whose source `selects` accepts, in the order
     /// of [`SegmentStore::scan`], with the sequence of the segment that holds each record,
-    /// starting at the record `resume` names when it is given. The visitor also receives the
-    /// record's source time in UTC nanoseconds, or `None` when the record has none.
+    /// only the records in `span` when it is given. The visitor also receives the record's source
+    /// time in UTC nanoseconds, or `None` when the record has none.
     ///
     /// A closed segment whose catalogued receipt range misses `received` is not read.
-    /// Segments below `resume`'s sequence are not read, and the records of its segment
-    /// before its ordinal are not visited. A `resume` whose segment is no longer held starts
+    /// Segments outside `span` are not read. A span whose first segment is no longer held starts
     /// at the next segment held.
     ///
     /// With `archive`, the segments that retention deleted are read from their archived copies, in
@@ -1037,15 +1048,15 @@ impl SegmentStore {
     /// As [`SegmentStore::records_received_between`].
     pub fn scan_located(
         &self,
-        resume: Option<(SegmentSequence, Ordinal)>,
+        span: Option<&Range<Position>>,
         (received, events): (&Range<u64>, Option<&Range<u64>>),
         archive: &ArchiveAccess,
         selects: impl Fn(&str) -> bool,
         checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &TailRecord, Option<i64>) -> ControlFlow<()>,
-    ) -> Result<ArchiveCoverage, Error> {
+    ) -> Result<Scanned, Error> {
         self.scan_pages(
-            resume,
+            span,
             Window {
                 received: Some(received),
                 events,
@@ -1056,7 +1067,7 @@ impl SegmentStore {
             |sequence, page| {
                 for (index, record) in page.records().enumerate() {
                     let ordinal = Ordinal::new(page.first.get() + index as u64);
-                    if resume.is_some_and(|resume| (sequence, ordinal) < resume) {
+                    if span.is_some_and(|span| !span.contains(&(sequence, ordinal))) {
                         continue;
                     }
                     let record = TailRecord {
@@ -1098,7 +1109,8 @@ impl SegmentStore {
         Ok(found)
     }
 
-    /// What a read of `window` opens. The parameters are those of [`SegmentStore::scan_pages`].
+    /// What a read of `window` opens, from the segment of `resume` on. The other parameters are those
+    /// of [`SegmentStore::scan_pages`].
     fn selected(
         &self,
         resume: Option<(SegmentSequence, Ordinal)>,
@@ -1164,8 +1176,8 @@ impl SegmentStore {
     /// place in the order.
     ///
     /// Only the pages received within the receipt range of `window`, when it has one, and whose source `selects`
-    /// accepts are decoded and visited, one at a time. With `resume`, segments below its sequence
-    /// are not read, and the pages of its segment that end before its ordinal are not decoded. A
+    /// accepts are decoded and visited, one at a time. With `span`, the segments outside it are not
+    /// read, and the pages of its first and last segments that lie outside it are not decoded. A
     /// closed segment that `window` cannot select from is not read. Damage in the
     /// bytes of a page that is not visited need not be reported.
     ///
@@ -1173,21 +1185,33 @@ impl SegmentStore {
     /// error ends the scan and is returned.
     fn scan_pages(
         &self,
-        resume: Option<(SegmentSequence, Ordinal)>,
+        span: Option<&Range<Position>>,
         window: Window<'_>,
         archive: &ArchiveAccess,
         selects: impl Fn(&str) -> bool,
         mut checkpoint: impl FnMut() -> Result<(), Error>,
         mut visit: impl FnMut(SegmentSequence, &crate::segment::SegmentPage<'_>) -> ControlFlow<()>,
-    ) -> Result<ArchiveCoverage, Error> {
+    ) -> Result<Scanned, Error> {
         let received = window.received;
+        let resume = span.map(|span| span.start);
         let Selection { segments, coverage } =
             self.selected(resume, window, archive, &mut checkpoint)?;
+        let archived = segments.iter().rfind(|(_, length)| length.is_none());
+        let scanned = Scanned {
+            coverage,
+            archived: archived.map(|(sequence, _)| *sequence),
+        };
         for (sequence, length) in segments {
+            if span.is_some_and(|span| (sequence, Ordinal::new(0)) >= span.end) {
+                break;
+            }
             checkpoint()?;
             let first = resume
                 .filter(|(from, _)| *from == sequence)
                 .map_or(0, |(_, ordinal)| ordinal.get());
+            let end = span
+                .filter(|span| span.end.0 == sequence)
+                .map_or(u64::MAX, |span| span.end.1.get());
             // A count of all sources reads every segment, and would only displace the rows that
             // the next answer of a search needs.
             let keep = received.is_some();
@@ -1196,7 +1220,7 @@ impl SegmentStore {
                 for (number, envelope) in (0_u64..).zip(envelopes) {
                     checkpoint()?;
                     if received.is_some_and(|received| !received.contains(&envelope.received_ms.0))
-                        || !envelope.holds_any_of(&(first..u64::MAX))
+                        || !envelope.holds_any_of(&(first..end))
                         || !selects(envelope.source.as_str())
                     {
                         continue;
@@ -1212,7 +1236,7 @@ impl SegmentStore {
             match flow {
                 Some(flow) => {
                     if flow?.is_break() {
-                        return Ok(coverage);
+                        return Ok(scanned);
                     }
                 }
                 // Without an archive, a segment that retention deletes is gone.
@@ -1225,7 +1249,7 @@ impl SegmentStore {
                 }
             }
         }
-        Ok(coverage)
+        Ok(scanned)
     }
 
     /// The records of every segment the store holds, the open one included. It reads the
@@ -1237,6 +1261,20 @@ impl SegmentStore {
             .unwrap_or_else(PoisonError::into_inner)
             .values()
             .sum()
+    }
+
+    /// The position after the last record of the local segments: the newest segment and the ordinal
+    /// its next record takes. `None` when no segment is local.
+    ///
+    /// Sequences increase also when the clock is set back, so every later record is at or after
+    /// this position. Every acknowledged record in a local segment is before it. The archive can
+    /// hold a higher segment when the local files were moved.
+    pub(crate) fn end(&self) -> Option<Position> {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_key_value()
+            .map(|(sequence, records)| (*sequence, Ordinal::new(*records)))
     }
 
     /// Keep every count waiting until the guard is dropped.

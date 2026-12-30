@@ -4,7 +4,8 @@
 //! Loopback HTTP MCP acceptance against a scratch daemon.
 
 use super::{
-    Duration, HANG_GUARD, ProcessOutput, ProcessStart, Stdio, cli, start, wire, write_server_config,
+    Duration, HANG_GUARD, ProcessOutput, ProcessStart, Stdio, cli, cli_failure, start, wire,
+    write_server_config,
 };
 use purrdf_lex::json::{self, Value};
 use std::net::SocketAddr;
@@ -559,6 +560,30 @@ async fn an_identifier_is_found_across_producers_and_a_moved_segment_by_the_cli_
             let coverage = &partial["archive_coverage"];
             assert_eq!(coverage["origin"].as_str(), Some("local"));
             assert!(coverage["gap"]["before"].as_str().is_some(), "{coverage:?}");
+
+            // A record accepted after the first page is in a new search and not in its next page,
+            // and neither front end continues another query from the cursor.
+            ingest("three", "late", &["req-9"]);
+            let cursor = first["page"]["next_cursor"].as_str().unwrap();
+            let next = find(Some(cursor)).await;
+            assert_eq!(sources(&next), ["worker"], "{next:?}");
+            assert_eq!(next["page"]["has_more"].as_bool(), Some(false));
+            assert_eq!(find(None).await["page"]["has_more"].as_bool(), Some(true));
+            let fields = r#"[{"kind":"string","decoded":"xreq-9"}]"#;
+            std::fs::write(&wanted, fields).unwrap();
+            let refusal = cli_failure(
+                socket.to_str().unwrap(),
+                &["records", "--where-file", wanted.to_str().unwrap(), "--cursor", cursor],
+            );
+            assert!(refusal.contains("another scope or query"), "{refusal}");
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"records_search","arguments":{{"fields":{fields},"cursor":"{cursor}"}}}}}}"#
+            );
+            let headers = "MCP-Protocol-Version: 2025-11-25\r\n";
+            let (_, _, body) =
+                exchange(address, "POST", &address.to_string(), headers, &body).await;
+            assert_eq!(decode(&body)["result"]["isError"].as_bool(), Some(true), "{body}");
+            assert!(body.contains("another scope or query"), "{body}");
             child.kill().await.unwrap();
         })
         .await;

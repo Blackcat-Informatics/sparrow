@@ -21,6 +21,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- The cursor of a record search on a segment store is bound to its scope and query and to the records held at
+  the first page. A changed query is refused, a record accepted between two pages is in neither, and a
+  cursor whose record is gone answers `RESULT_EXPIRED`. It was a bare record position, so a changed query
+  continued from it without a word. A cursor from an earlier release is refused; repeat the search.
 - `recordsContext` on a segment store reads the segments that retention deleted from their archived copies.
   It read local segments only and could step over a deleted one, and still called its answer exact.
   `archiveCoverage` names what was not read, and `stop` tells a spent budget from an archive gap.

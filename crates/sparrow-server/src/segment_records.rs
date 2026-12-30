@@ -5,8 +5,8 @@
 //!
 //! A segment record has no stored row, so its identity is `segment:<sequence>:<ordinal>`
 //! and its artifact identity is the same string. A result over the scope's limit is cut at
-//! the limit: the page is complete, its next cursor is the identity of the first record over
-//! the limit, and the qualified and eligible counts are unknown, because the scan stopped
+//! the limit: the page is complete, its next cursor resumes at the first record over the
+//! limit, and the qualified and eligible counts are unknown, because the scan stopped
 //! there. The scan has no other bound, so its execution is always complete. The answer's
 //! archive coverage names the origin, the retention floor and, when a deleted segment that was
 //! not read can hold a record in scope, that receipt interval; such an answer is incomplete. A query

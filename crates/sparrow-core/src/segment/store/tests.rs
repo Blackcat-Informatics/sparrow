@@ -2878,6 +2878,7 @@ fn a_clock_step_back_leaves_a_side_that_passed_an_unread_segment_partial() {
     let mut anchors = Vec::new();
     for (index, received) in times.iter().enumerate() {
         fixture.clock.set(*received);
+        let end = fixture.store.end();
         let batch = StoreBatch::new(
             SegmentSource::new("a").expect("a valid source"),
             Format::Log,
@@ -2893,6 +2894,10 @@ fn a_clock_step_back_leaves_a_side_that_passed_an_unread_segment_partial() {
             seq(&receipt),
             crate::segment::Ordinal::new(receipt.ranges[0].start.get()),
         ));
+        assert!(
+            anchors.last().copied() >= end,
+            "a record is appended at or after the end, also with the clock set back"
+        );
         fixture.store.tick();
     }
     // The middle segment, which holds r2 and r3, is deleted and no archive is mounted.
@@ -3235,7 +3240,15 @@ fn a_read_reports_damage_only_in_the_pages_it_selects_and_in_the_rows() {
         fixture
             .store
             .scan_located(
-                resume.map(|ordinal| (seq(&receipt), crate::Ordinal::new(ordinal))),
+                resume
+                    .map(|ordinal| {
+                        (seq(&receipt), crate::Ordinal::new(ordinal))
+                            ..(
+                                SegmentSequence::new(u64::MAX),
+                                crate::Ordinal::new(u64::MAX),
+                            )
+                    })
+                    .as_ref(),
                 (&(0..u64::MAX), None),
                 &crate::segment::ArchiveAccess::NotConfigured,
                 |held| selected.is_none_or(|selected| selected == held),
@@ -3609,25 +3622,34 @@ mod receipt_lookup {
             fs::remove_file(&local).expect("deleted");
         };
         // A scan that runs `during` at the first record it visits.
-        let scan =
-            |access: &ArchiveAccess, resume, received: std::ops::Range<u64>, during: &dyn Fn()| {
-                let mut visited = Vec::new();
-                let coverage = fixture.store.scan_located(
-                    resume,
-                    (&received, None),
-                    access,
-                    |_| true,
-                    || Ok(()),
-                    |sequence, record, _| {
-                        if visited.is_empty() {
-                            during();
-                        }
-                        visited.push((sequence, record.bytes.clone()));
-                        std::ops::ControlFlow::Continue(())
-                    },
-                );
-                coverage.map(|coverage| (visited, coverage))
-            };
+        let scan = |access: &ArchiveAccess,
+                    resume: Option<crate::segment::Position>,
+                    received: std::ops::Range<u64>,
+                    during: &dyn Fn()| {
+            let mut visited = Vec::new();
+            let scanned = fixture.store.scan_located(
+                resume
+                    .map(|from| {
+                        from..(
+                            SegmentSequence::new(u64::MAX),
+                            crate::Ordinal::new(u64::MAX),
+                        )
+                    })
+                    .as_ref(),
+                (&received, None),
+                access,
+                |_| true,
+                || Ok(()),
+                |sequence, record, _| {
+                    if visited.is_empty() {
+                        during();
+                    }
+                    visited.push((sequence, record.bytes.clone()));
+                    std::ops::ControlFlow::Continue(())
+                },
+            );
+            scanned.map(|scanned| (visited, scanned.coverage))
+        };
         let nothing = || ();
         let every = 0..u64::MAX;
         let (before, _) =
