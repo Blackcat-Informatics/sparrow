@@ -894,7 +894,7 @@ with its bytes and carries a projection-absent mark.
 
 ```toml
 [archive]
-dir = "/mnt/archive/sparrow-archive"  # required, absolute, outside data_dir
+dir = "/<archive-dir>"  # required, absolute, outside data_dir
 start_fraction = 0.75                   # 0.5..0.95
 max_segment_bytes = 67108864            # 1 MiB..256 MiB; a larger entry gets its own segment
 max_segment_records = 10000             # at least 1
@@ -6689,6 +6689,34 @@ That 49,999 figure is the no-record case. An artifact whose records hold N chunk
 occurrences in total, as ingested evidence does, needs 3N + R + 1 visits and so
 reaches fewer chunks. The payload bytes bound applies as well: at full 64 KiB
 chunks the 1 GiB maximum `payload_bytes` cap refuses at 16,385 chunks.
+
+**Store kinds.** On an instance without a segment store the account covers the database
+catalogs as stated above. On an instance with a segment store it covers those catalogs,
+which hold no segment record, and every record in the segments on the store's own disk,
+the open segment included:
+
+- `live_records` is their exact number. A record is live while its segment is held, also
+  past its retention. A segment that retention deleted is not counted, although a record
+  search reads its archived copy.
+- `oldest_received_at` is their least receipt time.
+- `owned_payload_bytes` and `live_payload_bytes` are the sum of their lengths. Records
+  in segments share no payload, so equal records each count. `payload_chunks` has one
+  for each 64 KiB of a record or part of it. No segment record is in the pinned,
+  retirable or unclassified figures.
+- `visits` has one for the segment store and one for each payload chunk of a record,
+  at least one a record. The default `max_visits` admits at most 9,999 segment records
+  and its maximum at most 99,999.
+- `as_of` is the receipt time of the newest record counted when that is later than the
+  server clock at the start of the read. Intake continues during the read.
+
+An empty segment store gives an account of zero: no records, no bytes, an absent
+`oldest_received_at`, a zero window and one visit. A segment store that exceeds
+`max_visits` or `payload_bytes` is refused with `RESOURCE_LIMIT` and no account. The
+message names the segment store, the records it holds and the limit. A store with more
+records than `max_visits` admits is refused before a segment is read. A segment that is
+damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`.
+`catalog_bytes` does not bound the segment read, which holds one segment file in
+memory at a time.
 
 This read does not advance intake, synchronize buffered writes, retire evidence,
 renew pins or run compaction. Logical retirement eligibility never certifies

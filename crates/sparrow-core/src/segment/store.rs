@@ -1699,6 +1699,48 @@ impl SegmentStore {
         Ok((sources, damaged))
     }
 
+    /// Give `visit` every complete page of the local segments, in segment order, for an account that
+    /// must not leave a record out. It takes its turn as in [`SegmentStore::count_sources`].
+    ///
+    /// # Errors
+    /// Fails with `STORAGE_FAILURE` for a segment that is damaged, short of its published records or
+    /// lost, with the first error of `visit`, which ends the read, with the error of `checkpoint`,
+    /// which runs before each segment and each page, and as
+    /// [`SegmentStore::records_received_between`].
+    pub(crate) fn visit_local_pages(
+        &self,
+        mut checkpoint: impl FnMut() -> Result<(), Error>,
+        mut visit: impl FnMut(&crate::segment::SegmentPage<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let _reading = self.counting_turn(&mut checkpoint)?;
+        let closed = self.closed(&(0..u64::MAX));
+        let mut stopped = Ok(());
+        let scanned = self.scan_pages(
+            None,
+            Window::default(),
+            &ArchiveAccess::NotConfigured,
+            |_| true,
+            checkpoint,
+            |_, page| match visit(page) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => {
+                    stopped = Err(error);
+                    ControlFlow::Break(())
+                }
+            },
+        )?;
+        stopped?;
+        let mut damaged = scanned.damaged;
+        damaged.extend(self.lost(closed));
+        match damaged.into_iter().next() {
+            None => Ok(()),
+            Some(segment) => {
+                let (SegmentFault::Failed(reason) | SegmentFault::Short(reason)) = segment.fault;
+                Err(Error::new("STORAGE_FAILURE", reason))
+            }
+        }
+    }
+
     /// Wait until no other count reads the segments. `checkpoint` runs before each try.
     fn counting_turn(
         &self,
