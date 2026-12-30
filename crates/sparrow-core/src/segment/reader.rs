@@ -310,7 +310,7 @@ pub(super) struct Whole<'a> {
     pub(super) envelopes: Vec<Envelope>,
     /// The decoded blobs, by digest.
     pub(super) blobs: HashMap<Digest, Cow<'a, [u8]>>,
-    state: SegmentEndState,
+    pub(super) state: SegmentEndState,
     trailing_bytes: usize,
 }
 

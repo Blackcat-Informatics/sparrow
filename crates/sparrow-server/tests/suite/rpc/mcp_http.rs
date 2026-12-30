@@ -935,3 +935,156 @@ async fn cli_and_mcp_records_search_agree_on_event_windows_and_edge_records_on_t
         })
         .await;
 }
+
+/// The CLI and the MCP records search, records context and source listing name a closed segment
+/// that lost records, and answer with what the others and its surviving pages hold. Protects: a
+/// damaged store never reads as a complete answer in any front end.
+#[tokio::test(flavor = "current_thread")]
+async fn cli_and_mcp_name_a_damaged_segment_and_keep_the_healthy_records() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let segments = dir.path().join("segments");
+            std::fs::create_dir(&segments).unwrap();
+            let config = write_server_config(dir.path(), &data, &socket);
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "instance_role = \"scratch\"\nsegment_store_path = \"{}\"\n",
+                segments.display()
+            ));
+            std::fs::write(&config, text).unwrap();
+            let _archive = sparrow_test_support::add_mounted_archive(&config);
+
+            // Two closed segments, the first of two pages of which the second is then cut.
+            let mut written = Vec::new();
+            for lines in [["event a0", "event a1"].as_slice(), &["event b0"]] {
+                let store = sparrow_core::SegmentStore::open(
+                    &segments,
+                    Default::default(),
+                    std::sync::Arc::new(sparrow_core::SystemClock),
+                )
+                .unwrap();
+                let mut lengths = Vec::new();
+                let mut sequence = None;
+                for line in lines {
+                    let body = format!("{line}\n").into_bytes();
+                    let end = body.len();
+                    let receipt = store
+                        .appender()
+                        .append(vec![sparrow_core::StoreBatch::new(
+                            sparrow_core::SegmentSource::new("damage").unwrap(),
+                            sparrow_core::format::Format::Log,
+                            body,
+                            vec![end],
+                        )])
+                        .unwrap();
+                    let held = receipt.sequence.unwrap();
+                    let path = segments.join(held.file_name());
+                    lengths.push(std::fs::metadata(path).unwrap().len());
+                    sequence = Some(held);
+                }
+                store.shutdown().unwrap();
+                written.push((sequence.unwrap(), lengths[0]));
+            }
+            let (damaged, first_page) = written[0];
+            let (healthy, _) = written[1];
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(segments.join(damaged.file_name()))
+                .unwrap()
+                .set_len(first_page + 5)
+                .unwrap();
+
+            // The damaged segment is not the newest, so the daemon opens on it as it is.
+            let _daemon = start(&config, &socket).await;
+            let (mut child, address) = serve(&socket).await;
+            let id = |sequence: sparrow_core::SegmentSequence| {
+                format!("segment:{:020}:0", sequence.get())
+            };
+            let named = |names: &Value| -> Vec<String> {
+                names
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.as_str().unwrap().to_owned())
+                    .collect()
+            };
+
+            for answer in [
+                cli(&socket, &["records", "--text", "event"]),
+                call(address, "records_search", r#"{"text":"event"}"#).await,
+            ] {
+                let rows: Vec<_> = answer["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["record_id"].as_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(rows, [id(damaged), id(healthy)]);
+                assert_eq!(answer["receipt"]["certainty"].as_str(), Some("incomplete"));
+                assert_eq!(
+                    named(&answer["archive_coverage"]["damaged"]),
+                    [damaged.file_name()]
+                );
+                assert!(!answer["archive_coverage"]["gap"].is_null());
+            }
+
+            let store_id = cli(&socket, &["status"])["store_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let anchor = id(healthy);
+            let context = [
+                cli(
+                    &socket,
+                    &[
+                        "context", &store_id, &anchor, "--before", "3", "--after", "0",
+                        "--limit", "5",
+                    ],
+                ),
+                call(
+                    address,
+                    "records_context",
+                    &format!(
+                        r#"{{"store_id":"{store_id}","id":"{anchor}","before":3,"after":0,"limit":5}}"#
+                    ),
+                )
+                .await,
+            ];
+            for answer in context {
+                assert_eq!(
+                    answer["before"]["rows"][0]["record_id"].as_str(),
+                    Some(id(damaged).as_str())
+                );
+                assert_eq!(answer["receipt"]["certainty"].as_str(), Some("incomplete"));
+                assert_eq!(
+                    answer["receipt"]["stop_reason"].as_str(),
+                    Some("segment_damage")
+                );
+                assert_eq!(
+                    named(&answer["archive_coverage"]["damaged"]),
+                    [damaged.file_name()]
+                );
+            }
+
+            for answer in [
+                cli(&socket, &["sources", &store_id]),
+                call(
+                    address,
+                    "sources_list",
+                    &format!(r#"{{"store_id":"{store_id}"}}"#),
+                )
+                .await,
+            ] {
+                assert_eq!(
+                    named(&answer["gaps"]["inaccessible"]),
+                    [damaged.file_name()]
+                );
+                assert_eq!(answer["rows"][0]["retained_records"].as_str(), Some("2"));
+            }
+            child.kill().await.unwrap();
+        })
+        .await;
+}

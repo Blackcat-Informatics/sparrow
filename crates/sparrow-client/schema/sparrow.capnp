@@ -108,11 +108,12 @@ struct SourceListQuery {
 }
 struct SourceListPage {
   receipt @0 :CatalogReadReceipt; rows @1 :List(SourceSummary);
-  # Additive: what a listing of a receipt interval did not read. Null in any other listing.
+  # Additive: what a listing of a receipt interval did not read. In any other listing, the segments
+  # that could not be read in full; null when there is none.
   gaps @2 :SourceListingGaps;
 }
 # `inaccessible` names at most 100 of the `inaccessibleTotal` segments that can hold records of the
-# interval and could not be read, the oldest first. A nonzero `unreadBefore` states that the archive
+# listing and could not be read in full, the oldest first. A nonzero `unreadBefore` states that the archive
 # was not listed: records received before that time in Unix milliseconds can be missing.
 struct SourceListingGaps {
   inaccessible @0 :List(Text); inaccessibleTotal @1 :UInt64; unreadBefore @2 :UInt64;
@@ -956,8 +957,12 @@ struct RecordsResults {
 # configured receipt time before which segment records were retired to the archive; 0 when none is
 # configured. When `gap` is true, records received in [gapFrom, gapBefore) can be missing, because
 # their segments were not read.
+# Schema 77 additive: `damaged` names at most 100 of the `damagedTotal` segments that were opened and
+# could not be read or parsed in full, the oldest first. The answer holds what could be read of them,
+# and `gap` covers their receipt times.
 struct ArchiveCoverage {
   origin @0 :Text; floor @1 :Instant; gap @2 :Bool; gapFrom @3 :Instant; gapBefore @4 :Instant;
+  damaged @5 :List(Text); damagedTotal @6 :UInt64;
 }
 struct ArtifactMatchGroup { artifactId @0 :Text; capturedMatches @1 :UInt64; pageIndices @2 :List(UInt32); }
 struct OptionalArtifactMatchGroups { union { absent @0 :Void; value @1 :List(ArtifactMatchGroup); } }

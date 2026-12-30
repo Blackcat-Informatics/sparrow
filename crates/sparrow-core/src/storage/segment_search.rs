@@ -13,8 +13,35 @@ use std::ops::{ControlFlow, Range};
 use super::Store;
 use crate::{
     Error, JsonPredicate, QueryScope, QuerySelection, RecordQuery, TailFilter,
-    segment::{ArchiveCoverage, Ordinal, Position, Scanned, SegmentSequence, digest_of, find},
+    segment::{
+        ArchiveCoverage, DamagedSegment, Ordinal, Position, Scanned, SegmentSequence, digest_of,
+        find,
+    },
 };
+
+/// The receipt interval, within `wanted`, that holds `gap` and every record that the segments of
+/// `damaged` can lack. A segment with no published receipt range can lack any of them.
+fn gap_with<'a>(
+    gap: Option<(u64, u64)>,
+    damaged: impl IntoIterator<Item = &'a DamagedSegment>,
+    wanted: &Range<u64>,
+) -> Option<(u64, u64)> {
+    damaged.into_iter().fold(gap, |gap, segment| {
+        let (from, before) = segment
+            .received
+            .map(|(least, greatest)| {
+                (
+                    least.max(wanted.start),
+                    greatest.saturating_add(1).min(wanted.end),
+                )
+            })
+            .filter(|(from, before)| from < before)
+            .unwrap_or((wanted.start, wanted.end));
+        Some(gap.map_or((from, before), |(low, high)| {
+            (low.min(from), high.max(before))
+        }))
+    })
+}
 
 /// The record identity of a segment record: `segment:<sequence>:<ordinal>`, the sequence as
 /// the 20 decimal digits of its file name and the ordinal in decimal.
@@ -150,8 +177,12 @@ pub struct SegmentSearch {
     pub archive_read: bool,
     /// The receipt interval, half-open in Unix milliseconds, that the request asked for and
     /// the scan may not have covered: before the floor without an archive, and before the newest
-    /// local segment with an archive that could not be read.
+    /// local segment with an archive that could not be read. It covers the receipt times of the
+    /// segments in `damaged` too.
     pub gap: Option<(u64, u64)>,
+    /// The segments this page opened and could not read in full, in sequence order. The matches hold
+    /// what could be read of them.
+    pub damaged: Vec<SegmentSequence>,
 }
 
 impl Store {
@@ -291,6 +322,7 @@ impl Store {
             floor_ms: self.segment_floor_ms,
             archive_read: false,
             gap: None,
+            damaged: Vec::new(),
         };
         let mut failure = None;
         let mut gone = false;
@@ -304,7 +336,11 @@ impl Store {
             .event_interval
             .map(|window| window.from..window.before);
         let selects = |source: &str| scope.matches_source(source);
-        let Scanned { coverage, archived } = segments.scan_located(
+        let Scanned {
+            coverage,
+            archived,
+            damaged,
+        } = segments.scan_located(
             resumed.as_ref().map(|resumed| &resumed.span),
             (&received, events.as_ref()),
             &archive,
@@ -353,8 +389,8 @@ impl Store {
                         .as_ref()
                         .is_some_and(|resumed| resumed.span.start != (sequence, record.ordinal))
                 {
+                    // Whether damage took the record is known only when the scan ends.
                     gone = true;
-                    return ControlFlow::Break(());
                 }
                 if search.matches.len() == scope.limit {
                     search.truncated = true;
@@ -398,7 +434,13 @@ impl Store {
         if let Some(error) = failure {
             return Err(error);
         }
-        if gone || (resumed.is_some() && search.matches.is_empty()) {
+        // A damaged segment can have lost the record the cursor starts at. The gap says so.
+        let lost = resumed.as_ref().is_some_and(|resumed| {
+            damaged
+                .iter()
+                .any(|segment| segment.sequence == resumed.span.start.0)
+        });
+        if !lost && (gone || (resumed.is_some() && search.matches.is_empty())) {
             // The archive can become unreadable after the check above, with the record still in it.
             return Err(match coverage {
                 ArchiveCoverage::Unread { reason, .. } => Error::new(
@@ -428,7 +470,12 @@ impl Store {
         }
         let unread_before = coverage.unread_before_ms(self.segment_floor_ms);
         let end = scope.received_before.min(unread_before);
-        search.gap = (scope.received_from < end).then_some((scope.received_from, end));
+        let unread = (scope.received_from < end).then_some((scope.received_from, end));
+        search.gap = gap_with(unread, &damaged, &received);
+        search.damaged = damaged
+            .into_iter()
+            .map(|segment| segment.sequence)
+            .collect();
         Ok(search)
     }
 
@@ -488,7 +535,7 @@ pub struct SegmentContextSide {
     pub segments_read: u64,
     /// Why the walk stopped.
     pub frontier: crate::segment::NeighborFrontier,
-    /// Whether a record of this side can be missing because its segment was not read.
+    /// Whether a record of this side can be missing because its segment was not read in full.
     pub gap: bool,
 }
 
@@ -507,8 +554,10 @@ pub struct SegmentContext {
     /// Whether the archive was read for the segments that retention deleted.
     pub archive_read: bool,
     /// The receipt interval in Unix milliseconds, half-open, in which a neighbor can be missing
-    /// because its segment was not read, or `None` when there is none.
+    /// because its segment was not read in full, or `None` when there is none.
     pub gap: Option<(u64, u64)>,
+    /// The segments that can hold neighbors and could not be read in full, in sequence order.
+    pub damaged: Vec<SegmentSequence>,
     /// The frozen receipt of the scope that selected the anchor and its neighbors.
     pub scope: super::Value,
     /// The identity of this read.
@@ -606,10 +655,15 @@ impl Store {
             (Some((from, _)), Some((_, before))) => Some((from, before)),
             (one, other) => one.or(other),
         };
+        let both = || earlier.damaged.iter().chain(&later.damaged);
+        let gap = gap_with(gap, both(), &bounds.received);
+        let mut damaged: Vec<_> = both().map(|segment| segment.sequence).collect();
+        damaged.sort_unstable();
+        damaged.dedup();
         let mut profiles = std::collections::HashMap::new();
         let anchor_event = self.context_event(&mut profiles, &anchor)?;
         let mut rows = |side: crate::segment::NeighborSide| -> Result<SegmentContextSide, Error> {
-            let gap = unread(&side).is_some();
+            let gap = unread(&side).is_some() || !side.damaged.is_empty();
             let mut out = Vec::with_capacity(side.records.len());
             for neighbor in side.records {
                 let event = self.context_event(&mut profiles, &neighbor)?;
@@ -632,6 +686,7 @@ impl Store {
             floor_ms: self.segment_floor_ms,
             archive_read: coverage == ArchiveCoverage::Read,
             gap,
+            damaged,
             scope: scope_receipt,
             snapshot_id: super::random_id("context-read")?,
             limits: crate::ContextLimits {

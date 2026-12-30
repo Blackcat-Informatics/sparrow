@@ -54,6 +54,8 @@ struct Member {
     ordinal: u64,
     /// The least and greatest receipt time, in Unix milliseconds.
     received: Bounds,
+    /// The records the segment held when it was catalogued.
+    records: u64,
     /// The least and greatest source time, in Unix milliseconds, when every record has one.
     events: Option<Bounds>,
     /// The file that was compared with the entry, and whether it agreed.
@@ -146,6 +148,15 @@ impl RollSet {
             self.set_checked(sequence, None);
         }
         checked.agrees && content == Some(checked.content)
+    }
+
+    /// The records and the receipt bounds listed for `sequence`.
+    pub(super) fn published(&self, sequence: SegmentSequence) -> Option<(u64, (u64, u64))> {
+        let member = self.member(sequence)?;
+        Some((
+            member.records,
+            (member.received.first(), member.received.last()),
+        ))
     }
 
     /// The catalogued segments that are not in `local` and can hold a record received in `received`.
@@ -315,6 +326,7 @@ impl SegmentStore {
                     ordinal: next,
                     received,
                     events,
+                    records: summary.records,
                     checked: content.is_settled().then_some(Checked {
                         content,
                         agrees: true,
@@ -514,6 +526,11 @@ fn resumed(
     String,
 > {
     let catalogue = read(bytes)?;
+    let counts: BTreeMap<u64, u64> = catalogue
+        .members()
+        .iter()
+        .map(|member| (member.ordinal, member.entry_count))
+        .collect();
     let mut members = BTreeMap::new();
     for times in catalogue
         .member_times(RECEIVED, Some(EVENTS))
@@ -534,6 +551,9 @@ fn resumed(
                 ordinal: times.member.ordinal,
                 received: times.receipt,
                 events: times.events,
+                records: *counts
+                    .get(&times.member.ordinal)
+                    .ok_or_else(|| format!("entry {} has no count", times.member.ordinal))?,
                 checked: None,
             },
         );

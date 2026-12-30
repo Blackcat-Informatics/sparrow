@@ -623,7 +623,7 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
             |_, _, _| std::ops::ControlFlow::Continue(()),
         )
     };
-    search().unwrap();
+    assert!(search().unwrap().damaged.is_empty());
     // A record over 4 MiB makes the writer emit parity after it; the file's last
     // 100 kB lie inside that parity.
     let position = bytes.len() - 100_000;
@@ -634,7 +634,13 @@ fn a_changed_byte_in_a_parity_frame_fails_the_profile_check() {
     );
     // A search that selects no page refuses the file too.
     std::fs::write(&path, &bytes).unwrap();
-    assert_eq!(search().unwrap_err().code, "STORAGE_FAILURE");
+    assert!(matches!(
+        search().unwrap().damaged[..],
+        [sparrow_core::DamagedSegment {
+            fault: sparrow_core::SegmentFault::Failed(_),
+            ..
+        }]
+    ));
     drop(store);
     refused_start(dir.path(), &bytes, "profile");
 }

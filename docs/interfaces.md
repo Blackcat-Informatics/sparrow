@@ -3705,8 +3705,13 @@ segment store only. `floor` is the daemon's `segment_retention_floor_ms`. When r
 missing from a part of the scope's receipt interval, `gap` is true and `[gapFrom, gapBefore)` is that
 part, and the receipt's certainty and the event coverage report the answer as incomplete.
 [The segment store](segment-store.md#segments-in-the-archive) states when there is a gap.
+`ArchiveCoverage.damaged` (field 5) names up to 100 of the `damagedTotal` (field 6)
+[damaged segments](segment-store.md#damaged-segments) that the answer opened, the oldest first. The
+answer holds what could be read of them, and the gap covers their receipt times. Both fields are
+additions to schema 77, whose number is unchanged; a client that does not know them reads the gap.
 The agent's `records_search` output (CLI and MCP) renders it as `archive_coverage` with
-`origin`, `floor` and `gap` (`null`, or `from` and `before`); the database route renders `null`.
+`origin`, `floor`, `gap` (`null`, or `from` and `before`), `damaged` and `damaged_total`; the
+database route renders `null`.
 A cut segment-route answer carries its continuation in `page.next_cursor`; the next call
 repeats the query with that value as the cursor. The cursor is opaque. It is bound to the scope and
 the query, and the page size and the scan budget can change between pages. It is also bound to the
@@ -3737,10 +3742,12 @@ a closed segment whose catalogued receipt range misses the scope's interval is s
 being read or counted. A segment that retention deleted is read from its archived copy, at its
 place in the order, and counts toward the budget.
 `Context.archiveCoverage` (field 7) has the type and meaning it has in `RecordsResults`; its gap is
-the interval in which a neighbor can be missing because its segment was not read.
+the interval in which a neighbor can be missing because its segment was not read in full, and it
+names [damaged segments](segment-store.md#damaged-segments) as a search does. A context read fails
+with `STORAGE_FAILURE` when the anchor cannot be read from its segment.
 `ContextSide.stop` (field 4) says why the walk of a side ended: `requestedCount`, `scopeBoundary`
 or `scanBudget`. `ContextSide.frontier` is `scanBudget` for every side from which a record can be
-missing, by the budget or by an archive gap, and equals `stop` for the others. The receipt then
+missing, by the budget or by a segment that was not read in full, and equals `stop` for the others. The receipt then
 reports limited execution and incomplete certainty.
 Both fields are additions to schema 77, whose number is unchanged. A client that does not know them
 reads the frontier and the receipt, and so takes an answer with a gap as partial. A daemon that does
@@ -3748,7 +3755,8 @@ not know them leaves `stop` as `unspecified` and the coverage absent; the client
 frontier alone. The database route sets neither field.
 The agent's `context` and `records_context` output renders `stop` as each side's `frontier`, and
 the coverage as `archive_coverage`. The receipt's `stop_reason` is `direction_scan_budget`, or
-`archive_gap` when only the archive was not read.
+else `segment_damage` when a segment is damaged, or else `archive_gap` when the archive was not
+read.
 A segment or record that neither the store nor its archive holds answers `NOT_FOUND`. The
 capture's `directionVisits` is that segment budget; its catalog, reply and membership
 allowances are zero because the walk reads no catalog and admits no selection. Each row's
@@ -4794,7 +4802,7 @@ the archive:
   describe the pages are used. No page is decoded, but a segment whose rows are not
   [kept](segment-store.md#kept-rows) is read whole, from the archive where it is there.
 - `gaps` states what was not read. `inaccessible` names up to 100 segments that can hold records of the
-  interval and could not be read, and `inaccessible_total` counts them. They come from the
+  interval and could not be read in full, and `inaccessible_total` counts them. They come from the
   [roll-set catalogue](segment-store.md#42-roll-set-catalogue) and from failed reads. A nonzero
   `unread_before` states that the archive was not listed: records received before it can be missing, also
   from segments that the catalogue does not list yet.
@@ -4806,6 +4814,11 @@ the archive:
 
 An instance without a segment store refuses the interval with `INVALID_ARGUMENT`. Status does not
 contain any of it.
+
+A listing without an interval leaves `gaps` null when it read every local segment in full. Otherwise
+`gaps` names the [damaged segments](segment-store.md#damaged-segments), its `unread_before` is zero,
+and the counts hold what could be read. A client that does not know `SourceListPage.gaps` sees those
+counts without the gap.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF

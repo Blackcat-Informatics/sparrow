@@ -144,15 +144,22 @@ fn stop(side: wire::context_side::Reader<'_>) -> Result<wire::ContextFrontier> {
 }
 
 /// Why a record can be missing from the answer: a side reached its budget, or, when none did, a
-/// segment of the archive was not read. `None` when no record can be missing.
-fn stop_reason(sides: [wire::context_side::Reader<'_>; 2]) -> Result<Option<&'static str>> {
+/// segment was damaged, or else the archive was not read. `None` when no record can be missing.
+fn stop_reason(
+    sides: [wire::context_side::Reader<'_>; 2],
+    damaged: bool,
+) -> Result<Option<&'static str>> {
     let mut gap = None;
     for side in sides {
         if stop(side)? == wire::ContextFrontier::ScanBudget {
             return Ok(Some("direction_scan_budget"));
         }
         if side.get_frontier()? == wire::ContextFrontier::ScanBudget {
-            gap = Some("archive_gap");
+            gap = Some(if damaged {
+                "segment_damage"
+            } else {
+                "archive_gap"
+            });
         }
     }
     Ok(gap)
@@ -197,7 +204,9 @@ fn capture_receipt(value: wire::context::Reader<'_>) -> Result<Value> {
     let out = result
         .as_object_mut()
         .ok_or_else(|| invalid("context receipt must be an object"))?;
-    let stop_reason = stop_reason([value.get_before()?, value.get_after()?])?;
+    let damaged =
+        value.has_archive_coverage() && value.get_archive_coverage()?.get_damaged_total() > 0;
+    let stop_reason = stop_reason([value.get_before()?, value.get_after()?], damaged)?;
     out.insert("snapshot_id", capture.get_snapshot_id()?.to_str()?);
     out.insert("as_of", instant(capture.get_as_of()?)?);
     out.insert(
@@ -309,7 +318,10 @@ mod tests {
             );
             let mut other = capnp::message::Builder::new_default();
             let other = other.init_root::<wire::context_side::Builder<'_>>();
-            assert_eq!(stop_reason([other.into_reader(), side]).unwrap(), reason);
+            assert_eq!(
+                stop_reason([other.into_reader(), side], false).unwrap(),
+                reason
+            );
         }
     }
 }

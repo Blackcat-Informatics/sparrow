@@ -11,7 +11,8 @@
 //! Each direction is bounded by a segment budget.
 
 use super::{
-    ArchiveAccess, ArchiveCoverage, Error, PageOf, SegmentSequence, SegmentStore, Window, unparsed,
+    ArchiveAccess, ArchiveCoverage, DamagedSegment, Error, Listed, PageOf, SegmentAnswer,
+    SegmentFault, SegmentSequence, SegmentStore, Window, unparsed,
 };
 use crate::segment::{Ordinal, SegmentPage, reader::Envelope};
 use std::ops::Range;
@@ -57,6 +58,8 @@ pub struct NeighborSide {
     /// own segment. A record received in them that the walk could not read may belong to this
     /// side. Empty when the anchor's segment held every record requested.
     pub reach: Range<u64>,
+    /// The segments that can hold records of this side and were not read in full.
+    pub damaged: Vec<DamagedSegment>,
 }
 
 /// An anchor record with its neighbors on each side.
@@ -95,9 +98,9 @@ impl SegmentStore {
     /// # Errors
     /// `NOT_FOUND` when neither the store nor the archive holds segment `anchor.0`, when the
     /// anchor is not a record of it, and when `bounds.received` or `keep` rejects the anchor;
-    /// `CANCELLED` when `cancellation` ends the walk; `STORAGE_FAILURE` when a segment cannot be
-    /// read or parsed, when a listed archived copy is gone, and when the anchor's segment is not
-    /// local and the archive cannot be read.
+    /// `CANCELLED` when `cancellation` ends the walk; `STORAGE_FAILURE` when the anchor cannot be
+    /// read from its segment, and when a segment is not local and the archive cannot be read.
+    /// Another segment that cannot be read in full is named in [`NeighborSide::damaged`].
     pub fn neighbors(
         &self,
         anchor: (SegmentSequence, Ordinal),
@@ -120,9 +123,19 @@ impl SegmentStore {
         let selection = self.selected(None, window, archive, &mut || cancellation.checkpoint())?;
         let mut earlier = Walk::new(Side::Earlier, before, anchor, bounds, keep);
         let mut later = Walk::new(Side::Later, after, anchor, bounds, keep);
-        let found = self
-            .with_held(anchor.0, None, true, || archive.clone(), |envelopes, page_of| {
-                let found = record_at(anchor, envelopes, page_of)?.ok_or_else(missing)?;
+        let held = Listed {
+            sequence: anchor.0,
+            length: None,
+            published: self.published(anchor.0),
+        };
+        let published = held.published.map(|published| published.records);
+        let access = || archive.clone();
+        let (found, short) = self
+            .with_held(anchor.0, None, true, access, published, |envelopes, page_of| {
+                let found = record_at(anchor, envelopes, page_of)?;
+                let Some(found) = found else {
+                    return Ok(None);
+                };
                 if !bounds.received.contains(&found.received_at_ms) || !keep(&found.source) {
                     return Err(Error::new(
                         "NOT_FOUND",
@@ -135,12 +148,26 @@ impl SegmentStore {
                 }
                 earlier.collect(anchor.0, envelopes, page_of)?;
                 later.collect(anchor.0, envelopes, page_of)?;
-                Ok(found)
+                Ok::<_, Error>(Some(found))
             })?
-            .ok_or_else(missing)??;
+            .ok_or_else(missing)?;
+        // A record past the end of a short segment is lost, not unknown.
+        let found = match (found?, &short) {
+            (Some(found), _) => found,
+            (None, Some(reason)) => return Err(Error::new("STORAGE_FAILURE", reason.clone())),
+            (None, None) => return Err(missing()),
+        };
+        // A short segment lacks its last records, which all lie later than the anchor.
+        if let Some(reason) = short
+            && later.frontier.is_none()
+        {
+            later
+                .damaged
+                .push(held.damaged(SegmentFault::Short(reason)));
+        }
         let segments = &selection.segments;
-        let at = segments.partition_point(|(sequence, _)| *sequence < anchor.0);
-        let past = segments.partition_point(|(sequence, _)| *sequence <= anchor.0);
+        let at = segments.partition_point(|listed| listed.sequence < anchor.0);
+        let past = segments.partition_point(|listed| listed.sequence <= anchor.0);
         let read = |walk: &mut Walk<'_>, order: &mut dyn Iterator<Item = &Listed>| {
             self.walk(walk, order, archive, cancellation)
         };
@@ -149,7 +176,7 @@ impl SegmentStore {
         let mut coverage = selection.coverage;
         if (lost_earlier || lost_later) && coverage == ArchiveCoverage::NotConfigured {
             coverage = ArchiveCoverage::Unread {
-                newest: segments.last().map(|(newest, _)| *newest),
+                newest: segments.last().map(|newest| newest.sequence),
                 reason: "a segment was deleted during the read, and no archive is configured"
                     .to_owned(),
             };
@@ -179,7 +206,8 @@ impl SegmentStore {
             }
         };
         let mut lost = false;
-        for (sequence, length) in order {
+        for listed in order {
+            let sequence = listed.sequence;
             if walk.frontier.is_some() {
                 break;
             }
@@ -189,18 +217,24 @@ impl SegmentStore {
             }
             cancellation.checkpoint()?;
             walk.segments_read += 1;
-            let access = || copies.clone();
-            match self.with_held(*sequence, *length, true, access, |envelopes, page_of| {
-                walk.collect(*sequence, envelopes, page_of)
+            match self.read_listed(*listed, true, copies, |envelopes, page_of| {
+                walk.collect(sequence, envelopes, page_of)
             })? {
-                Some(read) => read?,
-                None if *copies == ArchiveAccess::NotConfigured => lost = true,
-                None => {
-                    return Err(Error::new(
-                        "STORAGE_FAILURE",
-                        format!("segment {sequence} is not local, and its archived copy is gone"),
-                    ));
+                SegmentAnswer::Held(read, short) => {
+                    read?;
+                    // The earlier side misses the lost end of a segment, which is the nearest to
+                    // the anchor. The later side misses it when it has to go on past the segment.
+                    if let Some(reason) = short
+                        && (walk.side == Side::Earlier || walk.frontier.is_none())
+                    {
+                        walk.damaged
+                            .push(listed.damaged(SegmentFault::Short(reason)));
+                    }
                 }
+                SegmentAnswer::Gone => lost = true,
+                SegmentAnswer::Failed(reason) => walk
+                    .damaged
+                    .push(listed.damaged(SegmentFault::Failed(reason))),
             }
         }
         Ok(lost)
@@ -222,9 +256,6 @@ impl SegmentStore {
         }
     }
 }
-
-/// A segment to read, and its length when it is local.
-type Listed = (SegmentSequence, Option<u64>);
 
 /// The record `at` names, from the page that holds it.
 fn record_at(
@@ -278,6 +309,7 @@ struct Walk<'a> {
     records: Vec<Neighbor>,
     segments_read: u64,
     frontier: Option<NeighborFrontier>,
+    damaged: Vec<DamagedSegment>,
 }
 
 impl<'a> Walk<'a> {
@@ -297,6 +329,7 @@ impl<'a> Walk<'a> {
             records: Vec::new(),
             segments_read: u64::from(wanted > 0),
             frontier: (wanted == 0).then_some(NeighborFrontier::RequestedCount),
+            damaged: Vec::new(),
         }
     }
 
@@ -336,8 +369,24 @@ impl<'a> Walk<'a> {
             {
                 continue;
             }
-            let page =
-                page_of(number, envelope.clone()).map_err(|error| unparsed(sequence, &error))?;
+            // The other pages are still read.
+            let page = match page_of(number, envelope.clone()) {
+                Ok(page) => page,
+                Err(error) => {
+                    if self
+                        .damaged
+                        .last()
+                        .is_none_or(|last| last.sequence != sequence)
+                    {
+                        self.damaged.push(DamagedSegment {
+                            sequence,
+                            received: None,
+                            fault: SegmentFault::Failed(unparsed(sequence, &error).message),
+                        });
+                    }
+                    continue;
+                }
+            };
             let mut held: Vec<(usize, &[u8])> = page
                 .records()
                 .enumerate()
@@ -401,6 +450,7 @@ impl<'a> Walk<'a> {
             segments_read: self.segments_read,
             frontier,
             reach,
+            damaged: self.damaged,
         }
     }
 }

@@ -22,8 +22,8 @@ use purrdf::gts::v2::{
 use super::{
     error::{PageFault, SegmentDamage, SegmentError},
     reader::{
-        Digest, Envelope, Opening, SegmentPage, envelopes_of, opening, read, whole,
-        without_zero_tail,
+        Digest, Envelope, Opening, SegmentEndState, SegmentPage, envelopes_of, opening, read,
+        whole, without_zero_tail,
     },
     types::SegmentSequence,
 };
@@ -43,6 +43,8 @@ pub(super) struct Blobs<'a> {
     blobs: HashMap<Digest, Blob<'a>>,
     capacity: PayloadCapacity,
     registry: std::num::NonZeroU64,
+    /// Whether the file ends at a commit, as every closed segment does.
+    pub(super) committed: bool,
 }
 
 impl<'a> Blobs<'a> {
@@ -56,6 +58,7 @@ impl<'a> Blobs<'a> {
                 .collect(),
             capacity: ReadCapacity::default().payload,
             registry: stored.registry,
+            committed: stored.committed,
         }
     }
 
@@ -112,6 +115,7 @@ impl<'a> Blobs<'a> {
             frames,
             capacity: self.capacity,
             registry: self.registry,
+            committed: self.committed,
         })
     }
 }
@@ -154,6 +158,8 @@ pub(super) struct Index {
     frames: HashMap<Digest, Box<[Place]>>,
     capacity: PayloadCapacity,
     registry: std::num::NonZeroU64,
+    /// As [`Blobs::committed`].
+    pub(super) committed: bool,
 }
 
 impl Index {
@@ -241,6 +247,7 @@ pub(super) fn open(
         return Ok((envelopes, Blobs::of(stored)));
     }
     let whole = whole(bytes, sequence)?;
+    let committed = whole.state == SegmentEndState::AtValidCommit;
     let blobs = whole
         .blobs
         .into_iter()
@@ -252,6 +259,7 @@ pub(super) fn open(
             blobs,
             capacity: ReadCapacity::default().payload,
             registry: std::num::NonZeroU64::MIN,
+            committed,
         },
     ))
 }

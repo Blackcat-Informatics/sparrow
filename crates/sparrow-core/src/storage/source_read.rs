@@ -115,17 +115,26 @@ pub struct SourceSummary {
     pub received: Option<(u64, u64)>,
 }
 
-/// What a listing of a receipt interval did not read.
+/// What a listing did not read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceListingGaps {
-    /// The file names of segments that can hold records of the interval and could not be read, the
-    /// oldest first and at most [`SOURCE_LISTING_NAMES`].
+    /// The file names of segments that can hold records of the listing and could not be read in
+    /// full, the oldest first and at most [`SOURCE_LISTING_NAMES`].
     pub inaccessible: Vec<String>,
     /// How many such segments there are.
     pub inaccessible_total: u64,
     /// When it is not zero, the archive was not listed, and archived records received before this
     /// time in Unix milliseconds can be missing without being named.
     pub unread_before_ms: u64,
+}
+
+/// The file names of `segments`, at most [`SOURCE_LISTING_NAMES`].
+fn segment_names(segments: &[crate::segment::SegmentSequence]) -> Vec<String> {
+    segments
+        .iter()
+        .take(SOURCE_LISTING_NAMES)
+        .map(|sequence| sequence.file_name())
+        .collect()
 }
 
 /// The most segments a listing names in [`SourceListingGaps::inaccessible`].
@@ -208,7 +217,8 @@ fn admit_source<'a>(
 pub struct SourcePageBody {
     /// Captured source rows, including declared mappings without retained evidence.
     pub sources: Vec<SourceSummary>,
-    /// What the listing of a receipt interval did not read; `None` without an interval.
+    /// What the listing did not read. `None` in a listing without a receipt interval that read
+    /// every segment in full.
     pub gaps: Option<SourceListingGaps>,
 }
 impl catalog_lease::PageBody for SourcePageBody {
@@ -527,6 +537,7 @@ impl Store {
             worker.map_or(Ok(()), listing_build::Worker::checkpoint)
         };
         let wanted = query.selector.source.as_deref();
+        let mut damaged = Vec::new();
         let (segment_counts, listing) = match (&self.segments, query.selector.received) {
             (Some(segments), Some((from, before))) => {
                 let listing =
@@ -534,7 +545,9 @@ impl Store {
                 (BTreeMap::new(), Some(listing))
             }
             (Some(segments), None) => {
-                (segments.count_sources(wanted, MAX_ITEMS, checkpoint)?, None)
+                let (counts, unread) = segments.count_sources(wanted, MAX_ITEMS, checkpoint)?;
+                damaged = unread.into_iter().map(|segment| segment.sequence).collect();
+                (counts, None)
             }
             (None, _) => (BTreeMap::new(), None),
         };
@@ -909,7 +922,11 @@ impl Store {
                 }
                 Some(self.listing_gaps(listing))
             }
-            None => None,
+            None => (!damaged.is_empty()).then(|| SourceListingGaps {
+                inaccessible: segment_names(&damaged),
+                inaccessible_total: damaged.len() as u64,
+                unread_before_ms: 0,
+            }),
         };
         for row in rows.values_mut() {
             cancellation.checkpoint()?;
@@ -939,12 +956,7 @@ impl Store {
 
     fn listing_gaps(&self, listing: &crate::segment::SourceListing) -> SourceListingGaps {
         SourceListingGaps {
-            inaccessible: listing
-                .inaccessible
-                .iter()
-                .take(SOURCE_LISTING_NAMES)
-                .map(|sequence| sequence.file_name())
-                .collect(),
+            inaccessible: segment_names(&listing.inaccessible),
             inaccessible_total: listing.inaccessible.len() as u64,
             unread_before_ms: listing.coverage.unread_before_ms(self.segment_floor_ms),
         }

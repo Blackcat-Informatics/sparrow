@@ -151,10 +151,10 @@ within 5 s; the daemon logs the reason. The store keeps no record of the segment
 delete a segment while it keeps an older one. The clock can have been set back after a deleted segment
 was written, so its records can have been received later than the records of the newest local segment.
 The gap therefore covers the whole request, also when nothing was deleted, and the local segments in it
-were searched. An answer with a gap is incomplete. A search fails when an archived segment that it needs cannot be read
-or is gone.
+were searched. An answer with a gap is incomplete. An archived segment that a search needs and cannot
+read, or that is gone, is [damaged](#damaged-segments).
 
-A context read has the same coverage and fails for the same reasons. When the archive is not read,
+A context read has the same coverage. When the archive is not read,
 the earlier direction of the anchor has a gap, and so has the later direction unless the anchor is in
 the newest local segment. The gap covers the whole request, as for search, because
 receipt times do not increase along the segments. A direction that found its count in the anchor's own
@@ -164,6 +164,36 @@ segment has no gap. An anchor that is not local needs the archive, and the read 
 `keysList`, `valuesSearch`, `textSearch`, `sparqlQuery`, `sparqlExplain` and `correlate` read the
 database, which holds no record of a segment store. On an instance with a segment store they are
 refused with `UNSUPPORTED`, so that no empty answer reads as a store without records.
+
+#### Damaged segments
+
+A search, a context read and a source listing go on past a segment that they cannot read in full,
+keep what they can read of it and of every other segment, and name it. A segment is damaged when
+one of these holds:
+
+- Its file, or a page that the read selects, cannot be read or parsed.
+- Its file holds fewer records than the store published for it. The count of a closed local segment
+  is the one in the state file. The count of a retired segment is the one in its
+  [roll-set entry](#42-roll-set-catalogue).
+- It is an archived copy without a published count and it does not end at a commit.
+- It is neither local nor in the archive directory, which can be listed.
+
+The open segment has no published count. A torn tail in it is left to crash recovery
+([section 3](#3-sequence-allocation) and the recovery at open) and is not damage. A retired segment
+with no roll-set entry has no published count either: whether its copy holds every record is
+unknown, and a copy cut just after a commit is not detected. A catalogue that is rebuilt from the
+files takes their counts.
+
+A search and a context read name damaged segments in `archiveCoverage.damaged`, and their gap
+covers the receipt times published for them, or the whole request for a segment with none. The
+answer is incomplete. A source listing names them in `gaps.inaccessible`. A listing decodes no
+page when it is bounded by receipt time, so it does not find damage in the bytes of a page. A search
+names the damaged segments that the page of its answer opened.
+
+A context read fails when it cannot read the anchor itself. A read fails when a segment is not local
+and the archive cannot be read or its directory cannot be listed. `bytesRead`, `sequenceRead` and
+`payloadLookup` have no coverage field: they fail for a segment or page that does not parse, and
+serve what a short segment holds.
 
 #### Finding an identifier
 
@@ -327,7 +357,9 @@ sequence still yields a higher sequence.
   frame the damage cannot be told from a torn tail, and the tail is dropped. A cut inside
   a stored record that itself holds linked GTS frames is refused too.
 - The highest segment is recovered whether or not the state file describes it; its
-  catalogued length becomes its length after the truncate. A segment that the state file
+  catalogued length becomes its length after the truncate. The record count of an entry whose
+  durability is known is not lowered: a closed segment that holds fewer records is
+  [damaged](#damaged-segments), and stays so after a restart. A segment that the state file
   describes and that is not the highest is not read at open, so its tail is not
   truncated. A failed close recorded at seal time does not truncate a tail; the segment
   is recovered only if it is the highest segment at a later open.
