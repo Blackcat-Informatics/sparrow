@@ -6217,7 +6217,11 @@ shared `Endpoint::parse` spelling, `tcp://IP:PORT` or a Unix path. The tracing
 example can therefore send to `tcp://192.0.2.4:518`.
 
 `sparrow_client::TracingLayer::new(delivery.clone())` composes through
-`SubscriberExt::with`; it never sets a global subscriber. One Sparrow layer per
+`SubscriberExt::with`; it never sets a global subscriber. The layer delivers events
+only, each with its span context. `TracingLayer::with_span_records()` turns on the
+span lifecycle records: creation, update, enter, exit, close and follows-from. It
+applies to `console.layer()` too; `Console::install` and `Console::install_auto`
+deliver events only. One Sparrow layer per
 subscriber uses bounded extension snapshots (1024 live spans, 16 KiB conservative
 charge per snapshot). Text/binary field capture and debug/error rendering each
 refuse values over 4 KiB; ordered field capture refuses over 128 fields or 16 KiB
@@ -6226,10 +6230,15 @@ admission before cloning each ancestor. Refusal drops the complete observation,
 increments the delivery counters, and makes a later flush return an explicit
 drop watermark. Oversized or contended span updates invalidate the snapshot;
 subsequent context capture refuses rather than emitting stale values.
+An event in a span that the layer did not capture is delivered with the context of
+the captured spans in its scope. A filter that hides the span from the layer, the
+live span limit, or a field over its bound when the span is created leaves a span
+without a capture. The parent of a captured span is its nearest captured ancestor. A
+span refused at the limit or for a field still counts as a capture failure.
 
 Primitive visitors preserve signed/unsigned 64/128-bit values, booleans, strings,
 bytes and exact float bits. Debug/error renderings are distinct wire variants.
-Span creation, updates, enter/exit, close and follows-from are typed observations;
+The span lifecycle records are typed observations;
 explicit root/parent bindings use the subscriber's declared context. Subscribers
 sharing a worker allocate span identities through `Delivery::next_span_id`, so
 independent registries cannot collide within the producer instance. Direct typed

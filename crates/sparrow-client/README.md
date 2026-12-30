@@ -90,7 +90,9 @@ A redirected stderr, such as a log file, gets plain text that starts with date a
 
 The installer sets the global tracing subscriber. To compose several layers
 in your application, use `Console::start(delivery)?` and attach
-`console.layer()` to your subscriber. For libraries using the `log` facade,
+`console.layer()` to your subscriber. The layer delivers events with their span
+context. To deliver a record of each span creation, update, enter, exit and close
+too, attach `console.layer().with_span_records()`. For libraries using the `log` facade,
 add `log = { version = "0.4", features = ["std", "kv"] }` to your dependencies,
 call `log::set_boxed_logger(Box::new(console.clone()))?` once and select your
 level with `log::set_max_level(log::LevelFilter::Info)`. Leave tracing's
