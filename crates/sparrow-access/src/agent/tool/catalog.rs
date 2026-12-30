@@ -20,7 +20,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "retention_metrics",
-        "Read a complete admitted logical raw-payload account: oldest retained receipt, effective window, unique live/pin-held/retirable/private-owner bytes. Counts share one catalog instant. No maintenance, pin renewal or physical reclamation is performed or certified. Admission and integrity failures return no partial account.",
+        "Read a complete admitted logical raw-payload account: oldest retained receipt, effective window, unique live/pin-held/retirable/private-owner bytes. Without a segment store the counts share one catalog instant. With a segment store, intake continues during the read: the segment records on the store's own disk are counted as they are read, not at one instant, and as_of covers the newest one counted. No maintenance, pin renewal or physical reclamation is performed or certified. Admission and integrity failures return no partial account.",
     ),
     (
         "ingest_get",

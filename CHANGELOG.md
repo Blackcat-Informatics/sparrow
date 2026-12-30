@@ -63,6 +63,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   bytes of its segments, and an account of zero when it is empty. It read the database only and failed with
   `PROTOCOL_FAILURE`. A segment store over `max_visits` or `payload_bytes` is refused with
   `RESOURCE_LIMIT`, and the message names the segment store.
+  A damaged, short or lost segment, and a catalogued segment that is not local while no archive can
+  be read, give `STORAGE_FAILURE` and no account.
 
 ## 0.6.0 - 2026-12-28
 

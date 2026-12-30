@@ -1341,8 +1341,10 @@ impl SegmentStore {
         known
     }
 
-    /// Those of `closed` that are neither local nor in the archive, when it can be read.
-    fn lost(&self, closed: Vec<SegmentSequence>) -> Vec<DamagedSegment> {
+    /// Each of `closed` that is not local and not confirmed to be in the archive: the segment that
+    /// is in neither place, or the reason that the archive cannot tell. A caller that publishes a
+    /// complete account fails on a reason. A listing leaves it out.
+    fn lost(&self, closed: Vec<SegmentSequence>) -> Vec<Result<DamagedSegment, Error>> {
         let absent: Vec<_> = closed
             .into_iter()
             .filter(|sequence| !self.dir.join(sequence.file_name()).exists())
@@ -1351,16 +1353,28 @@ impl SegmentStore {
             return Vec::new();
         }
         let access = self.archive_access();
-        if !matches!(&access, ArchiveAccess::Directory(root) if root.is_dir()) {
-            return Vec::new();
-        }
         absent
             .into_iter()
-            .filter(|sequence| matches!(self.segment_file(*sequence, || access.clone()), Ok(None)))
-            .map(|sequence| DamagedSegment {
-                sequence,
-                received: None,
-                fault: SegmentFault::Failed(gone(sequence)),
+            .filter_map(|sequence| {
+                let found = match &access {
+                    ArchiveAccess::Directory(root) if root.is_dir() => {
+                        self.segment_file(sequence, || access.clone())
+                    }
+                    ArchiveAccess::Unreadable(_) => self.segment_file(sequence, || access.clone()),
+                    ArchiveAccess::NotConfigured | ArchiveAccess::Directory(_) => Err(Error::new(
+                        "STORAGE_FAILURE",
+                        format!("segment {sequence} is not local, and there is no archive to read"),
+                    )),
+                };
+                match found {
+                    Ok(Some(_)) => None,
+                    Ok(None) => Some(Ok(DamagedSegment {
+                        sequence,
+                        received: None,
+                        fault: SegmentFault::Failed(gone(sequence)),
+                    })),
+                    Err(error) => Some(Err(error)),
+                }
             })
             .collect()
     }
@@ -1694,7 +1708,7 @@ impl SegmentStore {
         )?;
         stopped?;
         let mut damaged = scanned.damaged;
-        damaged.extend(self.lost(closed));
+        damaged.extend(self.lost(closed).into_iter().filter_map(Result::ok));
         damaged.sort_unstable_by_key(|segment| segment.sequence);
         Ok((sources, damaged))
     }
@@ -1704,7 +1718,8 @@ impl SegmentStore {
     ///
     /// # Errors
     /// Fails with `STORAGE_FAILURE` for a segment that is damaged, short of its published records or
-    /// lost, with the first error of `visit`, which ends the read, with the error of `checkpoint`,
+    /// lost, for a catalogued segment that is not local when the archive cannot be read to confirm
+    /// it, with the first error of `visit`, which ends the read, with the error of `checkpoint`,
     /// which runs before each segment and each page, and as
     /// [`SegmentStore::records_received_between`].
     pub(crate) fn visit_local_pages(
@@ -1731,7 +1746,9 @@ impl SegmentStore {
         )?;
         stopped?;
         let mut damaged = scanned.damaged;
-        damaged.extend(self.lost(closed));
+        for segment in self.lost(closed) {
+            damaged.push(segment?);
+        }
         match damaged.into_iter().next() {
             None => Ok(()),
             Some(segment) => {

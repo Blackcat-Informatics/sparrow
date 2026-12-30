@@ -32,7 +32,8 @@ impl Default for RetentionReadLimits {
     }
 }
 
-/// A complete bounded logical account at one serialized membership instant.
+/// A complete bounded logical account. The database catalogs are read at one serialized membership
+/// instant; intake continues while the records of a segment store are read.
 /// Payload byte fields count unique raw chunks; indexes and physical files are excluded.
 /// A segment store shares no payload between records, so each of its records adds all its bytes.
 #[derive(Clone, Debug, Default)]

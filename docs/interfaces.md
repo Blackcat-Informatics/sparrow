@@ -6714,7 +6714,10 @@ An empty segment store gives an account of zero: no records, no bytes, an absent
 `max_visits` or `payload_bytes` is refused with `RESOURCE_LIMIT` and no account. The
 message names the segment store, the records it holds and the limit. A store with more
 records than `max_visits` admits is refused before a segment is read. A segment that is
-damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`.
+damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`, and
+so does a catalogued segment that is not local when no archive can be read to confirm
+it. The account does not detect the loss of a segment whose file is already gone when
+the store opens, because the open drops it from the catalogue that the account checks.
 `catalog_bytes` does not bound the segment read, which holds one segment file in
 memory at a time.
 
