@@ -125,6 +125,8 @@ CENSUS_PINNED_CHECK = repository="$(CENSUS_REPOSITORY)" && $(CENSUS) check $(CEN
 # A private root: the install never writes the shared Cargo bin directory, which other tools use at
 # a different version. Put $(CENSUS_ROOT)/bin first on PATH for the gate.
 CENSUS_ROOT ?= $(HOME)/.cache/sparrow-census-$(CENSUS_VERSION)
+# Every recipe finds the pinned tool in the private root, with or without a caller's PATH.
+export PATH := $(CENSUS_ROOT)/bin:$(PATH)
 
 install-census:
 	cargo install --locked --version '=$(CENSUS_VERSION)' --root '$(CENSUS_ROOT)' cargo-raf-census
