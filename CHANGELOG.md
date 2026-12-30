@@ -24,7 +24,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - A record search, a context read and a source listing on a segment store go on past a segment that is
   damaged, short of its published record count or gone from the archive, and name it. A short segment
   was answered as complete, and one that did not parse failed the whole read. `ArchiveCoverage` gains `damaged` and
-  `damagedTotal`, and `SourceListPage.gaps` can be set in a listing without a receipt interval.
+  `damagedTotal`, and `SourceListPage` gains `damaged` and `damagedTotal` for a listing without a receipt interval.
 - The cursor of a record search on a segment store is bound to its scope and query and to the records held at
   the first page. A changed query is refused, a record accepted between two pages is in neither, and a
   cursor whose record is gone answers `RESULT_EXPIRED`. It was a bare record position, so a changed query

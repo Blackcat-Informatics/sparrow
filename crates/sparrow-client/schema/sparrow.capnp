@@ -108,12 +108,14 @@ struct SourceListQuery {
 }
 struct SourceListPage {
   receipt @0 :CatalogReadReceipt; rows @1 :List(SourceSummary);
-  # Additive: what a listing of a receipt interval did not read. In any other listing, the segments
-  # that could not be read in full; null when there is none.
+  # Additive: what a listing of a receipt interval did not read. Null in any other listing.
   gaps @2 :SourceListingGaps;
+  # Additive: in a listing without a receipt interval, the segments that could not be read or parsed
+  # in full. `damaged` names at most 100 of the `damagedTotal` segments, the oldest first.
+  damaged @3 :List(Text); damagedTotal @4 :UInt64;
 }
 # `inaccessible` names at most 100 of the `inaccessibleTotal` segments that can hold records of the
-# listing and could not be read in full, the oldest first. A nonzero `unreadBefore` states that the archive
+# interval and could not be read, the oldest first. A nonzero `unreadBefore` states that the archive
 # was not listed: records received before that time in Unix milliseconds can be missing.
 struct SourceListingGaps {
   inaccessible @0 :List(Text); inaccessibleTotal @1 :UInt64; unreadBefore @2 :UInt64;

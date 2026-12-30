@@ -1235,6 +1235,11 @@ fn sources_page(
             names.set(index as u32, name);
         }
     }
+    out.set_damaged_total(page.body.damaged_total);
+    let mut names = out.reborrow().init_damaged(page.body.damaged.len() as u32);
+    for (index, name) in page.body.damaged.iter().enumerate() {
+        names.set(index as u32, name);
+    }
     let mut rows = out.init_rows(page.body.sources.len() as u32);
     for (index, summary) in page.body.sources.iter().enumerate() {
         let mut row = rows.reborrow().get(index as u32);

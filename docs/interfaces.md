@@ -4802,7 +4802,7 @@ the archive:
   describe the pages are used. No page is decoded, but a segment whose rows are not
   [kept](segment-store.md#kept-rows) is read whole, from the archive where it is there.
 - `gaps` states what was not read. `inaccessible` names up to 100 segments that can hold records of the
-  interval and could not be read in full, and `inaccessible_total` counts them. They come from the
+  interval and could not be read, and `inaccessible_total` counts them. They come from the
   [roll-set catalogue](segment-store.md#42-roll-set-catalogue) and from failed reads. A nonzero
   `unread_before` states that the archive was not listed: records received before it can be missing, also
   from segments that the catalogue does not list yet.
@@ -4815,10 +4815,10 @@ the archive:
 An instance without a segment store refuses the interval with `INVALID_ARGUMENT`. Status does not
 contain any of it.
 
-A listing without an interval leaves `gaps` null when it read every local segment in full. Otherwise
-`gaps` names the [damaged segments](segment-store.md#damaged-segments), its `unread_before` is zero,
-and the counts hold what could be read. A client that does not know `SourceListPage.gaps` sees those
-counts without the gap.
+A listing without an interval leaves `gaps` null. `damaged` (field 3) names up to 100 of the
+`damaged_total` (field 4) [damaged segments](segment-store.md#damaged-segments) that could not be read
+or parsed in full, the oldest first; the counts hold what could be read. A client that does not know
+these fields sees the counts without the damage.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF

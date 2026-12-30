@@ -1078,10 +1078,9 @@ async fn cli_and_mcp_name_a_damaged_segment_and_keep_the_healthy_records() {
                 )
                 .await,
             ] {
-                assert_eq!(
-                    named(&answer["gaps"]["inaccessible"]),
-                    [damaged.file_name()]
-                );
+                assert_eq!(named(&answer["damaged"]), [damaged.file_name()]);
+                assert_eq!(answer["damaged_total"].as_str(), Some("1"));
+                assert!(answer["gaps"].is_null(), "{answer}");
                 assert_eq!(answer["rows"][0]["retained_records"].as_str(), Some("2"));
             }
             child.kill().await.unwrap();

@@ -165,8 +165,15 @@ pub(super) fn render(page: wire::source_list_page::Reader<'_>) -> Result<Value> 
     } else {
         Value::Null
     };
+    let damaged = page
+        .get_damaged()?
+        .iter()
+        .map(|name| Ok(name?.to_str()?.to_owned()))
+        .collect::<Result<Vec<_>>>()?;
     Ok(super::catalog::receipt(page.get_receipt()?)?
         .with("gaps", gaps)
+        .with("damaged", damaged)
+        .with("damaged_total", page.get_damaged_total().to_string())
         .with("operation", "sources_list")
         .with("rows", Value::array(rows))
         .with("profile_ids", Value::array(["sparrow-source-catalog-v1"]))

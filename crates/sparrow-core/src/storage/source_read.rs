@@ -115,11 +115,11 @@ pub struct SourceSummary {
     pub received: Option<(u64, u64)>,
 }
 
-/// What a listing did not read.
+/// What a listing of a receipt interval did not read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceListingGaps {
-    /// The file names of segments that can hold records of the listing and could not be read in
-    /// full, the oldest first and at most [`SOURCE_LISTING_NAMES`].
+    /// The file names of segments that can hold records of the interval and could not be read, the
+    /// oldest first and at most [`SOURCE_LISTING_NAMES`].
     pub inaccessible: Vec<String>,
     /// How many such segments there are.
     pub inaccessible_total: u64,
@@ -217,9 +217,13 @@ fn admit_source<'a>(
 pub struct SourcePageBody {
     /// Captured source rows, including declared mappings without retained evidence.
     pub sources: Vec<SourceSummary>,
-    /// What the listing did not read. `None` in a listing without a receipt interval that read
-    /// every segment in full.
+    /// What a listing of a receipt interval did not read; `None` without an interval.
     pub gaps: Option<SourceListingGaps>,
+    /// Segments of a listing without a receipt interval that could not be read or parsed in full:
+    /// at most [`SOURCE_LISTING_NAMES`] file names, the oldest first.
+    pub damaged: Vec<String>,
+    /// How many such segments there are.
+    pub damaged_total: u64,
 }
 impl catalog_lease::PageBody for SourcePageBody {
     const PAGE_ITEMS: usize = (catalog_lease::PAGE_BYTES - 4096) / 16384;
@@ -239,11 +243,14 @@ impl catalog_lease::PageBody for SourcePageBody {
                     .map(String::capacity)
                     .sum::<usize>()
             })
+            + self.damaged.iter().map(String::capacity).sum::<usize>()
     }
     fn page(&self, start: usize, end: usize) -> Result<Self, Error> {
         Ok(Self {
             sources: self.sources[start..end].to_vec(),
             gaps: self.gaps.clone(),
+            damaged: self.damaged.clone(),
+            damaged_total: self.damaged_total,
         })
     }
 }
@@ -473,6 +480,8 @@ impl Store {
                 body: SourcePageBody {
                     sources: Vec::new(),
                     gaps: None,
+                    damaged: Vec::new(),
+                    damaged_total: 0,
                 },
             });
         };
@@ -922,11 +931,7 @@ impl Store {
                 }
                 Some(self.listing_gaps(listing))
             }
-            None => (!damaged.is_empty()).then(|| SourceListingGaps {
-                inaccessible: segment_names(&damaged),
-                inaccessible_total: damaged.len() as u64,
-                unread_before_ms: 0,
-            }),
+            None => None,
         };
         for row in rows.values_mut() {
             cancellation.checkpoint()?;
@@ -948,6 +953,8 @@ impl Store {
             body: SourcePageBody {
                 sources: rows.into_values().collect(),
                 gaps,
+                damaged: segment_names(&damaged),
+                damaged_total: damaged.len() as u64,
             },
         };
         drop(view);
