@@ -483,7 +483,12 @@ impl SegmentStore {
         let unread = |source: std::io::Error| super::unread(sequence, &source);
         let file = File::open(&path).map_err(unread)?;
         // Taken before the bytes are read, so a change during the read gives other content.
-        let content = Content::of(&file, sequence, length).map_err(unread)?;
+        let state = file.metadata().map_err(unread)?;
+        // Some file systems give an empty directory the length 0, and a read of no bytes succeeds.
+        if state.is_dir() {
+            return Err(unread(ErrorKind::IsADirectory.into()));
+        }
+        let content = Content::at(&state, sequence, length).map_err(unread)?;
         let bytes = super::prefix_of(&file, length).map_err(unread)?;
         Ok(Some((content, bytes)))
     }

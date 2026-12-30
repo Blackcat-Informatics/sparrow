@@ -4404,6 +4404,20 @@ mod catalogue {
             }
         }
 
+        /// Give each local segment file a time of modification that is still to come, so that a pass
+        /// takes it for one that can change, however long the test ran before.
+        fn unsettle(&self) {
+            let dir = self.fixture.dir.path();
+            let then = std::time::SystemTime::now() + Duration::from_secs(3_600);
+            for name in entries(dir) {
+                let file = fs::File::options()
+                    .append(true)
+                    .open(dir.join(&name))
+                    .expect("a file");
+                file.set_modified(then).expect("dated");
+            }
+        }
+
         fn pass(&self) -> CataloguePass {
             self.settle();
             self.fixture.store.catalogue_pass().expect("the pass runs")
@@ -4517,8 +4531,10 @@ mod catalogue {
         for has_entry in [false, true] {
             let listed = filled();
             // With entries first, the comparison runs on the copies once they are written, so the
-            // confirmation reaches the unreadable copy.
+            // confirmation reaches the unreadable copy. The first pass must find every file too new
+            // to be confirmed: one that it confirms is not compared again before a read.
             if has_entry {
+                listed.unsettle();
                 let first = listed
                     .fixture
                     .store
