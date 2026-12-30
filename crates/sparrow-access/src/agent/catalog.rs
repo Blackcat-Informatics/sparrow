@@ -14,7 +14,7 @@ pub(super) fn receipt(value: wire::catalog_read_receipt::Reader<'_>) -> Result<O
         Some(build) => Object::new().with("build", build),
         None => Object::new(),
     };
-    Ok(object
+    let object = object
         .with("store_id", value.get_store_id()?.to_str()?)
         .with("snapshot_id", value.get_snapshot_id()?.to_str()?)
         .with("as_of", instant(value.get_as_of()?)?)
@@ -22,21 +22,8 @@ pub(super) fn receipt(value: wire::catalog_read_receipt::Reader<'_>) -> Result<O
         .with("total_items", value.get_total_items().to_string())
         .with("page_start", value.get_page_start().to_string())
         .with("has_more", next != Value::Null)
-        .with("next_cursor", next)
-        .with(
-            "execution_status",
-            if built { "complete" } else { "partial" },
-        )
-        .with(
-            "answer_certainty",
-            if built { "exact" } else { "incomplete" },
-        )
-        .with(
-            "coverage",
-            Object::new()
-                .with("catalog_complete", built)
-                .with("scanned", value.get_scanned().to_string()),
-        )
+        .with("next_cursor", next);
+    Ok(completeness(object, built, value.get_scanned())
         .with(
             "limits",
             Object::new()
@@ -45,6 +32,25 @@ pub(super) fn receipt(value: wire::catalog_read_receipt::Reader<'_>) -> Result<O
                 .with("page_bytes", sparrow_core::PIN_READ_PAGE_BYTES as u64),
         )
         .with("stop_reason", Value::Null))
+}
+
+/// State in `object` whether the answer holds everything it was asked for.
+pub(super) fn completeness(object: Object, whole: bool, scanned: u64) -> Object {
+    object
+        .with(
+            "execution_status",
+            if whole { "complete" } else { "partial" },
+        )
+        .with(
+            "answer_certainty",
+            if whole { "exact" } else { "incomplete" },
+        )
+        .with(
+            "coverage",
+            Object::new()
+                .with("catalog_complete", whole)
+                .with("scanned", scanned.to_string()),
+        )
 }
 
 /// A listing build's progress, absent on a page that carries its capture's rows (#158). A

@@ -68,7 +68,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "sources_list",
-        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, and on a segment store, whose counts come from a scan of every segment, a page may have no rows and a build object (read and total catalog entries): the capture is still being built, answer_certainty is incomplete, and next_cursor resumes it. With received_from and received_before, given together, a segment store lists only the sources with records received in that interval, local or archived: retained_records counts those records, received is the interval they cover, retained_payload_bytes is null, and gaps names the segments that could not be read.",
+        "Page an immutable capture of exact intake keys, retained occurrence counts from per-source counter rows, mapping IDs, file-generation checkpoint IDs and configured watch/syslog listener bindings; continuity remains explicitly unknown. While the source-summary migration runs, and on a segment store, whose counts come from a scan of every segment, a page may have no rows and a build object (read and total catalog entries): the capture is still being built, answer_certainty is incomplete, and next_cursor resumes it. With received_from and received_before, given together, a segment store lists only the sources with records received in that interval, local or archived: retained_records counts those records, received is the interval they cover, retained_payload_bytes is null, and gaps names the segments that could not be read. damaged and damaged_total name the segments that hold less than the store published and, without an interval, those that could not be read or parsed; answer_certainty is then incomplete.",
     ),
     (
         "artifacts_list",
@@ -132,7 +132,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "records_context",
-        "Fetch retained neighbors ordered by acceptance time and record ID, from the anchor's source for a record: identity and from every source for a segment: identity; reports observed retirement gaps and unknown producer continuity. For a segment: identity, archive_coverage.gap is the interval in which neighbors can be missing because the archive was not read. While the source-context migration rebuilds the source timeline cache, reads the primary time index instead and returns the same neighbors.",
+        "Fetch retained neighbors ordered by acceptance time and record ID, from the anchor's source for a record: identity and from every source for a segment: identity; reports observed retirement gaps and unknown producer continuity. For a segment: identity, archive_coverage.gap is the interval in which neighbors can be missing because the archive was not read or a segment is damaged, and archive_coverage.damaged and damaged_total name the damaged segments. While the source-context migration rebuilds the source timeline cache, reads the primary time index instead and returns the same neighbors.",
     ),
     (
         "rdf_inspect",

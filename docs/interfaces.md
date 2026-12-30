@@ -4816,9 +4816,13 @@ An instance without a segment store refuses the interval with `INVALID_ARGUMENT`
 contain any of it.
 
 A listing without an interval leaves `gaps` null. `damaged` (field 3) names up to 100 of the
-`damaged_total` (field 4) [damaged segments](segment-store.md#damaged-segments) that could not be read
-or parsed in full, the oldest first; the counts hold what could be read. A client that does not know
-these fields sees the counts without the damage.
+`damaged_total` (field 4) [damaged segments](segment-store.md#damaged-segments), the oldest first; the
+counts hold what could be read. Without an interval these are the segments that could not be read or
+parsed in full. With an interval they are the segments that were read and hold fewer records than the
+store published; those that could not be read are in `gaps`. When `damaged_total` is not zero, the CLI
+and MCP render `execution_status` as `partial`, `answer_certainty` as `incomplete` and
+`coverage.catalog_complete` as false. A client that does not know these fields sees the counts without
+the damage.
 
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF

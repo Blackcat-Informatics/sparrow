@@ -176,7 +176,10 @@ one of these holds:
   is the one in the state file. The count of a retired segment is the one in its
   [roll-set entry](#42-roll-set-catalogue).
 - It is an archived copy without a published count and it does not end at a commit.
-- It is neither local nor in the archive directory, which can be listed.
+- The state file or the roll-set catalogue lists it, and it is neither
+  local nor in the archive directory, which can be listed. The state file drops a segment whose
+  file is gone when the store opens, and the roll-set catalogue is read by the first archive cycle
+  after that. A segment that neither lists is not known to be missing.
 
 The open segment has no published count. A torn tail in it is left to crash recovery
 ([section 3](#3-sequence-allocation) and the recovery at open) and is not damage. A retired segment
@@ -186,9 +189,18 @@ files takes their counts.
 
 A search and a context read name damaged segments in `archiveCoverage.damaged`, and their gap
 covers the receipt times published for them, or the whole request for a segment with none. The
-answer is incomplete. A source listing names them in `gaps.inaccessible`. A listing decodes no
-page when it is bounded by receipt time, so it does not find damage in the bytes of a page. A search
-names the damaged segments that the page of its answer opened.
+answer is incomplete. A search names the damaged segments that the page of its answer opened.
+
+A source listing without a receipt interval names damaged segments in `damaged` and counts them in
+`damagedTotal`. It reads the local segments, so it names a segment that is in neither place only
+while the state file lists it. A listing of a receipt interval names each damaged segment once:
+
+- One that was read and holds fewer records than published, or that is a copy without a commit at its
+  end, is in `damaged`. Its records are counted.
+- One that could not be read or parsed, or is in neither place, is in `gaps.inaccessible`.
+
+Such a listing decodes no page, so it does not find damage in the bytes of a page. The CLI and MCP
+show a listing with a damaged segment in `damaged` as partial and incomplete.
 
 A context read fails when it cannot read the anchor itself. A read fails when a segment is not local
 and the archive cannot be read or its directory cannot be listed. `bytesRead`, `sequenceRead` and

@@ -110,8 +110,11 @@ struct SourceListPage {
   receipt @0 :CatalogReadReceipt; rows @1 :List(SourceSummary);
   # Additive: what a listing of a receipt interval did not read. Null in any other listing.
   gaps @2 :SourceListingGaps;
-  # Additive: in a listing without a receipt interval, the segments that could not be read or parsed
-  # in full. `damaged` names at most 100 of the `damagedTotal` segments, the oldest first.
+  # Additive: the segments whose records are not all in the counts. In a listing without a receipt
+  # interval, those that could not be read or parsed in full, or whose file is gone. In a listing of a
+  # receipt interval, those that were read and hold fewer records than the store published; the
+  # segments that could not be read are in `gaps`. `damaged` names at most 100 of the `damagedTotal`
+  # segments, the oldest first.
   damaged @3 :List(Text); damagedTotal @4 :UInt64;
 }
 # `inaccessible` names at most 100 of the `inaccessibleTotal` segments that can hold records of the

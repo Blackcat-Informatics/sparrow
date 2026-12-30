@@ -1069,18 +1069,34 @@ async fn cli_and_mcp_name_a_damaged_segment_and_keep_the_healthy_records() {
                 );
             }
 
-            for answer in [
-                cli(&socket, &["sources", &store_id]),
-                call(
-                    address,
-                    "sources_list",
-                    &format!(r#"{{"store_id":"{store_id}"}}"#),
-                )
-                .await,
+            let (from, before) = ("2020-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+            let interval = ["--received-from", from, "--received-before", before];
+            for (answer, bounded) in [
+                (cli(&socket, &["sources", &store_id]), false),
+                (
+                    call(
+                        address,
+                        "sources_list",
+                        &format!(r#"{{"store_id":"{store_id}"}}"#),
+                    )
+                    .await,
+                    false,
+                ),
+                (
+                    cli(&socket, &[&["sources", &store_id], &interval[..]].concat()),
+                    true,
+                ),
             ] {
                 assert_eq!(named(&answer["damaged"]), [damaged.file_name()]);
                 assert_eq!(answer["damaged_total"].as_str(), Some("1"));
-                assert!(answer["gaps"].is_null(), "{answer}");
+                assert_eq!(answer["answer_certainty"].as_str(), Some("incomplete"));
+                assert_eq!(answer["execution_status"].as_str(), Some("partial"));
+                assert_eq!(answer["coverage"]["catalog_complete"].as_bool(), Some(false));
+                // The short segment was read, so an interval does not list it as inaccessible.
+                assert_eq!(answer["gaps"].is_null(), !bounded, "{answer}");
+                if bounded {
+                    assert_eq!(answer["gaps"]["inaccessible_total"].as_str(), Some("0"));
+                }
                 assert_eq!(answer["rows"][0]["retained_records"].as_str(), Some("2"));
             }
             child.kill().await.unwrap();

@@ -4876,7 +4876,6 @@ mod damage {
         assert_eq!(records, ["b0", "b1", "b2", "c0"]);
         assert_eq!(failed(&scanned.damaged), [unreadable]);
         assert_eq!(short(&scanned.damaged), [newest]);
-        assert_ne!(healthy, newest);
         // A read that cannot name the damage fails.
         let refused = fixture.store.scan_literal(b"b1").expect_err("refused");
         assert_eq!(refused.code, "STORAGE_FAILURE");
@@ -4885,7 +4884,9 @@ mod damage {
             .store
             .list_sources(None, &(0..u64::MAX), 8, || Ok(()))
             .expect("listed");
-        assert_eq!(listing.inaccessible, [unreadable, newest]);
+        // The short segment was read, so it is no segment that the listing could not read.
+        assert_eq!(listing.inaccessible, [unreadable]);
+        assert_eq!(listing.damaged, [newest]);
         assert_eq!(listing.sources["unit"].records, 4);
 
         // A context anchored in the healthy segment keeps what both neighbors still hold.

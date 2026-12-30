@@ -219,8 +219,9 @@ pub struct SourcePageBody {
     pub sources: Vec<SourceSummary>,
     /// What a listing of a receipt interval did not read; `None` without an interval.
     pub gaps: Option<SourceListingGaps>,
-    /// Segments of a listing without a receipt interval that could not be read or parsed in full:
-    /// at most [`SOURCE_LISTING_NAMES`] file names, the oldest first.
+    /// Segments whose records are not all counted, at most [`SOURCE_LISTING_NAMES`] file names, the
+    /// oldest first: without a receipt interval, those that could not be read or parsed in full or are
+    /// gone, and with one, those that were read and hold less than the store published.
     pub damaged: Vec<String>,
     /// How many such segments there are.
     pub damaged_total: u64,
@@ -549,8 +550,9 @@ impl Store {
         let mut damaged = Vec::new();
         let (segment_counts, listing) = match (&self.segments, query.selector.received) {
             (Some(segments), Some((from, before))) => {
-                let listing =
+                let mut listing =
                     segments.list_sources(wanted, &(from..before), MAX_ITEMS, checkpoint)?;
+                damaged = std::mem::take(&mut listing.damaged);
                 (BTreeMap::new(), Some(listing))
             }
             (Some(segments), None) => {

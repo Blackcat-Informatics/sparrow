@@ -170,7 +170,12 @@ pub(super) fn render(page: wire::source_list_page::Reader<'_>) -> Result<Value> 
         .iter()
         .map(|name| Ok(name?.to_str()?.to_owned()))
         .collect::<Result<Vec<_>>>()?;
-    Ok(super::catalog::receipt(page.get_receipt()?)?
+    let mut out = super::catalog::receipt(page.get_receipt()?)?;
+    if page.get_damaged_total() > 0 {
+        // Records that a damaged segment lost are in no count.
+        out = super::catalog::completeness(out, false, page.get_receipt()?.get_scanned());
+    }
+    Ok(out
         .with("gaps", gaps)
         .with("damaged", damaged)
         .with("damaged_total", page.get_damaged_total().to_string())

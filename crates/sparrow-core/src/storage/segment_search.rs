@@ -916,6 +916,58 @@ mod roll_tests {
         assert_eq!(refused(&scope(4), &query, &cursor), "RESULT_EXPIRED");
     }
 
+    /// INVARIANT: a search and a context read name a catalogued segment whose file is in neither
+    /// place, and have a gap, so an answer without its records does not read as complete.
+    #[test]
+    fn a_catalogued_segment_that_is_in_neither_place_is_named_with_a_gap() {
+        let (dir, segments, store) = open();
+        ingest(&store, 0);
+        ingest(&store, 1);
+        drop(store);
+        let beside = tempfile::tempdir().expect("a directory");
+        let reopen = || {
+            let store = open_at(dir.path(), segments.path());
+            let held = store.segments.as_ref().expect("an open segment store");
+            held.read_archive(beside.path().to_owned(), || Ok(()))
+                .expect("an archive");
+            held.keep_catalogue(beside.path().join("catalogue"))
+                .expect("a catalogue");
+            held.catalogue_pass().expect("the pass runs");
+            store
+        };
+        let store = reopen();
+        let query = literal("disk error");
+        let whole = page(&store, &scope(1000), &query, None).expect("a search");
+        assert!(whole.damaged.is_empty() && whole.gap.is_none());
+        let place = |id: &str| super::parse_segment_record_id(id).expect("an identity").0;
+        let lost = place(&whole.matches[0].id);
+        let anchor = &whole.matches.last().expect("a match").id;
+        assert_ne!(place(anchor), lost);
+        std::fs::remove_file(segments.path().join(lost.file_name())).expect("removed");
+        let held = store.segments.as_ref().expect("an open segment store");
+        let (_, unread) = held.count_sources(None, 10, || Ok(())).expect("counted");
+        assert_eq!(
+            unread.len(),
+            1,
+            "the state file lists the segment: {unread:?}"
+        );
+        assert_eq!(unread[0].sequence, lost);
+        drop(store);
+
+        // The state file drops the entry at open, so only the roll-set catalogue lists the segment.
+        let store = reopen();
+        let found = page(&store, &scope(1000), &query, None).expect("the search goes on");
+        assert_eq!(found.damaged, [lost]);
+        assert!(found.gap.is_some());
+        let mut healthy = whole.matches.iter().filter(|hit| place(&hit.id) != lost);
+        assert!(found.matches.iter().eq(healthy.by_ref()));
+        let context = store
+            .segment_context(anchor, &scope(100), (50, 0), &QueryCancellation::default())
+            .expect("the walk goes on");
+        assert_eq!(context.damaged, [lost]);
+        assert!(context.gap.is_some());
+    }
+
     /// INVARIANT: the pages of a search hold every record of the archive also when no segment is
     /// local, and a cursor whose segment is in an archive that is not there is kept for a retry.
     #[test]

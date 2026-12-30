@@ -475,9 +475,11 @@ struct Selection {
 #[derive(Debug)]
 pub(crate) struct SourceListing {
     pub(crate) sources: BTreeMap<String, SourceSpan>,
-    /// The segments that hold or can hold records of the interval and could not be read in full, in
-    /// order.
+    /// The segments that hold or can hold records of the interval and could not be read, in order.
     pub(crate) inaccessible: Vec<SegmentSequence>,
+    /// The segments that were read and hold less than the store published, in order. The spans count
+    /// what they hold.
+    pub(crate) damaged: Vec<SegmentSequence>,
     pub(crate) coverage: ArchiveCoverage,
 }
 
@@ -1091,13 +1093,12 @@ impl SegmentStore {
             Ok(Some((answer, short))) => Ok(SegmentAnswer::Held(answer, short)),
             Ok(None) => match archive {
                 ArchiveAccess::NotConfigured => Ok(SegmentAnswer::Gone),
-                ArchiveAccess::Directory(root) if root.is_dir() => Ok(SegmentAnswer::Failed(
-                    format!("segment {sequence} is not local, and its archived copy is gone"),
-                )),
-                ArchiveAccess::Directory(_) | ArchiveAccess::Unreadable(_) => Err(Error::new(
-                    "STORAGE_FAILURE",
-                    format!("segment {sequence} is not local, and its archived copy is gone"),
-                )),
+                ArchiveAccess::Directory(root) if root.is_dir() => {
+                    Ok(SegmentAnswer::Failed(gone(sequence)))
+                }
+                ArchiveAccess::Directory(_) | ArchiveAccess::Unreadable(_) => {
+                    Err(Error::new("STORAGE_FAILURE", gone(sequence)))
+                }
             },
             Err(error) => {
                 let away = !self.dir.join(sequence.file_name()).exists()
@@ -1199,8 +1200,8 @@ impl SegmentStore {
     ///
     /// With `archive`, the segments that retention deleted are read from their archived copies, in
     /// the same order, and the result states whether they were. One whose sequence shows that it
-    /// misses `received` is not read. A listed segment whose copy is gone when it is read is named
-    /// in [`Scanned::damaged`].
+    /// misses `received` is not read. A segment that the state file or the roll-set catalogue lists
+    /// and that is in neither place is named in [`Scanned::damaged`].
     ///
     /// With `events`, a segment is not read when the catalogue shows that every record of it has a
     /// source time outside that range of Unix milliseconds. The records of the others are visited
@@ -1274,6 +1275,49 @@ impl SegmentStore {
         Ok(found)
     }
 
+    /// The closed segments that the state file lists and that can hold a record received in `received`.
+    fn closed(&self, received: &Range<u64>) -> Vec<SegmentSequence> {
+        let ranges = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        let closed: Vec<_> = ranges.keys().copied().collect();
+        drop(ranges);
+        closed
+            .into_iter()
+            .filter(|sequence| !self.misses(*sequence, received))
+            .collect()
+    }
+
+    /// The segments that the state file or the roll-set catalogue lists and that can hold a record
+    /// received in `received`.
+    fn catalogued(&self, received: &Range<u64>) -> Vec<SegmentSequence> {
+        let mut known = self.closed(received);
+        known.extend(self.rollset.away(&[], received));
+        known
+    }
+
+    /// Those of `closed` that are neither local nor in the archive, when it can be read.
+    fn lost(&self, closed: Vec<SegmentSequence>) -> Vec<DamagedSegment> {
+        let absent: Vec<_> = closed
+            .into_iter()
+            .filter(|sequence| !self.dir.join(sequence.file_name()).exists())
+            .collect();
+        if absent.is_empty() {
+            return Vec::new();
+        }
+        let access = self.archive_access();
+        if !matches!(&access, ArchiveAccess::Directory(root) if root.is_dir()) {
+            return Vec::new();
+        }
+        absent
+            .into_iter()
+            .filter(|sequence| matches!(self.segment_file(*sequence, || access.clone()), Ok(None)))
+            .map(|sequence| DamagedSegment {
+                sequence,
+                received: None,
+                fault: SegmentFault::Failed(gone(sequence)),
+            })
+            .collect()
+    }
+
     /// What a read of `window` opens, from the segment of `resume` on. The other parameters are those
     /// of [`SegmentStore::scan_pages`].
     fn selected(
@@ -1285,11 +1329,25 @@ impl SegmentStore {
     ) -> Result<Selection, Error> {
         let received = window.received;
         let mut snapshot = Vec::new();
+        // Taken before the directories are listed, so that each of these was in one of them unless its
+        // file is lost.
+        let known = match archive {
+            ArchiveAccess::Directory(_) => self.catalogued(received.unwrap_or(&(0..u64::MAX))),
+            ArchiveAccess::NotConfigured | ArchiveAccess::Unreadable(_) => Vec::new(),
+        };
         // Listed before the archive, so that a segment retired in between is in one of the lists.
         let mut local = directory::segment_sequences(&self.dir)?;
         local.sort_unstable();
-        let (archived, coverage) =
+        let (mut archived, coverage) =
             self.archived_segments(archive, &local, received, &mut *checkpoint)?;
+        // One that is in neither list is selected too, and its read reports that it is gone.
+        if coverage == ArchiveCoverage::Read {
+            archived.extend(
+                known
+                    .into_iter()
+                    .filter(|sequence| local.binary_search(sequence).is_err()),
+            );
+        }
         for sequence in local {
             if resume.is_some_and(|(from, _)| sequence < from)
                 || received.is_some_and(|received| self.misses(sequence, received))
@@ -1477,7 +1535,8 @@ impl SegmentStore {
     /// they are kept, and the pages of the selected sources
     /// are decoded one at a time. One count reads at a time and the others wait, so that
     /// concurrent counts hold one segment file in memory between them; `checkpoint` also runs
-    /// while a count waits.
+    /// while a count waits. The segments that were not read in full come with the counts, in sequence
+    /// order, among them each one that the state file lists and that is in neither place.
     ///
     /// # Errors
     /// Fails with `RESOURCE_LIMIT` when more than `limit` sources are held, with the error of
@@ -1493,6 +1552,7 @@ impl SegmentStore {
         let mut stopped = Ok(());
         let selects = |held: &str| source.is_none_or(|source| source == held);
         let local = &ArchiveAccess::NotConfigured;
+        let closed = self.closed(&(0..u64::MAX));
         let scanned = self.scan_pages(
             None,
             Window::default(),
@@ -1518,7 +1578,11 @@ impl SegmentStore {
                 ControlFlow::Continue(())
             },
         )?;
-        stopped.map(|()| (sources, scanned.damaged))
+        stopped?;
+        let mut damaged = scanned.damaged;
+        damaged.extend(self.lost(closed));
+        damaged.sort_unstable_by_key(|segment| segment.sequence);
+        Ok((sources, damaged))
     }
 
     /// Wait until no other count reads the segments. `checkpoint` runs before each try.
@@ -1540,9 +1604,9 @@ impl SegmentStore {
     /// The records of each source received within `received`, over the local and the archived
     /// segments, each segment once. `source` selects one source when it is given.
     ///
-    /// Only the rows of a segment are used and no page is decoded. A segment that cannot be read is
-    /// named and does not end the listing. The counts take turns as in
-    /// [`SegmentStore::count_sources`].
+    /// Only the rows of a segment are used and no page is decoded. A segment that cannot be read, or
+    /// holds less than the store published, is named and does not end the listing. The counts take
+    /// turns as in [`SegmentStore::count_sources`].
     ///
     /// # Errors
     /// Fails with `RESOURCE_LIMIT` when more than `limit` sources are found, with the error of
@@ -1563,8 +1627,9 @@ impl SegmentStore {
         let Selection { segments, coverage } =
             self.selected(None, window, &access, &mut checkpoint)?;
         let visited: Vec<_> = segments.iter().map(|listed| listed.sequence).collect();
-        // A catalogued segment that is in neither place, or in an archive that does not answer.
+        // A catalogued segment that is in an archive that does not answer.
         let mut inaccessible = self.rollset.away(&visited, received);
+        let mut damaged = Vec::new();
         let mut sources = BTreeMap::<String, SourceSpan>::new();
         for listed in segments {
             checkpoint()?;
@@ -1602,7 +1667,7 @@ impl SegmentStore {
             match read {
                 Ok(SegmentAnswer::Held(counted, short)) => {
                     counted?;
-                    inaccessible.extend(short.map(|_| sequence));
+                    damaged.extend(short.map(|_| sequence));
                 }
                 Ok(SegmentAnswer::Gone | SegmentAnswer::Failed(_)) => inaccessible.push(sequence),
                 Err(error) => {
@@ -1612,10 +1677,10 @@ impl SegmentStore {
             }
         }
         inaccessible.sort_unstable();
-        inaccessible.dedup();
         Ok(SourceListing {
             sources,
             inaccessible,
+            damaged,
             coverage,
         })
     }
@@ -1782,6 +1847,10 @@ impl Scanned {
             Err(Error::new("STORAGE_FAILURE", reason.clone()))
         })
     }
+}
+
+fn gone(sequence: SegmentSequence) -> String {
+    format!("segment {sequence} is not local, and its archived copy is gone")
 }
 
 fn unparsed(sequence: SegmentSequence, error: &SegmentError) -> Error {
