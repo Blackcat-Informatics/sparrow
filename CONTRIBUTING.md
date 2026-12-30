@@ -70,7 +70,7 @@ git -C ../purrdf checkout "$(sed -n 's/^git_revision = "\(.*\)"/\1/p' registry/c
 The main commands:
 
 ```bash
-make install-census # install the pinned cargo-raf-census
+make install-census # install the pinned cargo-raf-census under $HOME/.cache/sparrow-census-VERSION; put its bin first on PATH
 make check          # the gate: tools, fmt, release Clippy, release tests, census
 make install-hooks  # run make precommit as an additive pre-commit hook
 make fmt            # apply rustfmt

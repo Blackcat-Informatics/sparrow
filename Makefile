@@ -122,11 +122,15 @@ CENSUS_REPOSITORY = $$(python3 -c 'import tomllib; print(tomllib.load(open("regi
 # The repository's lint and check-shipped targets enforce production Clippy.
 CENSUS_PINNED_CHECK = repository="$(CENSUS_REPOSITORY)" && $(CENSUS) check $(CENSUS_PIN) --reference-repo "$$repository" --no-production-lints --require-module-paths-in-package
 
+# A private root: the install never writes the shared Cargo bin directory, which other tools use at
+# a different version. Put $(CENSUS_ROOT)/bin first on PATH for the gate.
+CENSUS_ROOT ?= $(HOME)/.cache/sparrow-census-$(CENSUS_VERSION)
+
 install-census:
-	cargo install --locked --version '=$(CENSUS_VERSION)' cargo-raf-census
+	cargo install --locked --version '=$(CENSUS_VERSION)' --root '$(CENSUS_ROOT)' cargo-raf-census
 
 census-tool-check:
-	@version="$$(cargo-raf-census --version 2>/dev/null)" && test "$$version" = 'cargo-raf-census $(CENSUS_VERSION)' || { echo "error: cargo-raf-census $(CENSUS_VERSION) is required; run 'make install-census' and put Cargo's bin directory on PATH" >&2; exit 1; }
+	@version="$$(cargo-raf-census --version 2>/dev/null)" && test "$$version" = 'cargo-raf-census $(CENSUS_VERSION)' || { echo "error: cargo-raf-census $(CENSUS_VERSION) is required; run 'make install-census' and put $(CENSUS_ROOT)/bin first on PATH" >&2; exit 1; }
 
 census: tools-check census-tool-check
 	$(CENSUS) self-test
