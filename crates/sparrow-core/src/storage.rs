@@ -3902,14 +3902,6 @@ impl Store {
             catalog_lease::HANDLE_BYTES.to_string(),
         )
         .with("source_read_lease_ms", catalog_lease::LEASE_MS.to_string())
-        .with(
-            "source_listing_builds",
-            self.source_builds()?.retained().to_string(),
-        )
-        .with(
-            "max_source_listing_builds",
-            catalog_lease::MAX_HANDLES.to_string(),
-        )
         .with("sparql_read_handles", sparql_handles.to_string())
         .with("sparql_read_bytes", sparql_bytes.to_string())
         .with(

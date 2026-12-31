@@ -2213,11 +2213,12 @@ the new build goes on from the segments that the expired one had counted.
 Cancellation of a
 `resultNext` call stops its build wait or live page read at a cancellation
 check. A build whose cursor has already been returned keeps its lease when
-cancellation interrupts its poll. A build whose lease has ended is dropped by the next
-build start, poll or release, which cancels its thread and releases its snapshot. A call with no
-cursor joins a live build of the same listing (same selector, page size and scan budget) and
-starts none; a start beyond eight live builds is refused with `RESOURCE_LIMIT`. The
-`source_listing_builds` status field counts the builds the registry holds.
+cancellation interrupts its poll. The next read-lease purge drops an abandoned
+build after expiry, cancels its thread and releases its snapshot. While a build of a
+listing is live, a call with no cursor for the same selector is refused with
+`RESOURCE_LIMIT` and starts no second build; the caller retries once it completes or
+its lease ends. Builds of different selectors do not block each other, and at most
+eight builds are live at once.
 The store retires a finished build once it publishes the resulting page in the
 read registry. A page with `build` has
 no rows and is not a result: `total_items` of a `sources` build page is 0 and does

@@ -434,26 +434,11 @@ impl<C, T: Send + 'static> Builds<C, T> {
         Ok((id, Waiter(shared)))
     }
 
-    /// The live build registered with the same `context`, its lease renewed from `now`, and a
-    /// waiter for it. A build is joined only while its lease runs; `None` means the caller must
-    /// start one.
-    pub(super) fn join(&mut self, context: &C, now: u64) -> Option<(String, Waiter<T>)>
-    where
-        C: PartialEq,
-    {
+    /// Whether a build whose lease has not ended has a context `matches` accepts. Ended builds
+    /// are dropped first, so they do not count.
+    pub(super) fn live_with(&mut self, now: u64, matches: impl Fn(&C) -> bool) -> bool {
         self.purge(now);
-        let id = self
-            .builds
-            .iter()
-            .find(|(_, build)| build.context == *context)
-            .map(|(id, _)| id.clone())?;
-        let (_, waiter) = self.poll(&id, now).ok()?;
-        Some((id, waiter))
-    }
-
-    /// How many builds the registry holds, live or not yet purged.
-    pub(super) fn retained(&self) -> usize {
-        self.builds.len()
+        self.builds.values().any(|build| matches(&build.context))
     }
 
     /// The build a cursor names, its lease renewed from `now`, and a waiter for it.
@@ -527,22 +512,13 @@ mod tests {
     const NOW: u64 = 1_000;
 
     #[test]
-    fn a_running_listing_is_joined_only_by_its_own_context_and_only_while_its_lease_runs() {
+    fn a_live_listing_blocks_a_second_start_of_its_own_context_only_while_its_lease_runs() {
         let mut builds: Builds<u8, u8> = Builds::default();
-        let (id, _) = builds
+        builds
             .start("source-build", 1, NOW, |_| Ok(7))
             .expect("start");
-        let (joined, _) = builds
-            .join(&1, NOW + 1)
-            .expect("the same listing joins its build");
-        assert_eq!(joined, id);
-        assert!(
-            builds.join(&2, NOW + 1).is_none(),
-            "another listing starts its own build"
-        );
-        assert!(
-            builds.join(&1, NOW + LEASE_MS + 1).is_none(),
-            "a build whose lease ended is not joined"
-        );
+        assert!(builds.live_with(NOW + 1, |context| *context == 1));
+        assert!(!builds.live_with(NOW + 1, |context| *context == 2));
+        assert!(!builds.live_with(NOW + LEASE_MS + 1, |context| *context == 1));
     }
 }

@@ -387,22 +387,25 @@ impl Store {
             let (query, configured, intakes) =
                 (query.clone(), configured.to_vec(), intakes.to_vec());
             let mut builds = self.source_builds()?;
-            // A running build of the same listing serves this call too: concurrent callers read
-            // the segments once, and the cap of live builds counts listings, not callers.
+            // One live build per listing: a second call for the same selector would read every
+            // segment again, and sharing one build's cursor would end it for the first caller.
+            if builds.live_with(now, |(selector, _, _)| *selector == query.selector) {
+                return Err(Error::new(
+                    "RESOURCE_LIMIT",
+                    "a listing of this selector is already building; retry after it completes",
+                ));
+            }
             let context = (query.selector.clone(), query.page_size, query.scan_budget);
-            let (id, waiter) = match builds.join(&context, now) {
-                Some(joined) => joined,
-                None => builds.start(BUILD, context, now, move |worker| {
-                    store.source_capture(
-                        &query,
-                        now,
-                        (&configured, &intakes),
-                        &worker.cancellation(),
-                        CAPTURE_BYTES,
-                        Some(worker),
-                    )
-                })?,
-            };
+            let (id, waiter) = builds.start(BUILD, context, now, move |worker| {
+                store.source_capture(
+                    &query,
+                    now,
+                    (&configured, &intakes),
+                    &worker.cancellation(),
+                    CAPTURE_BYTES,
+                    Some(worker),
+                )
+            })?;
             (id, waiter, builds.wait())
         };
         let page = self.source_build_page(&id, &waiter, wait, now, cancellation);
