@@ -307,6 +307,25 @@ Quiesce new import starts while draining, or restart the current image with
 new starts are quiesced or the lower limit is active. Omit
 `max_import_journals` from the config before starting the older image.
 
+## Forwarder image
+
+`deploy/journal-switch.sh` moves `sparrow-journal@system.service` to a kept forwarder image, and back.
+`restart.sh` does not move it, so after a daemon switch the forwarder keeps its image until this script runs.
+
+- When: the forwarder runs an image other than the one a switch names, or a forwarder image misbehaves.
+- What it does: it verifies the image, places it under `/usr/local/libexec/sparrow`, stops the unit, points
+  `sparrow-journal` at the new image and `sparrow-journal.previous` at the old one, starts the unit, and checks
+  that it is active on the new link and that its cursor is kept. The cursor and the spool under
+  `/var/lib/sparrow-journal/system` are not changed.
+- Exit 0: the new image runs. Exit 3: the switch failed, and the old image runs again. Exit 1: refused before the
+  stop, or the last line states what is left.
+- Exit 3 and an old image that does not come up: `systemctl status sparrow-journal@system.service` shows the
+  state, and `journalctl -u sparrow-journal@system.service -b --no-pager | tail -50` shows why the new image failed.
+  Correct the cause, then run `deploy/journal-switch.sh --rev REV` again.
+- A cursor that is missing or shorter after a start stops the switch with the new image active on its link. The
+  cursor is not rewritten by the script. Run `deploy/journal-switch.sh --rollback` and report it.
+- Reversible: yes; `deploy/journal-switch.sh --rollback` returns to the previous forwarder image.
+
 ## Store in the old layout
 
 Restart refuses a store whose directory lacks the no-copy-on-write attribute, or that holds a file
