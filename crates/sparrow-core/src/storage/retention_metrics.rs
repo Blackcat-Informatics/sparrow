@@ -5,7 +5,8 @@
 
 use super::record_read::QueryCancellation;
 use super::store_counters::{self, Counter, Positions, Reader};
-use super::{Error, Record, Store, Writer, hex, manifest_retire, owner_summary};
+use super::{CHUNK, Error, Record, Store, Writer, hex, manifest_retire, owner_summary};
+use crate::segment::SegmentStore;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Limits for one all-or-error catalog accounting operation.
@@ -31,13 +32,16 @@ impl Default for RetentionReadLimits {
     }
 }
 
-/// A complete bounded logical account at one serialized membership instant.
+/// A complete bounded logical account. The database catalogs are read at one serialized membership
+/// instant; intake continues while the records of a segment store are read.
 /// Payload byte fields count unique raw chunks; indexes and physical files are excluded.
+/// A segment store shares no payload between records, so each of its records adds all its bytes.
 #[derive(Clone, Debug, Default)]
 pub struct RetentionMetrics {
     /// Persistent store identity.
     pub store_id: String,
-    /// Server UTC milliseconds used for eligibility.
+    /// Server UTC milliseconds used for eligibility, or the receipt time of the newest segment
+    /// record when that is later.
     pub as_of: u64,
     /// Eligible record occurrences, including records retained beyond ordinary expiry by pins.
     pub live_records: u64,
@@ -66,7 +70,8 @@ pub struct RetentionMetrics {
     pub unclassified_payload_bytes: u64,
     /// Unique referenced payload chunks whose native content was verified.
     pub payload_chunks: u64,
-    /// Catalog rows, ownership references and admitted terminal pin seeks.
+    /// Catalog rows, ownership references and admitted terminal pin seeks. An open segment store
+    /// adds one, and one for each payload chunk of a record, at least one a record.
     pub visits: u64,
 }
 
@@ -231,6 +236,65 @@ impl RetentionMetrics {
         );
         Ok(())
     }
+}
+
+/// The refusal of a segment store that does not fit `limit`.
+fn segment_limit(segments: &SegmentStore, limit: &str) -> Error {
+    Error::new(
+        "RESOURCE_LIMIT",
+        format!(
+            "the segment store, which holds {} records, exceeds {limit}; no retention account published",
+            segments.record_count()
+        ),
+    )
+}
+
+/// Add every record that the segment store holds on its own disk to the account. A record is live
+/// while its segment is held, and no two records share a payload.
+fn segment_records(
+    segments: &SegmentStore,
+    admission: &mut Admission<'_>,
+    report: &mut RetentionMetrics,
+) -> Result<(), Error> {
+    let over = |limit| segment_limit(segments, limit);
+    // The store takes one visit and each record at least one, so a store with too many records is
+    // refused before a segment is read.
+    let admitted = (admission.limits.max_visits as u64).saturating_sub(admission.visits);
+    if segments.record_count() >= admitted {
+        return Err(over("max_visits"));
+    }
+    admission.visit()?;
+    let cancellation = admission.cancellation;
+    let mut oldest: Option<u64> = None;
+    segments.visit_local_pages(
+        || cancellation.checkpoint(),
+        |page| {
+            for record in page.records() {
+                let length = record.len() as u64;
+                let chunks = length.div_ceil(CHUNK as u64);
+                let visits = add(admission.visits, chunks.max(1))?;
+                if visits > admission.limits.max_visits as u64 {
+                    return Err(over("max_visits"));
+                }
+                admission.visits = visits;
+                admission.payload = admission
+                    .payload
+                    .checked_sub(length)
+                    .ok_or_else(|| over("payload_bytes"))?;
+                report.live_records = add(report.live_records, 1)?;
+                report.payload_chunks = add(report.payload_chunks, chunks)?;
+                report.owned_payload_bytes = add(report.owned_payload_bytes, length)?;
+                report.live_payload_bytes = add(report.live_payload_bytes, length)?;
+            }
+            let least = page.received_from_ms;
+            oldest = Some(oldest.map_or(least, |oldest| oldest.min(least)));
+            // Intake goes on during the read, and the clock can have been set back. The account
+            // counts these records, so it is as of the newest one.
+            report.as_of = report.as_of.max(page.received_to_ms);
+            Ok(())
+        },
+    )?;
+    oldest.map_or(Ok(()), |oldest| report.observe(oldest))
 }
 
 /// Account every owner from its summary row: one visit for the row and one for each distinct
@@ -556,8 +620,15 @@ impl Store {
                 "retention catalog references payloads without native ownership counters",
             ));
         }
+        // The segments have their own locks, and their read must not hold back a catalog write.
+        drop(writer);
+        if let Some(segments) = &self.segments {
+            segment_records(segments, &mut admission, &mut report)?;
+        }
         cancellation.checkpoint()?;
-        report.retained_window_ms = report.oldest_received_at.map_or(0, |oldest| now - oldest);
+        report.retained_window_ms = report
+            .oldest_received_at
+            .map_or(0, |oldest| report.as_of - oldest);
         report.visits = admission.visits;
         Ok(report)
     }

@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-//! Loopback HTTP MCP acceptance against a scratch daemon.
+//! Loopback HTTP MCP acceptance against a scratch daemon, and reads of a segment store on which the CLI
+//! and the MCP agree.
 
 use super::{
-    Duration, HANG_GUARD, ProcessOutput, ProcessStart, Stdio, cli, cli_failure, start, wire,
+    Duration, HANG_GUARD, Mcp, ProcessOutput, ProcessStart, Stdio, cli, cli_failure, start, wire,
     write_server_config,
 };
 use purrdf_lex::json::{self, Value};
@@ -1190,6 +1191,135 @@ async fn a_catalogued_segment_removed_while_stopped_is_named_before_any_catalogu
             }
             assert_eq!(found["receipt"]["certainty"].as_str(), Some("incomplete"));
             assert_eq!(listed["answer_certainty"].as_str(), Some("incomplete"));
+        })
+        .await;
+}
+
+/// INVARIANT: on a segment store the retention account reports the records, the least receipt time
+/// and the payload bytes that the record listing shows, through the CLI and the MCP. A store that
+/// holds no record has an account of zero.
+#[tokio::test(flavor = "current_thread")]
+async fn the_retention_account_of_a_segment_store_agrees_with_its_record_listing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let _archive = sparrow_test_support::add_mounted_archive(&config);
+            let _daemon = start(&config, &socket).await;
+            let client = sparrow_client::Client::connect(&socket).await.unwrap();
+            let store_id = client.discovery().store_id.clone();
+            let account = || cli(&socket, &["retention-metrics", &store_id]);
+
+            let empty = account();
+            assert_eq!(empty["live_records"].as_str(), Some("0"));
+            assert_eq!(empty["live_payload_bytes"].as_str(), Some("0"));
+            assert!(empty["oldest_received_at"].is_null(), "{empty:?}");
+            assert_eq!(empty["retained_window_ms"].as_str(), Some("0"));
+
+            let mut mcp = Mcp::start(&socket);
+            mcp.initialize(1).await;
+            let arguments = json::Object::new().with("store_id", store_id.as_str());
+            let served = mcp.tool(2, "retention_metrics", arguments.into()).await;
+            assert_eq!(served["isError"].as_bool(), Some(false), "{served:?}");
+            for field in ["live_records", "live_payload_bytes", "retained_window_ms"] {
+                assert_eq!(served["structuredContent"][field], empty[field], "{field}");
+            }
+            assert!(served["structuredContent"]["oldest_received_at"].is_null());
+
+            // The last record is longer than one 64 KiB payload chunk.
+            let long = format!("{}\n", "x".repeat(70_000));
+            let bodies = ["alpha\nbeta\n", "gamma\n", long.as_str()];
+            for (index, body) in bodies.iter().enumerate() {
+                client
+                    .ingest(
+                        &format!("account-{index}"),
+                        &format!("account-{}", index % 2),
+                        wire::Format::Log,
+                        body.as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let held = account();
+            let listed = cli(&socket, &["records"]);
+            let rows = listed["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(held["live_records"], listed["qualified_records"]);
+            assert_eq!(held["oldest_received_at"], rows[0]["received_at"]);
+            let bytes: usize = bodies.iter().map(|body| body.len()).sum();
+            for field in ["owned_payload_bytes", "live_payload_bytes"] {
+                assert_eq!(held[field].as_str(), Some(bytes.to_string().as_str()));
+            }
+            // One chunk for each short record and two for the long one.
+            assert_eq!(held["payload_chunks"].as_str(), Some("5"));
+
+            let arguments = json::Object::new().with("store_id", store_id.as_str());
+            let served = mcp.tool(3, "retention_metrics", arguments.into()).await;
+            assert_eq!(served["isError"].as_bool(), Some(false), "{served:?}");
+            for field in ["live_records", "oldest_received_at", "live_payload_bytes"] {
+                assert_eq!(served["structuredContent"][field], held[field], "{field}");
+            }
+        })
+        .await;
+}
+
+/// A segment store that exceeds an admission of the retention account is refused with
+/// `RESOURCE_LIMIT`, and the message names the store kind and the limit.
+#[tokio::test(flavor = "current_thread")]
+async fn a_segment_store_over_a_retention_limit_is_refused_by_name() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let socket = data.join("rpc.sock");
+            let (config, _segments) =
+                sparrow_test_support::write_segment_server_config(dir.path(), &data, &socket);
+            let _daemon = start(&config, &socket).await;
+            let client = sparrow_client::Client::connect(&socket).await.unwrap();
+            let store_id = client.discovery().store_id.clone();
+            client
+                .ingest("limits", "limits", wire::Format::Log, b"alpha\nbeta\n")
+                .await
+                .unwrap();
+            let endpoint = socket.to_str().unwrap();
+            let mut mcp = Mcp::start(&socket);
+            mcp.initialize(1).await;
+            for (id, flag, refused, limit) in [
+                (2, "--payload-bytes", 10_u32, "payload_bytes"),
+                (3, "--max-visits", 2, "max_visits"),
+            ] {
+                let failure = cli_failure(
+                    endpoint,
+                    &["retention-metrics", &store_id, flag, &refused.to_string()],
+                );
+                let arguments = json::Object::new()
+                    .with("store_id", store_id.as_str())
+                    .with(limit, refused);
+                let served = mcp.tool(id, "retention_metrics", arguments.into()).await;
+                assert_eq!(served["isError"].as_bool(), Some(true), "{served:?}");
+                let error = &served["structuredContent"]["error"];
+                assert_eq!(error["code"].as_str(), Some("RESOURCE_LIMIT"), "{served:?}");
+                let message = error["message"].as_str().expect("a message");
+                for part in ["segment store", limit] {
+                    assert!(message.contains(part), "{part}: {message}");
+                }
+                for part in ["RESOURCE_LIMIT", "segment store", limit] {
+                    assert!(failure.contains(part), "{part}: {failure}");
+                }
+            }
+            // Each record fits at the exact limit: 11 bytes, and one visit for the store and
+            // one for each record.
+            let limits = ["--payload-bytes", "11", "--max-visits", "3"];
+            let held = cli(
+                &socket,
+                &[&["retention-metrics", &store_id], &limits[..]].concat(),
+            );
+            assert_eq!(held["live_records"].as_str(), Some("2"));
+            assert_eq!(held["visits"].as_str(), Some("3"));
         })
         .await;
 }

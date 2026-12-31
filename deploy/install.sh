@@ -236,7 +236,7 @@ fi
 server_template=$DEPLOY_DIR/config/server.toml.example
 if [[ -n $ARCHIVE ]]; then
     server_template=$(mktemp)
-    sed "s|^dir = \"/mnt/archive/sparrow-archive\"\$|dir = \"$ARCHIVE\"|" "$DEPLOY_DIR/config/server.toml.example" >"$server_template"
+    sed "s|^dir = \"/<archive-dir>\"\$|dir = \"$ARCHIVE\"|" "$DEPLOY_DIR/config/server.toml.example" >"$server_template"
 fi
 template "$server_template" /etc/sparrow/server.toml
 [[ $server_template == "$DEPLOY_DIR"/* ]] || rm -f -- "$server_template"

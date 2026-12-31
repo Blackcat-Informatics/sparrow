@@ -1067,8 +1067,8 @@ unreachable.
 ## Archive and backups
 
 Sparrow backs up nothing except the age-out to GTS files on a network share: the archive worker
-(docs/interfaces.md, "Archive-before-delete gate") writes each aged-out segment under `[archive] dir`, for example
-`/mnt/archive/sparrow-archive`, before the store retires it. A writable daemon refuses to start
+(docs/interfaces.md, "Archive-before-delete gate") writes each aged-out segment under `[archive] dir`,
+`/<archive-dir>` below, before the store retires it. A writable daemon refuses to start
 without an `[archive]` table, because without one nothing is ever deleted and the store fills its
 budget; see [Archive status](archive-format.md#archive-status). Sparrow takes no online store
 backup, so the configuration keys `backup_root` and `backup_keep` do not exist. The server file refuses unknown keys, so a `server.toml` that still
@@ -1087,13 +1087,13 @@ pass. A second local btrfs disk mounted as the archive is refused too, with no o
 point inside a local filesystem of a type other than `/`'s passes both checks, and when it is
 empty the worker adopts it by writing `STORE_ID`, so segments would go to the local disk;
 `STORE_ID` stops only a directory with content or another store's id. Set `[archive] dir` to a
-directory inside the share (as `/mnt/archive/sparrow-archive` is), never to the mount
+directory inside the share, never to the mount
 point itself: an unmounted share leaves no such subdirectory, so the root is missing and refused.
 
 Enable the archive only after the share is mounted. Create the directory inside
 the mount with read and write access for the `sparrow` service account. In a
-systemd service drop-in, add `ReadWritePaths=-/mnt/archive/sparrow-archive`
-with your configured path. The leading hyphen lets the daemon start when the
+systemd service drop-in, add `ReadWritePaths=-/<archive-dir>`
+with the configured path. The leading hyphen lets the daemon start when the
 mount is absent. Grant the same directory `rw` and its contents `rwk` in
 AppArmor, then reload systemd and the profile. Check `archive_worker` in
 status after enabling `[archive]`, and verify a committed segment with

@@ -917,7 +917,8 @@ pub(super) mod roll_tests {
     }
 
     /// INVARIANT: a search and a context read name a catalogued segment whose file is in neither
-    /// place, and have a gap, so an answer without its records does not read as complete.
+    /// place, and have a gap, so an answer without its records does not read as complete. The
+    /// retention account, which cannot name it, is refused.
     #[test]
     fn a_catalogued_segment_that_is_in_neither_place_is_named_with_a_gap() {
         let (dir, segments, store) = open();
@@ -952,6 +953,11 @@ pub(super) mod roll_tests {
             "the state file lists the segment: {unread:?}"
         );
         assert_eq!(unread[0].sequence, lost);
+        let account = store.retention_metrics(1, crate::RetentionReadLimits::default());
+        assert_eq!(
+            account.expect_err("a partial account").code,
+            "STORAGE_FAILURE"
+        );
         drop(store);
 
         // The state file drops the entry at open, so only the roll-set catalogue lists the segment.

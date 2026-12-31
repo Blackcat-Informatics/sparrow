@@ -1355,6 +1355,52 @@ fn wait_for_catalog(store: &SegmentStore, bytes: u64) {
     });
 }
 
+/// The records that the read of the retention account is given, or its refusal.
+fn accounted(store: &SegmentStore) -> Result<u64, Error> {
+    let mut records = 0;
+    store
+        .visit_local_pages(
+            || Ok(()),
+            |page| {
+                records += page.record_count();
+                Ok(())
+            },
+        )
+        .map(|()| records)
+}
+
+/// INVARIANT: the retention account is refused when a catalogued segment is not local and no
+/// archive can be read to confirm it, so no partial account is published. The source count, which
+/// is a listing, names no segment then.
+#[test]
+fn a_retention_account_without_an_archive_to_confirm_an_absent_segment_is_refused() {
+    for configured in [false, true] {
+        let fixture = Fixture::new(retention_config());
+        if configured {
+            fixture
+                .store
+                .read_archive(fixture.dir.path().to_owned(), || {
+                    Err("not mounted".to_owned())
+                })
+                .expect("an archive");
+        }
+        let first = seq(&fixture.append(&["a"]).expect("appended"));
+        let second = seq(&fixture.append(&["b"]).expect("appended"));
+        let dir = fixture.dir.path();
+        wait_for_catalog(&fixture.store, file_len(dir, first) + file_len(dir, second));
+        assert_eq!(accounted(&fixture.store).expect("a whole account"), 2);
+
+        fs::remove_file(dir.join(first.file_name())).expect("removed");
+        let refused = accounted(&fixture.store).expect_err("a partial account");
+        assert_eq!(refused.code, "STORAGE_FAILURE", "{configured}");
+        let (_, unread) = fixture
+            .store
+            .count_sources(None, 8, || Ok(()))
+            .expect("counted");
+        assert!(unread.is_empty(), "{configured}: {unread:?}");
+    }
+}
+
 /// INVARIANT: retention deletes a closed segment whole once it is expired, unpinned
 /// and archived at its current length, and the catalogue's bytes are the file lengths.
 /// The highest closed segment is never deleted, so the older of two is the one deleted.
@@ -4925,6 +4971,24 @@ mod damage {
         assert_eq!(failed(&found.earlier.damaged), [unreadable]);
         assert_eq!(found.later.records.len(), 3);
         assert_eq!(short(&found.later.damaged), [newest]);
+    }
+
+    /// INVARIANT: the retention account is refused for a segment that is damaged and for one that
+    /// is short of its published records.
+    #[test]
+    fn a_damaged_or_short_segment_refuses_the_retention_account() {
+        for short in [false, true] {
+            let fixture = fixture();
+            let (sequence, first_page) = segment(&fixture, &["a0", "a1", "a2"]);
+            assert_eq!(accounted(&fixture.store).expect("a whole account"), 3);
+            if short {
+                truncate(fixture.dir.path(), sequence, first_page);
+            } else {
+                flip(fixture.dir.path(), sequence);
+            }
+            let refused = accounted(&fixture.store).expect_err("a partial account");
+            assert_eq!(refused.code, "STORAGE_FAILURE", "{short}");
+        }
     }
 
     /// INVARIANT: the torn tail of the open segment is left to crash recovery. It is not reported
