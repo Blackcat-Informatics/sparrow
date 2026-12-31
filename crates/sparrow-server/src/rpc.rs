@@ -992,11 +992,9 @@ impl Rpc {
             store.retention_metrics_cancellable(now, limits, &cancellation)
         };
         match self.read_work(account).await {
-            Err(error) if error.code == "RESOURCE_LIMIT" => {
+            Err(error) if error.message.starts_with(sparrow_core::ACCOUNT_NOT_BUILT) => {
+                // No build is named when another caller has taken its result: ask again at once.
                 let build = self.store.account_wait(now()?)?;
-                if build.is_none() {
-                    return Err(error);
-                }
                 self.wait_for_build(build).await?;
                 self.read_work(account).await
             }
@@ -5821,6 +5819,50 @@ mod tests {
             matches!(result.which().unwrap(), wire::result::Ok(_)),
             "status was refused while writers held the budget"
         );
+    }
+
+    /// INVARIANT: an account whose closed segments are not yet read is answered by the same call,
+    /// which waits for the read and asks again. The store itself waits no time for it here.
+    #[tokio::test]
+    async fn a_retention_account_waits_for_the_read_of_a_closed_segment() {
+        struct Earlier;
+        impl sparrow_core::Clock for Earlier {
+            fn now_ms(&self) -> u64 {
+                1_000
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("store");
+        let config =
+            sparrow_test_support::write_server_config(dir.path(), &data, &data.join("rpc.sock"));
+        let mut store = crate::ServerConfig::read(&config)
+            .unwrap()
+            .open_store()
+            .unwrap();
+        let segments = tempfile::tempdir().unwrap();
+        let written = sparrow_core::SegmentStore::open(
+            segments.path(),
+            Default::default(),
+            Arc::new(Earlier),
+        )
+        .unwrap();
+        written
+            .appender()
+            .append(vec![sparrow_core::StoreBatch::new(
+                sparrow_core::SegmentSource::new("unit").unwrap(),
+                sparrow_core::format::Format::Log,
+                b"a\n".to_vec(),
+                vec![2],
+            )])
+            .unwrap();
+        written.shutdown().unwrap();
+        store
+            .open_segment_store(segments.path(), Default::default())
+            .unwrap();
+        store.set_listing_wait(std::time::Duration::ZERO).unwrap();
+        let rpc = Rpc::new(store, Arc::new(Semaphore::new(4)), 100);
+        let account = rpc.retention_read(Default::default()).await.unwrap();
+        assert_eq!(account.live_records, 1);
     }
 
     /// INVARIANT: the segment reads that can walk the whole store end when their connection is

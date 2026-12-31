@@ -15,6 +15,10 @@ pub(super) type Builds = listing_build::Builds<(), ()>;
 /// Identity kind of that read.
 const BUILD: &str = "account-build";
 
+/// How the message of the refusal begins while the closed segments are still being read. A caller
+/// that waits for the read, with [`Store::account_wait`], matches on it.
+pub const ACCOUNT_NOT_BUILT: &str = "the retention account is not yet built";
+
 /// Limits for one all-or-error catalog accounting operation.
 #[derive(Clone, Copy, Debug)]
 pub struct RetentionReadLimits {
@@ -405,7 +409,8 @@ impl Store {
     /// all, which can outlast a caller's deadline, so a thread reads them and every caller shares
     /// it. Each summary is kept as it is read, so a read that was stopped is not lost.
     ///
-    /// The registry is purged only here: a read that no caller comes back for goes on to its end.
+    /// The registry is purged when a caller looks the read up. A read whose lease has ended is
+    /// cancelled then, and the segments it read are kept.
     fn await_summaries(
         &self,
         segments: &Arc<SegmentStore>,
@@ -440,7 +445,7 @@ impl Store {
             return Err(Error::new(
                 "RESOURCE_LIMIT",
                 format!(
-                    "the retention account is not yet built: {kept} of {closed} closed segments are read and the read goes on; no retention account published, retry"
+                    "{ACCOUNT_NOT_BUILT}: {kept} of {closed} closed segments are read and the read goes on; no retention account published, retry"
                 ),
             ));
         };

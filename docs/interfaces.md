@@ -6764,8 +6764,8 @@ read, outside the reader permit, and asks again. An account that is still not bu
 refused with a retryable `RESOURCE_LIMIT` whose message says that the account is not yet
 built and how many closed segments are read. The read goes on without a caller, and the
 progress is kept, so a later request answers. A segment that closes after the account is
-built starts the same read for that segment alone, so the next account can be refused
-the same way until it is read. Once a read is complete, an account reads only the open
+built is read by the next account in the same way, so that account can be refused until
+the segment is read. Once a read is complete, an account reads only the open
 segment and any segment that closed since.
 
 A segment that is damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`, and
