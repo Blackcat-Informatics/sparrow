@@ -120,7 +120,7 @@ stop_unit() {
     local deadline=$((SECONDS + 150))
     "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || true
     while [[ $(unit_state) == deactivating ]] && ((SECONDS < deadline)); do
-        sleep 1
+        sleep 1 || true
         "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || true
     done
     case $(unit_state) in
