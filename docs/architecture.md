@@ -813,7 +813,7 @@ write. `sources` reads one counter row per source from a snapshot taken under
 the writer lock and released before reading, and the live artifact listing walks
 the index of the selected sources, so neither costs the size of the store. On a
 segment store, whose records have no database row, `sources` also counts them by
-reading the segments. The counts of a closed segment are kept in memory after its first read, so
+reading the segments. The sums of a closed segment are kept in memory after its first read, which `retentionMetrics` shares, so
 the first listing after a start costs the size of the store and a later one the open segment. The online `source-summary` migration seeds the rows of an older store; until it
 completes both listings add what the migration still owes, computed by its own
 counting passes over a snapshot, once per `sources` capture and once per window

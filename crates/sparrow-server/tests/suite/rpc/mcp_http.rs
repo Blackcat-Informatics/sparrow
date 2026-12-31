@@ -1282,44 +1282,45 @@ async fn a_segment_store_over_a_retention_limit_is_refused_by_name() {
             let client = sparrow_client::Client::connect(&socket).await.unwrap();
             let store_id = client.discovery().store_id.clone();
             client
-                .ingest("limits", "limits", wire::Format::Log, b"alpha\nbeta\n")
+                .ingest(
+                    "limits",
+                    "limits",
+                    wire::Format::Log,
+                    b"alpha\nbeta\ngamma\n",
+                )
                 .await
                 .unwrap();
             let endpoint = socket.to_str().unwrap();
             let mut mcp = Mcp::start(&socket);
             mcp.initialize(1).await;
-            for (id, flag, refused, limit) in [
-                (2, "--payload-bytes", 10_u32, "payload_bytes"),
-                (3, "--max-visits", 2, "max_visits"),
-            ] {
-                let failure = cli_failure(
-                    endpoint,
-                    &["retention-metrics", &store_id, flag, &refused.to_string()],
-                );
-                let arguments = json::Object::new()
-                    .with("store_id", store_id.as_str())
-                    .with(limit, refused);
-                let served = mcp.tool(id, "retention_metrics", arguments.into()).await;
-                assert_eq!(served["isError"].as_bool(), Some(true), "{served:?}");
-                let error = &served["structuredContent"]["error"];
-                assert_eq!(error["code"].as_str(), Some("RESOURCE_LIMIT"), "{served:?}");
-                let message = error["message"].as_str().expect("a message");
-                for part in ["segment store", limit] {
-                    assert!(message.contains(part), "{part}: {message}");
-                }
-                for part in ["RESOURCE_LIMIT", "segment store", limit] {
-                    assert!(failure.contains(part), "{part}: {failure}");
-                }
+            let failure = cli_failure(
+                endpoint,
+                &["retention-metrics", &store_id, "--max-visits", "1"],
+            );
+            let arguments = json::Object::new()
+                .with("store_id", store_id.as_str())
+                .with("max_visits", 1_u32);
+            let served = mcp.tool(2, "retention_metrics", arguments.into()).await;
+            assert_eq!(served["isError"].as_bool(), Some(true), "{served:?}");
+            let error = &served["structuredContent"]["error"];
+            assert_eq!(error["code"].as_str(), Some("RESOURCE_LIMIT"), "{served:?}");
+            let message = error["message"].as_str().expect("a message");
+            for part in ["segment store", "max_visits"] {
+                assert!(message.contains(part), "{part}: {message}");
+                assert!(failure.contains(part), "{part}: {failure}");
             }
-            // Each record fits at the exact limit: 11 bytes, and one visit for the store and
-            // one for each record.
-            let limits = ["--payload-bytes", "11", "--max-visits", "3"];
+            assert!(failure.contains("RESOURCE_LIMIT"), "{failure}");
+            // The exact limit is one visit for the store and one for its segment. The account holds
+            // more records than visits, and more payload than the verification limit, which segment
+            // records do not use.
+            let limits = ["--payload-bytes", "1", "--max-visits", "2"];
             let held = cli(
                 &socket,
                 &[&["retention-metrics", &store_id], &limits[..]].concat(),
             );
-            assert_eq!(held["live_records"].as_str(), Some("2"));
-            assert_eq!(held["visits"].as_str(), Some("3"));
+            assert_eq!(held["live_records"].as_str(), Some("3"));
+            assert_eq!(held["live_payload_bytes"].as_str(), Some("17"));
+            assert_eq!(held["visits"].as_str(), Some("2"));
         })
         .await;
 }

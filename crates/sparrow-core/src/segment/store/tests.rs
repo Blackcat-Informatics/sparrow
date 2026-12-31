@@ -8,6 +8,7 @@
 
 use std::{
     fs, io,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
@@ -22,7 +23,8 @@ use tempfile::TempDir;
 use thin_rust_mix::splitmix64_next;
 
 use super::{
-    AppendReceipt, ArchiveCopy, ArchivePass, Clock, SegmentStore, StoreBatch, StoreConfig,
+    AppendReceipt, ArchiveCopy, ArchivePass, Clock, RecordTotals, SegmentStore, StoreBatch,
+    StoreConfig,
     catalog::Catalog,
     flush::{Core, Create, Wiring},
     queue::{Queue, Request},
@@ -1355,18 +1357,73 @@ fn wait_for_catalog(store: &SegmentStore, bytes: u64) {
     });
 }
 
-/// The records that the read of the retention account is given, or its refusal.
+/// The records that the read of the retention account counts, or its refusal.
 fn accounted(store: &SegmentStore) -> Result<u64, Error> {
-    let mut records = 0;
+    store.record_totals(|| Ok(())).map(|totals| totals.records)
+}
+
+/// The sums of `store` from a scan that keeps nothing. `chunk` is the payload chunk size.
+fn scanned_totals(store: &SegmentStore, chunk: usize) -> RecordTotals {
+    let mut totals = RecordTotals::default();
     store
-        .visit_local_pages(
-            || Ok(()),
-            |page| {
-                records += page.record_count();
-                Ok(())
-            },
-        )
-        .map(|()| records)
+        .scan(|record| {
+            totals.segments += u64::from(record.ordinal.get() == 0);
+            totals.records += 1;
+            totals.payload_bytes += record.bytes.len() as u64;
+            totals.payload_chunks += record.bytes.len().div_ceil(chunk) as u64;
+            let at = record.received_at_ms;
+            let (least, greatest) = totals.received.unwrap_or((at, at));
+            totals.received = Some((least.min(at), greatest.max(at)));
+            ControlFlow::Continue(())
+        })
+        .expect("scanned");
+    totals
+}
+
+/// INVARIANT: the sums of an account equal a scan of every record, also after a segment was retired
+/// and with a segment that is still open, and a source count and an account share one read of a
+/// closed segment. Each closed file is made unreadable after the source count, so a second read of
+/// one would refuse the account.
+#[test]
+fn an_account_equals_a_scan_and_uses_the_segments_that_a_source_count_read() {
+    let mut config = retention_config();
+    config.segment_records = 2;
+    let fixture = Fixture::new(config);
+    let dir = fixture.dir.path();
+    let store = &fixture.store;
+    let long = "x".repeat(70_000);
+    let first = seq(&fixture.append(&["a", "bc"]).expect("appended"));
+    fixture.clock.set(T0 + 10);
+    let second = seq(&fixture.append(&["def", &long]).expect("appended"));
+    wait_for_catalog(store, file_len(dir, first) + file_len(dir, second));
+    fixture.clock.set(T0 + 20);
+    let open = seq(&fixture.append(&["g"]).expect("appended"));
+    assert!(open > second, "the third segment is open");
+    let whole = scanned_totals(store, 65_536);
+    assert_eq!(
+        (whole.segments, whole.records, whole.payload_chunks),
+        (3, 5, 6)
+    );
+
+    store.count_sources(None, 8, || Ok(())).expect("counted");
+    assert_eq!(store.summarised(), (2, 2));
+    for sequence in [first, second] {
+        let length = usize::try_from(file_len(dir, sequence)).expect("a length");
+        let path = dir.join(sequence.file_name());
+        let kept = fs::read(&path).expect("read");
+        fs::write(&path, vec![0; length]).expect("overwritten");
+        assert_eq!(store.record_totals(|| Ok(())).expect("an account"), whole);
+        fs::write(&path, kept).expect("restored");
+    }
+
+    store
+        .record_archive_copy(first, copy_of(dir, first))
+        .expect("marked");
+    fixture.clock.set(T0 + 60_000);
+    assert_eq!(retain(store, dir).expect("retains"), vec![first]);
+    let left = store.record_totals(|| Ok(())).expect("an account");
+    assert_eq!(left, scanned_totals(store, 65_536));
+    assert_eq!((left.segments, left.records), (2, 3));
 }
 
 /// INVARIANT: the retention account is refused when a catalogued segment is not local and no
@@ -5004,21 +5061,23 @@ mod damage {
         assert_eq!(short(&found.later.damaged), [newest]);
     }
 
-    /// INVARIANT: the retention account is refused for a segment that is damaged and for one that
-    /// is short of its published records.
+    /// INVARIANT: the retention account is refused for a segment that is damaged at its first read,
+    /// also when it is asked again, and for one that is cut short after an account counted it.
     #[test]
     fn a_damaged_or_short_segment_refuses_the_retention_account() {
         for short in [false, true] {
             let fixture = fixture();
             let (sequence, first_page) = segment(&fixture, &["a0", "a1", "a2"]);
-            assert_eq!(accounted(&fixture.store).expect("a whole account"), 3);
             if short {
+                assert_eq!(accounted(&fixture.store).expect("a whole account"), 3);
                 truncate(fixture.dir.path(), sequence, first_page);
             } else {
                 flip(fixture.dir.path(), sequence);
             }
-            let refused = accounted(&fixture.store).expect_err("a partial account");
-            assert_eq!(refused.code, "STORAGE_FAILURE", "{short}");
+            for _ in 0..2 {
+                let refused = accounted(&fixture.store).expect_err("a partial account");
+                assert_eq!(refused.code, "STORAGE_FAILURE", "{short}");
+            }
         }
     }
 

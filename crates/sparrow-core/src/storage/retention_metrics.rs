@@ -5,20 +5,28 @@
 
 use super::record_read::QueryCancellation;
 use super::store_counters::{self, Counter, Positions, Reader};
-use super::{CHUNK, Error, Record, Store, Writer, hex, manifest_retire, owner_summary};
+use super::{Error, Record, Store, Writer, hex, listing_build, manifest_retire, owner_summary};
 use crate::segment::SegmentStore;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// The background read of the closed segments. Its result is the summaries the segment store keeps.
+pub(super) type Builds = listing_build::Builds<(), ()>;
+/// Identity kind of that read.
+const BUILD: &str = "account-build";
 
 /// Limits for one all-or-error catalog accounting operation.
 #[derive(Clone, Copy, Debug)]
 pub struct RetentionReadLimits {
     /// Catalog rows and payload ownership references visited, at most 100,000. While the
     /// owner summary is complete a visit is one owner summary row or one distinct digest an
-    /// owner holds; until then it is one owner entry or one chunk occurrence.
+    /// owner holds; until then it is one owner entry or one chunk occurrence. A segment store
+    /// takes one visit and each of its segments one.
     pub max_visits: usize,
     /// Aggregate catalog/map construction admission, at most 32 MiB.
     pub catalog_bytes: usize,
-    /// Aggregate raw payload bytes verified, at most 1 GiB.
+    /// Aggregate raw payload bytes verified, at most 1 GiB. The payload of segment records is
+    /// counted without that verification and does not use it.
     pub payload_bytes: u64,
 }
 
@@ -36,6 +44,8 @@ impl Default for RetentionReadLimits {
 /// instant; intake continues while the records of a segment store are read.
 /// Payload byte fields count unique raw chunks; indexes and physical files are excluded.
 /// A segment store shares no payload between records, so each of its records adds all its bytes.
+/// Those bytes come from one read of each closed segment per open of the store, so an account does
+/// not see damage that leaves the length of a file unchanged after that read.
 #[derive(Clone, Debug, Default)]
 pub struct RetentionMetrics {
     /// Persistent store identity.
@@ -68,10 +78,11 @@ pub struct RetentionMetrics {
     /// Unique raw bytes with references outside the published artifact/record catalogs.
     /// Private preparation can share these chunks with live evidence.
     pub unclassified_payload_bytes: u64,
-    /// Unique referenced payload chunks whose native content was verified.
+    /// Unique referenced payload chunks whose native content was verified, and the chunks of the
+    /// segment records, which are counted without it.
     pub payload_chunks: u64,
     /// Catalog rows, ownership references and admitted terminal pin seeks. An open segment store
-    /// adds one, and one for each payload chunk of a record, at least one a record.
+    /// adds one, and one for each of its segments.
     pub visits: u64,
 }
 
@@ -243,58 +254,10 @@ fn segment_limit(segments: &SegmentStore, limit: &str) -> Error {
     Error::new(
         "RESOURCE_LIMIT",
         format!(
-            "the segment store, which holds {} records, exceeds {limit}; no retention account published",
-            segments.record_count()
+            "the segment store, which holds {} segments, exceeds {limit}; no retention account published",
+            segments.segment_count()
         ),
     )
-}
-
-/// Add every record that the segment store holds on its own disk to the account. A record is live
-/// while its segment is held, and no two records share a payload.
-fn segment_records(
-    segments: &SegmentStore,
-    admission: &mut Admission<'_>,
-    report: &mut RetentionMetrics,
-) -> Result<(), Error> {
-    let over = |limit| segment_limit(segments, limit);
-    // The store takes one visit and each record at least one, so a store with too many records is
-    // refused before a segment is read.
-    let admitted = (admission.limits.max_visits as u64).saturating_sub(admission.visits);
-    if segments.record_count() >= admitted {
-        return Err(over("max_visits"));
-    }
-    admission.visit()?;
-    let cancellation = admission.cancellation;
-    let mut oldest: Option<u64> = None;
-    segments.visit_local_pages(
-        || cancellation.checkpoint(),
-        |page| {
-            for record in page.records() {
-                let length = record.len() as u64;
-                let chunks = length.div_ceil(CHUNK as u64);
-                let visits = add(admission.visits, chunks.max(1))?;
-                if visits > admission.limits.max_visits as u64 {
-                    return Err(over("max_visits"));
-                }
-                admission.visits = visits;
-                admission.payload = admission
-                    .payload
-                    .checked_sub(length)
-                    .ok_or_else(|| over("payload_bytes"))?;
-                report.live_records = add(report.live_records, 1)?;
-                report.payload_chunks = add(report.payload_chunks, chunks)?;
-                report.owned_payload_bytes = add(report.owned_payload_bytes, length)?;
-                report.live_payload_bytes = add(report.live_payload_bytes, length)?;
-            }
-            let least = page.received_from_ms;
-            oldest = Some(oldest.map_or(least, |oldest| oldest.min(least)));
-            // Intake goes on during the read, and the clock can have been set back. The account
-            // counts these records, so it is as of the newest one.
-            report.as_of = report.as_of.max(page.received_to_ms);
-            Ok(())
-        },
-    )?;
-    oldest.map_or(Ok(()), |oldest| report.observe(oldest))
 }
 
 /// Account every owner from its summary row: one visit for the row and one for each distinct
@@ -398,6 +361,98 @@ impl Store {
         limits: RetentionReadLimits,
     ) -> Result<RetentionMetrics, Error> {
         self.retention_metrics_cancellable(now, limits, &QueryCancellation::default())
+    }
+
+    /// Add every record that the segment store holds on its own disk to the account. A record is
+    /// live while its segment is held, and no two records share a payload.
+    fn account_segments(
+        &self,
+        segments: &Arc<SegmentStore>,
+        now: u64,
+        admission: &mut Admission<'_>,
+        report: &mut RetentionMetrics,
+    ) -> Result<(), Error> {
+        let max = admission.limits.max_visits as u64;
+        // Checked before a segment is read, and again with the segments that were read.
+        let over = |visits: u64, held: u64| {
+            if add(visits, held)? > max {
+                return Err(segment_limit(segments, "max_visits"));
+            }
+            Ok(())
+        };
+        over(add(admission.visits, 1)?, segments.segment_count())?;
+        admission.visit()?;
+        let cancellation = admission.cancellation;
+        self.await_summaries(segments, now, cancellation)?;
+        // What is left to read is the open segment and any that closed just now.
+        let held = segments.record_totals(|| cancellation.checkpoint())?;
+        over(admission.visits, held.segments)?;
+        admission.visits += held.segments;
+        report.live_records = add(report.live_records, held.records)?;
+        report.payload_chunks = add(report.payload_chunks, held.payload_chunks)?;
+        report.owned_payload_bytes = add(report.owned_payload_bytes, held.payload_bytes)?;
+        report.live_payload_bytes = add(report.live_payload_bytes, held.payload_bytes)?;
+        let Some((oldest, newest)) = held.received else {
+            return Ok(());
+        };
+        // Intake goes on during the read, and the clock can have been set back. The account counts
+        // these records, so it is as of the newest one.
+        report.as_of = report.as_of.max(newest);
+        report.observe(oldest)
+    }
+
+    /// Return once every closed segment has its summary. The first account after an open reads them
+    /// all, which can outlast a caller's deadline, so a thread reads them and every caller shares
+    /// it. Each summary is kept as it is read, so a read that was stopped is not lost.
+    ///
+    /// The registry is purged only here: a read that no caller comes back for goes on to its end.
+    fn await_summaries(
+        &self,
+        segments: &Arc<SegmentStore>,
+        now: u64,
+        cancellation: &QueryCancellation,
+    ) -> Result<(), Error> {
+        let (kept, closed) = segments.summarised();
+        if kept == closed {
+            return Ok(());
+        }
+        let (id, waiter, wait) = {
+            let mut builds = self.account_builds()?;
+            let (id, waiter) = match builds.shared(now) {
+                Some(id) => {
+                    let waiter = builds.poll(&id, now)?.1;
+                    (id, waiter)
+                }
+                None => {
+                    let segments = Arc::clone(segments);
+                    builds.start(BUILD, (), now, move |worker| {
+                        let cancellation = worker.cancellation();
+                        segments
+                            .record_totals(|| cancellation.checkpoint())
+                            .map(drop)
+                    })?
+                }
+            };
+            (id, waiter, builds.wait())
+        };
+        let Some(read) = waiter.wait(wait, cancellation)? else {
+            let (kept, closed) = segments.summarised();
+            return Err(Error::new(
+                "RESOURCE_LIMIT",
+                format!(
+                    "the retention account is not yet built: {kept} of {closed} closed segments are read and the read goes on; no retention account published, retry"
+                ),
+            ));
+        };
+        self.account_builds()?.remove(&id);
+        read
+    }
+
+    pub(super) fn account_builds(&self) -> Result<std::sync::MutexGuard<'_, Builds>, Error> {
+        self.unlocked
+            .account_builds
+            .lock()
+            .map_err(|_| Error::new("STORAGE_FAILURE", "retention account builds poisoned"))
     }
 
     /// The same accounting with cooperative cancellation before every bounded work unit.
@@ -623,7 +678,7 @@ impl Store {
         // The segments have their own locks, and their read must not hold back a catalog write.
         drop(writer);
         if let Some(segments) = &self.segments {
-            segment_records(segments, &mut admission, &mut report)?;
+            self.account_segments(segments, now, &mut admission, &mut report)?;
         }
         cancellation.checkpoint()?;
         report.retained_window_ms = report
@@ -631,5 +686,62 @@ impl Store {
             .map_or(0, |oldest| report.as_of - oldest);
         report.visits = admission.visits;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::segment_search::roll_tests::{ingest, open};
+    use super::*;
+    use std::time::Duration;
+
+    /// INVARIANT: an account of a segment store whose closed segments are not all read says that it
+    /// is not yet built and can be retried, and publishes nothing. The read goes on without the
+    /// caller, and the account then answers with one visit for each segment, although the store
+    /// holds more records than `max_visits`.
+    #[test]
+    fn an_account_is_refused_as_not_yet_built_until_the_closed_segments_are_read() {
+        let (_dir, _files, store) = open();
+        for round in 0..3 {
+            ingest(&store, round);
+        }
+        let segments = store.segments.as_ref().expect("a segment store");
+        // The writer thread records a close after it answers, so wait for a closed segment.
+        while segments.summarised().1 == 0 {
+            std::thread::yield_now();
+        }
+        store.set_listing_wait(Duration::ZERO).expect("set");
+        let limits = RetentionReadLimits {
+            max_visits: 10,
+            ..RetentionReadLimits::default()
+        };
+        let account = || store.retention_metrics(10, limits);
+
+        let held = segments.hold_counts();
+        for _ in 0..2 {
+            let refused = account().expect_err("not yet built");
+            assert_eq!(refused.code, "RESOURCE_LIMIT");
+            assert!(refused.is_retryable());
+            assert!(refused.message.contains("not yet built"), "{refused}");
+        }
+        drop(held);
+        let built = loop {
+            match account() {
+                Ok(built) => break built,
+                Err(error) => assert!(error.message.contains("not yet built"), "{error}"),
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(built.live_records, 120);
+        assert_eq!(built.visits, 1 + segments.segment_count());
+
+        let few = RetentionReadLimits {
+            max_visits: 1,
+            ..limits
+        };
+        let refused = store
+            .retention_metrics(10, few)
+            .expect_err("over the limit");
+        assert!(refused.message.contains("max_visits"), "{refused}");
     }
 }

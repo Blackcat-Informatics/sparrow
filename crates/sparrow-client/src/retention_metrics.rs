@@ -12,7 +12,7 @@ pub struct RetentionReadLimits {
     pub max_visits: u32,
     /// Aggregate catalog/map construction bytes, at most 32 MiB.
     pub catalog_bytes: u32,
-    /// Raw payload bytes verified, at most 1 GiB.
+    /// Raw payload bytes verified, at most 1 GiB. Segment records do not use it.
     pub payload_bytes: u32,
 }
 
@@ -91,11 +91,8 @@ impl RetentionMetrics {
             || (pin > 0 && pinned == 0)
             || visits == 0
             || visits > u64::from(limits.max_visits)
-            || live > visits
-            || chunks > visits
             || value.get_pinned_records() > records
             || value.get_pinned_artifacts() > artifacts
-            || owned > u64::from(limits.payload_bytes)
             || pin > payload_live
             || payload_live
                 .checked_add(retirable)
