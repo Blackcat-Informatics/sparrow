@@ -51,7 +51,8 @@ allocation by reference to this document.
 The stored format is fixed. A daemon of any role configured with `segment_store_path` takes
 its inline intake through this store alone: every record is appended here and none is written
 to the database. Its `sequenceRead` method reads from this store. A daemon without the key takes
-intake through the database. A retried request is appended again.
+intake through the database. A repeated producer batch is answered as section 6 states; any other
+retried request is appended again.
 
 The database holds control state only, never records: source time profiles, which intake reads
 to assign each record's source time, and tail checkpoints. Intake reads a source's profile from a

@@ -292,6 +292,7 @@ fn bare_core(
         dir.to_path_buf(),
         &config,
         None,
+        None,
         clock,
         faulty_create(plan),
         wiring,
@@ -5302,5 +5303,31 @@ mod repeated_batch {
         let again = append(&fixture.store, sent(&["a"], (1, 1))).expect("accepted");
         assert!(seq(&again) > seq(&first));
         assert_eq!(fixture.stored(seq(&again)), ["a"]);
+    }
+
+    /// INVARIANT: after a restart, a batch of a segment whose sync failed is stored again when it is
+    /// sent again, because the failed segment is the highest one and its batch is not read back.
+    #[test]
+    fn a_batch_of_a_failed_segment_is_stored_again_after_a_restart() {
+        let fixture = Fixture::new(config());
+        let first = append(&fixture.store, sent(&["a"], (1, 1))).expect("accepted");
+        fixture
+            .plan
+            .faults(0)
+            .sync_data
+            .store(true, Ordering::SeqCst);
+        fixture.store.sync_now();
+        fixture.store.tick();
+        let Fixture { dir, store, .. } = fixture;
+        store.shutdown().expect("the store shuts down");
+        let store =
+            SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
+        let again = append(&store, sent(&["a"], (1, 1))).expect("accepted");
+        assert!(
+            seq(&again) > seq(&first),
+            "the failed segment is not read back"
+        );
+        assert_eq!(stored(dir.path(), seq(&again)), ["a"]);
+        store.shutdown().expect("the store shuts down");
     }
 }

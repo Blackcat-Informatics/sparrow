@@ -3718,6 +3718,9 @@ included. The guarantee has these limits:
 
 - Only the last batch of an instance is known. A producer that sends a new batch only after the
   answer to the one before, as a spooled producer does, repeats no other.
+- Another source is not compared: a batch whose source differs is answered with the first receipt
+  of the same range, and nothing is stored under the new source. The store keeps no source for a
+  batch it read back from a sidecar.
 - The store knows 4,096 instances. The one whose batch was accepted first gives way to a new one.
 - After a restart, the store knows the batches of its newest segment, from the
   [receipt sidecar](segment-store.md#21-receipt-sidecar). The sidecar does not hold the source.

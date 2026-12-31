@@ -636,6 +636,14 @@ impl Catalog {
         Arc::clone(&self.counts)
     }
 
+    /// Whether the closed segment `sequence` is recorded as durable. A segment the catalogue does
+    /// not list is not closed by a failed sync, so it counts as durable.
+    pub(super) fn is_durable(&self, sequence: SegmentSequence) -> bool {
+        self.entries
+            .get(&sequence)
+            .is_none_or(|entry| entry.durable)
+    }
+
     fn entry_mut(&mut self, sequence: SegmentSequence) -> Result<&mut Entry, Error> {
         self.entries.get_mut(&sequence).ok_or_else(|| {
             Error::new(

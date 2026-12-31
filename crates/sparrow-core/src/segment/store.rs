@@ -668,6 +668,10 @@ impl SegmentStore {
             None => None,
         };
         let mut catalog = Catalog::load(dir, &present)?;
+        // A highest segment whose sync failed keeps no repeat check: its batches are stored again.
+        let known = recovered
+            .filter(|(sequence, _)| catalog.is_durable(*sequence))
+            .map(|(sequence, (_, records))| (sequence, records));
         if let Some((sequence, (length, records))) = recovered {
             catalog.set_held(sequence, length, records)?;
         }
@@ -704,7 +708,8 @@ impl SegmentStore {
             Core::new(
                 writer_dir,
                 &config,
-                recovered.map(|(sequence, (_, records))| (sequence, records)),
+                highest,
+                known,
                 writer_clock,
                 create,
                 wiring,

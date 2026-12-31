@@ -170,11 +170,17 @@ pub(super) struct Core {
 }
 
 impl Core {
-    /// `recovered` is the highest segment found in `dir` and the records it holds.
+    /// `highest` is the highest segment found in `dir`. `known` is that segment with its records,
+    /// when its batches may be read back for the repeat check; a segment whose sync failed is not.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the core takes the recovered segment, its known batches and its wiring"
+    )]
     pub(super) fn new(
         dir: PathBuf,
         config: &StoreConfig,
-        recovered: Option<(SegmentSequence, u64)>,
+        highest: Option<SegmentSequence>,
+        known: Option<(SegmentSequence, u64)>,
         clock: Arc<dyn Clock>,
         create: Create,
         wiring: Wiring,
@@ -189,7 +195,7 @@ impl Core {
             held,
             tail,
         } = wiring;
-        let last_batches = recovered.map_or_else(LastBatches::default, |(sequence, records)| {
+        let last_batches = known.map_or_else(LastBatches::default, |(sequence, records)| {
             LastBatches::read_back(&dir, sequence, records)
         });
         Self {
@@ -206,7 +212,7 @@ impl Core {
             counts,
             held,
             tail,
-            highest: recovered.map(|(sequence, _)| sequence.get()),
+            highest: highest.map(SegmentSequence::get),
             open: None,
             byte_budget: config.byte_budget,
             floor,
