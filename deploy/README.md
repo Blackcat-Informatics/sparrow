@@ -347,7 +347,7 @@ sudo deploy/install.sh --archive /<archive-dir>
 the AppArmor local include `/etc/apparmor.d/local/sparrow`. The drop-in,
 `/etc/systemd/system/sparrow.service.d/archive.conf`, is rendered from
 `config/archive.conf.example` by `render_archive_dropin` in `lib.sh`, which replaces
-its `/<archive-dir>` placeholder with DIR. `tests/archive-dropin.sh` checks the rendering. It must be an absolute
+its `/<archive-dir>` placeholder with DIR. `tests/archive-dropin.sh` checks the rendering. DIR must be an absolute
 path inside the mounted share. An existing configuration must already name it.
 
 It creates the `sparrow` user and group, the `sparrow-query` group,

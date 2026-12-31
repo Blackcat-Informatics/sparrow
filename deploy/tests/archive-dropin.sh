@@ -23,6 +23,7 @@ grep -q 'ReadWritePaths\|RequiresMountsFor' "$out" || fail "no directive rendere
 # The template has one comment line naming the placeholder; the rendered file has no other change.
 want=$(sed 's|/<archive-dir>|'"$archive"'|g' "$DEPLOY_DIR/config/archive.conf.example")
 [[ $(cat "$out") == "$want" ]] || fail "output differs from the template with the directory substituted"
-grep -q 'install.sh' "$DEPLOY_DIR/install.sh" || fail "install.sh does not render the drop-in"
+render_archive_dropin '/mnt/a&b|c' "$work/special.conf"
+grep -qxF 'ReadWritePaths=-/mnt/a&b|c' "$work/special.conf" || fail "a directory with sed syntax is changed"
 grep -qF "render_archive_dropin \"\$ARCHIVE\" " "$DEPLOY_DIR/install.sh" || fail "install.sh does not call render_archive_dropin"
 printf 'archive-dropin: PASS\n'

@@ -635,5 +635,8 @@ ingest_socket_grants() {
 
 # Write the unit drop-in for archive directory $1 to file $2, from deploy/config/archive.conf.example.
 render_archive_dropin() {
-    sed "s|/<archive-dir>|$1|g" "$DEPLOY_DIR/config/archive.conf.example" >"$2"
+    # A backslash, an ampersand and the delimiter are text in the directory, not sed syntax.
+    local directory
+    directory=$(printf '%s' "$1" | sed 's/[\\&|]/\\&/g')
+    sed "s|/<archive-dir>|$directory|g" "$DEPLOY_DIR/config/archive.conf.example" >"$2"
 }
