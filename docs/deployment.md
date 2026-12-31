@@ -541,9 +541,11 @@ The output names the seconds compared, the counts of both sides and the lines th
 holds. For each producer process it gives the range of client sequence numbers read and how many
 are missing between.
 
-A producer sends a batch again when the answer to it is uncertain, and the store then holds the
-batch twice. An earlier `sparrow-client` also does this when its own disk takes longer than its
-`rpc_timeout_ms` to seal the batch. The command compares such an event once and states how many events
+A producer sends a batch again when the answer to it is uncertain. A segment store answers the
+repeat of a batch it holds as an acceptance, with the first receipt, and stores no second copy; the
+[interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76) list the cases in
+which a repeat is stored again. An earlier `sparrow-client` also sends a batch again when its own disk
+takes longer than its `rpc_timeout_ms` to seal the batch, and its repeat is stored under the same rules. The command compares such an event once and states how many events
 were stored again. A repeat has the producer process, the sequence number and the content of the first
 copy; it is not a difference.
 

@@ -51,7 +51,8 @@ allocation by reference to this document.
 The stored format is fixed. A daemon of any role configured with `segment_store_path` takes
 its inline intake through this store alone: every record is appended here and none is written
 to the database. Its `sequenceRead` method reads from this store. A daemon without the key takes
-intake through the database. A retried request is appended again.
+intake through the database. A repeated producer batch is answered as section 6 states; any other
+retried request is appended again.
 
 The database holds control state only, never records: source time profiles, which intake reads
 to assign each record's source time, and tail checkpoints. Intake reads a source's profile from a
@@ -310,6 +311,9 @@ request identifier, digest or producer attempt, and no index is kept.
   is not recorded.
 - **Attempt.** Only the producer-stream intake path supplies an attempt. Every other path
   records none, and a lookup by attempt never matches it.
+- **Known batches.** At open, the store reads the sidecar of the highest segment for the last
+  batch of each producer instance (section 6). It leaves out an entry whose ordinals pass the
+  records of the recovered segment, because a crash can cut records whose entry stays.
 - **Advisory.** The segment is complete without its sidecar. A flush writes the entries of a
   request before the receipt is returned and issues no sync for them. A sidecar that cannot
   be created or written is reported in a warning and the request is still accepted. After a
@@ -586,6 +590,13 @@ framing failure.
 - The thread takes the oldest queued requests as one flush, up to a bound of records
   and bytes. One request larger than the flush bound is a flush of its own. It appends
   the flush's batches in the requests' order and answers each request.
+- The thread keeps the source, range, digest and receipt of the last accepted batch of each
+  producer instance, for at most 4,096 instances. Before it appends a flush it takes out each request
+  that is one producer batch with the source and range of that batch. Equal bytes are answered with the
+  kept receipt, and other bytes with `CONFLICT`. A repeat in the same flush as its first attempt shares
+  the outcome of that attempt. When the close of a segment fails, the thread forgets the batches of
+  that segment. [Interfaces](interfaces.md#segment-receipt-read-back-and-context-schemas-75-and-76)
+  states the contract for a producer.
 - The writer thread stamps the whole flush with the clock's reading as its receipt
   time. A reading past the last receipt time of the format, 9999-12-31T23:59:59.999Z,
   fails the requests of that flush with `STORAGE_FAILURE`, with the message that the

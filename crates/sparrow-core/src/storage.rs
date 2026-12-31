@@ -2305,8 +2305,10 @@ impl Store {
     /// holds the records is written to the operating system; the sync thread makes it
     /// durable on its own interval, shared across requests. The artifact names the
     /// segment, the receipt time and the ordinals the records received; it has no
-    /// record identities because no record row exists. A retry appends the records again
-    /// (at-least-once), and the producer and receiver positions of the origin are not kept.
+    /// record identities because no record row exists. The last batch of a producer instance that is
+    /// sent again is answered with the receipt of its first acceptance and is not appended; any other
+    /// retry appends the records again (at-least-once). The receiver positions of the origin are not
+    /// kept.
     ///
     /// A tail batch is the one exception: its checkpoint is a single shared database row
     /// that the existing reader and replay check use, so the batch is appended first and
@@ -2316,7 +2318,8 @@ impl Store {
     ///
     /// # Errors
     /// `INVALID_ARGUMENT` for a tail batch that is not an exact complete prefix, `CONFLICT`
-    /// when the checkpoint refuses the batch, `RESOURCE_LIMIT` for a request over the
+    /// when the checkpoint refuses the batch or when the sequence range of the last batch of a
+    /// producer instance comes again with other bytes, `RESOURCE_LIMIT` for a request over the
     /// inline bound or a record over the record bound, a retryable `RESOURCE_LIMIT` when
     /// the segment store's queue stays full, and the segment store's other errors.
     fn ingest_segment(

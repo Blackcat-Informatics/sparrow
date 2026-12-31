@@ -5,6 +5,7 @@
 //! segment and answers each request.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::Write,
     ops::Range,
@@ -16,7 +17,8 @@ use std::{
 use super::{
     AppendReceipt, Clock, StoreConfig,
     catalog::{Catalog, Counts, Held, OpenHolding},
-    queue::{Control, Queue, Request, Wake},
+    queue::{Control, Queue, Reply, Request, Wake},
+    repeats::{BatchKey, LastBatches, Relation},
     seal::{finish, finish_panicked},
     stats::{ReceiptFailure, ReceiptFailureCause, RollCause, SharedStats},
     syncer::SyncCommand,
@@ -74,6 +76,29 @@ struct Appended {
     requests: usize,
     records: usize,
     bytes: usize,
+}
+
+/// A producer batch in the same flush as an earlier batch of its instance with the same source
+/// and sequence range. Its answer depends on what becomes of that batch.
+struct Follower {
+    /// The place of the earlier batch among the requests to append.
+    of: usize,
+    key: BatchKey,
+    relation: Relation,
+    reply: Sender<Reply>,
+}
+
+/// Answer the request at `place` among those to append, and the requests that follow it. An
+/// appender that gave up has no one to tell.
+fn answer(place: usize, reply: &Sender<Reply>, followers: &[Follower], outcome: &Reply) {
+    for follower in followers.iter().filter(|follower| follower.of == place) {
+        let own = match (outcome, follower.relation) {
+            (Ok(_), Relation::Conflict) => Err(follower.key.conflict()),
+            _ => outcome.clone(),
+        };
+        let _ = follower.reply.send(own);
+    }
+    let _ = reply.send(outcome.clone());
 }
 
 /// A segment the store could not use: the request fails as retryable pressure.
@@ -140,13 +165,22 @@ pub(super) struct Core {
     byte_budget: u64,
     /// Free space the store's filesystem keeps, checked before each flush.
     floor: SpaceFloor,
+    /// The last accepted batch of each producer instance.
+    last_batches: LastBatches,
 }
 
 impl Core {
+    /// `highest` is the highest segment found in `dir`. `known` is that segment with its records,
+    /// when its batches may be read back for the repeat check; a segment whose sync failed is not.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the core takes the recovered segment, its known batches and its wiring"
+    )]
     pub(super) fn new(
         dir: PathBuf,
         config: &StoreConfig,
         highest: Option<SegmentSequence>,
+        known: Option<(SegmentSequence, u64)>,
         clock: Arc<dyn Clock>,
         create: Create,
         wiring: Wiring,
@@ -161,6 +195,9 @@ impl Core {
             held,
             tail,
         } = wiring;
+        let last_batches = known.map_or_else(LastBatches::default, |(sequence, records)| {
+            LastBatches::read_back(&dir, sequence, records)
+        });
         Self {
             dir,
             segment_records: config.segment_records,
@@ -179,6 +216,7 @@ impl Core {
             open: None,
             byte_budget: config.byte_budget,
             floor,
+            last_batches,
         }
     }
 
@@ -284,9 +322,13 @@ impl Core {
 
     /// Close a rolled segment on this thread. The thread waits for the segment's
     /// fsync, which the roll time counts: a writer is closed on the thread that built
-    /// it.
+    /// it. A failed close can leave records that a crash loses, so a producer batch of
+    /// that segment is no longer known as accepted.
     fn hand_off(&mut self, writer: SegmentWriter, cause: RollCause) {
-        drop(self.close_now(writer, Some(cause)));
+        let sequence = writer.sequence();
+        if self.close_now(writer, Some(cause)).is_err() {
+            self.last_batches.forget(sequence);
+        }
     }
 
     /// Close `writer` on this thread and count what its close report says. A panic
@@ -334,7 +376,50 @@ impl Core {
         })
     }
 
-    /// Append one flush and answer its requests.
+    /// Answer each producer batch that repeats the last accepted batch of its instance, with that
+    /// batch's receipt or as a conflict, and return the requests to append. A batch with the
+    /// source and range of an earlier one among those follows it.
+    fn split_repeats(&self, requests: Vec<Request>) -> (Vec<Request>, Vec<Follower>) {
+        let mut fresh = Vec::with_capacity(requests.len());
+        let mut followers = Vec::new();
+        // The latest batch of each instance among `fresh`.
+        let mut latest: HashMap<_, (usize, BatchKey)> = HashMap::new();
+        for request in requests {
+            let Some(key) = BatchKey::of(&request) else {
+                fresh.push(request);
+                continue;
+            };
+            if let Some((of, earlier)) = latest.get(&key.instance()) {
+                let relation = key.relation_to(earlier);
+                if relation != Relation::Other {
+                    followers.push(Follower {
+                        of: *of,
+                        key,
+                        relation,
+                        reply: request.reply,
+                    });
+                    continue;
+                }
+            } else if let Some((relation, receipt)) = self.last_batches.find(&key) {
+                let answer = match relation {
+                    Relation::Other => None,
+                    Relation::Repeat => Some(Ok(receipt.clone())),
+                    Relation::Conflict => Some(Err(key.conflict())),
+                };
+                if let Some(answer) = answer {
+                    // An appender that gave up has no one to tell.
+                    let _ = request.reply.send(answer);
+                    continue;
+                }
+            }
+            latest.insert(key.instance(), (fresh.len(), key));
+            fresh.push(request);
+        }
+        (fresh, followers)
+    }
+
+    /// Append one flush and answer its requests. A repeated producer batch is answered and not
+    /// appended.
     pub(super) fn flush(&mut self, requests: Vec<Request>, now: u64) {
         // The clock is checked first: a receipt time past the format's limit is
         // never handed out, even by a request that holds no record.
@@ -351,6 +436,7 @@ impl Core {
             }
             return;
         }
+        let (requests, followers) = self.split_repeats(requests);
         if requests.iter().all(|request| request.records == 0) {
             // Nothing to store: the requests are answered without a segment, and the
             // ranges are empty at the ordinal the next record would take.
@@ -383,19 +469,22 @@ impl Core {
                 self.record_receipts(&requests, &placed, now);
                 self.publish(&requests, &placed, now);
                 let mut ranges = placed.ranges.into_iter();
-                for request in requests {
-                    let own = ranges.by_ref().take(request.batches.len()).collect();
-                    // An appender that gave up has no one to tell.
-                    let _ = request.reply.send(Ok(AppendReceipt {
+                for (place, request) in requests.into_iter().enumerate() {
+                    let receipt = AppendReceipt {
                         sequence: (request.records > 0).then_some(placed.sequence),
                         received_at_ms: now,
-                        ranges: own,
-                    }));
+                        ranges: ranges.by_ref().take(request.batches.len()).collect(),
+                    };
+                    if let Some(key) = BatchKey::of(&request) {
+                        self.last_batches.keep(key, receipt.clone());
+                    }
+                    answer(place, &request.reply, &followers, &Ok(receipt));
                 }
             }
             Err(error) => {
-                for request in requests {
-                    let _ = request.reply.send(Err(error.clone()));
+                let refused = Err(error);
+                for (place, request) in requests.iter().enumerate() {
+                    answer(place, &request.reply, &followers, &refused);
                 }
             }
         }
