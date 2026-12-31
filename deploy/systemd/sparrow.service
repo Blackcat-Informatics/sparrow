@@ -68,6 +68,11 @@ NotifyAccess=main
 MemoryLow=1G
 MemoryHigh=2G
 MemoryMax=4G
+# glibc keeps the memory that a retention account frees, so the resident figure stayed near 2 GB
+# after the account. On a scratch store, with these two settings it returned to its level before
+# the account, 685 MiB against 688 MiB; the peak during the account is unchanged. glibc reads these
+# variables only when the process starts, so a change needs a restart.
+Environment=MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072
 CPUQuota=100%
 # Sparrow yields disk to the host's other services (default weight 100).
 IOWeight=20
