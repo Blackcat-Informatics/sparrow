@@ -175,7 +175,7 @@ swap_link() {
 }
 
 # Respect a start limit set by the installed unit or a local override.
-# Diagnose repeated failures before the operator resets it (RECOVERY.md, "Unit start-limit hit").
+# Diagnose repeated failures before the unit start limit is reset (RECOVERY.md, "Unit start-limit hit").
 refuse_start_limit() {
     [[ $("${SYSTEMCTL[@]}" show -p Result --value "$SPARROW_UNIT") != start-limit-hit ]] \
         || die "$SPARROW_UNIT hit its start limit; diagnose it (RECOVERY.md, \"Unit start-limit hit\"), \
