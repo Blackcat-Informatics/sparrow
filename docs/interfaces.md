@@ -6759,11 +6759,14 @@ The message names the segment store, the segments it holds and the limit.
 The daemon reads each closed segment once after a start and keeps its sums in memory. A
 `sources` listing keeps and uses the same sums, so one read serves both. No segment is
 read for an account before the first request for one. That request starts the read on a
-thread of its own, and later requests share it. While it runs, an account is refused with
-a retryable `RESOURCE_LIMIT` whose message says that the account is not yet built and how
-many closed segments are read. The read goes on without a caller, and a later request
-answers. Once it is complete, an account reads only the open segment and any segment that
-closed since.
+thread of its own, and later requests share it. The daemon waits up to 5 seconds for the
+read, outside the reader permit, and asks again. An account that is still not built is
+refused with a retryable `RESOURCE_LIMIT` whose message says that the account is not yet
+built and how many closed segments are read. The read goes on without a caller, and the
+progress is kept, so a later request answers. A segment that closes after the account is
+built starts the same read for that segment alone, so the next account can be refused
+the same way until it is read. Once a read is complete, an account reads only the open
+segment and any segment that closed since.
 
 A segment that is damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`, and
 so does a catalogued segment that is not local when no archive can be read to confirm

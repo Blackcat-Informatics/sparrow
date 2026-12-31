@@ -2186,7 +2186,8 @@ impl Store {
     }
 
     /// Cancel the listing builds and the read for a retention account, and wait until their
-    /// threads have released their handles on this store. A build that reads segments ends after the segment it is reading. Call once
+    /// threads have released their handles on this store. A build that reads segments ends after
+    /// the segment it is reading. Call once
     /// admission is closed: until then a new listing can start another build. A store whose
     /// segment store must close at its own drop needs this first, because each build holds a
     /// handle of its own.

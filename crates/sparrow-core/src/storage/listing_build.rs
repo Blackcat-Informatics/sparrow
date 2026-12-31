@@ -228,6 +228,7 @@ pub struct ListingWait(Waiting);
 enum Waiting {
     Sources(Waiter<super::source_read::Captured>),
     Artifacts(Waiter<super::artifact_read::Owed>),
+    Account(Waiter<()>),
 }
 
 impl ListingWait {
@@ -238,6 +239,7 @@ impl ListingWait {
         match &self.0 {
             Waiting::Sources(build) => build.finished(),
             Waiting::Artifacts(build) => build.finished(),
+            Waiting::Account(build) => build.finished(),
         }
     }
 }
@@ -279,6 +281,20 @@ impl super::Store {
             None
         };
         Ok(waiting.map(ListingWait))
+    }
+
+    /// The wait for the retention account's read of the closed segments, when one is registered.
+    /// `None` when no account is waiting for a read.
+    ///
+    /// # Errors
+    /// Fails with `STORAGE_FAILURE` when a build registry is poisoned.
+    pub fn account_wait(&self, now: u64) -> Result<Option<ListingWait>, Error> {
+        let mut builds = self.account_builds()?;
+        let Some(id) = builds.shared(now) else {
+            return Ok(None);
+        };
+        let (_, build) = builds.poll(&id, now)?;
+        Ok(Some(ListingWait(Waiting::Account(build))))
     }
 }
 

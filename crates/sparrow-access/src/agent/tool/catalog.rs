@@ -20,7 +20,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "retention_metrics",
-        "Read a complete admitted logical raw-payload account: oldest retained receipt, effective window, unique live/pin-held/retirable/private-owner bytes. Without a segment store the counts share one catalog instant. With a segment store, intake continues during the read: the segment records on the store's own disk are counted as they are read, not at one instant, and as_of covers the newest one counted. The first account after a daemon start is refused with a retryable RESOURCE_LIMIT that says it is not yet built, until the closed segments are read; call again. No maintenance, pin renewal or physical reclamation is performed or certified. Admission and integrity failures return no partial account.",
+        "Read a complete admitted logical raw-payload account: oldest retained receipt, effective window, unique live/pin-held/retirable/private-owner bytes. Without a segment store the counts share one catalog instant. With a segment store, intake continues during the read: the segment records on the store's own disk are counted as they are read, not at one instant, and as_of covers the newest one counted. An account waits up to 5 seconds for the closed segments that are not yet read, and is refused with a retryable RESOURCE_LIMIT that says it is not yet built when they are not read in that time; call again. This happens after a daemon start and after a segment closes. No maintenance, pin renewal or physical reclamation is performed or certified. Admission and integrity failures return no partial account.",
     ),
     (
         "ingest_get",

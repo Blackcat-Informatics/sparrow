@@ -956,7 +956,13 @@ impl Rpc {
     /// Wait for the listing build that `cursor` names, if it names one, for at most 5 seconds. The
     /// wait takes no reader slot and no permit.
     async fn listing_wait(&self, cursor: &str) -> Result<(), Error> {
-        let Some(build) = self.store.listing_wait(cursor, now()?)? else {
+        let build = self.store.listing_wait(cursor, now()?)?;
+        self.wait_for_build(build).await
+    }
+
+    /// Wait, without a permit, for a build that `build` names, for at most 5 seconds.
+    async fn wait_for_build(&self, build: Option<sparrow_core::ListingWait>) -> Result<(), Error> {
+        let Some(build) = build else {
             return Ok(());
         };
         let cancellation = self.connection.child();
@@ -971,6 +977,31 @@ impl Rpc {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         Ok(())
+    }
+
+    /// Run the retention account. When it is refused as not yet built, its read is waited for outside
+    /// the reader permit, then the account is asked again once. A refusal that is still not built is
+    /// returned, and its progress is kept for the next call.
+    async fn retention_read(
+        &self,
+        limits: sparrow_core::RetentionReadLimits,
+    ) -> Result<sparrow_core::RetentionMetrics, Error> {
+        let account = move |store: sparrow_core::Store,
+                            now: u64,
+                            cancellation: sparrow_core::QueryCancellation| {
+            store.retention_metrics_cancellable(now, limits, &cancellation)
+        };
+        match self.read_work(account).await {
+            Err(error) if error.code == "RESOURCE_LIMIT" => {
+                let build = self.store.account_wait(now()?)?;
+                if build.is_none() {
+                    return Err(error);
+                }
+                self.wait_for_build(build).await?;
+                self.read_work(account).await
+            }
+            other => other,
+        }
     }
 
     /// Run a listing that a build can serve, given the cursor to read from. A listing that starts a
@@ -2926,12 +2957,7 @@ impl wire::sparrow::Server for Rpc {
             catalog_bytes: query.get_catalog_bytes() as usize,
             payload_bytes: u64::from(query.get_payload_bytes()),
         };
-        match self
-            .read_work(move |store, now, cancellation| {
-                store.retention_metrics_cancellable(now, limits, &cancellation)
-            })
-            .await
-        {
+        match self.retention_read(limits).await {
             Err(error) => failure(results.get().init_result(), &error),
             Ok(value) => {
                 let mut out = results.get().init_result().init_ok();
