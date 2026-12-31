@@ -6,8 +6,8 @@
 # to the previous one. deploy/restart.sh switches only the daemon, so the forwarder keeps its image
 # until this script moves it. The unit is stopped, the links are switched and the unit is started,
 # also when it was stopped or failing before. The forwarder's cursor and spool are not written here.
-# The new image must stay up on one process, log its counts with nothing held, and keep its cursor at
-# or after the position it had. Otherwise the old image is started again. Exit 0: the requested image
+# The new image must stay up on one process, deliver entries between two reports of its counts, and keep
+# its cursor at or after the position it had. Otherwise the old image is started again. Exit 0: the requested image
 # runs. 3: the switch failed and the old image runs again. 1: refused before the stop, or the last line
 # states what is left and names the recovery step (RECOVERY.md, "Forwarder image").
 set -euo pipefail
@@ -30,10 +30,8 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
 JOURNAL_UNIT=${SPARROW_JOURNAL_UNIT:-sparrow-journal@system.service}
 JOURNAL_CONFIG=${SPARROW_JOURNAL_CONFIG:-/etc/sparrow/journal.toml}
-# The least time a started forwarder must stay up, over the unit's RestartSec, and the longest wait for
-# the counts it logs once a minute.
-JOURNAL_STABLE=${SPARROW_JOURNAL_STABLE:-15}
-JOURNAL_SECONDS=${SPARROW_JOURNAL_SECONDS:-90}
+# The longest wait for a stop, and for the second report of the counts, a minute after the start.
+JOURNAL_SECONDS=${SPARROW_JOURNAL_SECONDS:-120}
 JOURNAL_LINK=$LIBEXEC/sparrow-journal
 JOURNAL_PREVIOUS=$LIBEXEC/sparrow-journal.previous
 
@@ -80,28 +78,41 @@ stop_unit() {
     done
 }
 
-# Start the forwarder and check it. On failure `why` states what was wrong.
+# One number of a counts line.
+count_field() {
+    sed -n "s/.*\"$1\":\([0-9][0-9]*\).*/\1/p" <<<"$2"
+}
+
+# Start the forwarder and check it. On failure `why` states what was wrong. The forwarder logs its counts
+# as it starts, before it has sent anything, and then once a minute: only a later report shows whether
+# the daemon takes its entries. The lines are selected by process, so an earlier one's do not count.
 bring_up() {
-    local started pid restarts line='' after
+    local started pid from counts='' first last after
     "${SYSTEMCTL[@]}" reset-failed "$JOURNAL_UNIT" || true
     started=$(date +%s)
     "${SYSTEMCTL[@]}" start "$JOURNAL_UNIT" || { why="the unit did not start"; return 1; }
     pid=$(property MainPID)
-    restarts=$(property NRestarts)
-    local from=$SECONDS
+    from=$SECONDS
     while :; do
-        [[ $(property ActiveState) == active && $(property MainPID) == "$pid" && $(property NRestarts) == "$restarts" ]] \
+        [[ $(property ActiveState) == active && $(property MainPID) == "$pid" ]] \
             || { why="the forwarder did not stay up"; return 1; }
-        line=$(journalctl -u "$JOURNAL_UNIT" --since "@$started" -o cat --no-pager | grep '"instance":' | tail -n 1) || line=''
-        [[ -z $line ]] || ((SECONDS - from < JOURNAL_STABLE)) || break
-        ((SECONDS - from < JOURNAL_SECONDS)) || { why="the forwarder logged no counts in $JOURNAL_SECONDS s"; return 1; }
+        counts=$(journalctl "_PID=$pid" --since "@$started" -o cat --no-pager | grep '"held":') || counts=''
+        [[ $counts != *$'\n'* ]] || break
+        ((SECONDS - from < JOURNAL_SECONDS)) \
+            || { why="the forwarder did not log its counts twice in $JOURNAL_SECONDS s"; return 1; }
         sleep 1 || true
     done
-    note "forwarder counts: $line"
-    [[ $line == *'"held":null'* ]] || { why="the forwarder is holding its events"; return 1; }
-    [[ -n $cursor_before ]] || return 0
+    first=$(head -n 1 <<<"$counts")
+    last=$(tail -n 1 <<<"$counts")
+    note "forwarder counts: $last"
+    [[ $last == *'"held":null'* ]] || { why="the forwarder is holding its events"; return 1; }
+    [[ $(count_field spool_bytes "$last") == 0 ]] \
+        || (($(count_field confirmed "$last") > $(count_field confirmed "$first"))) \
+        || { why="the daemon confirmed no entry between two reports"; return 1; }
+    [[ -e $cursor || -n $cursor_before ]] || return 0
     after=$(cat -- "$cursor") || { why="the cursor is gone"; return 1; }
-    not_behind "$cursor_before" "$after" || { why="the cursor is behind the position it had"; return 1; }
+    [[ -z $cursor_before ]] || not_behind "$cursor_before" "$after" \
+        || { why="the cursor is behind the position it had"; return 1; }
     note "last forwarded entry: $(journalctl --cursor="$after" -n 1 -o short-iso --no-pager | tail -n 1)" || true
 }
 
@@ -165,7 +176,7 @@ new=${image##*/}
 old=$(readlink -- "$JOURNAL_LINK" || true)
 old_previous=$(readlink -- "$JOURNAL_PREVIOUS" || true)
 [[ -n $old ]] || die "no forwarder image is linked at $JOURNAL_LINK; install the forwarder first"
-[[ $old != "$new" ]] || die "$JOURNAL_UNIT already runs $new"
+[[ $old != "$new" ]] || die "$JOURNAL_UNIT is on $new already and is $(property ActiveState)"
 cursor_before=''
 [[ ! -e $cursor ]] || cursor_before=$(cat -- "$cursor") || die "cannot read $cursor"
 if [[ $MODE != rollback ]]; then

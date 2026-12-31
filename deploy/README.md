@@ -51,7 +51,7 @@ logs its counts: `confirmed` rises and `held` is null while it delivers. To stop
 `/var/lib/sparrow-journal`, so a later start resumes where it stopped. The daemon needs no restart
 in either direction.
 
-The forwarder keeps its image when the daemon switches. `deploy/journal-switch.sh --rev REV` moves it to a
+The forwarder keeps its image when the daemon switches. `sudo deploy/journal-switch.sh --rev REV` moves it to a
 kept image and keeps the old one as the rollback; `--rollback` moves it back. Its cursor and spool are kept.
 See RECOVERY.md, "Forwarder image". `tests/journal-switch.sh` checks the script with stub images.
 
