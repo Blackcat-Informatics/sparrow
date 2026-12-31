@@ -2216,8 +2216,10 @@ check. A build whose cursor has already been returned keeps its lease when
 cancellation interrupts its poll. The next read-lease purge drops an abandoned
 build after expiry, cancels its thread and releases its snapshot. While a build of a
 listing is live, a call with no cursor for the same selector is refused with
-`RESOURCE_LIMIT` and starts no second build; the caller retries once it completes or
-its lease ends. Builds of different selectors do not block each other, and at most
+`RESOURCE_LIMIT` whose message says a listing of the selector is already building, and
+it starts no second build. The caller holds no cursor for that build: it retries the call
+without a cursor once the running listing completes or its lease ends. The refusal for the
+cap of eight live builds names the cap instead. Builds of different selectors do not block each other, and at most
 eight builds are live at once.
 The store retires a finished build once it publishes the resulting page in the
 read registry. A page with `build` has
