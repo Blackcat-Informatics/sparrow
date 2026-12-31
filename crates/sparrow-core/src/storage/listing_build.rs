@@ -231,18 +231,19 @@ enum Waiting {
 }
 
 impl ListingWait {
-    /// Block until the build has finished, at most 5 seconds. The next call that follows the
-    /// build's cursor takes the result, or finds the build unfinished.
-    ///
-    /// # Errors
-    /// Fails when `cancellation` is cancelled, which is noticed within one second.
-    pub fn wait(&self, cancellation: &QueryCancellation) -> Result<(), Error> {
+    /// Whether the build has finished, without waiting. A caller that waits in its own runtime polls
+    /// this, so that it holds no thread while it waits.
+    #[must_use]
+    pub fn finished(&self) -> bool {
         match &self.0 {
-            Waiting::Sources(build) => build.wait(BUILD_WAIT, cancellation).map(drop),
-            Waiting::Artifacts(build) => build.wait(BUILD_WAIT, cancellation).map(drop),
+            Waiting::Sources(build) => build.finished(),
+            Waiting::Artifacts(build) => build.finished(),
         }
     }
 }
+
+/// How long a caller that waits for a listing build waits in all, the same as a call of its own.
+pub const LISTING_BUILD_WAIT: Duration = BUILD_WAIT;
 
 impl super::Store {
     /// Set how long a listing call itself waits for its build, 5 seconds unless set. A caller that
@@ -281,6 +282,11 @@ impl super::Store {
 }
 
 impl<T> Waiter<T> {
+    /// Whether the build has a result, without waiting.
+    fn finished(&self) -> bool {
+        !matches!(&*lock(&self.0.state), State::Running)
+    }
+
     pub(super) fn progress(&self) -> BuildProgress {
         self.0.progress()
     }

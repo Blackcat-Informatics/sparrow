@@ -961,9 +961,16 @@ impl Rpc {
         };
         let cancellation = self.connection.child();
         let _caller = CancelQuery(cancellation.clone());
-        tokio::task::spawn_blocking(move || build.wait(&cancellation))
-            .await
-            .map_err(|e| Error::new("STORAGE_FAILURE", format!("listing wait failed: {e}")))?
+        // Polled in the runtime, so a waiting call holds no blocking thread, and no permit.
+        let deadline = tokio::time::Instant::now() + sparrow_core::LISTING_BUILD_WAIT;
+        while !build.finished() {
+            cancellation.checkpoint()?;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        Ok(())
     }
 
     /// Run a listing that a build can serve, given the cursor to read from. A listing that starts a
@@ -999,6 +1006,7 @@ impl Rpc {
             return Ok(started);
         };
         self.listing_wait(&build).await?;
+        let build_id = build.clone();
         let followed = self
             .query_work(cursor, move |store, now, cancellation| {
                 operation(&store, now, Some(build), &cancellation)
@@ -1011,8 +1019,15 @@ impl Rpc {
                 started.delivered = true;
                 Ok(reply)
             }
-            // No reader slot is free now. The caller can follow the build that this call started.
-            Err(error) if error.code == "RESOURCE_LIMIT" => Ok(started),
+            // A build that is still registered can be followed. A refusal of this call for want of
+            // a reader slot leaves it registered; a build's own failure retired it, and that
+            // failure is the answer.
+            Err(error)
+                if error.code == "RESOURCE_LIMIT"
+                    && self.store.listing_wait(&build_id, now()?)?.is_some() =>
+            {
+                Ok(started)
+            }
             Err(error) => Err(error),
         }
     }
@@ -5543,6 +5558,46 @@ mod tests {
         let error = error.unwrap();
         assert_eq!(error.get_code().unwrap().to_str().unwrap(), "SHUTTING_DOWN");
         assert!(error.get_retryable());
+    }
+
+    /// INVARIANT (#956): a listing whose build is refused reports the refusal to its caller, not a
+    /// page with a cursor that the refusal retired, and the wait for the build holds no permit.
+    #[tokio::test]
+    async fn a_listing_build_refusal_reaches_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("store");
+        let (config, _segments) = sparrow_test_support::write_segment_server_config(
+            dir.path(),
+            &data,
+            &data.join("rpc.sock"),
+        );
+        let store = crate::ServerConfig::read(&config)
+            .unwrap()
+            .open_store()
+            .unwrap();
+        let operations = Arc::new(Semaphore::new(4));
+        let rpc = Arc::new(Rpc::new(store, operations.clone(), 100));
+        rpc.work(|store, now| {
+            store.ingest("one", "app", "log", b"a\n", now)?;
+            store.ingest("two", "other", "log", b"b\n", now)
+        })
+        .await
+        .unwrap();
+        let outcome = rpc
+            .listing_work(None, |store, now, cursor, cancellation| {
+                let query = sparrow_core::SourceRead {
+                    cursor,
+                    page_size: 10,
+                    // Two sources need two entries, so a budget of one refuses the capture.
+                    scan_budget: 1,
+                    ..Default::default()
+                };
+                store.source_read_with_syslog_cancellable(&query, now, &[], &[], cancellation)
+            })
+            .await;
+        let error = outcome.err().expect("the refusal of the build");
+        assert_eq!(error.code, "RESOURCE_LIMIT");
+        assert_eq!(operations.available_permits(), 4, "no permit is held");
     }
 
     /// An RPC over a fresh store whose operation budget is `slots` permits.

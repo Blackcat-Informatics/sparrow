@@ -88,7 +88,7 @@ pub use storage::ingest_status::{
 };
 pub use storage::instance_role::{InstanceRole, stamp};
 pub use storage::intake::{INGEST_SOCKET, Intake, PeerCredential};
-pub use storage::listing_build::{BuildProgress, ListingWait};
+pub use storage::listing_build::{BuildProgress, LISTING_BUILD_WAIT, ListingWait};
 pub use storage::log_time::LogTimeCapture;
 pub use storage::migration::{Migration, MigrationPage, MigrationStatus};
 pub use storage::open_files::OpenFiles;
