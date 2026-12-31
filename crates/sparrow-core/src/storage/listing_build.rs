@@ -434,6 +434,13 @@ impl<C, T: Send + 'static> Builds<C, T> {
         Ok((id, Waiter(shared)))
     }
 
+    /// Whether a build whose lease has not ended has a context `matches` accepts. Ended builds
+    /// are dropped first, so they do not count.
+    pub(super) fn live_with(&mut self, now: u64, matches: impl Fn(&C) -> bool) -> bool {
+        self.purge(now);
+        self.builds.values().any(|build| matches(&build.context))
+    }
+
     /// The build a cursor names, its lease renewed from `now`, and a waiter for it.
     pub(super) fn poll(&mut self, id: &str, now: u64) -> Result<(&C, Waiter<T>), Error> {
         self.purge(now);
@@ -496,4 +503,22 @@ pub(super) fn is_build(cursor: &super::catalog_lease::Cursor<'_>, kind: &str) ->
         .id()
         .strip_prefix(kind)
         .is_some_and(|rest| rest.starts_with(':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000;
+
+    #[test]
+    fn a_live_listing_blocks_a_second_start_of_its_own_context_only_while_its_lease_runs() {
+        let mut builds: Builds<u8, u8> = Builds::default();
+        builds
+            .start("source-build", 1, NOW, |_| Ok(7))
+            .expect("start");
+        assert!(builds.live_with(NOW + 1, |context| *context == 1));
+        assert!(!builds.live_with(NOW + 1, |context| *context == 2));
+        assert!(!builds.live_with(NOW + LEASE_MS + 1, |context| *context == 1));
+    }
 }
