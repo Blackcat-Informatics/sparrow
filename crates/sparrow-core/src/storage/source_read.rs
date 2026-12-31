@@ -387,17 +387,22 @@ impl Store {
             let (query, configured, intakes) =
                 (query.clone(), configured.to_vec(), intakes.to_vec());
             let mut builds = self.source_builds()?;
+            // A running build of the same listing serves this call too: concurrent callers read
+            // the segments once, and the cap of live builds counts listings, not callers.
             let context = (query.selector.clone(), query.page_size, query.scan_budget);
-            let (id, waiter) = builds.start(BUILD, context, now, move |worker| {
-                store.source_capture(
-                    &query,
-                    now,
-                    (&configured, &intakes),
-                    &worker.cancellation(),
-                    CAPTURE_BYTES,
-                    Some(worker),
-                )
-            })?;
+            let (id, waiter) = match builds.join(&context, now) {
+                Some(joined) => joined,
+                None => builds.start(BUILD, context, now, move |worker| {
+                    store.source_capture(
+                        &query,
+                        now,
+                        (&configured, &intakes),
+                        &worker.cancellation(),
+                        CAPTURE_BYTES,
+                        Some(worker),
+                    )
+                })?,
+            };
             (id, waiter, builds.wait())
         };
         let page = self.source_build_page(&id, &waiter, wait, now, cancellation);

@@ -434,6 +434,28 @@ impl<C, T: Send + 'static> Builds<C, T> {
         Ok((id, Waiter(shared)))
     }
 
+    /// The live build registered with the same `context`, its lease renewed from `now`, and a
+    /// waiter for it. A build is joined only while its lease runs; `None` means the caller must
+    /// start one.
+    pub(super) fn join(&mut self, context: &C, now: u64) -> Option<(String, Waiter<T>)>
+    where
+        C: PartialEq,
+    {
+        self.purge(now);
+        let id = self
+            .builds
+            .iter()
+            .find(|(_, build)| build.context == *context)
+            .map(|(id, _)| id.clone())?;
+        let (_, waiter) = self.poll(&id, now).ok()?;
+        Some((id, waiter))
+    }
+
+    /// How many builds the registry holds, live or not yet purged.
+    pub(super) fn retained(&self) -> usize {
+        self.builds.len()
+    }
+
     /// The build a cursor names, its lease renewed from `now`, and a waiter for it.
     pub(super) fn poll(&mut self, id: &str, now: u64) -> Result<(&C, Waiter<T>), Error> {
         self.purge(now);
@@ -496,4 +518,31 @@ pub(super) fn is_build(cursor: &super::catalog_lease::Cursor<'_>, kind: &str) ->
         .id()
         .strip_prefix(kind)
         .is_some_and(|rest| rest.starts_with(':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000;
+
+    #[test]
+    fn a_running_listing_is_joined_only_by_its_own_context_and_only_while_its_lease_runs() {
+        let mut builds: Builds<u8, u8> = Builds::default();
+        let (id, _) = builds
+            .start("source-build", 1, NOW, |_| Ok(7))
+            .expect("start");
+        let (joined, _) = builds
+            .join(&1, NOW + 1)
+            .expect("the same listing joins its build");
+        assert_eq!(joined, id);
+        assert!(
+            builds.join(&2, NOW + 1).is_none(),
+            "another listing starts its own build"
+        );
+        assert!(
+            builds.join(&1, NOW + LEASE_MS + 1).is_none(),
+            "a build whose lease ended is not joined"
+        );
+    }
 }
