@@ -9,6 +9,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- A `sources` listing of a segment store keeps the counts of each closed segment after its first read. A
+  listing whose cursor was not followed in time no longer loses its work, and a listing after the first
+  one reads only the open segment and the segments that closed since. The wait for a listing holds no
+  reader slot and no operation permit, and no longer logs `operation permit held past 1 s`.
 - A tail watch no longer stores the lines of a file twice when it looks at the file during an append. An
   append shows its new modification time before its new length, and the watch took that for an edit in
   place: it recorded `read_gap` and read the file again from offset 0. A change at an unchanged length

@@ -372,6 +372,15 @@ pub(crate) struct SourceCounts {
     pub(crate) bytes: u64,
 }
 
+/// What a closed segment holds of each source, kept from its first whole read. A closed segment does
+/// not change, so a later count takes this and does not read the file again.
+#[derive(Debug)]
+struct ClosedCounts {
+    /// The file length that was read.
+    length: u64,
+    sources: BTreeMap<String, SourceCounts>,
+}
+
 /// The records of one source in a receipt interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SourceSpan {
@@ -498,6 +507,8 @@ pub struct SegmentStore {
     held: Arc<catalog::Held>,
     /// Held by the one [`SegmentStore::count_sources`] that reads the segments.
     counting: Mutex<()>,
+    /// The counts of the closed segments that a count has read whole and undamaged.
+    counted: Mutex<BTreeMap<SegmentSequence, Arc<ClosedCounts>>>,
     /// The rows of the segments read last.
     opened: Opened,
     /// The archive that holds the segments retention deleted.
@@ -693,6 +704,7 @@ impl SegmentStore {
             recovered: recovered.map(|(sequence, (_, records))| (sequence, Ordinal::new(records))),
             held,
             counting: Mutex::new(()),
+            counted: Mutex::default(),
             opened: Opened::default(),
             archived: archived::Archived::default(),
             rollset: rollset::RollSet::default(),
@@ -1659,12 +1671,16 @@ impl SegmentStore {
 
     /// The records of each source, in source order, over the complete pages of every segment.
     /// `source` selects one source when it is given, and `checkpoint` runs before each page.
-    /// No index of sources is consulted: the rows of every segment are read, from memory where
-    /// they are kept, and the pages of the selected sources
-    /// are decoded one at a time. One count reads at a time and the others wait, so that
-    /// concurrent counts hold one segment file in memory between them; `checkpoint` also runs
-    /// while a count waits. The segments that were not read in full come with the counts, in sequence
-    /// order, among them each one that the state file lists and that is in neither place.
+    ///
+    /// The first count reads every segment and decodes its pages one at a time. The counts of each
+    /// closed segment that is read whole and undamaged are kept at once, so a later count, also one
+    /// after a count that was stopped, reads only the other segments and the open one. A segment
+    /// that is damaged after its counts were kept is therefore not named here.
+    ///
+    /// One count reads at a time and the others wait, so that concurrent counts hold one segment
+    /// file in memory between them; `checkpoint` also runs while a count waits. The segments that
+    /// were not read in full come with the counts, in sequence order, among them each one that the
+    /// state file lists and that is in neither place.
     ///
     /// # Errors
     /// Fails with `RESOURCE_LIMIT` when more than `limit` sources are held, with the error of
@@ -1676,41 +1692,109 @@ impl SegmentStore {
         mut checkpoint: impl FnMut() -> Result<(), Error>,
     ) -> Result<(BTreeMap<String, SourceCounts>, Vec<DamagedSegment>), Error> {
         let _reading = self.counting_turn(&mut checkpoint)?;
-        let mut sources = BTreeMap::<String, SourceCounts>::new();
-        let mut stopped = Ok(());
-        let selects = |held: &str| source.is_none_or(|source| source == held);
         let local = &ArchiveAccess::NotConfigured;
+        // Taken before the lengths, so the length of each of these is its last one.
         let closed = self.closed(&(0..u64::MAX));
-        let scanned = self.scan_pages(
-            None,
-            Window::default(),
-            local,
-            selects,
-            checkpoint,
-            |_, page| {
-                let held = page.source.as_str();
+        let Selection { segments, .. } =
+            self.selected(None, Window::default(), local, &mut checkpoint)?;
+        self.counted().retain(|sequence, _| {
+            segments
+                .binary_search_by_key(sequence, |listed| listed.sequence)
+                .is_ok()
+        });
+        let mut sources = BTreeMap::<String, SourceCounts>::new();
+        let mut damaged = Vec::new();
+        for listed in segments {
+            checkpoint()?;
+            let kept = self.counted().get(&listed.sequence).cloned();
+            let counts = match kept {
+                Some(kept) if Some(kept.length) == listed.length => kept,
+                _ => {
+                    let (counts, fault) = self.count_segment(listed, &mut checkpoint)?;
+                    let whole = fault.is_none() && closed.binary_search(&listed.sequence).is_ok();
+                    damaged.extend(fault.map(|fault| listed.damaged(fault)));
+                    let counts = Arc::new(counts);
+                    if whole && counts.sources.len() <= limit {
+                        self.counted().insert(listed.sequence, Arc::clone(&counts));
+                    }
+                    counts
+                }
+            };
+            for (held, counts) in &counts.sources {
+                if source.is_some_and(|source| source != held) {
+                    continue;
+                }
                 if !sources.contains_key(held) {
                     if sources.len() == limit {
-                        stopped = Err(Error::new(
+                        return Err(Error::new(
                             "RESOURCE_LIMIT",
                             format!("the segment store holds more than {limit} sources"),
                         ));
-                        return ControlFlow::Break(());
                     }
+                    sources.insert(held.clone(), SourceCounts::default());
+                }
+                if let Some(total) = sources.get_mut(held) {
+                    total.records += counts.records;
+                    total.bytes += counts.bytes;
+                }
+            }
+        }
+        damaged.extend(self.lost(closed).into_iter().filter_map(Result::ok));
+        damaged.sort_unstable_by_key(|segment| segment.sequence);
+        Ok((sources, damaged))
+    }
+
+    fn counted(&self) -> MutexGuard<'_, BTreeMap<SegmentSequence, Arc<ClosedCounts>>> {
+        self.counted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read the local segment `listed` and count its sources, with what is wrong with it. A segment
+    /// that retention deleted holds nothing.
+    ///
+    /// # Errors
+    /// Fails with the error of `checkpoint`, which runs before each page.
+    fn count_segment(
+        &self,
+        listed: Listed,
+        checkpoint: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<(ClosedCounts, Option<SegmentFault>), Error> {
+        let sequence = listed.sequence;
+        let mut sources = BTreeMap::<String, SourceCounts>::new();
+        // A count reads every segment, and would only displace the rows that the next answer of a
+        // search needs, so the rows are not kept.
+        let local = &ArchiveAccess::NotConfigured;
+        let read = self.read_listed(listed, false, local, |envelopes, page_of| {
+            let mut broken = None;
+            for (number, envelope) in (0_u64..).zip(envelopes) {
+                checkpoint()?;
+                // The other pages of the segment are still counted.
+                let page = match page_of(number, envelope.clone()) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        broken.get_or_insert_with(|| unparsed(sequence, &error).message);
+                        continue;
+                    }
+                };
+                let held = page.source.as_str();
+                if !sources.contains_key(held) {
                     sources.insert(held.to_owned(), SourceCounts::default());
                 }
                 if let Some(counts) = sources.get_mut(held) {
                     counts.records += page.record_count();
                     counts.bytes += page.bytes().len() as u64;
                 }
-                ControlFlow::Continue(())
-            },
-        )?;
-        stopped?;
-        let mut damaged = scanned.damaged;
-        damaged.extend(self.lost(closed).into_iter().filter_map(Result::ok));
-        damaged.sort_unstable_by_key(|segment| segment.sequence);
-        Ok((sources, damaged))
+            }
+            Ok::<_, Error>(broken)
+        })?;
+        let fault = match read {
+            SegmentAnswer::Held(broken, short) => broken?
+                .map(SegmentFault::Failed)
+                .or(short.map(SegmentFault::Short)),
+            SegmentAnswer::Gone => None,
+            SegmentAnswer::Failed(reason) => Some(SegmentFault::Failed(reason)),
+        };
+        let length = listed.length.unwrap_or_default();
+        Ok((ClosedCounts { length, sources }, fault))
     }
 
     /// Give `visit` every complete page of the local segments, in segment order, for an account that

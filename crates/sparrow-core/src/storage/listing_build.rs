@@ -221,7 +221,72 @@ impl<T: Clone> Waiter<T> {
     }
 }
 
+/// A wait for one listing build that a caller makes outside its read: it holds no store, so it
+/// keeps neither a read permit nor the store itself.
+pub struct ListingWait(Waiting);
+
+enum Waiting {
+    Sources(Waiter<super::source_read::Captured>),
+    Artifacts(Waiter<super::artifact_read::Owed>),
+}
+
+impl ListingWait {
+    /// Whether the build has finished, without waiting. A caller that waits in its own runtime polls
+    /// this, so that it holds no thread while it waits.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        match &self.0 {
+            Waiting::Sources(build) => build.finished(),
+            Waiting::Artifacts(build) => build.finished(),
+        }
+    }
+}
+
+/// How long a caller that waits for a listing build waits in all, the same as a call of its own.
+pub const LISTING_BUILD_WAIT: Duration = BUILD_WAIT;
+
+impl super::Store {
+    /// Set how long a listing call itself waits for its build, 5 seconds unless set. A caller that
+    /// waits with [`super::Store::listing_wait`] sets a short time.
+    ///
+    /// # Errors
+    /// Fails with `STORAGE_FAILURE` when a build registry is poisoned.
+    pub fn set_listing_wait(&self, wait: Duration) -> Result<(), Error> {
+        self.source_builds()?.set_wait(wait);
+        self.artifact_builds()?.set_wait(wait);
+        Ok(())
+    }
+
+    /// The wait for the build that `cursor` names, its lease renewed from `now`. `None` when the
+    /// cursor names no live build: the call that follows the cursor says why.
+    ///
+    /// # Errors
+    /// Fails with `STORAGE_FAILURE` when a build registry is poisoned.
+    pub fn listing_wait(&self, cursor: &str, now: u64) -> Result<Option<ListingWait>, Error> {
+        let Ok(cursor) = super::catalog_lease::Cursor::parse(cursor) else {
+            return Ok(None);
+        };
+        let waiting = if is_build(&cursor, super::source_read::BUILD) {
+            let mut builds = self.source_builds()?;
+            let build = builds.poll(cursor.id(), now).ok();
+            build.map(|(_, build)| Waiting::Sources(build))
+        } else if is_build(&cursor, super::artifact_read::BUILD) {
+            let mut builds = self.artifact_builds()?;
+            let build = builds.poll(cursor.id(), now).ok();
+            build.map(|(_, build)| Waiting::Artifacts(build))
+        } else {
+            None
+        };
+        Ok(waiting.map(ListingWait))
+    }
+}
+
 impl<T> Waiter<T> {
+    /// Whether the build has a result, without waiting.
+    fn finished(&self) -> bool {
+        !matches!(&*lock(&self.0.state), State::Running)
+    }
+
     pub(super) fn progress(&self) -> BuildProgress {
         self.0.progress()
     }
@@ -396,8 +461,7 @@ impl<C, T: Send + 'static> Builds<C, T> {
         self.wait
     }
 
-    /// Set how long one call waits, so that a test reaches an unfinished build at once.
-    #[cfg(test)]
+    /// Set how long one call waits.
     pub(super) fn set_wait(&mut self, wait: Duration) {
         self.wait = wait;
     }

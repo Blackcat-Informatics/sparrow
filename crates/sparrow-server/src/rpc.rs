@@ -199,6 +199,10 @@ impl Drop for CancelQuery {
     }
 }
 
+/// How long a listing call holds its permit for a build. It is short of the second after which a held
+/// permit is logged; the rest of the wait takes no permit ([`Rpc::listing_wait`]).
+pub(crate) const LISTING_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// A completed capture stays private until its response has been rendered.
 /// An undelivered page releases the handle it published; a delivered live
 /// continuation releases the handle it continued, which the client no longer needs.
@@ -947,6 +951,85 @@ impl Rpc {
             Ok(QueryReply::new(page, store, cursor.as_deref()))
         })
         .await
+    }
+
+    /// Wait for the listing build that `cursor` names, if it names one, for at most 5 seconds. The
+    /// wait takes no reader slot and no permit.
+    async fn listing_wait(&self, cursor: &str) -> Result<(), Error> {
+        let Some(build) = self.store.listing_wait(cursor, now()?)? else {
+            return Ok(());
+        };
+        let cancellation = self.connection.child();
+        let _caller = CancelQuery(cancellation.clone());
+        // Polled in the runtime, so a waiting call holds no blocking thread, and no permit.
+        let deadline = tokio::time::Instant::now() + sparrow_core::LISTING_BUILD_WAIT;
+        while !build.finished() {
+            cancellation.checkpoint()?;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+
+    /// Run a listing that a build can serve, given the cursor to read from. A listing that starts a
+    /// build waits for it once and then follows its cursor, so a build that ends within the wait
+    /// is answered with its first page.
+    async fn listing_work<B: Send + 'static>(
+        &self,
+        cursor: Option<String>,
+        operation: impl Fn(
+            &Store,
+            u64,
+            Option<String>,
+            &sparrow_core::QueryCancellation,
+        ) -> Result<sparrow_core::CatalogReadPage<B>, Error>
+        + Clone
+        + Send
+        + 'static,
+    ) -> Result<QueryReply<B>, Error> {
+        if let Some(cursor) = &cursor {
+            self.listing_wait(cursor).await?;
+        }
+        let first = operation.clone();
+        let from = cursor.clone();
+        let mut started = self
+            .query_work(cursor.clone(), move |store, now, cancellation| {
+                first(&store, now, from, &cancellation)
+            })
+            .await?;
+        let build = started.page.next_cursor.clone();
+        let Some(build) =
+            build.filter(|build| started.page.build.is_some() && Some(build) != cursor.as_ref())
+        else {
+            return Ok(started);
+        };
+        self.listing_wait(&build).await?;
+        let build_id = build.clone();
+        let followed = self
+            .query_work(cursor, move |store, now, cancellation| {
+                operation(&store, now, Some(build), &cancellation)
+            })
+            .await;
+        match followed {
+            Ok(reply) => {
+                // The second reply owns what the first one did.
+                started.supersedes = None;
+                started.delivered = true;
+                Ok(reply)
+            }
+            // A build that is still registered can be followed. A refusal of this call for want of
+            // a reader slot leaves it registered; a build's own failure retired it, and that
+            // failure is the answer.
+            Err(error)
+                if error.code == "RESOURCE_LIMIT"
+                    && self.store.listing_wait(&build_id, now()?)?.is_some() =>
+            {
+                Ok(started)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn tail_reference(
@@ -4447,9 +4530,16 @@ impl wire::sparrow::Server for Rpc {
             scan_budget: input.get_scan_budget() as usize,
         };
         match self
-            .query_work(query.cursor.clone(), move |store, now, cancellation| {
-                store.artifact_read_cancellable(&query, now, &cancellation)
-            })
+            .listing_work(
+                query.cursor.clone(),
+                move |store, now, cursor, cancellation| {
+                    let query = sparrow_core::ArtifactRead {
+                        cursor,
+                        ..query.clone()
+                    };
+                    store.artifact_read_cancellable(&query, now, cancellation)
+                },
+            )
             .await
         {
             Err(error) => failure(results.get().init_result(), &error),
@@ -4623,15 +4713,22 @@ impl wire::sparrow::Server for Rpc {
             }
         };
         match self
-            .query_work(query.cursor.clone(), move |store, now, cancellation| {
-                store.source_read_with_syslog_cancellable(
-                    &query,
-                    now,
-                    &configured,
-                    &intakes,
-                    &cancellation,
-                )
-            })
+            .listing_work(
+                query.cursor.clone(),
+                move |store, now, cursor, cancellation| {
+                    let query = sparrow_core::SourceRead {
+                        cursor,
+                        ..query.clone()
+                    };
+                    store.source_read_with_syslog_cancellable(
+                        &query,
+                        now,
+                        &configured,
+                        &intakes,
+                        cancellation,
+                    )
+                },
+            )
             .await
         {
             Err(error) => failure(results.get().init_result(), &error),
@@ -4850,6 +4947,10 @@ impl wire::sparrow::Server for Rpc {
         let cursor = query.get_cursor()?.to_str()?.to_owned();
         // A live artifact continuation publishes a page under the same delivery
         // guard as `artifacts_list`; every other operation replays its capture.
+        if let Err(error) = self.listing_wait(&cursor).await {
+            failure(results.get().init_result(), &error);
+            return Ok(());
+        }
         match self
             .read_work(move |store, now, cancellation| {
                 let next = store.result_next_cancellable(&store_id, &cursor, now, &cancellation)?;
@@ -5457,6 +5558,67 @@ mod tests {
         let error = error.unwrap();
         assert_eq!(error.get_code().unwrap().to_str().unwrap(), "SHUTTING_DOWN");
         assert!(error.get_retryable());
+    }
+
+    /// INVARIANT (#956): a listing whose build is refused reports the refusal to its caller and not a
+    /// page with a cursor that the refusal retired. The first call answers with the build's page, and
+    /// the follow-up call, the one that takes the refusal, is the second read.
+    #[tokio::test]
+    async fn a_listing_build_refusal_reaches_its_caller() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let (config, _segments) = sparrow_test_support::write_segment_server_config(
+                dir.path(),
+                &data,
+                &data.join("rpc.sock"),
+            );
+            let store = crate::ServerConfig::read(&config)
+                .unwrap()
+                .open_store()
+                .unwrap();
+            store.set_listing_wait(std::time::Duration::ZERO).unwrap();
+            let operations = Arc::new(Semaphore::new(4));
+            let rpc = Arc::new(Rpc::new(store, operations.clone(), 100));
+            rpc.work(|store, now| {
+                store.ingest("one", "app", "log", b"a\n", now)?;
+                store.ingest("two", "other", "log", b"b\n", now)
+            })
+            .await
+            .unwrap();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let outcome = rpc
+                .listing_work(None, {
+                    let calls = Arc::clone(&calls);
+                    move |store, now, cursor, cancellation| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let query = sparrow_core::SourceRead {
+                            cursor,
+                            page_size: 10,
+                            // Two sources need two entries, so a budget of one refuses the capture.
+                            scan_budget: 1,
+                            ..Default::default()
+                        };
+                        store.source_read_with_syslog_cancellable(
+                            &query,
+                            now,
+                            &[],
+                            &[],
+                            cancellation,
+                        )
+                    }
+                })
+                .await;
+            // The build can finish before the first call looks at it. Then the refusal comes from
+            // the first call, and the attempt is repeated until the follow-up path has run.
+            if calls.load(std::sync::atomic::Ordering::SeqCst) != 2 {
+                continue;
+            }
+            let error = outcome.err().expect("the refusal of the build");
+            assert_eq!(error.code, "RESOURCE_LIMIT");
+            return;
+        }
+        panic!("the first call never answered with a build page in 20 attempts");
     }
 
     /// An RPC over a fresh store whose operation budget is `slots` permits.
