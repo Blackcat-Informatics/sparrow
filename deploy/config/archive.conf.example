@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
+# SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
+#
+# The unit drop-in for the host's archive directory, rendered by deploy/install.sh --archive DIR as
+# /etc/systemd/system/sparrow.service.d/archive.conf. Every /<archive-dir> is replaced with DIR. It
+# makes the directory writable by the daemon and waits for its mount. The unit itself names no
+# archive directory, so this file is the only place a host path appears.
+[Unit]
+RequiresMountsFor=/<archive-dir>
+
+[Service]
+ReadWritePaths=-/<archive-dir>

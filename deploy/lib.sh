@@ -632,3 +632,8 @@ ingest_acl_entry() {
 ingest_socket_grants() {
     grep -qxF "user:$1:rw-" <<<"$(getfacl -p -- "$2" 2>/dev/null)"
 }
+
+# Write the unit drop-in for archive directory $1 to file $2, from deploy/config/archive.conf.example.
+render_archive_dropin() {
+    sed "s|/<archive-dir>|$1|g" "$DEPLOY_DIR/config/archive.conf.example" >"$2"
+}
