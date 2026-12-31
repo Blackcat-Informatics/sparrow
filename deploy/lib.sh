@@ -175,7 +175,7 @@ swap_link() {
 }
 
 # Respect a start limit set by the installed unit or a local override.
-# Diagnose repeated failures before the operator resets it (RECOVERY.md, "Unit start-limit hit").
+# Diagnose repeated failures before the unit start limit is reset (RECOVERY.md, "Unit start-limit hit").
 refuse_start_limit() {
     [[ $("${SYSTEMCTL[@]}" show -p Result --value "$SPARROW_UNIT") != start-limit-hit ]] \
         || die "$SPARROW_UNIT hit its start limit; diagnose it (RECOVERY.md, \"Unit start-limit hit\"), \
@@ -631,4 +631,12 @@ ingest_acl_entry() {
 # that the mask narrows with `#effective`, so the whole line matches only when the access is in force.
 ingest_socket_grants() {
     grep -qxF "user:$1:rw-" <<<"$(getfacl -p -- "$2" 2>/dev/null)"
+}
+
+# Write the unit drop-in for archive directory $1 to file $2, from deploy/config/archive.conf.example.
+render_archive_dropin() {
+    # A backslash, an ampersand and the delimiter are text in the directory, not sed syntax.
+    local directory
+    directory=$(printf '%s' "$1" | sed 's/[\\&|]/\\&/g')
+    sed "s|/<archive-dir>|$directory|g" "$DEPLOY_DIR/config/archive.conf.example" >"$2"
 }

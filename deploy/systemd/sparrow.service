@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # The Sparrow evidence server, installed verbatim as /etc/systemd/system/sparrow.service by
-# deploy/install.sh. It is complete: no drop-in is expected. deploy/README.md lays out the host it
+# deploy/install.sh. It is complete and names no archive directory. With --archive, install.sh adds the
+# drop-in /etc/systemd/system/sparrow.service.d/archive.conf, rendered from deploy/config/archive.conf.example
+# with the archive directory in place of its /<archive-dir> placeholder. deploy/README.md lays out the host it
 # needs (the sparrow user and group, the store and intake under /mnt/xfs-2/sparrow, /etc/sparrow,
 # the images under /usr/local/libexec/sparrow) and deploy/RECOVERY.md justifies every item
 # systemd-analyze security still reports.

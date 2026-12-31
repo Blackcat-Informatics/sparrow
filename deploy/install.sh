@@ -254,7 +254,7 @@ done
 # The host's archive directory: a unit drop-in that mounts it writable and waits for its mount.
 if [[ -n $ARCHIVE ]]; then
     dropin=$(mktemp)
-    printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=-%s\n' "$ARCHIVE" "$ARCHIVE" >"$dropin"
+    render_archive_dropin "$ARCHIVE" "$dropin"
     if put "$dropin" /etc/systemd/system/sparrow.service.d/archive.conf 0644; then UNITS_CHANGED=1; fi
     rm -f -- "$dropin"
 fi
