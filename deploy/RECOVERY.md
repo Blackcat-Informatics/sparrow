@@ -264,8 +264,9 @@ complete the [journal drain](#roll-back-expanded-import-journal-admission).
   - The image links can be neither switched nor restored. Correct the cause, such as a read-only
     filesystem, then name the image with `sudo deploy/start.sh --rev REV`.
 - A unit that was stopped before `restart.sh` stays stopped when the switch fails.
-- Run `restart.sh` in a session that outlives a lost connection, such as `tmux`. A signal ends the
-  step that runs and starts the old image, but a terminal that is gone can stop the script's output.
+- From the stop of the old daemon on, `restart.sh` runs to its outcome. Ctrl-C, a lost connection and
+  a closed output pipe do not interrupt it. If the output is lost, read the state with
+  `sudo deploy/check.sh`.
 - If the unit is between automatic retries, stop it with `sudo deploy/stop.sh`.
   See [Crash recovery](#crash-recovery).
 - Do: `sudo deploy/restart.sh --rollback`. It verifies the previous pair runs,

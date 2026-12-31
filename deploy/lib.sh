@@ -43,8 +43,9 @@ die() {
     exit 1
 }
 
+# A terminal or a pipe that is gone does not stop a step.
 note() {
-    printf '%s: %s\n' "${0##*/}" "$*"
+    printf '%s: %s\n' "${0##*/}" "$*" || true
 }
 
 # While the old user unit exists, user scope with the default unit name would address it. systemctl
@@ -401,10 +402,12 @@ print(v["store_id"], v["schema_version"], v["pressure"]["phase"], len(v["consume
       v["durability"]["failure"])' <<<"$status")
     # The failure, last, may hold spaces.
     read -r store schema pressure watches durability <<<"$fields"
-    printf 'receipt: unit=%s state=%s pid=%s\n' "$SPARROW_UNIT" "$state" "$pid"
-    printf 'receipt: daemon=%s cli=%s previous=%s\n' "$daemon" "$cli" "$previous"
-    printf 'receipt: store_id=%s schema=%s pressure=%s durability_failure=%s watches=%s\n' \
-        "$store" "$schema" "$pressure" "$durability" "$watches"
+    {
+        printf 'receipt: unit=%s state=%s pid=%s\n' "$SPARROW_UNIT" "$state" "$pid"
+        printf 'receipt: daemon=%s cli=%s previous=%s\n' "$daemon" "$cli" "$previous"
+        printf 'receipt: store_id=%s schema=%s pressure=%s durability_failure=%s watches=%s\n' \
+            "$store" "$schema" "$pressure" "$durability" "$watches"
+    } || true
 }
 
 # Copy-on-write is off for the store. On btrfs, a file or directory created in a directory

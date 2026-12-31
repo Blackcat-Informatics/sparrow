@@ -47,7 +47,7 @@ PY
 # and then hangs), wait (runs and waits for space), other (another store), once (one start only),
 # unclean (the stop ends in a timeout), litter (the stop leaves the socket), halfstop (systemctl fails
 # and the daemon has ended), stuck (systemctl fails and the daemon runs),
-# signal (the start ends with a SIGTERM to the script), replays and fills (from the second start on it
+# deaflinger (deaf, and its stop goes on after systemctl was killed), signal (the start ends with a SIGTERM to the script), replays and fills (from the second start on it
 # runs without an answer, and fills waits for space),
 # readerwrites, readerfails and readerdeaf (a segment of version 3 at the stop, at a start that
 # fails, or from a daemon that then takes no connection).
@@ -78,6 +78,14 @@ case $1 in
     stop)
         printf 'stop\n' >> "$WORK_STUB/calls"
         [[ $kind != stuck ]] || exit 4
+        # The reader of the script's output ends during the stop.
+        if [[ -f $WORK_STUB/reader ]]; then kill "$(<"$WORK_STUB/reader")"; rm -- "$WORK_STUB/reader"; sleep 0.2; fi
+        if [[ $kind == deaflinger && $(state) == active ]]; then
+            echo deactivating > "$WORK_STUB/state"
+            (sleep 0.5; kill "$(<"$WORK_STUB/pid")"; rm -f "$WORK_STUB/pid"; echo inactive > "$WORK_STUB/state") > /dev/null 2>&1 &
+            exit 143
+        fi
+        while [[ $(state) == deactivating ]]; do sleep 0.1; done
         [[ $kind != readerwrites ]] || cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"
         [[ ! -f $WORK_STUB/pid ]] || { kill "$(<"$WORK_STUB/pid")"; rm -f "$WORK_STUB/pid"; }
         rm -f "$WORK_STUB/ingest.sock"; echo inactive > "$WORK_STUB/state"
@@ -133,7 +141,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 signal" "7 replays" "7 fills" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 signal" "7 deaflinger" "7 replays" "7 fills" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -212,6 +220,13 @@ begin good
 ln -sfn sparrowd-schema7-crash "$libexec/sparrowd.previous"; ln -sfn sparrow-schema7-crash "$libexec/sparrow.previous"
 expect "a rollback that fails" 3 active schema7-good schema7-crash --rollback
 begin good; expect "a switch that a signal interrupts" 3 active schema7-good schema7-older --rev signal
+begin good; expect "a failed image whose stop outlives systemctl" 3 active schema7-good schema7-older --rev deaflinger
+begin good
+rm -f -- "$work/output"; mkfifo "$work/output"
+cat "$work/output" > /dev/null & echo $! > "$work/reader"
+got=0; bash "$deploy/restart.sh" --rev next > "$work/output" 2>&1 || got=$?
+[[ $got == 0 && $(<"$work/state") == active && $(readlink "$libexec/sparrowd") == sparrowd-schema7-next ]] \
+    || fail "output that is lost at the stop: exit $got, the unit is $(<"$work/state")"
 begin unclean; expect "the same image after a stop that is not clean" 0 active schema7-unclean schema7-older --rev unclean
 begin replays; expect "an old image that replays its log" 1 active schema7-replays schema7-older --rev crash
 [[ $(tail -n 1 "$work/calls") == start* ]] || fail "an old image that replays its log: it was stopped"

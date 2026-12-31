@@ -496,7 +496,7 @@ its last line. The first row that matches applies:
 | The old image does not support a segment file that the new image wrote, and the new daemon runs without serving | The new daemon runs, and the links name the new image | 1 |
 | The old image does not support a segment file that the new image wrote, and the new daemon ended | The unit is stopped, and the links name the new image | 1 |
 | The unit was stopped before the restart | The links name the old image, and the unit is stopped | 1 |
-| The old image serves again, after a stop that is not clean, a link switch that fails, a new image that does not come up, or an interrupted script | The old image runs, and `.previous` names what it named before the switch | 3 |
+| The old image serves again, after a stop that is not clean, a link switch that fails, or a new image that does not come up | The old image runs, and `.previous` names what it named before the switch | 3 |
 | The old image does not serve in time either | The links name the old image. systemd keeps a daemon that runs and retries one that crashed. A daemon that refused to start stays down | 1 |
 
 `start.sh` and `restart.sh` require the unit to be active, inactive, or failed

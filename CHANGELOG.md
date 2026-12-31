@@ -19,7 +19,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   the image links cannot be switched, and when the image that `--rollback` selects does not come up.
   These cases left the service stopped or on the failed image. They exit with 3 when the old image
   serves again. An old image that does not serve in time stays under systemd and is no longer stopped.
-  A signal to the script after the stop has the same result. A restart of the image that already runs
+  After the stop, Ctrl-C, a lost terminal and a closed output pipe no longer end the script. A restart of the image that already runs
   goes on after a stop that was not clean.
 
 ## 0.7.1 - 2026-12-31
@@ -28,7 +28,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 - This release carries the contents of 0.7.0 under a version that the release workflow can publish. The 0.7.0 tag run failed in its release tests before it published anything, so crates.io served 0.6.0 and no 0.7.0 crate was published. The code of the crate is the same as in 0.7.0.
 
->## 0.7.0 - 2026-12-30
+## 0.7.0 - 2026-12-30
 
 ### Added
 

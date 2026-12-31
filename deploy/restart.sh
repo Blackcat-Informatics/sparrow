@@ -114,9 +114,15 @@ bring_up() {
     receipt
 }
 
-# Stop the unit whatever its state. A daemon that does not drain in time is killed by systemd.
+# Stop the unit whatever its state. A daemon that does not drain in time is killed by systemd. The
+# stop goes on when its systemctl is killed, so the stop is asked for again until it has ended.
 stop_unit() {
+    local deadline=$((SECONDS + 150))
     "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || true
+    while [[ $(unit_state) == deactivating ]] && ((SECONDS < deadline)); do
+        sleep 1
+        "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || true
+    done
     case $(unit_state) in
         inactive | failed) ;;
         *) die "$SPARROW_UNIT did not stop and is $(unit_state); stop it before anything else (RECOVERY.md, \"Rollback\")" ;;
@@ -180,10 +186,11 @@ switch_back() {
 }
 
 new=${daemon##*/}
-# From the stop on, a signal ends the step that runs and not the script, so an interrupted switch is
-# a failed one and the old image starts. A handler, unlike an ignored signal, is not inherited:
-# `timeout` must still be able to end a CLI that hangs.
-trap : HUP INT TERM
+# From the stop on, the script runs to its outcome: a lost terminal, a closed pipe and Ctrl-C do not
+# leave the unit stopped. SIGTERM has a handler and is not ignored, because a child inherits an
+# ignored signal and `timeout` must still be able to end a CLI that hangs.
+trap '' HUP INT PIPE
+trap : TERM
 attempt drain_stop
 if ((status != 0)); then
     # The old daemon still runs when systemd could not stop it; drain_stop has said so.
