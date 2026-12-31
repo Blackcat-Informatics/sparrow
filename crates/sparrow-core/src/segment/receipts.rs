@@ -5,7 +5,8 @@
 //! producer attempt and the BLAKE3 digest of the request body the batch came from.
 //!
 //! The sidecar is advisory to its segment. The segment and its records never read it, and a
-//! missing, short or torn sidecar leaves the segment fully readable. Its layout is an 8-byte
+//! missing, short or torn sidecar leaves the segment fully readable. At open, the store reads the
+//! newest one to know the producer batches that can be sent again. Its layout is an 8-byte
 //! magic and a 4-byte little-endian version, then one entry per batch. Each entry is a 4-byte
 //! little-endian body length, the body, and an 8-byte check: the first eight bytes of the
 //! body's BLAKE3 hash. A torn or corrupt entry ends the readable prefix.

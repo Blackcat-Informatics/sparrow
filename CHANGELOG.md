@@ -26,6 +26,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- A segment store keeps one copy of a producer batch that is sent again because its answer was lost. The
+  repeat is answered with the segment receipt of the first acceptance. Other bytes under the same sequences
+  are refused with `CONFLICT`. The store knows the last batch of each producer instance, also after a restart
+  when that batch is in its newest segment.
 - A synchronous flush of the `sparrow-client` console no longer hangs in a tokio task that writes and
   flushes many times without an `.await`.
 - A `sources` listing of a segment store keeps the counts of each closed segment after its first read. A

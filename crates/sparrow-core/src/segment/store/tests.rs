@@ -261,6 +261,45 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+/// The writer thread's core over `dir`, for a test that hands it whole flushes, with the
+/// commands it sends to the sync thread and its counters.
+fn bare_core(
+    dir: &Path,
+    plan: &Arc<Plan>,
+) -> (Core, mpsc::Receiver<SyncCommand>, Arc<SharedStats>) {
+    let clock = TestClock::at(T0);
+    let stats = Arc::new(SharedStats::default());
+    let config = config();
+    let queue = Arc::new(Queue::new(&config));
+    let (sync, commands) = mpsc::channel();
+    let catalog = Arc::new(Mutex::new(
+        Catalog::load(dir, &[]).expect("an empty catalogue loads"),
+    ));
+    let counts = catalog
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .counts();
+    let wiring = Wiring {
+        queue,
+        sync,
+        stats: Arc::clone(&stats),
+        catalog: Arc::clone(&catalog),
+        counts,
+        held: Arc::default(),
+        tail: Arc::new(super::tail::Tail::default()),
+    };
+    let core = Core::new(
+        dir.to_path_buf(),
+        &config,
+        None,
+        clock,
+        faulty_create(plan),
+        wiring,
+        crate::SpaceFloor::new(dir, config.min_free),
+    );
+    (core, commands, stats)
+}
+
 /// INVARIANT: a segment closes when its record count reaches the bound, and not
 /// before; the next request opens a new segment of a higher sequence; both segments
 /// read back whole.
@@ -522,37 +561,8 @@ fn a_failed_sync_fails_no_request_and_counts_the_records_since_the_last_sync() {
 #[test]
 fn a_flush_refused_for_a_standing_sync_failure_moves_to_the_next_segment() {
     let dir = tempfile::tempdir().expect("a directory");
-    let clock = TestClock::at(T0);
     let plan = Arc::new(Plan::default());
-    let stats = Arc::new(SharedStats::default());
-    let config = config();
-    let queue = Arc::new(Queue::new(&config));
-    let (sync, commands) = mpsc::channel();
-    let catalog = Arc::new(Mutex::new(
-        Catalog::load(dir.path(), &[]).expect("an empty catalogue loads"),
-    ));
-    let counts = catalog
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .counts();
-    let wiring = Wiring {
-        queue,
-        sync,
-        stats: Arc::clone(&stats),
-        catalog: Arc::clone(&catalog),
-        counts,
-        held: Arc::default(),
-        tail: Arc::new(super::tail::Tail::default()),
-    };
-    let mut core = Core::new(
-        dir.path().to_path_buf(),
-        &config,
-        None,
-        clock,
-        faulty_create(&plan),
-        wiring,
-        crate::SpaceFloor::new(dir.path(), config.min_free),
-    );
+    let (mut core, commands, stats) = bare_core(dir.path(), &plan);
     let flush = |core: &mut Core, lines: &[&str]| {
         let (reply, answer) = mpsc::channel();
         core.flush(vec![Request::new(request(lines), reply)], T0);
@@ -5151,5 +5161,146 @@ mod damage {
             )
             .expect_err("the archive directory cannot be listed");
         assert_eq!(error.code, "STORAGE_FAILURE");
+    }
+}
+
+/// A producer batch that is sent again.
+mod repeated_batch {
+    use super::super::repeats::{BatchKey, LastBatches};
+    use super::*;
+    use crate::segment::{ReceiptAttempt, receipts::Identity};
+
+    /// The batch of `lines` that one producer instance sends as the sequences `first..=last`.
+    fn sent(lines: &[&str], (first, last): (u64, u64)) -> StoreBatch {
+        let batch = batch(lines);
+        let digest = *thin_rust_blake3::hash(&batch.bytes).as_bytes();
+        batch.with_identity(Identity {
+            request_id: format!("events:{first}"),
+            attempt: Some(ReceiptAttempt {
+                instance: [7; 16],
+                first,
+                last,
+            }),
+            digest,
+        })
+    }
+
+    fn append(store: &SegmentStore, batch: StoreBatch) -> Result<AppendReceipt, Error> {
+        store.appender().append(vec![batch])
+    }
+
+    fn append_all(core: &mut Core, batches: Vec<StoreBatch>) -> Vec<Result<AppendReceipt, Error>> {
+        let (requests, answers): (Vec<_>, Vec<_>) = batches
+            .into_iter()
+            .map(|batch| {
+                let (reply, answer) = mpsc::channel();
+                (Request::new(vec![batch], reply), answer)
+            })
+            .unzip();
+        core.flush(requests, T0);
+        answers
+            .into_iter()
+            .map(|answer| answer.recv().expect("the flush answers each request"))
+            .collect()
+    }
+
+    /// INVARIANT: the last batch of a producer that is sent again is answered with the receipt of
+    /// its first acceptance and stored once, and other bytes under its range are a conflict that
+    /// stores nothing. The next range, and the same range under another source, are stored.
+    #[test]
+    fn the_last_batch_is_stored_once_and_other_bytes_under_its_range_are_refused() {
+        let fixture = Fixture::new(config());
+        let first = append(&fixture.store, sent(&["a", "b"], (1, 2))).expect("accepted");
+        fixture.clock.set(T0 + 5_000);
+        let again = append(&fixture.store, sent(&["a", "b"], (1, 2))).expect("answered");
+        assert_eq!(again, first);
+        let conflict = append(&fixture.store, sent(&["a", "x"], (1, 2))).expect_err("refused");
+        assert_eq!(conflict.code, "CONFLICT", "{conflict}");
+        assert!(!conflict.is_retryable());
+        assert_eq!(fixture.stored(seq(&first)), ["a", "b"]);
+
+        let mut elsewhere = sent(&["c"], (1, 2));
+        elsewhere.source = SegmentSource::new("another").expect("a valid source");
+        append(&fixture.store, elsewhere).expect("another source is another stream");
+        append(&fixture.store, sent(&["d"], (3, 3))).expect("the next range is accepted");
+        assert_eq!(fixture.stored(seq(&first)), ["a", "b", "c", "d"]);
+    }
+
+    /// INVARIANT: a batch that is sent again while its first attempt is still queued shares the
+    /// outcome of that attempt: its receipt, or its error, after which the batch is stored when it
+    /// is sent once more.
+    #[test]
+    fn a_repeat_gathered_with_its_first_attempt_shares_its_outcome() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let plan = Arc::new(Plan::default());
+        let (mut core, _commands, _stats) = bare_core(dir.path(), &plan);
+        let flush = || {
+            vec![
+                sent(&["a"], (1, 1)),
+                sent(&["a"], (1, 1)),
+                sent(&["x"], (1, 1)),
+                batch(&["other"]),
+            ]
+        };
+
+        plan.refuse.store(1, Ordering::SeqCst);
+        for refused in append_all(&mut core, flush()) {
+            let error = refused.expect_err("the segment is not created");
+            assert!(error.is_retryable(), "{error}");
+        }
+
+        let answers = append_all(&mut core, flush());
+        let first = answers[0].as_ref().expect("accepted");
+        assert_eq!(answers[1].as_ref().expect("answered"), first);
+        let conflict = answers[2].as_ref().expect_err("refused");
+        assert_eq!(conflict.code, "CONFLICT", "{conflict}");
+        let other = answers[3].as_ref().expect("accepted");
+        assert_eq!(other.ranges[0].start, first.ranges[0].end);
+        assert_eq!(stored(dir.path(), seq(first)), ["a", "other"]);
+    }
+
+    /// INVARIANT: a batch in the highest segment is known after a restart, and a sidecar entry
+    /// whose records a crash cut from the segment is not, so that batch is stored again.
+    #[test]
+    fn a_restart_keeps_the_last_batch_only_while_its_records_are_stored() {
+        let fixture = Fixture::new(config());
+        let first = append(&fixture.store, sent(&["a", "b"], (1, 2))).expect("accepted");
+        let Fixture { dir, store, .. } = fixture;
+        store.shutdown().expect("the store shuts down");
+        let store =
+            SegmentStore::open(dir.path(), config(), TestClock::at(T0)).expect("the store reopens");
+        let again = append(&store, sent(&["a", "b"], (1, 2))).expect("answered");
+        assert_eq!(again, first);
+        assert_eq!(store.stats().records, 0, "nothing is stored again");
+        store.shutdown().expect("the store shuts down");
+
+        let (reply, _answer) = mpsc::channel();
+        let key = BatchKey::of(&Request::new(vec![sent(&["a", "b"], (1, 2))], reply))
+            .expect("a producer batch");
+        let known = |records| {
+            LastBatches::read_back(dir.path(), seq(&first), records)
+                .find(&key)
+                .is_some()
+        };
+        assert!(known(2));
+        assert!(!known(1), "the segment lost a record of the batch");
+    }
+
+    /// INVARIANT: a batch in a segment whose sync failed is stored again when it is sent again,
+    /// because a crash can lose the first copy.
+    #[test]
+    fn a_batch_of_unknown_durability_is_stored_again() {
+        let fixture = Fixture::new(config());
+        let first = append(&fixture.store, sent(&["a"], (1, 1))).expect("accepted");
+        fixture
+            .plan
+            .faults(0)
+            .sync_data
+            .store(true, Ordering::SeqCst);
+        fixture.store.sync_now();
+        fixture.store.tick();
+        let again = append(&fixture.store, sent(&["a"], (1, 1))).expect("accepted");
+        assert!(seq(&again) > seq(&first));
+        assert_eq!(fixture.stored(seq(&again)), ["a"]);
     }
 }

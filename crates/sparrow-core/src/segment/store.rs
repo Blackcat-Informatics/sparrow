@@ -18,6 +18,7 @@ mod lookup;
 mod neighbors;
 mod opened;
 mod queue;
+mod repeats;
 mod rollset;
 mod seal;
 #[cfg(test)]
@@ -703,7 +704,7 @@ impl SegmentStore {
             Core::new(
                 writer_dir,
                 &config,
-                highest,
+                recovered.map(|(sequence, (_, records))| (sequence, records)),
                 writer_clock,
                 create,
                 wiring,

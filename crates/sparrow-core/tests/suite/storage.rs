@@ -24903,6 +24903,42 @@ fn any_instance_opens_a_segment_store_once_and_appends_new_acceptances() {
     assert_eq!(store.segment_store().unwrap().stats().records, 5);
 }
 
+/// INVARIANT: a producer batch that is accepted again on a segment store answers with the segment
+/// receipt of the first acceptance and is found once, and other bytes under its sequences are
+/// refused as a conflict that stores nothing.
+#[test]
+fn a_repeated_producer_batch_keeps_its_first_segment_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let segments = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), config()).unwrap();
+    store
+        .open_segment_store(segments.path(), Default::default())
+        .unwrap();
+    let batch = sparrow_core::ProducerBatch {
+        instance: [9; 16],
+        sequences: vec![4, 5],
+    };
+    let send = |bytes: &[u8], now| {
+        store.ingest_events(
+            "events:4",
+            "source",
+            bytes,
+            &batch,
+            None,
+            now,
+            sparrow_core::Durability::Durable,
+        )
+    };
+    let first = send(b"{\"n\":4}\n{\"n\":5}\n", 1).unwrap();
+    let again = send(b"{\"n\":4}\n{\"n\":5}\n", 2).unwrap();
+    assert!(first.segment_receipt.is_some());
+    assert_eq!(again.segment_receipt, first.segment_receipt);
+    assert_eq!(again.received_at, first.received_at);
+    let conflict = send(b"{\"n\":4}\n{\"n\":6}\n", 3).unwrap_err();
+    assert_eq!(conflict.code, "CONFLICT", "{conflict}");
+    assert_eq!(store.segment_store().unwrap().stats().records, 2);
+}
+
 /// Value: a scratch store with a segment store refuses to publish a staged import, and
 /// a replay of an import published before the segment store opened still returns its
 /// receipt. Protects: a staged publish never stores records that no segment holds, and the

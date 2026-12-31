@@ -3699,9 +3699,35 @@ producer's acknowledgement check holds on either route.
 An instance with `segment_store_path` accepts inline requests only: a staged
 import, including the `import` route the CLI uses for a file, is refused at publication
 with `INVALID_ARGUMENT`, and a replay of an import published before the segment store
-opened returns its receipt. An acceptance writes no artifact or record row, and a retry
-of a request appends its records again, so segment records are at-least-once. The segment
+opened returns its receipt. An acceptance writes no artifact or record row. The segment
 store is the record of acceptance.
+
+**Repeated producer batches.** A batch of `eventsIngest` or `sealedEventsIngest` is named by
+its source, its `clientInstance` and its first and last sequence. The store keeps the last
+accepted batch of each producer instance and compares the next one with it:
+
+| The batch that arrives | Answer |
+| --- | --- |
+| The same source, range and bytes | The `segmentReceipt` and `receivedAt` of the first acceptance. Nothing is appended. The `id` of the `Artifact` is new. |
+| The same source and range, other bytes | `CONFLICT`, not retryable. Nothing is appended. |
+| Any other | It is appended. |
+
+The comparison runs where batches are appended, so it also covers a repeat that arrives while
+the first attempt is still queued. That repeat gets the outcome of the first attempt, its error
+included. The guarantee has these limits:
+
+- Only the last batch of an instance is known. A producer that sends a new batch only after the
+  answer to the one before, as a spooled producer does, repeats no other.
+- The store knows 4,096 instances. The one whose batch was accepted first gives way to a new one.
+- After a restart, the store knows the batches of its newest segment, from the
+  [receipt sidecar](segment-store.md#21-receipt-sidecar). The sidecar does not hold the source.
+  Until the instance sends its next batch, the source is not compared, and other bytes under a
+  known range are appended.
+- A batch is appended again when it lies in an older segment after a restart, when its sidecar entry
+  was not written, and when the sync or the close of its segment failed, because its first copy can be lost.
+
+Every other route appends a retried request again. So do another store and a batch outside these
+limits. Segment records are at-least-once there.
 
 Schema 76 adds `sequenceRead` (method 58), which reads the segment file and returns the
 records of one segment whose ordinals lie in `firstOrdinal..endOrdinal` (end exclusive), in
@@ -6015,8 +6041,9 @@ One checkpoint write then binds the spool to that store and releases a sealed
 batch, and the drain delivers every unconfirmed event with its original sequence.
 A sealed batch is one whose outcome is unknown: if the recorded store accepted it,
 its events are in both stores. A spool already bound to the named store keeps its
-sealed batch, so a repeat after a timeout sends the same batch again; on a segment
-store a repeated batch appends its records again. The binding
+sealed batch, so a repeat after a timeout sends the same batch again. A segment
+store [keeps one copy of it](#segment-receipt-read-back-and-context-schemas-75-and-76), within
+the limits stated there. The binding
 to the earlier store is not kept. In Rust, call `Delivery::drain_spool_to`.
 
 File configuration selects `mode = "lossless"` by default. Fast offers report
