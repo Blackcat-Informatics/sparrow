@@ -7,6 +7,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+### Added
+
+- The console of `sparrow-client` reports a local stream that accepts no bytes.
+  `ConsoleWriter::flush_unless_blocked` and `ConsoleWriter::write_unless_blocked` wait for the worker and
+  end when the stream stops accepting bytes, and `Console::stream_state` gives the time since then and the
+  lines that wait. `write` and `flush` are unchanged.
+
 ### Fixed
 
 - A `sources` listing of a segment store keeps the counts of each closed segment after its first read. A

@@ -4,19 +4,23 @@
 //! Human-readable diagnostics and byte-exact explicit console capture.
 
 mod facade;
+mod output;
 mod render;
 mod stream;
+pub use output::ConsoleBlocked;
 pub use stream::{ConsoleStream, ConsoleWriter};
 
 use crate::{Delivery, EventKind, ProducerEvent, TracingLayer};
+use output::Output;
 use std::{
     io::{self, IsTerminal, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 // Each event has already passed the producer's 64 KiB admission bound.
 const QUEUE_CAPACITY: usize = 64;
@@ -28,6 +32,17 @@ enum Command {
         reply: oneshot::Sender<Option<Arc<FenceFailure>>>,
         report_errors: bool,
     },
+}
+
+impl Command {
+    /// The stream that takes this command's bytes; a flush has none.
+    fn stream(&self) -> Option<ConsoleStream> {
+        match self {
+            Self::Event(_) => Some(ConsoleStream::Stderr),
+            Self::Raw(stream, _) => Some(*stream),
+            Self::Flush { .. } => None,
+        }
+    }
 }
 
 struct FenceFailure {
@@ -42,6 +57,17 @@ struct Counts {
     refused: AtomicU64,
     invalid: AtomicU64,
     errors: AtomicU64,
+    queued_stdout: AtomicUsize,
+    queued_stderr: AtomicUsize,
+}
+
+impl Counts {
+    fn queued(&self, stream: ConsoleStream) -> &AtomicUsize {
+        match stream {
+            ConsoleStream::Stdout => &self.queued_stdout,
+            ConsoleStream::Stderr => &self.queued_stderr,
+        }
+    }
 }
 
 /// Cumulative local output counts. Remote receipts and drops are available from `Delivery`.
@@ -55,6 +81,25 @@ pub struct ConsoleStats {
     pub invalid: u64,
     /// Write and flush failures on the local output streams.
     pub write_errors: u64,
+}
+
+/// What one local stream is doing now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleStreamState {
+    /// When the write that waits on this stream began, while the stream accepts no bytes. `None`
+    /// while it accepts bytes, and always for a stream that cannot report it.
+    pub blocked_since: Option<Instant>,
+    /// Log lines and raw fragments accepted for this stream and not yet written.
+    pub queued: usize,
+}
+
+/// How a wait on the console's worker ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleWait<T> {
+    /// The worker did what the caller waited for.
+    Complete(T),
+    /// The worker waits on a stream that accepts no bytes.
+    Blocked(ConsoleBlocked),
 }
 
 /// The startup step that prevented an automatically configured console from installing.
@@ -98,6 +143,7 @@ pub struct Console {
     pub(super) slots: Arc<AtomicUsize>,
     tx: mpsc::Sender<Command>,
     counts: Arc<Counts>,
+    blocked: watch::Receiver<Option<ConsoleBlocked>>,
     delivery: Option<Delivery>,
 }
 
@@ -149,13 +195,19 @@ impl Console {
             color: terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
             dated: !terminal,
         };
-        Self::with_form(delivery, io::stdout(), stderr, form)
+        Self::with_form(
+            delivery,
+            Output::descriptor(ConsoleStream::Stdout, io::stdout()),
+            Output::descriptor(ConsoleStream::Stderr, stderr),
+            form,
+        )
     }
 
     /// Supply the local destinations and select styling explicitly. Normal log events go to
     /// stderr; explicit writers and pipes send their original bytes to the matching stream.
     /// With `color`, a log line has the form for a terminal; without it, the form for a file,
-    /// which starts with date and time.
+    /// which starts with date and time. A supplied writer cannot report that it accepts no bytes,
+    /// so [`Self::stream_state`] never shows it as blocked.
     pub fn with_writers(
         delivery: Option<Delivery>,
         stdout: impl Write + Send + 'static,
@@ -163,24 +215,31 @@ impl Console {
         color: bool,
     ) -> io::Result<Self> {
         let dated = !color;
-        Self::with_form(delivery, stdout, stderr, render::Form { color, dated })
+        Self::with_form(
+            delivery,
+            Output::opaque(ConsoleStream::Stdout, stdout),
+            Output::opaque(ConsoleStream::Stderr, stderr),
+            render::Form { color, dated },
+        )
     }
 
     fn with_form(
         delivery: Option<Delivery>,
-        stdout: impl Write + Send + 'static,
-        stderr: impl Write + Send + 'static,
+        stdout: Output<impl Write + Send + 'static>,
+        stderr: Output<impl Write + Send + 'static>,
         form: render::Form,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let counts = Arc::new(Counts::default());
         let worker_counts = counts.clone();
+        let (report, blocked) = watch::channel(None);
         std::thread::Builder::new()
             .name("sparrow-console".into())
-            .spawn(move || run(stdout, stderr, form, rx, &worker_counts))?;
+            .spawn(move || run(stdout, stderr, form, rx, &worker_counts, &report))?;
         Ok(Self {
             tx,
             counts,
+            blocked,
             delivery,
             slots: Arc::new(AtomicUsize::new(0)),
         })
@@ -207,6 +266,61 @@ impl Console {
             refused: self.counts.refused.load(Ordering::Relaxed),
             invalid: self.counts.invalid.load(Ordering::Relaxed),
             write_errors: self.counts.errors.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether `stream` accepts bytes now, and how much waits for it. The process's own stdout and
+    /// stderr report this when they are a pipe, a socket or a terminal. A regular file always
+    /// accepts bytes. The answer is what the stream itself reports: a full pipe is blocked until
+    /// its reader takes bytes, even when the reader is only slow, and `blocked_since` starts again
+    /// at each wait.
+    #[must_use]
+    pub fn stream_state(&self, stream: ConsoleStream) -> ConsoleStreamState {
+        ConsoleStreamState {
+            blocked_since: self
+                .blocked
+                .borrow()
+                .filter(|blocked| blocked.stream == stream)
+                .map(|blocked| blocked.since),
+            queued: self.counts.queued(stream).load(Ordering::Relaxed),
+        }
+    }
+
+    /// Send `command` and count it for its stream until the worker has written it.
+    fn enqueue(&self, slot: mpsc::Permit<'_, Command>, command: Command) {
+        if let Some(stream) = command.stream() {
+            self.counts.queued(stream).fetch_add(1, Ordering::Relaxed);
+        }
+        slot.send(command);
+    }
+
+    /// Wait for `work`, or until the worker waits on a stream that accepts no bytes.
+    async fn unless_blocked<T>(
+        &self,
+        work: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<ConsoleWait<T>> {
+        let mut report = self.blocked.clone();
+        // Seen before `work` starts, so a repeated flush does not fill the queue with fences.
+        let now = *report.borrow();
+        if let Some(blocked) = now {
+            return Ok(ConsoleWait::Blocked(blocked));
+        }
+        let blocked = async {
+            loop {
+                // A stopped worker reports nothing more; `work` then fails with that cause.
+                if report.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                let now = *report.borrow_and_update();
+                if let Some(blocked) = now {
+                    return blocked;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            done = work => done.map(ConsoleWait::Complete),
+            blocked = blocked => Ok(ConsoleWait::Blocked(blocked)),
         }
     }
 
@@ -247,21 +361,7 @@ impl Console {
         } else {
             None
         };
-        // A std::io::Write or log::Log caller can itself be running a futures LocalPool,
-        // which forbids nested block_on. Only an explicit synchronous fence needs this.
-        if let Ok(guard) = futures::executor::enter() {
-            drop(guard);
-            return futures::executor::block_on(self.flush_local(report_errors));
-        }
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("sparrow-console-flush".into())
-                .spawn_scoped(scope, || {
-                    futures::executor::block_on(self.flush_local(report_errors))
-                })?
-                .join()
-                .map_err(|_| io::Error::other("Sparrow console flush thread panicked"))?
-        })
+        wait_sync(self.flush_local(report_errors))
     }
 
     pub(super) fn capture_failed(&self) {
@@ -274,10 +374,10 @@ impl Console {
     pub(super) fn emit(&self, mut event: ProducerEvent) {
         if event.kind == EventKind::Log {
             match self.tx.try_reserve() {
-                Ok(slot) => slot.send(Command::Event(render::Line::capture(
-                    &mut event,
-                    self.delivery.is_some(),
-                ))),
+                Ok(slot) => {
+                    let line = render::Line::capture(&mut event, self.delivery.is_some());
+                    self.enqueue(slot, Command::Event(line));
+                }
                 Err(_) => {
                     self.counts.refused.fetch_add(1, Ordering::Relaxed);
                 }
@@ -292,6 +392,23 @@ impl Console {
 #[cfg(test)]
 mod tests;
 
+/// Run `work` to its end from a synchronous caller.
+fn wait_sync<T: Send>(work: impl Future<Output = io::Result<T>> + Send) -> io::Result<T> {
+    // A std::io::Write or log::Log caller can itself be running a futures LocalPool,
+    // which forbids nested block_on. Only an explicit synchronous wait needs this.
+    if let Ok(guard) = futures::executor::enter() {
+        drop(guard);
+        return futures::executor::block_on(work);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("sparrow-console-flush".into())
+            .spawn_scoped(scope, || futures::executor::block_on(work))?
+            .join()
+            .map_err(|_| io::Error::other("Sparrow console flush thread panicked"))?
+    })
+}
+
 fn worker_closed() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
@@ -300,36 +417,26 @@ fn worker_closed() -> io::Error {
 }
 
 fn run(
-    mut stdout: impl Write,
-    mut stderr: impl Write,
+    mut stdout: Output<impl Write>,
+    mut stderr: Output<impl Write>,
     form: render::Form,
     mut rx: mpsc::Receiver<Command>,
     counts: &Counts,
+    blocked: &watch::Sender<Option<ConsoleBlocked>>,
 ) {
     let mut buffer = Vec::new();
     let mut first_error = None;
     let mut offered: Option<Arc<FenceFailure>> = None;
     while let Some(command) = rx.blocking_recv() {
+        let stream = command.stream();
         let result = match command {
             Command::Event(event) => {
                 buffer.clear();
-                render::line(&mut buffer, &event, form).and_then(|()| stderr.write_all(&buffer))
+                render::line(&mut buffer, &event, form)
+                    .and_then(|()| stderr.write_all(&buffer, blocked))
             }
-            Command::Raw(stream, data) => {
-                let output: &mut dyn Write = match stream {
-                    ConsoleStream::Stdout => &mut stdout,
-                    ConsoleStream::Stderr => &mut stderr,
-                };
-                output.write_all(&data).and_then(|()| {
-                    // The process stdout is line-buffered. A child may wait for a reply to
-                    // a prompt that has no newline.
-                    if data.ends_with(b"\n") {
-                        Ok(())
-                    } else {
-                        output.flush()
-                    }
-                })
-            }
+            Command::Raw(ConsoleStream::Stdout, data) => raw(&mut stdout, &data, blocked),
+            Command::Raw(ConsoleStream::Stderr, data) => raw(&mut stderr, &data, blocked),
             Command::Flush {
                 reply,
                 report_errors,
@@ -362,6 +469,9 @@ fn run(
                 continue;
             }
         };
+        if let Some(stream) = stream {
+            counts.queued(stream).fetch_sub(1, Ordering::Relaxed);
+        }
         match result {
             Ok(()) => {
                 counts.displayed.fetch_add(1, Ordering::Relaxed);
@@ -371,6 +481,22 @@ fn run(
                 first_error.get_or_insert(error);
             }
         }
+    }
+}
+
+/// Write the original bytes of an explicit writer or a pipe.
+fn raw(
+    output: &mut Output<impl Write>,
+    data: &[u8],
+    blocked: &watch::Sender<Option<ConsoleBlocked>>,
+) -> io::Result<()> {
+    output.write_all(data, blocked)?;
+    // The process stdout is line-buffered. A child may wait for a reply to
+    // a prompt that has no newline.
+    if data.ends_with(b"\n") {
+        Ok(())
+    } else {
+        output.flush_ready(blocked)
     }
 }
 

@@ -149,6 +149,120 @@ async fn slow_broken_terminal_counts_overflow_and_preserves_error() {
     assert_eq!(console.stats().write_errors, 1);
 }
 
+/// A pipe that accepts no bytes ends a flush and a write with that fact. The accepted lines stay
+/// queued and reach the pipe once its reader takes bytes, whole and in order.
+#[test]
+fn a_full_pipe_ends_a_flush_and_a_write_and_keeps_the_accepted_lines() {
+    use std::io::Read;
+    let (mut reader, mut pipe) = io::pipe().unwrap();
+    let filled = output::fill(&mut pipe);
+    let console = Console::with_form(
+        None,
+        Output::descriptor(ConsoleStream::Stdout, pipe),
+        Output::opaque(ConsoleStream::Stderr, io::sink()),
+        render::Form {
+            color: false,
+            dated: true,
+        },
+    )
+    .unwrap();
+    let before = Instant::now();
+    let mut writer = console.result_writer(ConsoleStream::Stdout);
+    // Longer than one readiness check covers, with an unfinished line at its end.
+    let long = [vec![b'a'; 10_000], b"\nrest".to_vec()].concat();
+    writer.write_all(&long).unwrap();
+    let ConsoleWait::Blocked(blocked) = writer.flush_unless_blocked().unwrap() else {
+        panic!("a full pipe accepts no bytes");
+    };
+    assert_eq!(blocked.stream, ConsoleStream::Stdout);
+    assert!(blocked.since >= before);
+    let state = console.stream_state(ConsoleStream::Stdout);
+    assert_eq!(
+        (state.blocked_since, state.queued),
+        (Some(blocked.since), 1)
+    );
+    assert_eq!(
+        console.stream_state(ConsoleStream::Stderr),
+        ConsoleStreamState {
+            blocked_since: None,
+            queued: 0
+        }
+    );
+
+    let mut accepted = 0;
+    while let ConsoleWait::Complete(1) = writer.write_unless_blocked(b".").unwrap() {
+        accepted += 1;
+        assert!(accepted <= QUEUE_CAPACITY, "the queue is bounded");
+    }
+    assert!(accepted >= QUEUE_CAPACITY - 1, "the queue filled first");
+    assert_eq!(
+        console.stream_state(ConsoleStream::Stdout).queued,
+        accepted + 1
+    );
+
+    let drained = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    writer.flush().unwrap();
+    assert_eq!(
+        console.stream_state(ConsoleStream::Stdout),
+        ConsoleStreamState {
+            blocked_since: None,
+            queued: 0
+        }
+    );
+    assert_eq!(console.stats().displayed, accepted as u64 + 1);
+    drop((writer, console));
+    let expected = [long, vec![b'.'; accepted]].concat();
+    assert!(drained.join().unwrap()[filled..] == expected);
+}
+
+/// A slow stream that takes bytes is not blocked: a write waits for room in the full queue, and a
+/// flush waits until every line is written.
+#[test]
+fn a_slow_stream_completes_a_waiting_write_and_flush() {
+    use std::sync::mpsc as sync;
+    struct Slow(sync::Receiver<()>);
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    // Each write waits for its own step, so the queue is full until the steps start.
+    let (step, steps) = sync::sync_channel(0);
+    let console = Console::with_writers(None, Slow(steps), io::sink(), false).unwrap();
+    let mut writer = console.result_writer(ConsoleStream::Stdout);
+    let mut lines = 0;
+    while writer.write(b"line\n").is_ok() {
+        lines += 1;
+    }
+    let steps = std::thread::spawn(move || while step.send(()).is_ok() {});
+    // More than the queue holds, so some of these writes wait for room.
+    for _ in 0..2 * QUEUE_CAPACITY {
+        assert_eq!(
+            writer.write_unless_blocked(b"line\n").unwrap(),
+            ConsoleWait::Complete(5)
+        );
+        lines += 1;
+    }
+    assert_eq!(
+        writer.flush_unless_blocked().unwrap(),
+        ConsoleWait::Complete(())
+    );
+    assert_eq!(console.stats().displayed, lines);
+    assert_eq!(console.stream_state(ConsoleStream::Stdout).queued, 0);
+    drop((writer, console));
+    steps.join().unwrap();
+}
+
 /// A checked fence only acknowledges an output error when the caller polls its response.
 /// Cancelling it after the worker replied lets the next concurrent caller observe the error.
 #[tokio::test]
