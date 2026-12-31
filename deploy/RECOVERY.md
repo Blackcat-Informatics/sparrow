@@ -318,11 +318,10 @@ new starts are quiesced or the lower limit is active. Omit
   when the unit was stopped or failed before. It does not write the cursor or the spool under the `state_dir`
   of `/etc/sparrow/journal.toml`; the forwarder does.
 - What it accepts: the forwarder stays up on one process until its second report of its counts, about a minute
-  after the start and at most 120 seconds. That report has `"held":null`, and either an empty spool or more
-  confirmed entries than the first one. The cursor is at or after the position before the switch. The script
+  after the start and at most 120 seconds. That report has `"held":null` and more confirmed entries
+  than the first one. The cursor is at or after the position before the switch. The script
   prints the counts and, when there is a cursor, the last forwarded entry.
-- Before a switch: the daemon must run and take entries. Without it no image is accepted, the old one included,
-  unless the spool is empty.
+- Before a switch: the daemon must run and take entries. Without it no image is accepted, the old one included.
 - Exit 0: the requested image runs. Exit 3: the switch failed, and the old image runs again. The last line gives
   the reason. A line about `sparrow-journal.previous` before it means that the rollback link was not put back.
   Exit 1: refused before the stop, or the last line states what is left.

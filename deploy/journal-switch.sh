@@ -106,8 +106,7 @@ bring_up() {
     last=$(tail -n 1 <<<"$counts")
     note "forwarder counts: $last"
     [[ $last == *'"held":null'* ]] || { why="the forwarder is holding its events"; return 1; }
-    [[ $(count_field spool_bytes "$last") == 0 ]] \
-        || (($(count_field confirmed "$last") > $(count_field confirmed "$first"))) \
+    (($(count_field confirmed "$last") > $(count_field confirmed "$first"))) \
         || { why="the daemon confirmed no entry between two reports"; return 1; }
     [[ -e $cursor || -n $cursor_before ]] || return 0
     after=$(cat -- "$cursor") || { why="the cursor is gone"; return 1; }

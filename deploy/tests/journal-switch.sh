@@ -76,7 +76,7 @@ STUB
 # a line about a skipped entry.
 cat > "$work/stub/journalctl" <<'STUB'
 #!/bin/sh
-counts() { echo "{\"instance\":\"system\",\"confirmed\":$1,\"spool_bytes\":9,\"held\":$2}"; }
+counts() { echo "{\"instance\":\"system\",\"confirmed\":$1,\"spool_bytes\":0,\"held\":$2}"; }
 case $1 in
     _PID=*)
         [ "$1" = "_PID=$(cat "$W/pid")" ] || exit 1
