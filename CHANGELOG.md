@@ -5,6 +5,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
+## 0.7.1 - 2026-12-31
+
+### Changed
+
+- This release carries the contents of 0.7.0 under a version that the release workflow can publish. The 0.7.0 tag run failed in its release tests before it published anything, so crates.io served 0.6.0 and no 0.7.0 crate was published. The code of the crate is the same as in 0.7.0.
+
 ## 0.7.0 - 2026-12-30
 
 ### Added
