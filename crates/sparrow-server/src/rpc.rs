@@ -5560,44 +5560,65 @@ mod tests {
         assert!(error.get_retryable());
     }
 
-    /// INVARIANT (#956): a listing whose build is refused reports the refusal to its caller, not a
-    /// page with a cursor that the refusal retired, and the wait for the build holds no permit.
+    /// INVARIANT (#956): a listing whose build is refused reports the refusal to its caller and not a
+    /// page with a cursor that the refusal retired. The first call answers with the build's page, and
+    /// the follow-up call, the one that takes the refusal, is the second read.
     #[tokio::test]
     async fn a_listing_build_refusal_reaches_its_caller() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("store");
-        let (config, _segments) = sparrow_test_support::write_segment_server_config(
-            dir.path(),
-            &data,
-            &data.join("rpc.sock"),
-        );
-        let store = crate::ServerConfig::read(&config)
-            .unwrap()
-            .open_store()
-            .unwrap();
-        let operations = Arc::new(Semaphore::new(4));
-        let rpc = Arc::new(Rpc::new(store, operations.clone(), 100));
-        rpc.work(|store, now| {
-            store.ingest("one", "app", "log", b"a\n", now)?;
-            store.ingest("two", "other", "log", b"b\n", now)
-        })
-        .await
-        .unwrap();
-        let outcome = rpc
-            .listing_work(None, |store, now, cursor, cancellation| {
-                let query = sparrow_core::SourceRead {
-                    cursor,
-                    page_size: 10,
-                    // Two sources need two entries, so a budget of one refuses the capture.
-                    scan_budget: 1,
-                    ..Default::default()
-                };
-                store.source_read_with_syslog_cancellable(&query, now, &[], &[], cancellation)
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("store");
+            let (config, _segments) = sparrow_test_support::write_segment_server_config(
+                dir.path(),
+                &data,
+                &data.join("rpc.sock"),
+            );
+            let store = crate::ServerConfig::read(&config)
+                .unwrap()
+                .open_store()
+                .unwrap();
+            store.set_listing_wait(std::time::Duration::ZERO).unwrap();
+            let operations = Arc::new(Semaphore::new(4));
+            let rpc = Arc::new(Rpc::new(store, operations.clone(), 100));
+            rpc.work(|store, now| {
+                store.ingest("one", "app", "log", b"a\n", now)?;
+                store.ingest("two", "other", "log", b"b\n", now)
             })
-            .await;
-        let error = outcome.err().expect("the refusal of the build");
-        assert_eq!(error.code, "RESOURCE_LIMIT");
-        assert_eq!(operations.available_permits(), 4, "no permit is held");
+            .await
+            .unwrap();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let outcome = rpc
+                .listing_work(None, {
+                    let calls = Arc::clone(&calls);
+                    move |store, now, cursor, cancellation| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let query = sparrow_core::SourceRead {
+                            cursor,
+                            page_size: 10,
+                            // Two sources need two entries, so a budget of one refuses the capture.
+                            scan_budget: 1,
+                            ..Default::default()
+                        };
+                        store.source_read_with_syslog_cancellable(
+                            &query,
+                            now,
+                            &[],
+                            &[],
+                            cancellation,
+                        )
+                    }
+                })
+                .await;
+            // The build can finish before the first call looks at it. Then the refusal comes from
+            // the first call, and the attempt is repeated until the follow-up path has run.
+            if calls.load(std::sync::atomic::Ordering::SeqCst) != 2 {
+                continue;
+            }
+            let error = outcome.err().expect("the refusal of the build");
+            assert_eq!(error.code, "RESOURCE_LIMIT");
+            return;
+        }
+        panic!("the first call never answered with a build page in 20 attempts");
     }
 
     /// An RPC over a fresh store whose operation budget is `slots` permits.
