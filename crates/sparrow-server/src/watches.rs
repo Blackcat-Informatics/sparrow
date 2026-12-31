@@ -1250,8 +1250,9 @@ impl Detector {
     }
 
     /// The earliest instant this idle detector has work without a new event: its periodic
-    /// rescan and, when CLAIMS admits new reservations, the end of its first candidate's
-    /// quiet interval, or now when candidate capacity freed for deferred inputs.
+    /// rescan, the declaration of a tail's pending same-length change and, when CLAIMS admits
+    /// new reservations, the end of its first candidate's quiet interval, or now when candidate
+    /// capacity freed for deferred inputs.
     fn due(&self, claims: bool) -> Option<Instant> {
         if self.enabled && self.broken.failing() {
             return self.broken.at.map(tokio::time::Instant::into_std);
@@ -1275,7 +1276,17 @@ impl Detector {
             .filter(|_| claims && matches!(self.owner, Owner::Consume(_)))
             .map(|candidate| candidate.stable_since + quiet)
             .min();
-        Some(ready.map_or(self.next_reconcile, |ready| ready.min(self.next_reconcile)))
+        // A change already due makes the detector busy, or waits for a permit or free space, and
+        // each of those has its own wake.
+        let settles = match &self.owner {
+            Owner::Tail(owner) => owner.settles_at().filter(|at| *at > Instant::now()),
+            Owner::Consume(_) => None,
+        };
+        [ready, settles]
+            .into_iter()
+            .flatten()
+            .chain([self.next_reconcile])
+            .min()
     }
 
     /// The descriptors that become readable when this detector has events to drain.
@@ -2328,7 +2339,7 @@ async fn pass(
                     return Err(Error::State("tail operation budget closed unexpectedly"));
                 }
             };
-            drained = owner.drain().err();
+            drained = owner.drain(Instant::now()).err();
         }
         // The next pass drains again once the watch is rebuilt on its backoff.
         if let Some(error) = drained {

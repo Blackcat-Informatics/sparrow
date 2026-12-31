@@ -4140,9 +4140,22 @@ at most 1 MiB; a line exceeding that window produces a visible failure and
 preserves the source/checkpoint. Complete
 prefixes use the one shared durable record pipeline. Idle and close events keep
 a final unterminated line pending. Observed truncation preserves the old offset
-and starts a new opaque generation. Same-length observed modification produces
-a declared read gap. This is an append-only producer contract; these observations
-do not certify detection of every rewrite or overwrite followed by growth.
+and starts a new opaque generation, which reads the file from offset 0.
+
+A new modification time at an unchanged length is an edit in place or an append in
+progress, because an append shows its new time before its new length. The change
+stays pending for one second. Growth within it makes the change an append, and
+capture goes on from the checkpoint. Without growth the change is a declared
+`read_gap`, and a new generation reads the file from offset 0. A change seen during
+a read is pending in the same way, and the bytes of that read are not published. A
+completion declares a pending change at the next drain, because a finished file has
+no append in progress. A watch that stops, or a daemon that ends, drops a pending
+change: the next start resumes from the checkpoint and records no gap for it.
+
+This is an append-only producer contract; these observations do not certify
+detection of every rewrite or overwrite followed by growth. A writer that is
+stopped for more than one second between the two updates of one append still gets a
+`read_gap`, and its lines are stored again.
 
 Restart attaches surviving in-root identities to original checkpoints. A file, a
 root and a parent directory are identified by their inode alone. The device number
@@ -4154,7 +4167,7 @@ ones resumes whatever its stored device numbers say, and the file with the decla
 inode is attached to its checkpoint. A pending finished-file claim likewise stays
 bound to its stored root and parent inodes. A file smaller than its checkpoint still
 takes the `truncated` discontinuity, an mtime change at equal size within a run still
-takes `read_gap`, and a changed root inode still refuses the start. The known
+takes `read_gap` once it has been pending for one second, and a changed root inode still refuses the start. The known
 weakness is inode reuse after a delete and create: a new file given the old inode
 and larger than the old offset is read on from the checkpoint; the device number
 never detected that either, and closing it needs a content digest in the stored

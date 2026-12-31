@@ -702,7 +702,7 @@ fn private_tail_root_leaves_foreign_generations_alone() {
         owner.attach(Path::new("active.log"), &config, 1).is_err(),
         "a reused identity is never adopted"
     );
-    owner.drain().unwrap();
+    owner.drain(Instant::now()).unwrap();
     let generations = store.tail_generations("tail-private").unwrap();
     assert_eq!(generations.len(), 1);
     assert_eq!(generations[0].id, declared.id);
@@ -1357,12 +1357,19 @@ fn tail_detector() -> (tempfile::TempDir, Store, Detector) {
         .unwrap()
         .open_store_with(free.options())
         .unwrap();
-    let detector = Detector::open(
+    let detector = tail_fence_detector(&store, private);
+    (directory, store, detector)
+}
+
+/// The detector of the tail watch `tail-fence` over `root`, opened on `store`. A second call
+/// opens the watch again, as a restart does.
+fn tail_fence_detector(store: &Store, root: std::path::PathBuf) -> Detector {
+    Detector::open(
         store.clone(),
         ManagedWatch {
             definition: ConsumeWatch {
                 id: "tail-fence".into(),
-                root: private,
+                root,
                 producer_contract: crate::ProducerContract::ActiveFilesRetain,
                 source: "tail-fence".into(),
                 format: "log".into(),
@@ -1376,8 +1383,7 @@ fn tail_detector() -> (tempfile::TempDir, Store, Detector) {
         },
         crate::consumption::RootBinding::Private,
     )
-    .unwrap();
-    (directory, store, detector)
+    .unwrap()
 }
 
 /// A catalog write the store refuses must not end the worker, and with it the daemon, which has
@@ -2221,4 +2227,196 @@ fn a_deadline_names_the_phases_reached_and_those_not_reached() {
     let text = timing.report();
     assert!(text.contains("reached: recovered at "), "{text}");
     assert!(text.contains("not reached: published, removed"), "{text}");
+}
+
+/// Move the modification time of PATH and leave its length, as an append does before its new
+/// length shows and as a rewrite in place does.
+fn touch_later(path: &std::path::Path) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+}
+
+fn append_line(path: &std::path::Path, line: &[u8]) {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    std::io::Write::write_all(&mut file, line).unwrap();
+}
+
+/// The tail root of a detector that has attached `active.log`.
+fn attached(detector: &mut Detector) -> &mut crate::tailing::TailRoot {
+    detector
+        .candidate(std::path::PathBuf::from("active.log"), true)
+        .unwrap();
+    let Owner::Tail(owner) = &mut detector.owner else {
+        panic!("the tail detector owns a tail root");
+    };
+    owner
+}
+
+/// INVARIANT: a file that is only appended to is stored once with no gap, whatever the timing of
+/// the drains. The writer appends each line only when the drain has caught up with the one
+/// before it, so the drain looks at the file all through every append.
+#[test]
+fn a_concurrent_appender_is_stored_once_without_a_gap() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const LINES: u64 = 200;
+    let (directory, store, mut detector) = tail_detector();
+    let active = directory.path().join("private").join("active.log");
+    let owner = attached(&mut detector);
+    let stored = Arc::new(AtomicU64::new(0));
+    let writer = std::thread::spawn({
+        let stored = stored.clone();
+        move || {
+            let mut file = std::fs::File::options().append(true).open(active).unwrap();
+            for line in 1..=LINES {
+                while stored.load(Ordering::Acquire) < line {
+                    std::thread::yield_now();
+                }
+                std::io::Write::write_all(&mut file, b"a line\n").unwrap();
+            }
+        }
+    });
+    let began = Instant::now();
+    loop {
+        owner.drain(Instant::now()).unwrap();
+        let generations = store.tail_generations("tail-fence").unwrap();
+        assert_eq!(generations.len(), 1, "{generations:?}");
+        assert_eq!(generations[0].gap, None);
+        stored.store(generations[0].records, Ordering::Release);
+        if generations[0].records > LINES {
+            break;
+        }
+        assert!(began.elapsed() < sparrow_test_support::deadline::HANG_GUARD);
+        // Look at the file alone for a while: the catalogue read above hides most appends.
+        for _ in 0..64 {
+            owner.drain(Instant::now()).unwrap();
+        }
+    }
+    writer.join().unwrap();
+    let generation = store.tail_generations("tail-fence").unwrap().remove(0);
+    assert_eq!(generation.records, LINES + 1);
+    assert_eq!(generation.offset, 11 + LINES * 7);
+}
+
+/// INVARIANT: a same-length change seen before the read or after it stays pending until it is
+/// [`SETTLE`] old. Growth by then makes it an append, stored once; no growth makes it a read gap.
+///
+/// [`SETTLE`]: crate::tailing::SETTLE
+#[test]
+fn a_same_length_change_is_an_append_if_the_file_grows_and_a_read_gap_if_not() {
+    use crate::tailing::SETTLE;
+    for (during_read, grows) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (directory, store, mut detector) = tail_detector();
+        let active = directory.path().join("private").join("active.log");
+        let owner = attached(&mut detector);
+        let seen = Instant::now();
+        if during_read {
+            let path = active.clone();
+            owner.after_read = Some(Box::new(move || touch_later(&path)));
+        } else {
+            owner.drain(seen).unwrap();
+            touch_later(&active);
+        }
+        owner.drain(seen).unwrap();
+        owner.drain(seen + SETTLE / 2).unwrap();
+        assert_eq!(owner.settles_at(), Some(seen + SETTLE));
+        if grows {
+            append_line(&active, b"second line\n");
+        }
+        for _ in 0..3 {
+            owner.drain(seen + SETTLE).unwrap();
+        }
+        assert_eq!(owner.settles_at(), None);
+        let generations = store.tail_generations("tail-fence").unwrap();
+        let case = format!("during_read={during_read} grows={grows} {generations:?}");
+        if grows {
+            assert_eq!(generations.len(), 1, "{case}");
+            assert_eq!(generations[0].gap, None, "{case}");
+            assert_eq!(generations[0].records, 2, "{case}");
+        } else {
+            assert_eq!(generations.len(), 2, "{case}");
+            assert_eq!(generations[0].gap.as_deref(), Some("read_gap"), "{case}");
+        }
+    }
+}
+
+/// INVARIANT: a daemon that stops while a same-length change is pending records nothing for it.
+/// The next start resumes the generation from its checkpoint, and no line is stored twice.
+#[test]
+fn a_pending_same_length_change_is_dropped_when_the_watch_stops() {
+    let (directory, store, mut detector) = tail_detector();
+    let root = directory.path().join("private");
+    let active = root.join("active.log");
+    let owner = attached(&mut detector);
+    let now = Instant::now();
+    owner.drain(now).unwrap();
+    touch_later(&active);
+    owner.drain(now).unwrap();
+    assert!(owner.settles_at().is_some());
+    drop(detector);
+    let mut restarted = tail_fence_detector(&store, root);
+    let owner = attached(&mut restarted);
+    append_line(&active, b"second line\n");
+    owner.drain(now).unwrap();
+    owner.drain(now + crate::tailing::SETTLE).unwrap();
+    let generations = store.tail_generations("tail-fence").unwrap();
+    assert_eq!(generations.len(), 1, "{generations:?}");
+    assert_eq!(generations[0].gap, None);
+    assert_eq!(generations[0].records, 2);
+}
+
+/// INVARIANT: a producer completion admitted while a same-length change is pending ends the
+/// wait. The next drain declares the read gap, and the generation is not finished.
+#[test]
+fn a_completion_declares_a_pending_same_length_change_at_once() {
+    let (directory, store, mut detector) = tail_detector();
+    let active = directory.path().join("private").join("active.log");
+    let owner = attached(&mut detector);
+    let now = Instant::now();
+    owner.drain(now).unwrap();
+    touch_later(&active);
+    owner.drain(now).unwrap();
+    let generation = store.tail_generations("tail-fence").unwrap().remove(0);
+    let observed =
+        sparrow_client::CompletedFileIdentity::capture(&std::fs::metadata(&active).unwrap());
+    owner
+        .finish(&sparrow_core::TailFinishIntent {
+            request_id: "finish-while-pending".into(),
+            generation_id: generation.id.clone(),
+            watch_revision: generation.declaration.watch_revision,
+            observed: sparrow_core::ConsumptionGeneration {
+                device: observed.device,
+                inode: observed.inode,
+                byte_length: observed.length,
+                modified: (observed.modified_seconds, observed.modified_nanos as u32),
+                changed: (observed.changed_seconds, observed.changed_nanos as u32),
+            },
+        })
+        .unwrap();
+    owner.drain(now).unwrap();
+    let finished = store.tail_generation(&generation.id).unwrap();
+    assert_eq!(finished.gap.as_deref(), Some("read_gap"));
+    assert!(!finished.complete);
+}
+
+/// INVARIANT: an idle detector arms its wake for a pending same-length change at the change's
+/// settle instant, the value the worker sleeps to. No event follows the change, and the periodic
+/// scan is a minute away, so the settle instant is the only wake that can declare it.
+#[test]
+fn an_idle_detector_arms_its_wake_at_the_settle_instant() {
+    let (directory, _store, mut detector) = tail_detector();
+    let active = directory.path().join("private").join("active.log");
+    let seen = Instant::now();
+    detector.next_reconcile = seen + Duration::from_secs(60);
+    // The worker has finished its first scan of the root, which drains the queue of directories
+    // the scan reads: an idle detector arms its wake only after that scan.
+    detector.todo.clear();
+    detector.covered = true;
+    let owner = attached(&mut detector);
+    owner.drain(seen).unwrap();
+    touch_later(&active);
+    owner.drain(seen).unwrap();
+    let settle = owner.settles_at().expect("the change is pending");
+    assert_eq!(settle, seen + crate::tailing::SETTLE);
+    assert_eq!(detector.due(false), Some(settle));
 }
