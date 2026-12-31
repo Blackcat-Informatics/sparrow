@@ -2,105 +2,141 @@
 # SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
-# Checks deploy/journal-switch.sh with a stub systemctl, stub forwarder images and a stub mv that fails
-# once on the link switch. It covers a successful switch that keeps the cursor, a switch whose new image
-# does not start (the old one runs again, exit 3), a failed link switch (the old image runs again, exit 3),
-# a rollback, and a refusal when the image is already running. It runs as an unprivileged user and touches
-# no host state. Prints PASS, or names the failed check and exits 1.
+# Checks deploy/journal-switch.sh with a stub systemctl, journalctl, mv and stub forwarder images: a
+# successful switch with a newer and shorter cursor, a stopped unit, an image that starts and then
+# crashes, one that holds its events, one that moves the cursor back, a link switch that fails once and
+# one that keeps failing, links that cannot be restored, a stop that ends in failed, a lost terminal
+# during the stop, a rollback, and a refusal of the running image. It runs as an unprivileged user and
+# touches no host state. Prints PASS, or names the failed check and exits 1.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 deploy=$here/..
 work=$(mktemp -d "${TMPDIR:-/tmp}/journal-switch-test.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-fail() { printf 'journal-switch: FAIL: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'journal-switch: FAIL: %s\n' "$*" >&2; [[ ! -f $work/out ]] || cat -- "$work/out" >&2; exit 1; }
 
-mkdir -p "$work/stub" "$work/bin" "$work/prefix/libexec/sparrow" "$work/state"
+mkdir -p "$work/stub" "$work/bin" "$work/prefix/libexec/sparrow" "$work/state/system"
 export PATH=$work/stub:$PATH
-export SPARROW_SCOPE=user SPARROW_UNIT=journal-test-daemon.service SPARROW_JOURNAL_UNIT=journal-test@system.service SPARROW_PREFIX=$work/prefix
-export SPARROW_BIN=$work/bin SPARROW_JOURNAL_STATE=$work/state SPARROW_JOURNAL_SECONDS=2
+export SPARROW_SCOPE=user SPARROW_UNIT=journal-test-daemon.service SPARROW_JOURNAL_UNIT=journal-test@system.service
+export SPARROW_PREFIX=$work/prefix SPARROW_BIN=$work/bin SPARROW_JOURNAL_CONFIG=$work/journal.toml
+export SPARROW_JOURNAL_STABLE=2 SPARROW_JOURNAL_SECONDS=4
 libexec=$work/prefix/libexec/sparrow
-printf '%s' 12345 > "$work/state/cursor"
+printf 'state_dir = "%s"\n' "$work/state" > "$work/journal.toml"
+cursor=$work/state/system/cursor
+printf '%s' 's=aa;i=10;b=bb;m=1;t=1000000;x=1' > "$cursor"
 
 # A forwarder image: it prints the usage line that journal-switch.sh checks for.
 image() {
-    printf '#!/bin/sh\necho "usage: sparrow-journal --config FILE system|user"\nexit 1\n' > "$1"
-    chmod 0755 "$1"
+    printf '#!/bin/sh\necho "usage: sparrow-journal --config FILE system|user"\nexit 1\n' > "$work/bin/sparrow-journal-schema77-$1"
+    chmod 0755 "$work/bin/sparrow-journal-schema77-$1"
 }
-image "$work/bin/sparrow-journal-schema77-old1"
-image "$work/bin/sparrow-journal-schema77-new2"
-image "$work/bin/sparrow-journal-schema77-bad3"
+for name in old1 new2 crash3 held4 back5 stuck6; do image "$name"; done
 cp "$work/bin/sparrow-journal-schema77-old1" "$libexec/"
 ln -sfn sparrow-journal-schema77-old1 "$libexec/sparrow-journal"
 
-# systemctl: the unit is active unless its link names a bad image; the state is kept in a file.
+# systemctl: the unit's state is a file. An image named crash is active once and then restarting; one
+# named back moves the cursor back; every other start moves it on, to a shorter text.
 cat > "$work/stub/systemctl" <<'STUB'
 #!/bin/sh
-state=$WORK_STATE
 [ "$1" = --user ] && shift
-case $1 in
-    show) cat "$state" ;;
+command=$1
+case $command in
+    show)
+        case $3 in
+            ActiveState)
+                now=$(cat "$W/unit")
+                echo "$now"
+                case $(readlink "$LINK")$now in *crash*active) echo activating > "$W/unit" ;; esac ;;
+            MainPID) echo 42 ;;
+            NRestarts) echo 0 ;;
+        esac ;;
     start)
-        target=$(readlink "$LIBEXEC_LINK")
-        case $target in
-            *bad*) echo failed > "$state"; exit 1 ;;
-        esac
-        echo active > "$state" ;;
-    stop) echo inactive > "$state" ;;
+        echo active > "$W/unit"
+        case $(readlink "$LINK") in
+            *stuck*) touch "$W/link-fails"; echo failed > "$W/unit"; exit 1 ;;
+            *back*) printf '%s' 's=aa;i=1;b=bb;m=1;t=1;x=1' > "$CURSOR" ;;
+            *) n=$(($(cat "$W/starts") + 1)); echo "$n" > "$W/starts"
+               printf 's=aa;i=%x;t=1000000' $((32 + n)) > "$CURSOR" ;;
+        esac ;;
+    stop)
+        if [ -f "$W/hangup" ]; then rm -f "$W/hangup"; kill -HUP "$PPID"; fi
+        if [ -f "$W/stop-fails" ]; then echo failed > "$W/unit"; exit 1; fi
+        echo inactive > "$W/unit" ;;
     reset-failed) ;;
     *) exit 2 ;;
 esac
 STUB
-# mv: fails once when it renames onto the forwarder link, the switch the rehearsal makes fail.
+cat > "$work/stub/journalctl" <<'STUB'
+#!/bin/sh
+case $1 in
+    -u) case $(readlink "$LINK") in
+            *held*) echo '{"instance":"system","held":"refused"}' ;;
+            *) echo '{"instance":"system","held":null}' ;;
+        esac ;;
+    *) echo 'an entry' ;;
+esac
+STUB
+# mv: fails when it renames onto the forwarder link, once or for as long as the file says.
 cat > "$work/stub/mv" <<'STUB'
 #!/bin/sh
 case $* in
     *"/sparrow-journal")
-        if [ -f "$FAIL_LINK_ONCE" ]; then rm -f -- "$FAIL_LINK_ONCE"; exit 1; fi ;;
+        if [ -f "$W/link-fails-once" ]; then rm -f "$W/link-fails-once"; exit 1; fi
+        [ ! -f "$W/link-fails" ] || exit 1 ;;
 esac
 exec /bin/mv "$@"
 STUB
-chmod +x "$work/stub/systemctl" "$work/stub/mv"
-export WORK_STATE=$work/unit-state LIBEXEC_LINK=$libexec/sparrow-journal FAIL_LINK_ONCE=$work/fail-link
-echo active > "$WORK_STATE"
+chmod +x "$work/stub/"*
+export W=$work LINK=$libexec/sparrow-journal CURSOR=$cursor
+echo active > "$work/unit"
+echo 0 > "$work/starts"
 
-run() { "$deploy/journal-switch.sh" "$@"; }
-cursor_is_kept() { [[ $(stat -c %s "$work/state/cursor") -ge 5 ]] || fail "$1: the cursor was lost"; }
-linked() { [[ $(readlink "$libexec/sparrow-journal") == "$1" ]] || fail "$2: the link is $(readlink "$libexec/sparrow-journal"), not $1"; }
-state() { [[ $(cat "$WORK_STATE") == "$1" ]] || fail "$2: the unit is $(cat "$WORK_STATE"), not $1"; }
+# run STATUS ARGS...: the script must exit with STATUS.
+run() {
+    local want=$1 got=0
+    shift
+    "$deploy/journal-switch.sh" "$@" >"$work/out" 2>&1 || got=$?
+    [[ $got == "$want" ]] || fail "$*: exit $got, not $want"
+}
+# runs IMAGE STATE CHECK: the link names IMAGE and the unit is in STATE.
+runs() {
+    [[ $(readlink "$LINK") == "sparrow-journal-schema77-$1" ]] || fail "$3: the link is $(readlink "$LINK")"
+    [[ $(cat "$work/unit") == "$2" ]] || fail "$3: the unit is $(cat "$work/unit"), not $2"
+}
 
-# 1. A successful switch to the new image keeps the cursor and keeps the old image as the rollback.
-run --rev new2 >"$work/out" 2>&1 || fail "switch to new2: $(cat "$work/out")"
-linked sparrow-journal-schema77-new2 "switch"
-state active "switch"
-cursor_is_kept "switch"
-[[ $(readlink "$libexec/sparrow-journal.previous") == sparrow-journal-schema77-old1 ]] \
-    || fail "switch: the rollback is not the old image"
-
-# 2. An image that does not start is replaced by the old one, which runs again: exit 3.
-bad_status=0
-run --rev bad3 >"$work/out" 2>&1 || bad_status=$?
-[[ $bad_status == 3 ]] || fail "a new image that does not start: exit $bad_status, not 3: $(cat "$work/out")"
-linked sparrow-journal-schema77-new2 "a new image that does not start"
-state active "a new image that does not start"
-
-# 3. A failed link switch to the old image leaves the image that ran before running: exit 3.
-touch "$FAIL_LINK_ONCE"
-link_status=0
-run --rev old1 >"$work/out" 2>&1 || link_status=$?
-[[ $link_status == 3 ]] || fail "a failed link switch: exit $link_status, not 3: $(cat "$work/out")"
-linked sparrow-journal-schema77-new2 "a failed link switch"
-state active "a failed link switch"
-
-# 4. Asking for the running image is refused and changes nothing.
-already=0
-run --rev new2 >"$work/out" 2>&1 || already=$?
-[[ $already == 1 ]] || fail "the running image: exit $already, not 1"
-linked sparrow-journal-schema77-new2 "the running image"
-
-# 5. The rollback returns to the previous image, and the cursor is kept.
-run --rollback >"$work/out" 2>&1 || fail "rollback: $(cat "$work/out")"
-linked sparrow-journal-schema77-old1 "rollback"
-state active "rollback"
-cursor_is_kept "rollback"
+run 0 --rev new2
+runs new2 active "a switch to an image whose cursor is newer and shorter"
+[[ $(readlink "$libexec/sparrow-journal.previous") == sparrow-journal-schema77-old1 ]] || fail "the rollback is not the old image"
+run 3 --rev crash3
+runs new2 active "an image that starts and then crashes"
+run 3 --rev held4
+runs new2 active "an image that holds its events"
+run 3 --rev back5
+runs new2 active "an image that moves the cursor back"
+touch "$work/link-fails-once"
+run 3 --rev old1
+runs new2 active "a link switch that fails once"
+touch "$work/link-fails"
+run 3 --rev old1
+runs new2 active "a link switch that keeps failing while the link still names the old image"
+[[ $(readlink "$libexec/sparrow-journal.previous") == sparrow-journal-schema77-old1 ]] || fail "a link switch that keeps failing: the rollback link was not put back"
+rm -f "$work/link-fails"
+run 1 --rev stuck6
+rm -f "$work/link-fails"
+runs stuck6 inactive "links that cannot be restored"
+[[ $(tail -n 1 "$work/out") == *'could not be restored'*'RECOVERY.md'* ]] || fail "links that cannot be restored: no recovery line"
+run 0 --rev new2
+runs new2 active "a switch from a stopped unit on a bad image"
+run 1 --rev new2
+touch "$work/hangup"
+run 0 --rev old1
+runs old1 active "a lost terminal during the stop"
+touch "$work/stop-fails"
+run 0 --rollback
+rm -f "$work/stop-fails"
+runs new2 active "a rollback after a stop that ends in failed"
+echo inactive > "$work/unit"
+run 0 --rev old1
+runs old1 active "a switch of a stopped unit"
 
 printf 'journal-switch: PASS\n'

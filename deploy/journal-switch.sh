@@ -4,12 +4,12 @@
 #
 # Switch the journal forwarder, sparrow-journal@system.service, to a kept forwarder image, or roll back
 # to the previous one. deploy/restart.sh switches only the daemon, so the forwarder keeps its image
-# until this script moves it. The forwarder's cursor and spool are under its state directory and are
-# not touched: the stop keeps them, the start reads them, and the check refuses a cursor that is missing
-# or shorter than it was. A new image that does not start is replaced by the old one, which is started
-# again. Exit 0: the requested image runs. 3: the switch failed and the old image runs again. 1: refused
-# before the stop, or the last line states what is left and names the recovery step (RECOVERY.md,
-# "Forwarder image").
+# until this script moves it. The unit is stopped, the links are switched and the unit is started,
+# also when it was stopped or failing before. The forwarder's cursor and spool are not written here.
+# The new image must stay up on one process, log its counts with nothing held, and keep its cursor at
+# or after the position it had. Otherwise the old image is started again. Exit 0: the requested image
+# runs. 3: the switch failed and the old image runs again. 1: refused before the stop, or the last line
+# states what is left and names the recovery step (RECOVERY.md, "Forwarder image").
 set -euo pipefail
 umask 022
 
@@ -21,7 +21,7 @@ Usage: deploy/journal-switch.sh [--rev REV]
 Without --rollback, switch sparrow-journal@system.service to the forwarder image for REV (default: the
 newest sparrow-journal image in ./bin), keeping the current one as the rollback. With --rollback, switch
 back to the previous one. Exit 0: the requested image runs. 3: the switch failed and the old image runs
-again. 1: refused before the stop, or the last line states what is left and names the recovery step.
+again. 1: refused before the stop, or the last line states what is left.
 USAGE
     exit 0
 fi
@@ -29,8 +29,11 @@ fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
 JOURNAL_UNIT=${SPARROW_JOURNAL_UNIT:-sparrow-journal@system.service}
-JOURNAL_STATE=${SPARROW_JOURNAL_STATE:-/var/lib/sparrow-journal/system}
-JOURNAL_SECONDS=${SPARROW_JOURNAL_SECONDS:-30}
+JOURNAL_CONFIG=${SPARROW_JOURNAL_CONFIG:-/etc/sparrow/journal.toml}
+# The least time a started forwarder must stay up, over the unit's RestartSec, and the longest wait for
+# the counts it logs once a minute.
+JOURNAL_STABLE=${SPARROW_JOURNAL_STABLE:-15}
+JOURNAL_SECONDS=${SPARROW_JOURNAL_SECONDS:-90}
 JOURNAL_LINK=$LIBEXEC/sparrow-journal
 JOURNAL_PREVIOUS=$LIBEXEC/sparrow-journal.previous
 
@@ -43,30 +46,109 @@ case ${1:-} in
 esac
 (($# == 0)) || die "unexpected arguments: $*"
 
-journal_state() {
-    "${SYSTEMCTL[@]}" show -p ActiveState --value "$JOURNAL_UNIT" || echo unknown
+state_dir=$(sed -n 's/^state_dir[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$JOURNAL_CONFIG") \
+    || die "cannot read $JOURNAL_CONFIG"
+[[ -n $state_dir ]] || die "$JOURNAL_CONFIG names no state_dir"
+cursor=$state_dir/system/cursor
+
+property() {
+    "${SYSTEMCTL[@]}" show -p "$1" --value "$JOURNAL_UNIT" || echo unknown
 }
 
-# The forwarder's cursor, as a size and whether it exists. A switch keeps both or moves the size forward.
-cursor_size() {
-    if [[ -f $JOURNAL_STATE/cursor ]]; then
-        stat -c %s -- "$JOURNAL_STATE/cursor"
+# One field of the journal cursor in the text given: s is the sequence series, i the number in it.
+cursor_field() {
+    tr ';' '\n' <<<"$2" | sed -n "s/^$1=//p"
+}
+
+# Whether cursor text $2 is at or after cursor text $1. Numbers are compared within one series, and the
+# entry times across two.
+not_behind() {
+    local key=i old new
+    [[ $(cursor_field s "$1") == "$(cursor_field s "$2")" ]] || key=t
+    old=$(cursor_field $key "$1")
+    new=$(cursor_field $key "$2")
+    [[ $old =~ ^[0-9a-f]+$ && $new =~ ^[0-9a-f]+$ ]] && ((16#$new >= 16#$old))
+}
+
+# Stop the unit whatever its state. A stop that ends in failed has ended too.
+stop_unit() {
+    local deadline=$((SECONDS + JOURNAL_SECONDS)) now
+    "${SYSTEMCTL[@]}" stop "$JOURNAL_UNIT" || true
+    while now=$(property ActiveState); [[ $now != inactive && $now != failed ]]; do
+        ((SECONDS < deadline)) || return 1
+        sleep 1 || true
+    done
+}
+
+# Start the forwarder and check it. On failure `why` states what was wrong.
+bring_up() {
+    local started pid restarts line='' after
+    "${SYSTEMCTL[@]}" reset-failed "$JOURNAL_UNIT" || true
+    started=$(date +%s)
+    "${SYSTEMCTL[@]}" start "$JOURNAL_UNIT" || { why="the unit did not start"; return 1; }
+    pid=$(property MainPID)
+    restarts=$(property NRestarts)
+    local from=$SECONDS
+    while :; do
+        [[ $(property ActiveState) == active && $(property MainPID) == "$pid" && $(property NRestarts) == "$restarts" ]] \
+            || { why="the forwarder did not stay up"; return 1; }
+        line=$(journalctl -u "$JOURNAL_UNIT" --since "@$started" -o cat --no-pager | grep '"instance":' | tail -n 1) || line=''
+        [[ -z $line ]] || ((SECONDS - from < JOURNAL_STABLE)) || break
+        ((SECONDS - from < JOURNAL_SECONDS)) || { why="the forwarder logged no counts in $JOURNAL_SECONDS s"; return 1; }
+        sleep 1 || true
+    done
+    note "forwarder counts: $line"
+    [[ $line == *'"held":null'* ]] || { why="the forwarder is holding its events"; return 1; }
+    [[ -n $cursor_before ]] || return 0
+    after=$(cat -- "$cursor") || { why="the cursor is gone"; return 1; }
+    not_behind "$cursor_before" "$after" || { why="the cursor is behind the position it had"; return 1; }
+    note "last forwarded entry: $(journalctl --cursor="$after" -n 1 -o short-iso --no-pager | tail -n 1)" || true
+}
+
+# Run a function in a subshell that stops at its first error, and set `status` to its exit status.
+# As the condition of an `if`, the function would run on past an error.
+attempt() {
+    set +e
+    (set -e; "$@")
+    status=$?
+    set -e
+}
+
+# Point the links at the new pair: the old image becomes the rollback.
+# shellcheck disable=SC2329  # attempt runs it
+switch_links() {
+    swap_link "$JOURNAL_PREVIOUS" "$old"
+    swap_link "$JOURNAL_LINK" "${image##*/}"
+}
+
+# Put the rollback link back as it was.
+# shellcheck disable=SC2329  # attempt runs it
+restore_previous() {
+    if [[ -n $old_previous ]]; then
+        swap_link "$JOURNAL_PREVIOUS" "$old_previous"
     else
-        echo absent
+        rm -f -- "$JOURNAL_PREVIOUS"
     fi
 }
 
-# Wait until the unit is in the state given, for at most JOURNAL_SECONDS.
-wait_for_state() {
-    local want=$1 deadline=$((SECONDS + JOURNAL_SECONDS))
-    while [[ $(journal_state) != "$want" ]] && ((SECONDS < deadline)); do
-        sleep 1 || true
-    done
-    [[ $(journal_state) == "$want" ]]
+# Put the links back, start the old image and end the script.
+return_to_old() {
+    local reason=$1
+    stop_unit || die "$reason, and $JOURNAL_UNIT did not stop; it is $(property ActiveState) (RECOVERY.md, \"Forwarder image\")"
+    attempt restore_previous
+    ((status == 0)) || note "sparrow-journal.previous could not be restored"
+    attempt swap_link "$JOURNAL_LINK" "$old"
+    [[ $(readlink -- "$JOURNAL_LINK") == "$old" ]] \
+        || die "$reason, and the links could not be restored; $JOURNAL_UNIT is stopped (RECOVERY.md, \"Forwarder image\")"
+    if bring_up; then
+        note "$reason; $old runs again"
+        exit 3
+    fi
+    die "$reason, and $old does not come up: $why; $JOURNAL_UNIT is $(property ActiveState) (RECOVERY.md, \"Forwarder image\")"
 }
 
 if [[ $MODE == rollback ]]; then
-    previous=$(readlink -- "$JOURNAL_PREVIOUS" 2>/dev/null) || die "no previous forwarder image to roll back to"
+    previous=$(readlink -- "$JOURNAL_PREVIOUS") || die "no previous forwarder image to roll back to"
     image=$LIBEXEC/$previous
     note "rolling back to $previous"
 else
@@ -80,76 +162,22 @@ else
 fi
 verify_image "$image" 'usage: sparrow-journal'
 new=${image##*/}
-old=$(readlink -- "$JOURNAL_LINK" 2>/dev/null || true)
-old_previous=$(readlink -- "$JOURNAL_PREVIOUS" 2>/dev/null || true)
+old=$(readlink -- "$JOURNAL_LINK" || true)
+old_previous=$(readlink -- "$JOURNAL_PREVIOUS" || true)
 [[ -n $old ]] || die "no forwarder image is linked at $JOURNAL_LINK; install the forwarder first"
 [[ $old != "$new" ]] || die "$JOURNAL_UNIT already runs $new"
-[[ $(journal_state) == active || $(journal_state) == inactive ]] \
-    || die "$JOURNAL_UNIT is $(journal_state); it must be settled before its image is switched"
-cursor_before=$(cursor_size)
+cursor_before=''
+[[ ! -e $cursor ]] || cursor_before=$(cat -- "$cursor") || die "cannot read $cursor"
 if [[ $MODE != rollback ]]; then
     image=$(install_image "$image") || die "could not place $new in $LIBEXEC"
 fi
 
-# Point the links at the old pair and at the rollback it had.
-restore_links() {
-    swap_link "$JOURNAL_LINK" "$old"
-    if [[ -n $old_previous ]]; then
-        swap_link "$JOURNAL_PREVIOUS" "$old_previous"
-    else
-        rm -f -- "$JOURNAL_PREVIOUS"
-    fi
-}
-
-# Start the forwarder and check that it runs on the link it should, and that its cursor is kept.
-bring_up() {
-    "${SYSTEMCTL[@]}" reset-failed "$JOURNAL_UNIT" 2>/dev/null || true
-    "${SYSTEMCTL[@]}" start "$JOURNAL_UNIT"
-    wait_for_state active || return 1
-    [[ $(readlink -- "$JOURNAL_LINK") == "${image##*/}" ]] || return 1
-    local now
-    now=$(cursor_size)
-    if [[ $cursor_before != absent ]]; then
-        [[ $now != absent ]] && ((now >= cursor_before)) || return 1
-    fi
-}
-
-# Stop the forwarder and put the links back; start the old image when the new one did not come up.
-return_to_old() {
-    local reason=$1
-    if [[ $(journal_state) != inactive ]]; then
-        "${SYSTEMCTL[@]}" stop "$JOURNAL_UNIT" || true
-        wait_for_state inactive || die "$reason, and $JOURNAL_UNIT did not stop; it is $(journal_state) (RECOVERY.md, \"Forwarder image\")"
-    fi
-    restore_links
-    if bring_up_old; then
-        note "$reason; $old runs again"
-        exit 3
-    fi
-    die "$reason, and $old does not come up; $JOURNAL_UNIT is $(journal_state) (RECOVERY.md, \"Forwarder image\")"
-}
-
-# Start the image the links name now, without the check of the new image's link.
-bring_up_old() {
-    "${SYSTEMCTL[@]}" reset-failed "$JOURNAL_UNIT" 2>/dev/null || true
-    "${SYSTEMCTL[@]}" start "$JOURNAL_UNIT" || return 1
-    wait_for_state active
-}
-
-if [[ $(journal_state) == inactive ]]; then
-    note "$JOURNAL_UNIT is stopped; the new image is linked and not started"
-    swap_link "$JOURNAL_PREVIOUS" "$old"
-    swap_link "$JOURNAL_LINK" "${image##*/}"
-    exit 0
-fi
-
-"${SYSTEMCTL[@]}" stop "$JOURNAL_UNIT" || true
-wait_for_state inactive || die "$JOURNAL_UNIT did not stop; it is $(journal_state), and its image is unchanged (RECOVERY.md, \"Forwarder image\")"
-if ! swap_link "$JOURNAL_PREVIOUS" "$old" || ! swap_link "$JOURNAL_LINK" "${image##*/}"; then
-    restore_links
-    return_to_old "the forwarder image links could not be switched to $new"
-fi
-if ! bring_up; then
-    return_to_old "$new did not come up with its cursor kept"
-fi
+# From the stop on, the script runs to its outcome: a lost terminal, a closed pipe and Ctrl-C do not
+# leave the unit stopped.
+trap '' HUP INT PIPE
+trap : TERM
+stop_unit || die "$JOURNAL_UNIT did not stop; it is $(property ActiveState), and its image is unchanged (RECOVERY.md, \"Forwarder image\")"
+attempt switch_links
+((status == 0)) || return_to_old "the forwarder image links could not be switched to $new"
+bring_up || return_to_old "$new did not come up: $why"
 note "$JOURNAL_UNIT runs $new; the rollback is $old (deploy/journal-switch.sh --rollback)"

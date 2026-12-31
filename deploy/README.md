@@ -129,6 +129,7 @@ lives.
 | `start.sh`, `stop.sh`, `restart.sh` | The lifecycle scripts; `restart.sh --rollback` swaps back. |
 | `uninstall.sh` | Removes what `install.sh` installed and gives the store and intake to the account that runs a user unit. |
 | `user-unit-upgrade.sh` | The image switch of a host that runs Sparrow as user units ([User-unit hosts](#user-unit-hosts)). |
+| `journal-switch.sh` | The image switch of the journal forwarder; `--rollback` swaps back. |
 | `check.sh` | Post-deploy verification. |
 | `activate-sources.sh` | Activation of producers, one source after the other, each proven by a record in the store. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
