@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Checks what deploy/restart.sh leaves behind when the new image does not come up: the old image
-# runs again after a switch within one schema, a failed stop names the state of the unit, the unit
-# is stopped after a crash of a newer schema or when both images fail, a daemon with another store identity is stopped, and a daemon that waits
-# for a condition keeps running. It also checks that
+# runs again after a stop that is not clean, a link switch that fails, and a switch or a rollback
+# within one schema. A stop that systemd refuses names the state of the unit, the unit is stopped
+# after a crash of a newer schema, two images that fail are left to systemd, a daemon with another
+# store identity is stopped, and a daemon that waits for a condition keeps running. It also checks that
 # deploy/check.sh refuses a process that does not run the installed image, and an ingest socket that
 # takes no connection. A stub systemctl and stub images stand in for the service, so it runs
 # as an unprivileged user and touches no host state. Prints PASS, or names the failed check and exits 1.
@@ -44,6 +45,8 @@ PY
 
 # KIND names a fault: crash and deaf (no ingest socket), mute (no status), late (answers status once
 # and then hangs), wait (runs and waits for space), other (another store), once (one start only),
+# unclean (the stop ends in a timeout), litter (the stop leaves the socket), halfstop (systemctl fails
+# and the daemon has ended), stuck (systemctl fails and the daemon runs),
 # readerwrites, readerfails and readerdeaf (a segment of version 3 at the stop, at a start that
 # fails, or from a daemon that then takes no connection).
 # The stub reads the kind of the selected image from its last word and keeps the unit's state in files.
@@ -57,6 +60,7 @@ kind=${image##*-}
 case $1 in
     start)
         printf 'start %s\n' "$image" >> "$WORK_STUB/calls"
+        rm -f "$WORK_STUB/store/rpc.sock"
         # The image `once` comes up at its first start only.
         [[ $kind != once || $(grep -c 'once$' "$WORK_STUB/calls") == 1 ]] || kind=crash
         case $kind in
@@ -72,7 +76,12 @@ case $1 in
         [[ $kind != stuck ]] || exit 4
         [[ $kind != readerwrites ]] || cp -- "$WORK_STUB/newer.gts" "$WORK_STUB/segments/2.gts"
         [[ ! -f $WORK_STUB/pid ]] || { kill "$(<"$WORK_STUB/pid")"; rm -f "$WORK_STUB/pid"; }
-        rm -f "$WORK_STUB/ingest.sock"; echo inactive > "$WORK_STUB/state" ;;
+        rm -f "$WORK_STUB/ingest.sock"; echo inactive > "$WORK_STUB/state"
+        case $kind in
+            unclean) echo failed > "$WORK_STUB/state" ;;
+            litter) : > "$WORK_STUB/store/rpc.sock" ;;
+            halfstop) echo failed > "$WORK_STUB/state"; exit 1 ;;
+        esac ;;
     is-active) [[ ${2:-} == --quiet ]] || state; [[ $(state) == active ]] ;;
     show)
         case $* in
@@ -86,7 +95,19 @@ case $1 in
     *) printf 'stub systemctl: %s\n' "$*" >&2; exit 2 ;;
 esac
 STUB
-chmod +x "$work/stub/systemctl"
+# mv replaces the image links. The file `links` names the fault: `all` fails every replacement, and
+# `cli` fails the first one of the CLI link, when the daemon link already names the new image.
+cat > "$work/stub/mv" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+fault=$(cat "$WORK_STUB/links" 2>/dev/null || true)
+case $fault:${*: -1} in
+    all:*/libexec/sparrow/sparrow | all:*/libexec/sparrow/sparrowd | all:*/libexec/sparrow/*.previous) exit 1 ;;
+    cli:*/libexec/sparrow/sparrow) rm -- "$WORK_STUB/links"; exit 1 ;;
+esac
+PATH=${PATH#*:} exec mv "$@"
+STUB
+chmod +x "$work/stub/systemctl" "$work/stub/mv"
 
 # image SCHEMA KIND: a daemon and a CLI. The CLI of a mute image never answers, and the CLI of an
 # other-store image names another store.
@@ -106,7 +127,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -114,7 +135,7 @@ done
 # begin KIND: the unit runs schema 7 image KIND, and `older` is its rollback.
 begin() {
     stop_stub
-    rm -rf -- "$work/prefix" "$work/calls" "$work/ingest.sock" "$work/answered"
+    rm -rf -- "$work/prefix" "$work/calls" "$work/ingest.sock" "$work/answered" "$work/links"
     mkdir -p "$libexec"
     cp -- "$work"/bin/* "$libexec/"
     ln -s "sparrowd-schema7-$1" "$libexec/sparrowd"
@@ -157,7 +178,7 @@ expect "a rollback to an image that cannot read a segment" 1 active schema7-read
 [[ $(grep -c '^stop' "$work/calls") == 1 ]] || fail "a rollback to an image that cannot read a segment: the daemon was stopped"
 [[ $(tail -n 1 "$work/out") == *'registry version 3'* ]] || fail "a rollback to an image that cannot read a segment: the version is not named"
 rm -- "$work/segments/2.gts"
-begin readerwrites; expect "a newer segment written at the stop" 1 active schema7-readerwrites schema7-older --rollback
+begin readerwrites; expect "a newer segment written at the stop" 3 active schema7-readerwrites schema7-older --rollback
 [[ $(tail -n 1 "$work/out") == *'runs again'* ]] || fail "a newer segment written at the stop: the result is not named"
 rm -- "$work/segments/2.gts"
 begin good; expect "a failed image that left a newer segment" 1 inactive schema7-readerfails schema7-good --rev readerfails
@@ -171,14 +192,25 @@ begin good
 # shellcheck disable=SC2031  # only the subshell of begin sources lib.sh
 systemctl --user stop "$SPARROW_UNIT"
 expect "a unit stopped before" 1 inactive schema7-good schema7-older --rev crash
-begin unclean; expect "an old daemon that does not stop cleanly" 1 inactive schema7-unclean schema7-older --rev next
-[[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that does not stop cleanly: an image was started"
+for kind in unclean litter halfstop; do
+    begin "$kind"; expect "a stop that ends $kind" 3 active "schema7-$kind" schema7-older --rev next
+    [[ $(grep '^start' "$work/calls" | sort -u) == "start sparrowd-schema7-$kind" ]] || fail "a stop that ends $kind: another image was started"
+    [[ $(tail -n 1 "$work/out") == *"did not stop cleanly; sparrowd-schema7-$kind runs again" ]] || fail "a stop that ends $kind: the result is not named"
+done
+for fault in all cli; do
+    begin good; echo "$fault" > "$work/links"
+    expect "links that fail ($fault)" 3 active schema7-good schema7-older --rev next
+    grep -q 'start sparrowd-schema7-next' "$work/calls" && fail "links that fail ($fault): the new image was started"
+done
+begin good
+ln -sfn sparrowd-schema7-crash "$libexec/sparrowd.previous"; ln -sfn sparrow-schema7-crash "$libexec/sparrow.previous"
+expect "a rollback that fails" 3 active schema7-good schema7-crash --rollback
 begin stuck; expect "an old daemon that systemd does not stop" 1 active schema7-stuck schema7-older --rev next
 [[ $(tail -n 1 "$work/out") == *'could not stop'*'the unit is active' ]] || fail "an old daemon that systemd does not stop: the state is not named"
 [[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that systemd does not stop: an image was started"
 begin good; expect "another store identity" 1 inactive schema7-other schema7-good --rev other
 [[ $(grep -c '^start' "$work/calls") == 2 ]] || fail "another store identity: a further image was started"
-begin once; expect "two images that fail" 1 inactive schema7-once schema7-older --rev crash
+begin once; expect "two images that fail" 1 failed schema7-once schema7-older --rev crash
 
 # A configuration the script cannot read is refused while the old daemon still runs.
 begin good

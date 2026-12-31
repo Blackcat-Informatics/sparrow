@@ -15,6 +15,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   now waits one second for growth before it is a `read_gap`, so an edit in place is declared about one
   second later. Lines that an earlier daemon stored twice stay in the store.
 
+- `deploy/restart.sh` starts the image that ran before when the old daemon does not stop cleanly, when
+  the image links cannot be switched, and when the image that `--rollback` selects does not come up.
+  These cases left the service stopped or on the failed image. They exit with 3 when the old image
+  serves again. An old image that does not serve in time stays under systemd and is no longer stopped.
+
 ## 0.7.1 - 2026-12-31
 
 ### Changed

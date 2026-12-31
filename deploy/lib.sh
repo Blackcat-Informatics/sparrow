@@ -377,7 +377,7 @@ for w in json.load(open(sys.argv[1]))["consume_watches"]:
     "${SYSTEMCTL[@]}" stop "$SPARROW_UNIT" || die "$STOP_FAILED $(unit_state)"
     if [[ $("${SYSTEMCTL[@]}" show -p Result --value "$SPARROW_UNIT") != success ]]; then
         "${SYSTEMCTL[@]}" status --no-pager --lines=20 "$SPARROW_UNIT" >&2 || true
-        die "$SPARROW_UNIT did not stop cleanly (pid $main) and is $(unit_state); read RECOVERY.md before starting it"
+        die "$SPARROW_UNIT did not stop cleanly (pid $main) and is $(unit_state); the next start replays its log (RECOVERY.md, \"Crash recovery\")"
     fi
     if [[ -e $socket ]]; then
         die "the daemon exited but left $socket; it is removed at the next start under the store lock, never by hand"

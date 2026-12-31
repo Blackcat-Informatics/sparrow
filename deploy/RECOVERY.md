@@ -240,14 +240,24 @@ operator diagnoses it and resets the unit.
 Before rolling back to an image that predates expanded import admission,
 complete the [journal drain](#roll-back-expanded-import-journal-admission).
 
-- When: a new image misbehaves after `restart.sh`. A new image that does not come up is handled
-  by `restart.sh` itself, which goes back to the old image within one schema. Its last line names
-  the state it leaves (`deploy/README.md`, "Upgrades and rollback").
-- If neither image came up, the links name the old image and `.previous` names an older one. When the
-  new image has changed the store, `--rollback` moves further back. Go forward with
-  `sudo deploy/restart.sh --rev REV` and the revision of the new image.
-- If a daemon reports another store identity, `restart.sh` stops it. Compare `data_dir` in the
-  configuration and its mount with the store that is expected before any start.
+- When: a new image misbehaves after `restart.sh`. `restart.sh` itself starts the image that ran
+  before when the old daemon does not stop cleanly, when the image links cannot be switched, and
+  when the selected image does not come up within one schema, with `--rollback` too. Its last line
+  names the state it leaves (`deploy/README.md`, "Upgrades and rollback").
+- If the old image does not serve in time either, the links name it and systemd keeps it running or
+  retries it. It can still be replaying its log: read `systemctl status sparrow.service` and the
+  journal before any stop. If it refuses the store that the new image changed, go forward with
+  `sudo deploy/restart.sh --rev REV` and the revision of the new image; `--rollback` moves further
+  back.
+- If the last line says that the daemon is `waiting to` do something, the daemon runs and does not
+  serve. Clear the named condition; do not restart it ([Start waiting](#start-waiting)).
+- Two outcomes leave the unit stopped, because no start is safe:
+  - A daemon reports another store identity. Compare `data_dir` in the configuration and its mount
+    with the store that is expected before any start.
+  - The new image cannot run, and the old image cannot read what it can have written: a store of a
+    higher schema, or a segment file of a newer version. Correct the cause and start the new image
+    with `sudo deploy/start.sh`, or install a corrected image with
+    `sudo deploy/restart.sh --rev REV`.
 - If the unit is between automatic retries, stop it with `sudo deploy/stop.sh`.
   See [Crash recovery](#crash-recovery).
 - Do: `sudo deploy/restart.sh --rollback`. It verifies the previous pair runs,
@@ -263,8 +273,8 @@ complete the [journal drain](#roll-back-expanded-import-journal-admission).
 - Limit without a schema change: a move to a PurRDF revision can keep the
   schema but advance the store's RDF profile at the first open. An image
   built before it then refuses with `RDF profile changed`, and the schema
-  check does not catch this, so `--rollback` stops the service. Run
-  `--rollback` again to swap forward.
+  check does not catch this. `restart.sh --rollback` then returns to the image that ran before
+  and exits with 3.
   The same holds for the segment files: an image with PurRDF 5.1.3 or later writes a header
   that an image with 5.1.2 or earlier does not support. Such an image refuses to start when a
   crash has cut the newest file, where the newer image repairs it

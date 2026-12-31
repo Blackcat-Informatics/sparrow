@@ -6,8 +6,9 @@
 # installed and verified while the old daemon still runs; the stop goes through the drain; the
 # image the links named becomes the rollback (.previous). After the start the daemon must answer
 # status, the ingest socket must accept a connection and the store identity must be the one the old
-# daemon reported. When the new image does not get there, the script goes back to the old image if
-# both have the same schema. An image of a higher schema may have upgraded the store's format, which
+# daemon reported. When the old daemon does not stop cleanly or the links cannot be switched, the
+# script starts the old image again. When the new image does not get there, with --rollback too, the
+# script goes back to the old image if both have the same schema. An image of a higher schema may have upgraded the store's format, which
 # the old image cannot read, so that switch is never undone here (RECOVERY.md, "Rollback"). An image
 # that does not support the store's segment files is never started, by --rollback either. A daemon
 # that reports another store identity is stopped and nothing is started. A daemon that waits for a
@@ -149,23 +150,54 @@ restore_links() {
     fi
 }
 
-readonly LINKS_FAILED="the image links could not be switched, and $SPARROW_UNIT is stopped; correct the cause, then name the image with deploy/start.sh --rev"
+# Start the image that ran before, which the links name, and end the script. REASON is why the switch
+# failed. A daemon that does not serve in time is left to systemd: it can be replaying its log, and
+# the unit retries a failed start.
+return_to_old() {
+    local reason=$1
+    # The start limit counts the starts of the image that failed, not of the one started here.
+    "${SYSTEMCTL[@]}" reset-failed "$SPARROW_UNIT" || true
+    attempt bring_up
+    if ((status == 0)); then
+        note "$reason; $old_daemon runs again"
+        exit 3
+    fi
+    end_without_switch "$old_daemon"
+    die "$reason, and $old_daemon does not serve; $SPARROW_UNIT is $(unit_state) on $old_daemon (RECOVERY.md, \"Rollback\")"
+}
+
+# Return the links to the old pair, then the unit to the state it had. The daemon's link decides
+# which image starts, so a rollback link that cannot be restored does not keep the service down.
+switch_back() {
+    local reason=$1
+    attempt restore_links
+    [[ -n $old_daemon && $(readlink -- "$LIBEXEC/sparrowd") == "$old_daemon" ]] \
+        || die "$reason, and the image links could not be restored; $SPARROW_UNIT is $(unit_state). Correct the cause, then name the image with deploy/start.sh --rev"
+    ((status == 0)) || note "not every image link could be restored; check sparrow and .previous in $LIBEXEC"
+    [[ -n $store ]] || die "$reason; the links name $old_daemon again, and $SPARROW_UNIT stays stopped as before"
+    return_to_old "$reason"
+}
+
 new=${daemon##*/}
-drain_stop
+attempt drain_stop
+if ((status != 0)); then
+    # The old daemon still runs when systemd could not stop it; drain_stop has said so.
+    [[ $(unit_state) != active ]] || exit 1
+    [[ -n $store ]] || die "$new was not started; $SPARROW_UNIT is $(unit_state)"
+    return_to_old "$new was not started, because $old_daemon did not stop cleanly"
+fi
 # The old daemon can have written its first segment of a newer version after the check above.
 attempt refuse_unread_segments "$daemon"
 if ((status != 0)); then
     [[ -n $store ]] || die "$new was not started, and $SPARROW_UNIT stays stopped as before"
-    attempt bring_up
-    ((status == 0)) || die "$old_daemon did not come up again; $SPARROW_UNIT is $(unit_state)"
-    die "$new was not started; $old_daemon runs again"
+    return_to_old "$new was not started"
 fi
 attempt select_current "$daemon" "$cli"
-((status == 0)) || die "$LINKS_FAILED"
+((status == 0)) || switch_back "the image links could not be switched to $new"
 attempt bring_up
 ((status != 0)) || exit 0
 end_without_switch "$new"
-if [[ $MODE == rollback || -z $old_daemon || -z $old_cli || $old_daemon == "$new" ]]; then
+if [[ -z $old_daemon || -z $old_cli || $old_daemon == "$new" ]]; then
     die "$new did not come up, and this restart does not switch again; $SPARROW_UNIT is $(unit_state) (RECOVERY.md, \"Rollback\")"
 fi
 if [[ $(image_schema "$new") != "$(image_schema "$old_daemon")" ]]; then
@@ -188,16 +220,4 @@ if ((status != 0)); then
     [[ $ran != active ]] || "${SYSTEMCTL[@]}" start "$SPARROW_UNIT" || true
     die "$new did not come up, and $old_daemon does not support the segment files that $new wrote; $SPARROW_UNIT is $(unit_state) on $new (RECOVERY.md, \"Rollback\")"
 fi
-attempt restore_links
-((status == 0)) || die "$LINKS_FAILED"
-[[ -n $store ]] || die "$new did not come up; the links name $old_daemon again, and $SPARROW_UNIT stays stopped as before"
-# The start limit counts the starts of the image that failed, not of the one started here.
-"${SYSTEMCTL[@]}" reset-failed "$SPARROW_UNIT" || true
-attempt bring_up
-if ((status != 0)); then
-    end_without_switch "$old_daemon"
-    stop_unit
-    die "neither $new nor $old_daemon came up; $SPARROW_UNIT is stopped. If $new changed the store, only deploy/restart.sh --rev with that image goes forward (RECOVERY.md, \"Rollback\")"
-fi
-note "$new did not come up; $old_daemon runs again"
-exit 3
+switch_back "$new did not come up"
