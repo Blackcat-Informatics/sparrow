@@ -12,10 +12,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 - The console of `sparrow-client` reports a local stream that accepts no bytes.
   `ConsoleWriter::flush_unless_blocked` and `ConsoleWriter::write_unless_blocked` wait for the worker and
   end when the stream stops accepting bytes, and `Console::stream_state` gives the time since then and the
-  lines that wait. `write` and `flush` are unchanged.
+  lines that wait. `write` and `flush` give the same results as before.
 
 ### Fixed
 
+- A synchronous flush of the `sparrow-client` console no longer hangs in a tokio task that writes and
+  flushes many times without an `.await`.
 - A `sources` listing of a segment store keeps the counts of each closed segment after its first read. A
   listing whose cursor was not followed in time no longer loses its work, and a listing after the first
   one reads only the open segment and the segments that closed since. The wait for a listing holds no

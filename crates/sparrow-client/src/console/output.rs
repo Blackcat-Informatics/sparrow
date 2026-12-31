@@ -7,17 +7,17 @@ use super::ConsoleStream;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::FileType,
-    io::Errno,
+    io::{Errno, ReadWriteFlags, pwritev2, write},
 };
 use std::{
-    io::{self, Write},
+    io::{self, IoSlice, Write},
     os::fd::{AsFd, BorrowedFd},
     time::Instant,
 };
 use tokio::sync::watch;
 
-/// The largest single write to a stream that reports readiness. A pipe or socket that is ready
-/// takes this many bytes without waiting, unless another writer fills it first.
+/// The largest single write to a stream that is asked for readiness first. A named pipe that is
+/// ready takes this many bytes without waiting, unless another writer fills it first.
 const READY_BYTES: usize = 4096;
 
 /// The console's worker waits on a stream that accepts no bytes. The lines accepted before stay
@@ -35,7 +35,7 @@ pub struct ConsoleBlocked {
 pub(super) struct Output<W> {
     stream: ConsoleStream,
     writer: W,
-    /// The descriptor that reports whether the stream accepts bytes, for a kind that can block.
+    /// The descriptor that takes the bytes and reports a refusal, for a kind that can block.
     descriptor: fn(&W) -> Option<BorrowedFd<'_>>,
 }
 
@@ -49,7 +49,7 @@ impl<W: Write> Output<W> {
         }
     }
 
-    /// A stream with a descriptor. A pipe, a socket and a terminal report readiness.
+    /// A stream with a descriptor. A pipe, a socket and a terminal report that they accept no bytes.
     pub(super) fn descriptor(stream: ConsoleStream, writer: W) -> Self
     where
         W: AsFd,
@@ -70,6 +70,9 @@ impl<W: Write> Output<W> {
     }
 
     /// Write all of `data`. While the stream accepts no bytes, `blocked` says so.
+    ///
+    /// A stream with a descriptor takes the bytes directly, so none of them stay in the buffer of
+    /// the process stdout. What the program itself left in that buffer goes first.
     pub(super) fn write_all(
         &mut self,
         mut data: &[u8],
@@ -78,49 +81,45 @@ impl<W: Write> Output<W> {
         if (self.descriptor)(&self.writer).is_none() {
             return self.writer.write_all(data);
         }
+        self.writer.flush()?;
+        let Some(fd) = (self.descriptor)(&self.writer) else {
+            return self.writer.write_all(data);
+        };
         while !data.is_empty() {
-            // The process stdout keeps an unfinished line in memory. Written on its own, it does
-            // not take the room that the check found for the next bytes.
-            self.flush_ready(blocked)?;
-            self.wait_ready(blocked);
-            match self.writer.write(&data[..data.len().min(READY_BYTES)]) {
+            match write_now(fd, data) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => data = &data[written..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => {
+                    blocked.send_replace(Some(ConsoleBlocked {
+                        stream: self.stream,
+                        since: Instant::now(),
+                    }));
+                    ready(fd, None);
+                    blocked.send_replace(None);
+                }
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
     }
 
-    /// Flush bytes that the worker wrote, reporting a stream that does not accept them.
-    pub(super) fn flush_ready(
-        &mut self,
-        blocked: &watch::Sender<Option<ConsoleBlocked>>,
-    ) -> io::Result<()> {
-        self.wait_ready(blocked);
-        self.writer.flush()
-    }
-
-    /// Flush with nothing of the worker's outstanding, so an idle stream is not waited for.
+    /// Flush what the writer holds in memory.
     pub(super) fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
+}
 
-    /// Return when the stream accepts bytes or has failed, which the next write then reports.
-    fn wait_ready(&self, blocked: &watch::Sender<Option<ConsoleBlocked>>) {
-        let Some(fd) = (self.descriptor)(&self.writer) else {
-            return;
-        };
-        if ready(fd, Some(&Timespec::default())) {
-            return;
+/// Write what `fd` takes now, or fail with `AGAIN` when it takes nothing. Only this call does not
+/// wait: the mode of the stream belongs to every process that shares it and stays as it is.
+fn write_now(fd: BorrowedFd<'_>, data: &[u8]) -> Result<usize, Errno> {
+    match pwritev2(fd, &[IoSlice::new(data)], u64::MAX, ReadWriteFlags::NOWAIT) {
+        // A terminal and a named pipe do not know such a write; they are asked before it.
+        Err(Errno::OPNOTSUPP) if ready(fd, Some(&Timespec::default())) => {
+            write(fd, &data[..data.len().min(READY_BYTES)])
         }
-        blocked.send_replace(Some(ConsoleBlocked {
-            stream: self.stream,
-            since: Instant::now(),
-        }));
-        ready(fd, None);
-        blocked.send_replace(None);
+        Err(Errno::OPNOTSUPP) => Err(Errno::AGAIN),
+        outcome => outcome,
     }
 }
 

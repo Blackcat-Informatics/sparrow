@@ -6406,27 +6406,33 @@ the wait ended as asked. `Blocked` names the stream that accepts no bytes and th
 
 - `flush_unless_blocked` waits until every earlier line is written. When it ends with `Blocked`, the
   accepted lines stay queued and are written once the stream accepts bytes again. It waits beside a
-  flush of another caller, and both can return the same output error.
+  flush of another caller, and both can return the same output error. A later error that arises before
+  either caller has it is then only counted in `write_errors`.
 - `write_unless_blocked` waits for room in a full queue. When it ends with `Blocked`, it accepted
   nothing. A queue with room accepts the bytes even while a stream is blocked.
 
 One worker writes both streams in order, so a blocked stdout also holds the lines for stderr. Either
 call then names stdout.
 
-The stream itself reports whether it accepts bytes, and the console applies no time limit. A full pipe
+The stream itself refuses the bytes, and the console applies no time limit. A pipe without room for them
 is blocked until its reader takes bytes, even when the reader is only slow. `blocked_since` tells the
 caller how long the present wait has lasted, and starts again at the next one.
 
 | Stream | Reports blocked |
 | --- | --- |
-| Pipe or socket, such as the journal's | Yes |
-| Terminal | Yes, when it accepts nothing as the write begins. One that stops within a write of up to 4096 bytes does not report it. |
+| Pipe or socket, such as the journal's | Yes, when it has no room for the bytes |
+| Terminal or named pipe | Yes, when it is not ready as the write begins. One that stops within a write of up to 4096 bytes does not report it. |
 | Regular file | Never: it always accepts bytes |
-| Writer given to `Console::with_writers` | Never: it cannot report readiness |
+| Writer given to `Console::with_writers` | Never: it cannot report a refusal |
 
-Another process that fills a shared pipe or socket between the check and the write makes that write
-wait unreported. The console leaves the stream in its blocking mode, because the mode belongs to every
-process that shares it.
+A named pipe is ready only while it has a free page, so a line that would fit in its last page waits
+too. The console leaves each stream in its blocking mode, because the mode belongs to every process that
+shares it.
+
+Write to stdout and stderr through the console alone in a program that uses these calls. The console
+first flushes what `print!` left in the process's own buffer, and it waits for a `println!` or
+`eprintln!` that is still writing. On a full stream those waits are not reported. A line that the stream
+takes in parts can also be mixed with such output.
 
 For pipes, `Console::tee` awaits capacity while reading. `tee_child` drains
 a child's selected piped stdout and stderr concurrently to EOF. The caller

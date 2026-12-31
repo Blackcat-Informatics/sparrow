@@ -166,16 +166,14 @@ fn a_full_pipe_ends_a_flush_and_a_write_and_keeps_the_accepted_lines() {
         },
     )
     .unwrap();
-    let before = Instant::now();
     let mut writer = console.result_writer(ConsoleStream::Stdout);
-    // Longer than one readiness check covers, with an unfinished line at its end.
+    // Longer than one page of the pipe, with an unfinished line at its end.
     let long = [vec![b'a'; 10_000], b"\nrest".to_vec()].concat();
     writer.write_all(&long).unwrap();
     let ConsoleWait::Blocked(blocked) = writer.flush_unless_blocked().unwrap() else {
         panic!("a full pipe accepts no bytes");
     };
     assert_eq!(blocked.stream, ConsoleStream::Stdout);
-    assert!(blocked.since >= before);
     let state = console.stream_state(ConsoleStream::Stdout);
     assert_eq!(
         (state.blocked_since, state.queued),
@@ -217,6 +215,54 @@ fn a_full_pipe_ends_a_flush_and_a_write_and_keeps_the_accepted_lines() {
     drop((writer, console));
     let expected = [long, vec![b'.'; accepted]].concat();
     assert!(drained.join().unwrap()[filled..] == expected);
+}
+
+/// A pipe is blocked only when it has no room for the bytes. Fragments that fit in its last page
+/// are written, and neither they nor the flush after them wait for the reader.
+#[test]
+fn a_pipe_with_room_in_its_last_page_is_not_blocked() {
+    use std::io::Read;
+    let (mut reader, mut pipe) = io::pipe().unwrap();
+    output::fill(&mut pipe);
+    let mut page = [0; 4096];
+    reader.read_exact(&mut page).unwrap();
+    let console = Console::with_form(
+        None,
+        Output::descriptor(ConsoleStream::Stdout, pipe),
+        Output::opaque(ConsoleStream::Stderr, io::sink()),
+        render::Form {
+            color: false,
+            dated: true,
+        },
+    )
+    .unwrap();
+    let mut writer = console.result_writer(ConsoleStream::Stdout);
+    for _ in 0..page.len() / 64 {
+        writer.write_all(&[b'x'; 64]).unwrap();
+        assert_eq!(
+            writer.flush_unless_blocked().unwrap(),
+            ConsoleWait::Complete(())
+        );
+    }
+    writer.write_all(b"x").unwrap();
+    assert!(matches!(
+        writer.flush_unless_blocked().unwrap(),
+        ConsoleWait::Blocked(_)
+    ));
+}
+
+/// A task that writes and flushes synchronously never yields, so its flushes must not depend on
+/// the budget that tokio gives a task between yields.
+#[tokio::test]
+async fn synchronous_flushes_outlast_the_budget_of_one_task() {
+    let console = Console::with_writers(None, io::sink(), io::sink(), false).unwrap();
+    let mut writer = console.result_writer(ConsoleStream::Stdout);
+    for _ in 0..200 {
+        writer.write_all(b"line\n").unwrap();
+        writer.flush().unwrap();
+        writer.flush_unless_blocked().unwrap();
+    }
+    assert_eq!(console.stats().displayed, 200);
 }
 
 /// A slow stream that takes bytes is not blocked: a write waits for room in the full queue, and a

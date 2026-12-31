@@ -394,6 +394,9 @@ mod tests;
 
 /// Run `work` to its end from a synchronous caller.
 fn wait_sync<T: Send>(work: impl Future<Output = io::Result<T>> + Send) -> io::Result<T> {
+    // Tokio's channels stop waking a task that has spent its budget until it yields, and a
+    // synchronous wait inside a task never yields.
+    let work = tokio::task::unconstrained(work);
     // A std::io::Write or log::Log caller can itself be running a futures LocalPool,
     // which forbids nested block_on. Only an explicit synchronous wait needs this.
     if let Ok(guard) = futures::executor::enter() {
@@ -496,7 +499,7 @@ fn raw(
     if data.ends_with(b"\n") {
         Ok(())
     } else {
-        output.flush_ready(blocked)
+        output.flush()
     }
 }
 
