@@ -387,12 +387,13 @@ impl Store {
             let (query, configured, intakes) =
                 (query.clone(), configured.to_vec(), intakes.to_vec());
             let mut builds = self.source_builds()?;
-            // One live build per listing: a second call for the same selector would read every
-            // segment again, and sharing one build's cursor would end it for the first caller.
+            // One live build per selector: each build holds its own capture and snapshot, so
+            // concurrent builds multiply that memory. Sharing one build's cursor would end it
+            // for the first caller, so a second call is refused instead.
             if builds.live_with(now, |(selector, _, _)| *selector == query.selector) {
                 return Err(Error::new(
                     "RESOURCE_LIMIT",
-                    "a listing of this selector is already building; retry after it completes",
+                    "a listing of this selector is already building; retry after its first page is taken, it is released, or its lease ends",
                 ));
             }
             let context = (query.selector.clone(), query.page_size, query.scan_budget);
