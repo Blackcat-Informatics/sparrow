@@ -18,7 +18,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 - The console of `sparrow-client` waits on two kinds of stream where it did not wait before. On a named
   pipe, or a pipe opened by a path such as `/dev/stderr`, a line waits for a free page even when the last
-  page has room for it, so `flush` can wait for the reader a few lines earlier. On a pipe, socket or
+  page has room for it, so `flush` can wait for the reader up to one page earlier. On a pipe, socket or
   terminal that another process set to non-blocking mode, lines wait for room; they were lost with an
   error.
 - The console no longer holds the lock of the process's stdout while it writes a line to a pipe, a socket
