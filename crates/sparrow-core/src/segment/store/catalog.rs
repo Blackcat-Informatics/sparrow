@@ -637,7 +637,8 @@ impl Catalog {
     }
 
     /// Whether the closed segment `sequence` is recorded as durable. A segment the catalogue does
-    /// not list is not closed by a failed sync, so it counts as durable.
+    /// not list counts as durable: an open segment is never listed, and a failed close that could
+    /// not save its entry is the limit section 4.1 of the segment store states.
     pub(super) fn is_durable(&self, sequence: SegmentSequence) -> bool {
         self.entries
             .get(&sequence)

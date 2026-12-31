@@ -3718,16 +3718,15 @@ included. The guarantee has these limits:
 
 - Only the last batch of an instance is known. A producer that sends a new batch only after the
   answer to the one before, as a spooled producer does, repeats no other.
-- Another source is not compared: a batch whose source differs is answered with the first receipt
-  of the same range, and nothing is stored under the new source. The store keeps no source for a
-  batch it read back from a sidecar.
 - The store knows 4,096 instances. The one whose batch was accepted first gives way to a new one.
 - After a restart, the store knows the batches of its newest segment, from the
-  [receipt sidecar](segment-store.md#21-receipt-sidecar). The sidecar does not hold the source.
-  Until the instance sends its next batch, the source is not compared, and other bytes under a
-  known range are appended.
+  [receipt sidecar](segment-store.md#21-receipt-sidecar). The sidecar does not hold the source, so
+  until the instance sends its next batch, the same range and bytes under another source are answered
+  with the first receipt and nothing is stored. Other bytes under a known range are appended.
 - A batch is appended again when it lies in an older segment after a restart, when its sidecar entry
-  was not written, and when the sync or the close of its segment failed, because its first copy can be lost.
+  was not written, and when the sync of its segment failed and the failure reached the state file.
+  If the state file could not record the failure, the restart cannot tell it, and the
+  [segment store](segment-store.md#41-catalogue-and-state-file) states that limit.
 
 Every other route appends a retried request again. So do another store and a batch outside these
 limits. Segment records are at-least-once there.
