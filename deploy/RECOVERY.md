@@ -307,6 +307,35 @@ Quiesce new import starts while draining, or restart the current image with
 new starts are quiesced or the lower limit is active. Omit
 `max_import_journals` from the config before starting the older image.
 
+## Forwarder image
+
+`deploy/journal-switch.sh` moves `sparrow-journal@system.service` to a kept forwarder image, and back.
+`restart.sh` does not move it, so after a daemon switch the forwarder keeps its image until this script runs.
+
+- When: the forwarder runs an image other than the one a switch names, or a forwarder image misbehaves.
+- What it does: it verifies the image, places it under `/usr/local/libexec/sparrow`, stops the unit, points
+  `sparrow-journal` at the new image and `sparrow-journal.previous` at the old one, and starts the unit, also
+  when the unit was stopped or failed before. It does not write the cursor or the spool under the `state_dir`
+  of `/etc/sparrow/journal.toml`; the forwarder does.
+- What it accepts: the forwarder stays up on one process until its second report of its counts, about a minute
+  after the start and at most 120 seconds. That report has `"held":null` and more confirmed entries
+  than the first one. The cursor is at or after the position before the switch. The script
+  prints the counts and, when there is a cursor, the last forwarded entry.
+- Before a switch: the daemon must run and take entries. Without it no image is accepted, the old one included.
+- Exit 0: the requested image runs. Exit 3: the switch failed, and the old image runs again. The last line gives
+  the reason. A line about `sparrow-journal.previous` before it means that the rollback link was not put back.
+  Exit 1: refused before the stop, or the last line states what is left.
+- After exit 3: `journalctl -u sparrow-journal@system.service -b --no-pager | tail -50` shows why the new image
+  failed. Correct the cause, then run `sudo deploy/journal-switch.sh --rev REV` again.
+- After exit 1 with the unit named in the last line: `systemctl status sparrow-journal@system.service` and
+  `readlink /usr/local/libexec/sparrow/sparrow-journal` show the state and the image. Correct the cause that
+  the line names, such as a full or read-only file system. When the link names the wrong image, run
+  `sudo deploy/journal-switch.sh --rev REV` with the image that worked; it also starts a stopped unit. When the
+  link names the right image, run `sudo systemctl start sparrow-journal@system.service`.
+- A cursor behind its earlier position makes the forwarder send entries again. The script returns to the old
+  image and does not correct the cursor. When the old image is refused for the same reason, it still runs.
+- Reversible: yes; `sudo deploy/journal-switch.sh --rollback` returns to the previous forwarder image.
+
 ## Store in the old layout
 
 Restart refuses a store whose directory lacks the no-copy-on-write attribute, or that holds a file

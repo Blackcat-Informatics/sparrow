@@ -51,6 +51,10 @@ logs its counts: `confirmed` rises and `held` is null while it delivers. To stop
 `/var/lib/sparrow-journal`, so a later start resumes where it stopped. The daemon needs no restart
 in either direction.
 
+The forwarder keeps its image when the daemon switches. `sudo deploy/journal-switch.sh --rev REV` moves it to a
+kept image and keeps the old one as the rollback; `--rollback` moves it back. Its cursor and spool are kept.
+See RECOVERY.md, "Forwarder image". `tests/journal-switch.sh` checks the script with stub images.
+
 ## Window: first start on an empty segment store
 
 The window starts the installed system daemon, `sparrow.service`, on a new segment store beside the
@@ -125,6 +129,7 @@ lives.
 | `start.sh`, `stop.sh`, `restart.sh` | The lifecycle scripts; `restart.sh --rollback` swaps back. |
 | `uninstall.sh` | Removes what `install.sh` installed and gives the store and intake to the account that runs a user unit. |
 | `user-unit-upgrade.sh` | The image switch of a host that runs Sparrow as user units ([User-unit hosts](#user-unit-hosts)). |
+| `journal-switch.sh` | The image switch of the journal forwarder; `--rollback` swaps back. |
 | `check.sh` | Post-deploy verification. |
 | `activate-sources.sh` | Activation of producers, one source after the other, each proven by a record in the store. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
