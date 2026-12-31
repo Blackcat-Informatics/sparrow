@@ -463,8 +463,9 @@ A read leaves a segment out by its entry only after the daemon has compared the 
 since it started, and while the file still has the same length, inode and modification time. The comparison
 covers the digest of the whole file and decodes no page, so a segment of any size is compared, and the
 memory it takes is bounded by the file, not by its decoded graph. A segment without an entry, one that
-is not compared yet, one whose file changed, and the open segment are read. A changed file is logged, and is never left out. The other
-direction needs no comparison: an archived segment that the entry places in the receipt interval is read
+is not compared yet, one whose file changed, and the open segment are read. A changed file is logged,
+and is never left out. The other direction needs no comparison: an archived segment that the entry
+places in the receipt interval is read
 although its sequence does not suggest it, which finds records received while the clock was set back.
 
 ### 4.3 Retention

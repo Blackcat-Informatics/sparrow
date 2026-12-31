@@ -247,7 +247,8 @@ impl SegmentStore {
     /// Without [`SegmentStore::keep_catalogue`] it does nothing.
     ///
     /// # Errors
-    /// Fails when the catalogue cannot be read, written or synced, or when the segment directory
+    /// Fails when the catalogue cannot be read, written or synced, when an entry cannot be compared
+    /// with its segment file, or when the segment directory
     /// cannot be listed, or the archive directory exists and cannot be listed. An archive directory
     /// that is missing is not an error: its segments are not listed. A segment that cannot be read is
     /// skipped and counted in [`CataloguePass::unread`]; the entries made before a failure stay, and
@@ -516,9 +517,9 @@ impl SegmentStore {
 }
 
 /// Whether `bytes` are the file that the catalogue member of `ordinal` states. The member is bound to
-/// its file digest, so the check is a BLAKE3 digest over the bytes and decodes no graph. A catalogue
-/// that states a different hash algorithm states a digest of other length or value, so it does not
-/// match and the segment is reported as changed.
+/// its file digest, so the check is a BLAKE3 digest over the bytes and decodes no graph. The writer
+/// does not resume a catalogue of another hash algorithm, so the stated digest of a loaded catalogue
+/// is a BLAKE3 digest.
 ///
 /// # Errors
 /// The reason the catalogue cannot be compared: it has no member of `ordinal`, the member is not bound
@@ -570,6 +571,13 @@ fn resumed(
     String,
 > {
     let catalogue = read(bytes)?;
+    if catalogue
+        .members()
+        .iter()
+        .any(|member| member.binding != CatalogueBinding::Bytes)
+    {
+        return Err("an entry is not bound to its file digest".to_owned());
+    }
     let mut members = BTreeMap::new();
     for times in catalogue
         .member_times(RECEIVED, Some(EVENTS))
