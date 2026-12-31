@@ -5,6 +5,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A tail watch no longer stores the lines of a file twice when it looks at the file during an append. An
+  append shows its new modification time before its new length, and the watch took that for an edit in
+  place: it recorded `read_gap` and read the file again from offset 0. A change at an unchanged length
+  now waits one second for growth before it is a `read_gap`, so an edit in place is declared about one
+  second later. Lines that an earlier daemon stored twice stay in the store.
+
 ## 0.7.0 - 2026-12-30
 
 ### Added

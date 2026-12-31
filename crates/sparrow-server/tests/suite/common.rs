@@ -451,23 +451,32 @@ pub(crate) fn append_watch_config(config: &Path, definition: &sparrow_server::Co
     .unwrap();
 }
 
+/// Wait until the one configured watch meets CONDITION. The connection's own lease can end
+/// before [`HANG_GUARD`], so a failure of either names the last status read.
 pub(crate) async fn watch_until(
     client: &wire::sparrow::Client,
     condition: impl Fn(wire::consume_watch_status::Reader<'_>) -> bool,
 ) {
     let deadline = Instant::now() + HANG_GUARD;
+    let mut last = String::from("none read");
     loop {
-        let response = client.status_request().send().promise.await.unwrap();
+        let response = match client.status_request().send().promise.await {
+            Ok(response) => response,
+            Err(error) => panic!(
+                "the connection ended before the watch met its acceptance condition: {error}; \
+                 last watch status: {last}"
+            ),
+        };
         let status = rpc_ok(response.get().unwrap().get_result().unwrap());
         let watches = status.get_consume_watches().unwrap();
         assert_eq!(watches.len(), 1);
         if condition(watches.get(0)) {
             return;
         }
+        last = format!("{:?}", watches.get(0));
         assert!(
             Instant::now() < deadline,
-            "watch status never met its acceptance condition: {:?}",
-            watches.get(0)
+            "watch status never met its acceptance condition: {last}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

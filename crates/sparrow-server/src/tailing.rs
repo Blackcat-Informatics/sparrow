@@ -18,10 +18,16 @@ use std::{
         unix::{ffi::OsStrExt, fs::FileExt},
     },
     path::Path,
+    time::{Duration, Instant},
 };
 
 /// One tail capture; a line longer than this fails visibly and keeps its checkpoint.
 const READ_BYTES: usize = 1024 * 1024;
+
+/// How long a same-length change waits for the growth that makes it an append. An append shows
+/// its new modification time before its new length, for about a microsecond, and for some
+/// milliseconds when the host stops the writer between the two.
+pub(crate) const SETTLE: Duration = Duration::from_secs(1);
 
 struct Held {
     file: File,
@@ -29,6 +35,9 @@ struct Held {
     observed: CompletedFileIdentity,
     /// This descriptor's watch in `TailRoot::appends`.
     watch: i32,
+    /// When a same-length change seen in this file becomes a declared read gap. `observed` stays
+    /// the state before the change, and growth clears it.
+    settles_at: Option<Instant>,
 }
 
 pub(crate) struct TailRoot {
@@ -46,6 +55,9 @@ pub(crate) struct TailRoot {
     /// Consecutive drains that captured nothing. Drains rotate through the held
     /// descriptors, so once this reaches their count every one is caught up.
     idle: usize,
+    /// Runs once between a capture's read and the observation that follows it.
+    #[cfg(test)]
+    pub(crate) after_read: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl TailRoot {
@@ -82,13 +94,20 @@ impl TailRoot {
             next: None,
             appends: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?,
             idle: 0,
+            #[cfg(test)]
+            after_read: None,
         })
     }
 
-    /// Whether every held descriptor has been drained since its last change, so no drain
-    /// is due until an event reports new activity.
+    /// Whether every held descriptor has been drained since its last change and no same-length
+    /// change has come due, so no drain is due until an event or [`Self::settles_at`].
     pub(crate) fn caught_up(&self) -> bool {
-        self.idle >= self.held.len()
+        self.idle >= self.held.len() && self.settles_at().is_none_or(|at| at > Instant::now())
+    }
+
+    /// The earliest instant at which a pending same-length change is declared.
+    pub(crate) fn settles_at(&self) -> Option<Instant> {
+        self.held.values().filter_map(|held| held.settles_at).min()
     }
 
     /// The descriptor that becomes readable when a held file changes.
@@ -309,12 +328,14 @@ impl TailRoot {
                 generation,
                 observed,
                 watch,
+                settles_at: None,
             },
         );
         Ok(())
     }
 
-    pub(crate) fn drain(&mut self) -> Result<(), Error> {
+    /// Capture once from the next held descriptor, as of NOW.
+    pub(crate) fn drain(&mut self, now: Instant) -> Result<(), Error> {
         let selected = self
             .held
             .keys()
@@ -353,17 +374,24 @@ impl TailRoot {
                 "producer changed a declared finished generation; accepted checkpoint preserved and completion refused",
             ));
         }
+        let moved = before.length == held.observed.length
+            && (before.modified_seconds, before.modified_nanos)
+                != (held.observed.modified_seconds, held.observed.modified_nanos);
+        // A completed file has no append in progress, so its change is judged at once.
+        let settled = final_identity.is_some() || held.settles_at.is_some_and(|at| now >= at);
+        if moved && !settled {
+            held.settles_at.get_or_insert(now + SETTLE);
+            return Ok(());
+        }
         let discontinuity =
             if before.length < held.generation.offset || before.length < held.observed.length {
                 Some("truncated")
-            } else if before.length == held.observed.length
-                && (before.modified_seconds, before.modified_nanos)
-                    != (held.observed.modified_seconds, held.observed.modified_nanos)
-            {
+            } else if moved {
                 Some("read_gap")
             } else {
                 None
             };
+        held.settles_at = None;
         if let Some(reason) = discontinuity {
             held.generation = self.store.tail_discontinue(
                 &held.generation.id,
@@ -399,6 +427,10 @@ impl TailRoot {
         let mut bytes = vec![0; length];
         let read = held.file.read_at(&mut bytes, held.generation.offset)?;
         bytes.truncate(read);
+        #[cfg(test)]
+        if let Some(change) = self.after_read.take() {
+            change();
+        }
         let after = CompletedFileIdentity::capture(&held.file.metadata()?);
         if final_identity.is_some_and(|expected| after != expected) {
             self.store.tail_discontinue(
@@ -412,25 +444,27 @@ impl TailRoot {
                 "producer changed a declared finished generation during capture; no captured bytes were published",
             ));
         }
-        if after.length < before.length
-            || (after.length == before.length
-                && (after.modified_seconds, after.modified_nanos)
-                    != (before.modified_seconds, before.modified_nanos))
-        {
+        if after.length < before.length {
             self.store.tail_discontinue(
                 &held.generation.id,
                 held.generation.offset,
-                if after.length < before.length {
-                    "truncated"
-                } else {
-                    "read_gap"
-                },
+                "truncated",
                 crate::now()?,
             )?;
             self.release(key)?;
             return Err(Error::State(
-                "tail source changed without an append during capture; accepted checkpoint was preserved",
+                "tail source was truncated during capture; accepted checkpoint was preserved",
             ));
+        }
+        // The same question as before the read: an append in progress or a rewrite. The bytes
+        // are not published, and later drains compare against the state before the read.
+        if after.length == before.length
+            && (after.modified_seconds, after.modified_nanos)
+                != (before.modified_seconds, before.modified_nanos)
+        {
+            held.observed = before;
+            held.settles_at = Some(now + SETTLE);
+            return Ok(());
         }
         if bytes.is_empty() {
             return Err(Error::State(
