@@ -651,6 +651,26 @@ stores too, so they need a shell whose `ulimit -Sn` is at least 2048. A unit
 that sets no limit inherits the manager's soft 1024, which a store of about 900 table
 files exhausts. Journal output is available through `journalctl -u sparrow.service`.
 
+### Start time
+
+The daemon logs one `sparrowd: start_ms` line when it begins serving. It gives the
+cumulative milliseconds from entry to each step: `config`, `store_open`, `prepare`,
+`bind_local`, `bind_ingest`, `bind_query`, `syslog` and `serving`. The `store_open`
+step dominates. Its cost has two parts:
+
+- loading the standard text analyzer from `text_lexicon_dir`, about 1 to 1.5 s in a
+  release build;
+- checking the highest segment, which reads the whole file and decodes its pages to
+  count records and to find a torn tail. This check takes about 2 s per 39 MB of
+  open segment. The segment size ceiling is 256 MiB, so a segment that fills costs
+  correspondingly more at the next start.
+
+The expected start from entry to serving is therefore about 4 s for a release build
+with a 39 MB open segment, plus about 2 s for each further 39 MB of open segment. A
+debug build takes about three times as long. The check reads the whole open segment
+on purpose: it is the step that establishes the record count and the valid length
+before any write or query, so a start of this length is not a fault.
+
 The system unit filters system calls: `SystemCallFilter=@system-service`, then
 `~@privileged @resources`, then `sched_setscheduler setpriority`. systemd applies
 the entries in order, the first sets the default and each later one adds or

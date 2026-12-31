@@ -7,6 +7,7 @@ use super::{
     SERVING,
     maintenance::{self, End},
     shutdown::{self, Workers},
+    start_clock,
 };
 use crate::{
     Rpc, ServerConfig,
@@ -202,6 +203,7 @@ impl Session {
             Ok(Wait::Ready(worker)) => self.workers.syslog = worker,
             stopped => return self.finish(stopped.map(|_| End::Stopped), &[]).await,
         }
+        start_clock::mark("syslog");
         let connections = Ceiling::new("RPC connection ceiling", config.max_rpc_connections);
         let archive_status = archive::ArchiveStatus::new();
         let mut rpc = Rpc::new(
@@ -264,6 +266,10 @@ impl Session {
         if SERVING.swap(true, std::sync::atomic::Ordering::Relaxed) {
             start_wait::notify_status("serving");
         } else {
+            start_clock::mark("serving");
+            if let Some(line) = start_clock::take_serving_line() {
+                eprintln!("{line}");
+            }
             start_wait::notify_serving();
         }
         // A query-only daemon starts neither writer maintenance nor archive.

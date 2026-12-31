@@ -9,6 +9,7 @@ mod pressure_duty;
 mod recovery;
 mod session;
 mod shutdown;
+mod start_clock;
 
 use crate::{
     ServerConfig,
@@ -54,8 +55,10 @@ pub async fn run(
     mode: Mode,
     interrupt: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    start_clock::begin();
     let mut interrupt = std::pin::pin!(interrupt);
     let mut config = ServerConfig::read(path).map_err(start_wait::config_failure)?;
+    start_clock::mark("config");
     // A no-intake daemon writes and runs maintenance but, like a query-only one, opens no
     // stored watch root, so a copy of a store never consumes the intake its catalog names.
     // A private-intake daemon opens every watch at a private root instead.
@@ -134,6 +137,7 @@ pub async fn run(
         Wait::Ready(store) => store,
         Wait::Interrupted => return Ok(()),
     };
+    start_clock::mark("store_open");
     let phases = store.open_phases();
     eprintln!(
         "sparrowd: store_open_ms {} total={}",
@@ -159,6 +163,7 @@ pub async fn run(
     };
     let config = &process.config;
     let mut session = session::Session::prepare(store, &process).await?;
+    start_clock::mark("prepare");
     // Validate the catalog first; recover only a refused socket under exclusive store ownership.
     // A name a departing owner still holds is waited for (start_wait).
     let bound = start_wait::until(
@@ -178,6 +183,7 @@ pub async fn run(
             return session.finish(ended_binding(stopped), &[]).await.map(drop);
         }
     };
+    start_clock::mark("bind_local");
     let ingest = bind_group_socket(
         &mut interrupt,
         GroupRole::Ingest,
@@ -198,6 +204,7 @@ pub async fn run(
                 .map(drop);
         }
     };
+    start_clock::mark("bind_ingest");
     let mut endpoints: Vec<&local_endpoint::LocalEndpoint> = std::iter::once(&endpoint)
         .chain(ingest.as_ref().map(|(endpoint, _)| endpoint))
         .collect();
@@ -221,6 +228,7 @@ pub async fn run(
                 .map(drop);
         }
     };
+    start_clock::mark("bind_query");
     endpoints.extend(query.as_ref().map(|(endpoint, _)| endpoint));
     let sockets = crate::serving::Sockets {
         private: &endpoint,
