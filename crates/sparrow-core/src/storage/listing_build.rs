@@ -228,6 +228,7 @@ pub struct ListingWait(Waiting);
 enum Waiting {
     Sources(Waiter<super::source_read::Captured>),
     Artifacts(Waiter<super::artifact_read::Owed>),
+    Account(Waiter<()>),
 }
 
 impl ListingWait {
@@ -238,6 +239,7 @@ impl ListingWait {
         match &self.0 {
             Waiting::Sources(build) => build.finished(),
             Waiting::Artifacts(build) => build.finished(),
+            Waiting::Account(build) => build.finished(),
         }
     }
 }
@@ -246,14 +248,15 @@ impl ListingWait {
 pub const LISTING_BUILD_WAIT: Duration = BUILD_WAIT;
 
 impl super::Store {
-    /// Set how long a listing call itself waits for its build, 5 seconds unless set. A caller that
-    /// waits with [`super::Store::listing_wait`] sets a short time.
+    /// Set how long a listing or a retention account itself waits for its build, 5 seconds unless
+    /// set. A caller that waits with [`super::Store::listing_wait`] sets a short time.
     ///
     /// # Errors
     /// Fails with `STORAGE_FAILURE` when a build registry is poisoned.
     pub fn set_listing_wait(&self, wait: Duration) -> Result<(), Error> {
         self.source_builds()?.set_wait(wait);
         self.artifact_builds()?.set_wait(wait);
+        self.account_builds()?.set_wait(wait);
         Ok(())
     }
 
@@ -278,6 +281,20 @@ impl super::Store {
             None
         };
         Ok(waiting.map(ListingWait))
+    }
+
+    /// The wait for the retention account's read of the closed segments, when one is registered.
+    /// `None` when no account is waiting for a read.
+    ///
+    /// # Errors
+    /// Fails with `STORAGE_FAILURE` when a build registry is poisoned.
+    pub fn account_wait(&self, now: u64) -> Result<Option<ListingWait>, Error> {
+        let mut builds = self.account_builds()?;
+        let Some(id) = builds.shared(now) else {
+            return Ok(None);
+        };
+        let (_, build) = builds.poll(&id, now)?;
+        Ok(Some(ListingWait(Waiting::Account(build))))
     }
 }
 
@@ -431,6 +448,12 @@ impl<C, T: Send + 'static> Builds<C, T> {
             .ok_or_else(|| Error::new("INVALID_ARGUMENT", "listing build deadline overflow"))?;
         *lock(&build.shared.polled) = Instant::now();
         Ok((&build.context, Waiter(Arc::clone(&build.shared))))
+    }
+
+    /// The identity of a live build, for a kind whose callers all share one.
+    pub(super) fn shared(&mut self, now: u64) -> Option<String> {
+        self.purge(now);
+        self.builds.keys().next().cloned()
     }
 
     /// What the build's first page needs besides its result.

@@ -6741,23 +6741,40 @@ the open segment included:
   in segments share no payload, so equal records each count. `payload_chunks` has one
   for each 64 KiB of a record or part of it. No segment record is in the pinned,
   retirable or unclassified figures.
-- `visits` has one for the segment store and one for each payload chunk of a record,
-  at least one a record. The default `max_visits` admits at most 9,999 segment records
-  and its maximum at most 99,999.
+- `visits` has one for the segment store and one for each segment, whatever it holds. The
+  default `max_visits` admits at most 9,999 segments and its maximum at most 99,999.
+  `live_records`, `payload_chunks` and the payload figures can therefore be more than
+  `visits`.
+- `payload_bytes` does not bound segment payload. It bounds the payload that is
+  content-verified, and segment records are counted without that verification, so
+  `owned_payload_bytes` can be more than `payload_bytes`.
 - `as_of` is the receipt time of the newest record counted when that is later than the
   server clock at the start of the read. Intake continues during the read.
 
 An empty segment store gives an account of zero: no records, no bytes, an absent
 `oldest_received_at`, a zero window and one visit. A segment store that exceeds
-`max_visits` or `payload_bytes` is refused with `RESOURCE_LIMIT` and no account. The
-message names the segment store, the records it holds and the limit. A store with more
-records than `max_visits` admits is refused before a segment is read. A segment that is
-damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`, and
+`max_visits` is refused with `RESOURCE_LIMIT` and no account, before a segment is read.
+The message names the segment store, the segments it holds and the limit.
+
+The daemon reads each closed segment once after a start and keeps its sums in memory. A
+`sources` listing keeps and uses the same sums, so one read serves both. No segment is
+read for an account before the first request for one. That request starts the read on a
+thread of its own, and later requests share it. The daemon waits up to 5 seconds for the
+read, outside the reader permit, and asks again. An account that is still not built is
+refused with a retryable `RESOURCE_LIMIT` whose message says that the account is not yet
+built and how many closed segments are read. The read goes on without a caller, and the
+progress is kept, so a later request answers. A segment that closes after the account is
+built is read by the next account in the same way, so that account can be refused until
+the segment is read. Once a read is complete, an account reads only the open
+segment and any segment that closed since.
+
+A segment that is damaged, holds less than the store published or is lost gives `STORAGE_FAILURE`, and
 so does a catalogued segment that is not local when no archive can be read to confirm
 it. The account does not detect the loss of a segment whose file is already gone when
 the store opens, because the open drops it from the catalogue that the account checks.
-`catalog_bytes` does not bound the segment read, which holds one segment file in
-memory at a time.
+An account does not see damage to a segment after its sums were kept, unless the length
+of the file changed. `catalog_bytes` does not bound the segment read, which holds one
+segment file in memory at a time.
 
 This read does not advance intake, synchronize buffered writes, retire evidence,
 renew pins or run compaction. Logical retirement eligibility never certifies

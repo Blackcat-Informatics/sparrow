@@ -116,7 +116,7 @@ pub use storage::record_read::{
     RecordRead, RecordReadPage,
 };
 pub use storage::result_read::ResultPage;
-pub use storage::retention_metrics::{RetentionMetrics, RetentionReadLimits};
+pub use storage::retention_metrics::{ACCOUNT_NOT_BUILT, RetentionMetrics, RetentionReadLimits};
 #[cfg(feature = "test-support")]
 pub use storage::retire_artifact_rdf_for_legacy_fixture;
 pub use storage::segment_search::{

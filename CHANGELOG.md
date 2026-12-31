@@ -13,6 +13,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   listing whose cursor was not followed in time no longer loses its work, and a listing after the first
   one reads only the open segment and the segments that closed since. The wait for a listing holds no
   reader slot and no operation permit, and no longer logs `operation permit held past 1 s`.
+- `retention_metrics` answers for a segment store of any number of records. It takes one visit for each
+  segment, not one for each record, and `payload_bytes` no longer bounds segment payload. An account waits
+  up to 5 seconds for the closed segments that are not yet read, once after a start and again when a
+  segment closes. If they are still not read, it is refused as not yet built, with a retryable
+  `RESOURCE_LIMIT`; the progress is kept. A `sources` listing shares that read. A client of 0.7.1 or
+  earlier refuses an account whose records, chunks or payload exceed its limits, so update the client
+  with the daemon.
 - A tail watch no longer stores the lines of a file twice when it looks at the file during an append. An
   append shows its new modification time before its new length, and the watch took that for an edit in
   place: it recorded `read_gap` and read the file again from offset 0. A change at an unchanged length

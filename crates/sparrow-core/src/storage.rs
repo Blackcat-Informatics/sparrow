@@ -103,7 +103,7 @@ const DAY: u64 = 86_400_000;
 const RETRY_WINDOW: u64 = 2 * DAY;
 /// How long an accepted artifact and its records live, in milliseconds, unless pinned.
 pub const RETENTION_MS: u64 = 30 * DAY;
-const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
 const BYTE_READ_BYTES: usize = 1024 * 1024;
 /// Largest artifact accepted as one in-memory batch. Larger artifacts stream
 /// through the staged import, within the disk budget and `MAX_IMPORT_BYTES`.
@@ -711,6 +711,8 @@ struct Unlocked {
     /// Source and artifact listings still reading what the source-summary migration owes.
     source_builds: Mutex<source_read::Builds>,
     artifact_builds: Mutex<artifact_read::Builds>,
+    /// The read of the closed segments that a retention account still needs, at most one.
+    account_builds: Mutex<retention_metrics::Builds>,
     /// Wakes the maintenance worker's retention duty after an event that changes what
     /// expiry may retire: a pin release or commit and an archive commit.
     retention_waker: Arc<Mutex<Option<RetentionWaker>>>,
@@ -2120,6 +2122,7 @@ impl Store {
                 recompression: recompression.published(),
                 source_builds: Mutex::default(),
                 artifact_builds: Mutex::default(),
+                account_builds: Mutex::default(),
                 retention_waker,
                 import_slot_waker: Mutex::new(None),
                 import_reclaim_waker: Mutex::new(None),
@@ -2182,14 +2185,16 @@ impl Store {
         Ok(store)
     }
 
-    /// Cancel the listing builds and wait until their threads have released their handles on
-    /// this store. A build that reads segments ends after the segment it is reading. Call once
+    /// Cancel the listing builds and the read for a retention account, and wait until their
+    /// threads have released their handles on this store. A build that reads segments ends after
+    /// the segment it is reading. Call once
     /// admission is closed: until then a new listing can start another build. A store whose
     /// segment store must close at its own drop needs this first, because each build holds a
     /// handle of its own.
     pub fn end_listing_builds(&self) {
         catalog_lease::lock_whole(&self.unlocked.source_builds).cancel_and_wait();
         catalog_lease::lock_whole(&self.unlocked.artifact_builds).cancel_and_wait();
+        catalog_lease::lock_whole(&self.unlocked.account_builds).cancel_and_wait();
     }
 
     /// Close a drained session and return the buffered occurrence identities to check after
