@@ -6426,13 +6426,15 @@ caller how long the present wait has lasted, and starts again at the next one.
 | Writer given to `Console::with_writers` | Never: it cannot report a refusal |
 
 A named pipe is ready only while it has a free page, so a line that would fit in its last page waits
-too. The console leaves each stream in its blocking mode, because the mode belongs to every process that
+too. A pipe that was opened by a path, as `>/dev/stderr` does in a shell, counts as a named pipe. The
+console leaves each stream in its blocking mode, because the mode belongs to every process that
 shares it.
 
 Write to stdout and stderr through the console alone in a program that uses these calls. The console
 first flushes what `print!` left in the process's own buffer, and it waits for a `println!` or
 `eprintln!` that is still writing. On a full stream those waits are not reported. A line that the stream
-takes in parts can also be mixed with such output.
+takes in parts can also be mixed with such output, and a line can appear within output that the program
+writes under `stdout().lock()`.
 
 For pipes, `Console::tee` awaits capacity while reading. `tee_child` drains
 a child's selected piped stdout and stderr concurrently to EOF. The caller
