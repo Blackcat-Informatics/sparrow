@@ -7,8 +7,27 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ## Unreleased
 
+### Added
+
+- The console of `sparrow-client` reports a local stream that accepts no bytes.
+  `ConsoleWriter::flush_unless_blocked` and `ConsoleWriter::write_unless_blocked` wait for the worker and
+  end when the stream stops accepting bytes, and `Console::stream_state` gives the time since then and the
+  lines that wait.
+
+### Changed
+
+- The console of `sparrow-client` waits on two kinds of stream where it did not wait before. On a named
+  pipe, or a pipe opened by a path such as `/dev/stderr`, a line waits for a free page even when the last
+  page has room for it, so `flush` can wait for the reader up to one page earlier. On a pipe, socket or
+  terminal that another process set to non-blocking mode, lines wait for room; they were lost with an
+  error.
+- The console no longer holds the lock of the process's stdout while it writes a line to a pipe, a socket
+  or a terminal. A program that also prints directly can see such a line within its own locked output.
+
 ### Fixed
 
+- A synchronous flush of the `sparrow-client` console no longer hangs in a tokio task that writes and
+  flushes many times without an `.await`.
 - A `sources` listing of a segment store keeps the counts of each closed segment after its first read. A
   listing whose cursor was not followed in time no longer loses its work, and a listing after the first
   one reads only the open segment and the segments that closed since. The wait for a listing holds no

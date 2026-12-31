@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Blackcat Informatics® Inc. <paudley@blackcatinformatics.ca>
 // SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
-use super::{Command, Console, worker_closed};
+use super::{Command, Console, ConsoleWait, wait_sync, worker_closed};
 use crate::{EventField, EventKind, EventLevel, FieldValue, ProducerEvent, logging::TEXT_LIMIT};
 use std::io::{self, Write};
 use tokio::{
@@ -116,20 +116,67 @@ pub struct ConsoleWriter {
     capture: bool,
 }
 
+impl ConsoleWriter {
+    /// Accept bytes as [`Write::write`] does, and wait for room in a full queue. The wait ends
+    /// with [`ConsoleWait::Blocked`], and nothing of `input` accepted, when the worker waits on a
+    /// stream that accepts no bytes. A queue with room accepts the bytes even then.
+    ///
+    /// # Errors
+    /// The worker has stopped.
+    pub fn write_unless_blocked(&mut self, input: &[u8]) -> io::Result<ConsoleWait<usize>> {
+        if input.is_empty() {
+            return Ok(ConsoleWait::Complete(0));
+        }
+        let console = self.console.clone();
+        let slot = match console.tx.try_reserve() {
+            Ok(slot) => slot,
+            Err(TrySendError::Closed(())) => return Err(worker_closed()),
+            Err(TrySendError::Full(())) => {
+                let room = async { console.tx.reserve().await.map_err(|_| worker_closed()) };
+                match wait_sync(console.unless_blocked(room))? {
+                    ConsoleWait::Complete(slot) => slot,
+                    ConsoleWait::Blocked(blocked) => return Ok(ConsoleWait::Blocked(blocked)),
+                }
+            }
+        };
+        Ok(ConsoleWait::Complete(self.accept(input, slot)))
+    }
+
+    /// Publish a final partial line and wait until the worker has written every earlier line, or
+    /// until it waits on a stream that accepts no bytes. The lines then stay queued and are
+    /// written when the stream accepts bytes again.
+    ///
+    /// Unlike [`Write::flush`] it also waits beside a flush of another caller. Both can then
+    /// return the same output error.
+    ///
+    /// # Errors
+    /// The first output error since the previous acknowledged flush, or the worker has stopped.
+    pub fn flush_unless_blocked(&mut self) -> io::Result<ConsoleWait<()>> {
+        self.fragment.deliver(&self.console);
+        let written = async { self.console.flush_local(true).await.map(|_| ()) };
+        wait_sync(self.console.unless_blocked(written))
+    }
+
+    fn accept(&mut self, input: &[u8], slot: Permit<'_, Command>) -> usize {
+        if !self.capture {
+            self.console
+                .enqueue(slot, Command::Raw(self.stream, input.to_vec()));
+            return input.len();
+        }
+        self.fragment.observe_start(&self.console, self.stream);
+        self.fragment
+            .forward(&self.console, self.stream, input, slot)
+    }
+}
+
 impl Write for ConsoleWriter {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if input.is_empty() {
             return Ok(0);
         }
-        let slot = self.console.tx.try_reserve().map_err(reservation_error)?;
-        if !self.capture {
-            slot.send(Command::Raw(self.stream, input.to_vec()));
-            return Ok(input.len());
-        }
-        self.fragment.observe_start(&self.console, self.stream);
-        Ok(self
-            .fragment
-            .forward(&self.console, self.stream, input, slot))
+        let console = self.console.clone();
+        let slot = console.tx.try_reserve().map_err(reservation_error)?;
+        Ok(self.accept(input, slot))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -180,7 +227,7 @@ impl Fragment {
     ) -> usize {
         let (n, ready) = self.prefix(input);
         let bytes = &input[..n];
-        slot.send(Command::Raw(stream, bytes.to_vec()));
+        console.enqueue(slot, Command::Raw(stream, bytes.to_vec()));
         if console.delivery().is_some() {
             self.bytes.extend_from_slice(bytes);
             if ready {

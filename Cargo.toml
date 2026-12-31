@@ -33,7 +33,7 @@ purrdf-toml = "=5"
 purrdf-xsd = "=5"
 getrandom = "0.4"
 tempfile = "3"
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["event", "fs"] }
 tracing = "0.1.44"
 log = { version = "0.4", features = ["std", "kv"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std", "fmt"] }

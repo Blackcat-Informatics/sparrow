@@ -120,7 +120,10 @@ mod logging;
 mod quarantine;
 mod replay;
 mod spool;
-pub use console::{Console, ConsoleInitError, ConsoleStats, ConsoleStream, ConsoleWriter};
+pub use console::{
+    Console, ConsoleBlocked, ConsoleInitError, ConsoleStats, ConsoleStream, ConsoleStreamState,
+    ConsoleWait, ConsoleWriter,
+};
 pub use console::{SpoolAdoption, adopt_orphaned_spools, adopt_spool};
 pub use delivery::{
     Admission, Delivery, DeliveryConfig, DeliveryStats, DeliveryWatermark, DropReason, Emitted,

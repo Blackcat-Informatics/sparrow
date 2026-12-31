@@ -6392,6 +6392,50 @@ producer writes its program output, such as results that may hold private text,
 through a result writer so that no record of it reaches the store.
 A synchronous writer flush encountering an active checked fence returns
 `WouldBlock`. Concurrent asynchronous flushes await their turn.
+
+A caller can end a wait when a local stream stops accepting bytes.
+`Console::stream_state(stream)` answers for stdout or stderr:
+
+- **Blocked since:** `blocked_since` is the monotonic time at which the waiting write began, while
+  the stream accepts no bytes. It is `None` while the stream accepts bytes.
+- **Queued:** `queued` counts the log lines and raw fragments accepted for the stream and not yet
+  written.
+
+Two calls of `ConsoleWriter` wait on the same fact and return a `ConsoleWait`. `Complete` means that
+the wait ended as asked. `Blocked` names the stream that accepts no bytes and the time its write began.
+
+- `flush_unless_blocked` waits until every earlier line is written. When it ends with `Blocked`, the
+  accepted lines stay queued and are written once the stream accepts bytes again. It waits beside a
+  flush of another caller, and both can return the same output error. A later error that arises before
+  either caller has it is then only counted in `write_errors`.
+- `write_unless_blocked` waits for room in a full queue. When it ends with `Blocked`, it accepted
+  nothing. A queue with room accepts the bytes even while a stream is blocked.
+
+One worker writes both streams in order, so a blocked stdout also holds the lines for stderr. Either
+call then names stdout.
+
+The stream itself refuses the bytes, and the console applies no time limit. A pipe without room for them
+is blocked until its reader takes bytes, even when the reader is only slow. `blocked_since` tells the
+caller how long the present wait has lasted, and starts again at the next one.
+
+| Stream | Reports blocked |
+| --- | --- |
+| Pipe or socket, such as the journal's | Yes, when it has no room for the bytes |
+| Terminal or named pipe | Yes, when it is not ready as the write begins. One that stops within a write of up to 4096 bytes does not report it. |
+| Regular file | Never: it always accepts bytes |
+| Writer given to `Console::with_writers` | Never: it cannot report a refusal |
+
+A named pipe is ready only while it has a free page, so a line that would fit in its last page waits
+too. A pipe that was opened by a path, as `>/dev/stderr` does in a shell, counts as a named pipe. The
+console leaves each stream in its blocking mode, because the mode belongs to every process that
+shares it.
+
+Write to stdout and stderr through the console alone in a program that uses these calls. The console
+first flushes what `print!` left in the process's own buffer, and it waits for a `println!` or
+`eprintln!` that is still writing. On a full stream those waits are not reported. A line that the stream
+takes in parts can also be mixed with such output, and a line can appear within output that the program
+writes under `stdout().lock()`.
+
 For pipes, `Console::tee` awaits capacity while reading. `tee_child` drains
 a child's selected piped stdout and stderr concurrently to EOF. The caller
 retains the child process and reads its exit status. The
