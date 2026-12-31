@@ -47,6 +47,8 @@ PY
 # and then hangs), wait (runs and waits for space), other (another store), once (one start only),
 # unclean (the stop ends in a timeout), litter (the stop leaves the socket), halfstop (systemctl fails
 # and the daemon has ended), stuck (systemctl fails and the daemon runs),
+# signal (the start ends with a SIGTERM to the script), replays and fills (from the second start on it
+# runs without an answer, and fills waits for space),
 # readerwrites, readerfails and readerdeaf (a segment of version 3 at the stop, at a start that
 # fails, or from a daemon that then takes no connection).
 # The stub reads the kind of the selected image from its last word and keeps the unit's state in files.
@@ -70,7 +72,9 @@ case $1 in
             deaf* | wait*) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" > /dev/null 2>&1 & ;;
             *) python3 -I "$WORK_STUB/stub/listen.py" "$WORK_STUB/ingest.sock" bind > /dev/null 2>&1 & ;;
         esac
-        echo $! > "$WORK_STUB/pid"; echo active > "$WORK_STUB/state" ;;
+        echo $! > "$WORK_STUB/pid"; echo active > "$WORK_STUB/state"
+        # The parent is the subshell of the step, and its parent is the script.
+        [[ $kind != signal ]] || kill -TERM "$(ps -o ppid= -p "$PPID" | tr -d ' ')" "$PPID" ;;
     stop)
         printf 'stop\n' >> "$WORK_STUB/calls"
         [[ $kind != stuck ]] || exit 4
@@ -88,7 +92,7 @@ case $1 in
             *ActiveState*) state ;;
             *MainPID*) cat "$WORK_STUB/pid" 2>/dev/null || echo 0 ;;
             *Result*) if [[ $kind == unclean ]]; then echo timeout; else echo success; fi ;;
-            *StatusText*) if [[ $kind == wait* ]]; then echo 'waiting to open the store: only 5 bytes free'; else echo starting; fi ;;
+            *StatusText*) if [[ $kind == wait* || $kind == fills ]]; then echo 'waiting to open the store: only 5 bytes free'; else echo starting; fi ;;
             *) echo 0 ;;
         esac ;;
     status | reset-failed) ;;
@@ -117,6 +121,8 @@ image() {
     [[ $2 != mute* && $2 != wait* ]] || mute='sleep 30'
     # shellcheck disable=SC2016  # the CLI expands it
     [[ $2 != late* ]] || mute='if [ -e "$WORK_STUB/answered" ]; then sleep 30; fi; : > "$WORK_STUB/answered"'
+    # shellcheck disable=SC2016  # the CLI expands it
+    [[ $2 != replays && $2 != fills ]] || mute='[ "$(grep -c "^start.*-'$2'\$" "$WORK_STUB/calls")" -lt 2 ] || sleep 30'
     [[ $2 != reader* ]] || reads='; reads segment registry versions 1 3'
     printf '#!/bin/sh\necho "usage: sparrowd --config %s%s"\n' "$2" "$reads" > "$work/bin/sparrowd-schema$1-$2"
     cat > "$work/bin/sparrow-schema$1-$2" <<CLI
@@ -127,7 +133,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 signal" "7 replays" "7 fills" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -205,6 +211,16 @@ done
 begin good
 ln -sfn sparrowd-schema7-crash "$libexec/sparrowd.previous"; ln -sfn sparrow-schema7-crash "$libexec/sparrow.previous"
 expect "a rollback that fails" 3 active schema7-good schema7-crash --rollback
+begin good; expect "a switch that a signal interrupts" 3 active schema7-good schema7-older --rev signal
+begin unclean; expect "the same image after a stop that is not clean" 0 active schema7-unclean schema7-older --rev unclean
+begin replays; expect "an old image that replays its log" 1 active schema7-replays schema7-older --rev crash
+[[ $(tail -n 1 "$work/calls") == start* ]] || fail "an old image that replays its log: it was stopped"
+begin fills; echo all > "$work/links"; expect "an old image that waits" 1 active schema7-fills schema7-older --rev next
+[[ $(tail -n 1 "$work/out") == *'links could not be switched'*'waiting to open the store'* ]] || fail "an old image that waits: the cause is not named"
+begin good; echo all > "$work/links"
+# shellcheck disable=SC2031  # only the subshell of begin sources lib.sh
+systemctl --user stop "$SPARROW_UNIT"
+expect "links that fail under a stopped unit" 1 inactive schema7-good schema7-older --rev next
 begin stuck; expect "an old daemon that systemd does not stop" 1 active schema7-stuck schema7-older --rev next
 [[ $(tail -n 1 "$work/out") == *'could not stop'*'the unit is active' ]] || fail "an old daemon that systemd does not stop: the state is not named"
 [[ $(grep -c '^start' "$work/calls") == 1 ]] || fail "an old daemon that systemd does not stop: an image was started"

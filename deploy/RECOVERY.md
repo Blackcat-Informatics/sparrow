@@ -164,7 +164,8 @@ at 10 seconds and increases over six steps to two minutes. Retries continue
 at the maximum delay. Use `journalctl -u sparrow.service -b --no-pager` to
 see each failed exit and scheduled restart. `systemctl status sparrow.service`
 shows the current state and the most recent service messages. After the cause
-clears, the next attempt can start the service.
+clears, the next attempt can start the service. A start after a crash or a stop that was not clean
+replays the write-ahead log before the daemon serves.
 
 To switch images during a retry loop, stop the unit with `sudo deploy/stop.sh`
 before running `deploy/restart.sh`. Stopping cancels the pending retry.
@@ -244,20 +245,27 @@ complete the [journal drain](#roll-back-expanded-import-journal-admission).
   before when the old daemon does not stop cleanly, when the image links cannot be switched, and
   when the selected image does not come up within one schema, with `--rollback` too. Its last line
   names the state it leaves (`deploy/README.md`, "Upgrades and rollback").
-- If the old image does not serve in time either, the links name it and systemd keeps it running or
-  retries it. It can still be replaying its log: read `systemctl status sparrow.service` and the
-  journal before any stop. If it refuses the store that the new image changed, go forward with
+- If the old image does not serve in time either, the links name it. systemd keeps a daemon that
+  runs, and retries one that crashed. It can still be replaying its log: read
+  `systemctl status sparrow.service` and the journal before any stop. A daemon that refuses the
+  store exits with 78, which systemd does not retry, and the service is down
+  ([Refused open](#refused-open)). When the new image changed the store, go forward with
   `sudo deploy/restart.sh --rev REV` and the revision of the new image; `--rollback` moves further
   back.
 - If the last line says that the daemon is `waiting to` do something, the daemon runs and does not
   serve. Clear the named condition; do not restart it ([Start waiting](#start-waiting)).
-- Two outcomes leave the unit stopped, because no start is safe:
+- These outcomes leave the unit stopped, because no start is safe or possible:
   - A daemon reports another store identity. Compare `data_dir` in the configuration and its mount
     with the store that is expected before any start.
   - The new image cannot run, and the old image cannot read what it can have written: a store of a
     higher schema, or a segment file of a newer version. Correct the cause and start the new image
     with `sudo deploy/start.sh`, or install a corrected image with
     `sudo deploy/restart.sh --rev REV`.
+  - The image links can be neither switched nor restored. Correct the cause, such as a read-only
+    filesystem, then name the image with `sudo deploy/start.sh --rev REV`.
+- A unit that was stopped before `restart.sh` stays stopped when the switch fails.
+- Run `restart.sh` in a session that outlives a lost connection, such as `tmux`. A signal ends the
+  step that runs and starts the old image, but a terminal that is gone can stop the script's output.
 - If the unit is between automatic retries, stop it with `sudo deploy/stop.sh`.
   See [Crash recovery](#crash-recovery).
 - Do: `sudo deploy/restart.sh --rollback`. It verifies the previous pair runs,

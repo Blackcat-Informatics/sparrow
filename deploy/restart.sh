@@ -124,17 +124,18 @@ stop_unit() {
 }
 
 # End the script for the outcomes that no other image can improve: another store, and a daemon that
-# waits for a condition such as free space, which clears while it runs. IMAGE is the one that ran.
+# waits for a condition such as free space, which clears while it runs. IMAGE is the one that ran, and
+# REASON is why an earlier step failed, if one did.
 end_without_switch() {
-    local image=$1 text
+    local image=$1 before=${2:+$2; } text
     if ((status == OTHER_STORE)); then
         stop_unit
-        die "$image reports another store than $store; $SPARROW_UNIT is stopped (RECOVERY.md, \"Rollback\")"
+        die "$before$image reports another store than $store; $SPARROW_UNIT is stopped (RECOVERY.md, \"Rollback\")"
     fi
     [[ $(unit_state) == active ]] || return 0
     text=$("${SYSTEMCTL[@]}" show -p StatusText --value "$SPARROW_UNIT")
     [[ $text != 'waiting to '* ]] \
-        || die "$image runs and is $text; it proceeds by itself when that clears (RECOVERY.md, \"Start waiting\")"
+        || die "$before$image runs and is $text; it proceeds by itself when that clears (RECOVERY.md, \"Start waiting\")"
 }
 
 # Point the links at the old pair and at the rollback it had.
@@ -152,7 +153,7 @@ restore_links() {
 
 # Start the image that ran before, which the links name, and end the script. REASON is why the switch
 # failed. A daemon that does not serve in time is left to systemd: it can be replaying its log, and
-# the unit retries a failed start.
+# the unit retries a crash. It does not retry a daemon that refused to start.
 return_to_old() {
     local reason=$1
     # The start limit counts the starts of the image that failed, not of the one started here.
@@ -162,7 +163,7 @@ return_to_old() {
         note "$reason; $old_daemon runs again"
         exit 3
     fi
-    end_without_switch "$old_daemon"
+    end_without_switch "$old_daemon" "$reason"
     die "$reason, and $old_daemon does not serve; $SPARROW_UNIT is $(unit_state) on $old_daemon (RECOVERY.md, \"Rollback\")"
 }
 
@@ -179,12 +180,17 @@ switch_back() {
 }
 
 new=${daemon##*/}
+# From the stop on, a signal ends the step that runs and not the script, so an interrupted switch is
+# a failed one and the old image starts. A handler, unlike an ignored signal, is not inherited:
+# `timeout` must still be able to end a CLI that hangs.
+trap : HUP INT TERM
 attempt drain_stop
 if ((status != 0)); then
     # The old daemon still runs when systemd could not stop it; drain_stop has said so.
     [[ $(unit_state) != active ]] || exit 1
     [[ -n $store ]] || die "$new was not started; $SPARROW_UNIT is $(unit_state)"
-    return_to_old "$new was not started, because $old_daemon did not stop cleanly"
+    # A restart of the same image goes on: the start below is the recovery.
+    [[ $old_daemon == "$new" ]] || return_to_old "$new was not started, because $old_daemon did not stop cleanly"
 fi
 # The old daemon can have written its first segment of a newer version after the check above.
 attempt refuse_unread_segments "$daemon"
