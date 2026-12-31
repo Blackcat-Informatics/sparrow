@@ -74,6 +74,9 @@ impl wire::tail_callback::Server for Collector {
 
 struct Scratch {
     _dir: tempfile::TempDir,
+    /// The archive directory, on a filesystem other than the root's: the daemon refuses one on
+    /// the root device, which is where a runner's temporary directory can be.
+    _archive: tempfile::TempDir,
     daemon: super::Daemon,
     connection: sparrow_server::Connection,
     config: std::path::PathBuf,
@@ -95,6 +98,7 @@ async fn scratch() -> Scratch {
         segments.display()
     ));
     std::fs::write(&config, text).unwrap();
+    let archive = sparrow_test_support::add_mounted_archive(&config);
     let query_socket = configure_query_socket(dir.path(), &config);
     let daemon = start(&config, &socket).await;
     let connection = sparrow_server::connect(&socket).await.unwrap();
@@ -112,14 +116,10 @@ async fn scratch() -> Scratch {
         .unwrap()
         .to_owned();
     // A replay over a segment roll needs an archive that can be listed.
-    std::fs::create_dir_all(
-        dir.path()
-            .join("archive-destination/segments")
-            .join(&store_id),
-    )
-    .unwrap();
+    std::fs::create_dir_all(archive.path().join("segments").join(&store_id)).unwrap();
     Scratch {
         _dir: dir,
+        _archive: archive,
         daemon,
         connection,
         config,
@@ -146,6 +146,7 @@ impl Scratch {
     async fn restart(self) -> Self {
         let Self {
             _dir,
+            _archive,
             daemon,
             connection,
             config,
@@ -159,6 +160,7 @@ impl Scratch {
         let connection = sparrow_server::connect(&socket).await.unwrap();
         Self {
             _dir,
+            _archive,
             daemon,
             connection,
             config,
