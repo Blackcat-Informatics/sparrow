@@ -18,10 +18,10 @@ use std::{
 };
 
 use purrdf::gts::v2::{
-    ReadLimits, SignatureInputs, Term,
+    LiteralValue, ReadLimits, SignatureInputs, Term,
     roll_set::{
-        AuthoredBinding, Bounds, Catalogue, CatalogueSettings, CatalogueWriter, MemberAgreement,
-        MemberIdentity, MemberInput, RollSetMember, read_catalogue,
+        AuthoredBinding, Bounds, Catalogue, CatalogueBinding, CatalogueSettings, CatalogueWriter,
+        MemberIdentity, RollSetMember, read_catalogue,
     },
 };
 
@@ -247,7 +247,8 @@ impl SegmentStore {
     /// Without [`SegmentStore::keep_catalogue`] it does nothing.
     ///
     /// # Errors
-    /// Fails when the catalogue cannot be read, written or synced, or when the segment directory
+    /// Fails when the catalogue cannot be read, written or synced, when an entry cannot be compared
+    /// with its segment file, or when the segment directory
     /// cannot be listed, or the archive directory exists and cannot be listed. An archive directory
     /// that is missing is not an error: its segments are not listed. A segment that cannot be read is
     /// skipped and counted in [`CataloguePass::unread`]; the entries made before a failure stay, and
@@ -434,30 +435,9 @@ impl SegmentStore {
             if !content.is_settled() {
                 continue;
             }
-            let found = catalogue
-                .reconcile(
-                    ReadLimits::default(),
-                    &SignatureInputs::default(),
-                    None,
-                    |member| {
-                        if member.ordinal == ordinal {
-                            MemberInput::Bytes(&bytes)
-                        } else {
-                            MemberInput::Unavailable(ErrorKind::WouldBlock.into())
-                        }
-                    },
-                )
-                .map_err(|error| catalogue_failure(path, &error.to_string()))?;
-            let agrees = match found
-                .members
-                .into_iter()
-                .find(|observed| observed.ordinal == ordinal)
-                .map(|observed| observed.agreement)
-            {
-                Some(MemberAgreement::Complete) => true,
-                Some(MemberAgreement::Replaced | MemberAgreement::Rewritten) => false,
-                // No judgment: the segment stays unconfirmed, and reads open it.
-                _ => continue,
+            let agrees = match states_file(&catalogue, ordinal, &bytes) {
+                Ok(agrees) => agrees,
+                Err(reason) => return Err(catalogue_failure(path, &reason)),
             };
             if agrees {
                 pass.confirmed += 1;
@@ -536,6 +516,35 @@ impl SegmentStore {
     }
 }
 
+/// Whether `bytes` are the file that the catalogue member of `ordinal` states. The member is bound to
+/// its file digest, so the check is a BLAKE3 digest over the bytes and decodes no graph. The writer
+/// does not resume a catalogue of another hash algorithm, so the stated digest of a loaded catalogue
+/// is a BLAKE3 digest.
+///
+/// # Errors
+/// The reason the catalogue cannot be compared: it has no member of `ordinal`, the member is not bound
+/// to its file digest, or the catalogue states no digest for the member.
+fn states_file(catalogue: &Catalogue, ordinal: u64, bytes: &[u8]) -> Result<bool, String> {
+    let member = catalogue
+        .members()
+        .iter()
+        .find(|member| member.ordinal == ordinal)
+        .ok_or_else(|| format!("the catalogue has no member for ordinal {ordinal}"))?;
+    if member.binding != CatalogueBinding::Bytes {
+        return Err(format!("member {ordinal} is not bound to its file digest"));
+    }
+    let stated = catalogue
+        .fold()
+        .values()
+        .iter()
+        .find_map(|(id, value)| match value {
+            LiteralValue::Octets(digest) if *id == member.file_digest => Some(digest.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| format!("the catalogue states no digest for member {ordinal}"))?;
+    Ok(stated == thin_rust_blake3::hash(bytes).as_bytes())
+}
+
 /// The checked catalogue in `bytes`.
 fn read(bytes: &[u8]) -> Result<Catalogue, String> {
     read_catalogue(
@@ -562,6 +571,13 @@ fn resumed(
     String,
 > {
     let catalogue = read(bytes)?;
+    if catalogue
+        .members()
+        .iter()
+        .any(|member| member.binding != CatalogueBinding::Bytes)
+    {
+        return Err("an entry is not bound to its file digest".to_owned());
+    }
     let mut members = BTreeMap::new();
     for times in catalogue
         .member_times(RECEIVED, Some(EVENTS))
