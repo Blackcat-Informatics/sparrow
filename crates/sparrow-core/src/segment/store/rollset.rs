@@ -18,10 +18,10 @@ use std::{
 };
 
 use purrdf::gts::v2::{
-    ReadLimits, SignatureInputs, Term,
+    LiteralValue, ReadLimits, SignatureInputs, Term,
     roll_set::{
-        AuthoredBinding, Bounds, Catalogue, CatalogueSettings, CatalogueWriter, MemberAgreement,
-        MemberIdentity, MemberInput, RollSetMember, read_catalogue,
+        AuthoredBinding, Bounds, Catalogue, CatalogueBinding, CatalogueSettings, CatalogueWriter,
+        MemberIdentity, RollSetMember, read_catalogue,
     },
 };
 
@@ -434,30 +434,9 @@ impl SegmentStore {
             if !content.is_settled() {
                 continue;
             }
-            let found = catalogue
-                .reconcile(
-                    ReadLimits::default(),
-                    &SignatureInputs::default(),
-                    None,
-                    |member| {
-                        if member.ordinal == ordinal {
-                            MemberInput::Bytes(&bytes)
-                        } else {
-                            MemberInput::Unavailable(ErrorKind::WouldBlock.into())
-                        }
-                    },
-                )
-                .map_err(|error| catalogue_failure(path, &error.to_string()))?;
-            let agrees = match found
-                .members
-                .into_iter()
-                .find(|observed| observed.ordinal == ordinal)
-                .map(|observed| observed.agreement)
-            {
-                Some(MemberAgreement::Complete) => true,
-                Some(MemberAgreement::Replaced | MemberAgreement::Rewritten) => false,
-                // No judgment: the segment stays unconfirmed, and reads open it.
-                _ => continue,
+            let agrees = match states_file(&catalogue, ordinal, &bytes) {
+                Ok(agrees) => agrees,
+                Err(reason) => return Err(catalogue_failure(path, &reason)),
             };
             if agrees {
                 pass.confirmed += 1;
@@ -534,6 +513,35 @@ impl SegmentStore {
             settings().map_err(|cause| catalogue_failure(path, &cause))?,
         ))
     }
+}
+
+/// Whether `bytes` are the file that the catalogue member of `ordinal` states. The member is bound to
+/// its file digest, so the check is a BLAKE3 digest over the bytes and decodes no graph. A catalogue
+/// that states a different hash algorithm states a digest of other length or value, so it does not
+/// match and the segment is reported as changed.
+///
+/// # Errors
+/// The reason the catalogue cannot be compared: it has no member of `ordinal`, the member is not bound
+/// to its file digest, or the catalogue states no digest for the member.
+fn states_file(catalogue: &Catalogue, ordinal: u64, bytes: &[u8]) -> Result<bool, String> {
+    let member = catalogue
+        .members()
+        .iter()
+        .find(|member| member.ordinal == ordinal)
+        .ok_or_else(|| format!("the catalogue has no member for ordinal {ordinal}"))?;
+    if member.binding != CatalogueBinding::Bytes {
+        return Err(format!("member {ordinal} is not bound to its file digest"));
+    }
+    let stated = catalogue
+        .fold()
+        .values()
+        .iter()
+        .find_map(|(id, value)| match value {
+            LiteralValue::Octets(digest) if *id == member.file_digest => Some(digest.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| format!("the catalogue states no digest for member {ordinal}"))?;
+    Ok(stated == thin_rust_blake3::hash(bytes).as_bytes())
 }
 
 /// The checked catalogue in `bytes`.
