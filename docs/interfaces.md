@@ -2192,7 +2192,8 @@ connection's idle deadline). The first call
 registers the capture's build and starts it at once on its own thread, which
 takes and holds its own snapshot; the writer lock is held only while a `sources`
 build reads its registries and takes that snapshot. Each call then waits for the
-build for at most 5 seconds. If the build has finished, the call returns its
+build for at most 5 seconds; after the first 100 ms the wait holds no reader slot and no
+operation permit. If the build has finished, the call returns its
 first page as usual. Otherwise it returns a page with no rows whose
 `next_cursor` names the build, and whose `CatalogReadReceipt.build` (CLI and
 MCP `build`) reports `read`, the catalog entries the build has read, and
@@ -2201,7 +2202,15 @@ MCP `build`) reports `read`, the catalog entries the build has read, and
 the build's. Following that cursor waits on the same build again and never
 starts another; a capture's lease starts when its first page is delivered. A
 build's lease runs 60 seconds from the last call that followed its cursor, and
-`resultRelease` with its `snapshot_id` cancels it. Cancellation of a
+`resultRelease` with its `snapshot_id` cancels it.
+
+To complete a listing, call again with `next_cursor` while the page has a `build`. Any interval
+between two calls that is shorter than the lease keeps the build, and it reads on between them,
+so a call every 30 seconds is enough. `lease_expires_at` gives the end of the lease. A call after
+it fails with `RESULT_EXPIRED`; start the listing again without a cursor. On a segment store
+the new build goes on from the segments that the expired one had counted.
+
+Cancellation of a
 `resultNext` call stops its build wait or live page read at a cancellation
 check. A build whose cursor has already been returned keeps its lease when
 cancellation interrupts its poll. The next read-lease purge drops an abandoned
@@ -2213,7 +2222,8 @@ not mean an empty catalog, so a client follows `next_cursor`. CLI and MCP render
 a page with `execution_status` `partial`, `answer_certainty` `incomplete` and
 `coverage.catalog_complete` false. At most eight builds
 of each listing run at a time, counting a live `artifacts` window continuation; a
-further fresh listing or window refuses with `RESOURCE_LIMIT`. Once the migration
+further fresh listing or window refuses with `RESOURCE_LIMIT`. When no reader slot is free after
+the wait, the call that started the build answers with the build's page. Once the migration
 is complete no listing builds, except `sources` on a segment store, which always does.
 One build at a time reads segments; the others wait for it. A build's thread keeps its
 own handle on the store. A daemon that stops cancels its builds once admission has closed
@@ -4881,11 +4891,17 @@ watch owner, never from RPC callers. Older schemas refuse with `UNSUPPORTED`.
 
 On a store that keeps its records in segment files, `retained_records` and
 `retained_payload_bytes` include the segment records of the source. No per-source count is
-stored for them: each new listing reads the rows of every segment and decodes the pages of the
-sources it lists, so it costs as much as a record search without a match. The read is outside
-the scan and byte budgets; each source listed still costs its entries. It runs as a listing build (see "Listing builds"): a call
+stored for them. A listing reads and decodes a closed segment once, for all its sources, and the
+daemon keeps the counts in memory until it stops or the segment leaves the store. The first
+listing after a start therefore costs a read of the whole store, and a later one reads the open
+segment and the segments that closed since. The counts of each segment are kept as soon as it is
+read, so a listing whose build was released or expired leaves its work to the next one. A segment
+that is damaged on its first read is not kept, and every listing names it; damage that comes
+after that read is named by the searches and the archive pass, and not here. The read is outside
+the scan and byte budgets; each source listed still costs its entries. It runs as a listing build
+(see "Listing builds", which says how a caller completes a listing): a call
 that finds it unfinished after 5 seconds returns no rows and a cursor to follow, and `build`
-counts catalog entries, not segments. A later page of the same listing reads no segment. The scan counts the complete pages the segments hold when it runs,
+counts catalog entries, not segments, so `read` can stay 0 while segments are read. A later page of the same listing reads no segment. The scan counts the complete pages the segments hold when it runs,
 so a batch accepted during the listing may be absent. A segment record counts until
 retention deletes its segment. It is not an artifact, so `complete_artifacts` and
 `fragment_parents` do not include it.

@@ -1401,6 +1401,37 @@ fn a_retention_account_without_an_archive_to_confirm_an_absent_segment_is_refuse
     }
 }
 
+/// INVARIANT: a count that is stopped keeps the closed segments it read, and the next one reads only
+/// the others. The first segment is made unreadable after its count, so a second read would name it.
+#[test]
+fn a_stopped_source_count_goes_on_from_the_closed_segments_it_read() {
+    let fixture = Fixture::new(retention_config());
+    let first = seq(&fixture.append(&["a", "bc"]).expect("appended"));
+    let second = seq(&fixture.append(&["d"]).expect("appended"));
+    let dir = fixture.dir.path();
+    let store = &fixture.store;
+    wait_for_catalog(store, file_len(dir, first) + file_len(dir, second));
+
+    let stopped = store.count_sources(None, 8, || {
+        if store.counted().is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new("RESULT_EXPIRED", "the lease ended"))
+        }
+    });
+    assert_eq!(stopped.expect_err("stopped").code, "RESULT_EXPIRED");
+
+    let length = usize::try_from(file_len(dir, first)).expect("a length");
+    fs::write(dir.join(first.file_name()), vec![0; length]).expect("overwritten");
+    let (sources, damaged) = store.count_sources(None, 8, || Ok(())).expect("counted");
+    assert!(damaged.is_empty(), "{damaged:?}");
+    assert_eq!(sources.values().map(|held| held.records).sum::<u64>(), 3);
+
+    fs::write(dir.join(first.file_name()), b"short").expect("overwritten");
+    let (_, damaged) = store.count_sources(None, 8, || Ok(())).expect("counted");
+    assert_eq!(damaged.len(), 1, "a file of another length is read again");
+}
+
 /// INVARIANT: retention deletes a closed segment whole once it is expired, unpinned
 /// and archived at its current length, and the catalogue's bytes are the file lengths.
 /// The highest closed segment is never deleted, so the older of two is the one deleted.

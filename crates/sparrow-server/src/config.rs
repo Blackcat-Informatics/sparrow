@@ -766,6 +766,7 @@ impl ServerConfig {
             Some(id) => Store::reopen_with(&self.data_dir, config, id, options)?,
             None => Store::open_with(&self.data_dir, config, options)?,
         };
+        store.set_listing_wait(crate::rpc::LISTING_GRACE)?;
         if let Some(dir) = &self.segment_store_path {
             create_segment_dir(dir)?;
             store.open_segment_store(
