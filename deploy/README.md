@@ -486,17 +486,18 @@ its last line. The first row that matches applies:
 
 | Case | State left | Exit |
 | --- | --- | --- |
-| The old daemon does not stop cleanly | The links name the old image, and nothing is started | 1 |
+| systemd cannot stop the old daemon | The old daemon runs, and the links name the old image | 1 |
+| The image links cannot be switched, and the daemon link cannot be returned to the old image | The unit is stopped | 1 |
 | The daemon reports another store identity | The unit is stopped, and nothing is started | 1 |
 | The daemon waits for a condition such as free space ([Start waiting](RECOVERY.md#start-waiting)) | The daemon runs, and serves when the condition clears | 1 |
-| `--rollback`, or a restart of the image that already ran | The unit as systemd holds it: the script does not switch again | 1 |
+| A restart of the image that already ran | The unit as systemd holds it: the script does not switch again | 1 |
 | The new image has a higher schema, and its daemon runs without serving | The daemon runs: it can still be upgrading the store | 1 |
 | The new image has a higher schema, and its daemon ended | The unit is stopped, and the links name the new image | 1 |
 | The old image does not support a segment file that the new image wrote, and the new daemon runs without serving | The new daemon runs, and the links name the new image | 1 |
 | The old image does not support a segment file that the new image wrote, and the new daemon ended | The unit is stopped, and the links name the new image | 1 |
 | The unit was stopped before the restart | The links name the old image, and the unit is stopped | 1 |
-| The old image serves again | The old image runs, and `.previous` names what it named before the switch | 3 |
-| The old image does not come up either | The unit is stopped, and the links name the old image | 1 |
+| The old image serves again, after a stop that is not clean, a link switch that fails, or a new image that does not come up | The old image runs, and `.previous` names what it named before the switch | 3 |
+| The old image does not serve in time either | The links name the old image. systemd keeps a daemon that runs and retries one that crashed. A daemon that refused to start stays down | 1 |
 
 `start.sh` and `restart.sh` require the unit to be active, inactive, or failed
 before installing images. Wait for a transitioning unit to settle before retrying.
