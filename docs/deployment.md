@@ -678,8 +678,14 @@ is near the ceiling of the segment size:
 | 651,392 | 651,392 | 1,879 MB | 35.9 s |
 
 The last file has one record of 256 bytes on each page, which is the shape of many sources that
-send single records. A start on such a file comes close to a `MemoryHigh` of 2 GiB. A damaged
-segment is read whole, which takes two to nine times the size of the file.
+send single records. A start on such a file comes close to a `MemoryHigh` of 2 GiB.
+
+A damaged segment is read whole, so that the refusal names the damage. That read holds the file,
+its decoded pages and its rows. With one changed byte in the last page it raised the peak memory
+by 1.3 GB, 1.9 GB and 3.8 GB for the three files above, and by 5.8 GB for a file of 267 MB that
+holds 2.6 GB of JSON lines. This can exceed the `MemoryMax` of 4 GiB in the unit; the system then
+ends the daemon before it logs the damage. When a start ends that way, suspect the highest
+segment.
 
 A debug build takes about three times as long. The check reads the whole open segment
 on purpose: it is the step that establishes the record count and the valid length
