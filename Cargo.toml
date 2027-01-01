@@ -72,3 +72,12 @@ opt-level = 2
 
 [profile.release.package.sparrow-rpc-tests]
 opt-level = 1
+
+# The images that `make install-bin` keeps. The gate builds the release profile, whose settings a host's
+# Cargo configuration can replace to build faster, and Cargo prefers that file to this one. A profile of
+# its own keeps the optimization of an installed image the same on each host.
+[profile.image]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true

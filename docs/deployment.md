@@ -66,8 +66,8 @@ The runner takes the shared Cargo lock and logs the working directory, commit,
 UTC time, command and output. Its final `EXIT=` line and its process status
 both report the gate command's exit status.
 Commit through the normal verification hook and run `make install-bin`.
-It builds the release daemon, CLI, recovery probe and role stamp
-through cargo and copies them into `./bin` with
+It builds the daemon, CLI, recovery probe and role stamp through cargo, in the `image` profile
+of `Cargo.toml` (the release profile with thin link-time optimization and one codegen unit), and copies them into `./bin` with
 `cp --reflink=auto` under revision-qualified names:
 `bin/sparrowd-schemaN-REV`, `bin/sparrow-schemaN-REV`,
 `bin/sparrow-recovery-schemaN-REV` and `bin/sparrow-stamp-schemaN-REV` (the

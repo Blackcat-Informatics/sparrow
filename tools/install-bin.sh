@@ -4,8 +4,8 @@
 #
 # `make install-bin`: keep the deployed images in ./bin under revision-qualified names, so a
 # deployed image always has a source copy after target/ is culled. Copies use cp --reflink=auto:
-# a reflink when target/ shares the checkout's filesystem, a full copy otherwise. The release build
-# itself runs through the managed cargo wrapper first.
+# a reflink when target/ shares the checkout's filesystem, a full copy otherwise. The build, in
+# the `image` profile of Cargo.toml, runs through the managed cargo wrapper first.
 #
 #   bin/sparrowd-schemaN-REV          the daemon
 #   bin/sparrow-schemaN-REV           the CLI
@@ -41,12 +41,12 @@ keep() {
 }
 
 install -d -m 0755 bin
-keep target/release/sparrowd "bin/sparrowd-schema$schema-$rev"
-keep target/release/sparrow "bin/sparrow-schema$schema-$rev"
-keep target/release/examples/recovery "bin/sparrow-recovery-schema$schema-$rev"
-keep target/release/examples/stamp "bin/sparrow-stamp-schema$schema-$rev"
-keep target/release/sparrow-ship-files "bin/sparrow-ship-files-schema$schema-$rev"
-keep target/release/sparrow-journal "bin/sparrow-journal-schema$schema-$rev"
+keep target/image/sparrowd "bin/sparrowd-schema$schema-$rev"
+keep target/image/sparrow "bin/sparrow-schema$schema-$rev"
+keep target/image/examples/recovery "bin/sparrow-recovery-schema$schema-$rev"
+keep target/image/examples/stamp "bin/sparrow-stamp-schema$schema-$rev"
+keep target/image/sparrow-ship-files "bin/sparrow-ship-files-schema$schema-$rev"
+keep target/image/sparrow-journal "bin/sparrow-journal-schema$schema-$rev"
 
 # The registry crates exclude the lexicons, so tools/purrdf-lexicons.sh archives them from the PurRDF
 # repository at the revision that published the locked release (refusing when the registry, the lock

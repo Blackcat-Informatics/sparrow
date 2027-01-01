@@ -40,7 +40,7 @@ build-runtime: tools-check
 # (tools/install-bin.sh); deploy/install.sh installs from there.
 install-bin: tools-check
 	@git diff --quiet HEAD -- || { echo "error: commit first; ./bin names images for HEAD"; exit 1; }
-	cargo build --locked --release -p sparrow-access -p sparrow-server -p sparrow-ship --bins --example recovery --example stamp
+	cargo build --locked --profile image -p sparrow-access -p sparrow-server -p sparrow-ship --bins --example recovery --example stamp
 	tools/install-bin.sh
 
 tools-check:
