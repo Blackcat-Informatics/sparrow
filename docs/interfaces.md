@@ -4974,6 +4974,30 @@ and MCP render `execution_status` as `partial`, `answer_certainty` as `incomplet
 `coverage.catalog_complete` as false. A client that does not know these fields sees the counts without
 the damage.
 
+#### Sources silent since a store replacement
+
+A source is registered by its first record in the present store, so no listing of a new store names a
+source that stopped sending when the old one was replaced. The report is the output of
+`deploy/source-list.py compare FILE`, where `FILE` holds the sources that `deploy/source-list.py save FILE`
+read from the old store ([procedure](../deploy/README.md#replacing-a-store)). It compares two
+listings with a receipt interval and names each saved source that has no record in the present store.
+Status does not contain it, and the daemon does not know of it.
+
+It can miss:
+
+- One silent process of a source whose other processes send. The listing has no producer instance, so
+  the source counts as heard.
+- A source whose records had all left the old store, by retention, when the list was saved.
+- A source that sent after the replacement and then stopped. Its row gives the time of its last
+  record in `received`.
+- A source with records only in segments that the old store could not read. An `INCOMPLETE` line states that
+  there were such segments.
+- Every source, when no list was saved before the old store was cleared.
+
+It names a source that is only quiet, or that is retired, as silent.
+
+#### Source rows
+
 Each row carries `source_id`, the exact intake key already used by ingestion
 and `Scope.sourceIds`, and a separate `rdf_iri` matching native occurrence RDF
 metadata. Treat both as opaque; no normalization or label/ID guessing occurs.

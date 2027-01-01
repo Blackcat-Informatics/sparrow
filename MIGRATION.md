@@ -32,7 +32,9 @@ binary cannot perform it. Publication of this guide authorizes no live action.
 ## Reset and start
 
 1. Quiesce delivery on all producers, including timers and socket activation.
-   Stop shippers and the daemon. Verify there are no remaining writers or
+   Stop shippers. While the daemon still runs, save its list of sources to a
+   file outside all Sparrow data, as [Replacing a store](deploy/README.md#replacing-a-store)
+   describes. Stop the daemon. Verify there are no remaining writers or
    open handles to the selected state. Record the last receipt time and
    outstanding queue counts. No drain into the replacement is performed.
 2. Wipe only the inventoried Sparrow data. Verify the mounts again before
@@ -65,6 +67,9 @@ Check all write locations and counters. Activate the [source cohorts](PLAN.md#wo
 only when these checks pass, each with
 [`deploy/activate-sources.sh`](deploy/README.md#8-activate-the-sources). It stops at the first
 source that has no record in the store.
+
+After activation, compare the saved list of sources with the new store. Explain
+each source that it reports as silent before the window closes.
 
 If any step fails, stop activation and report the failed step, affected
 sources and time gap. Correct the installation and repeat from a clean state

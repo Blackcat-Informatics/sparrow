@@ -478,6 +478,77 @@ async fn a_segment_store_counts_the_records_it_holds() {
         .await;
 }
 
+/// INVARIANT: after a store is replaced, a source that the old store knew and that has sent nothing
+/// since is named by `deploy/source-list.py`, and a source that sent again is not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_source_silent_since_a_store_replacement_is_named() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("prefix/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::os::unix::fs::symlink(
+                env!("CARGO_BIN_EXE_sparrow-rpc-fixture"),
+                bin.join("sparrow"),
+            )
+            .unwrap();
+            let saved = dir.path().join("sources.json");
+            let source_list = |command: &str, socket: &std::path::Path| {
+                let script = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../deploy/source-list.py"
+                );
+                let output = Command::new(script)
+                    .env("SPARROW_PREFIX", dir.path().join("prefix"))
+                    .arg(command)
+                    .arg(&saved)
+                    .arg("--socket")
+                    .arg(socket)
+                    .admitted_output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                    + &String::from_utf8_lossy(&output.stderr);
+                (output.status.code(), text)
+            };
+            let payload = dir.path().join("line.log");
+            std::fs::write(&payload, b"line\n").unwrap();
+            let send = |socket: &std::path::Path, source: &str| {
+                let file = payload.to_str().unwrap();
+                cli(socket, &["ingest", source, source, "log", file]);
+            };
+            let store = |name: &str| {
+                let root = dir.path().join(name);
+                std::fs::create_dir(&root).unwrap();
+                let data = root.join("store");
+                let socket = data.join("rpc.sock");
+                let (config, _segments) =
+                    sparrow_test_support::write_segment_server_config(&root, &data, &socket);
+                let archive = sparrow_test_support::add_mounted_archive(&config);
+                (config, socket, archive)
+            };
+
+            let (config, socket, _old_archive) = store("old");
+            let daemon = start(&config, &socket).await;
+            send(&socket, "silent");
+            send(&socket, "steady");
+            let (code, text) = source_list("save", &socket);
+            assert_eq!(code, Some(0), "{text}");
+            drop(daemon);
+
+            let (config, socket, _new_archive) = store("new");
+            let _daemon = start(&config, &socket).await;
+            send(&socket, "steady");
+            let (code, text) = source_list("compare", &socket);
+            assert_eq!(code, Some(1), "{text}");
+            assert!(text.contains("SILENT: \"silent\": no record"), "{text}");
+            assert!(!text.contains("steady"), "{text}");
+            send(&socket, "silent");
+            let (code, text) = source_list("compare", &socket);
+            assert_eq!(code, Some(0), "{text}");
+        })
+        .await;
+}
+
 /// INVARIANT: on a segment-store daemon whose configured archive directory is not mounted, a
 /// payload lookup that matches nothing refuses with `LOOKUP_INCOMPLETE` and does not answer
 /// absent, because the archived segments in its scope were not read. Protects: an unmounted
