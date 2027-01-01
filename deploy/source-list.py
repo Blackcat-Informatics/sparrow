@@ -60,6 +60,13 @@ def ask(socket, *args):
 
 def read_store(socket):
     """The sources with records in the store behind `socket`, and what the listing could not read."""
+    try:
+        return list_store(socket)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise Refused(f"an answer of the store lacks a part this command needs ({error!r})") from error
+
+
+def list_store(socket):
     store = ask(socket, "status")["store_id"]
     sources, unread, cursor = {}, {}, None
     while True:
@@ -89,6 +96,14 @@ def load(path):
         raise Refused(f"cannot read the saved list {path}: {error}") from error
     if not isinstance(saved, dict) or saved.get("format") != FORMAT:
         raise Refused(f"{path} is not a saved source list")
+    sources = saved.get("sources")
+    if (
+        not isinstance(saved.get("store_id"), str)
+        or not isinstance(saved.get("unread"), dict)
+        or not isinstance(sources, dict)
+        or not all(isinstance(row, dict) and "before" in row for row in sources.values())
+    ):
+        raise Refused(f"{path} lacks a part of a saved source list")
     return saved
 
 

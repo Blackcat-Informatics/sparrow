@@ -32,7 +32,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 ### Fixed
 
 - The deploy scripts that take `--rev` accept the full commit of a kept image, not only the abbreviation in
-  its name.
+  its name. A longer form that is not the image's commit in the repository is refused.
 - The start-up check of the newest segment, and the recovery of its torn tail, hold one frame of the file
   at a time and the rows of its pages, and no longer the file and its decoded pages. For a segment of 267 MB
   with 804 pages the check raises the peak memory by 53 MB and not by 803 MB. With 152,504 pages it is

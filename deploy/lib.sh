@@ -125,9 +125,10 @@ limited to 107. Choose a shorter data_dir (for a test instance, a shorter SCRATC
 
 # kept_image NAME [REV]: the kept image of NAME for a revision, or the newest one. Prints nothing when
 # there is none. An image's name holds an abbreviated commit, so a longer form of the same commit, such
-# as the full one in an order, is shortened until it names an image.
+# as the full one in an order, is shortened until it names an image. The repository must then resolve
+# both forms to one commit, so that a wrong tail selects nothing.
 kept_image() {
-    local name=$1 rev=${2:-} image
+    local name=$1 given=${2:-} rev=${2:-} image commit
     if [[ -z $rev ]]; then
         find "$SPARROW_BIN" -maxdepth 1 -type f -name "$name-schema*-*" -printf '%T@ %p\n' \
             | sort -n | tail -n 1 | cut -d' ' -f2-
@@ -138,6 +139,11 @@ kept_image() {
         [[ -z $image && $rev =~ ^[0-9a-f]{8,40}$ ]] || break
         rev=${rev%?}
     done
+    if [[ -n $image && $rev != "$given" ]]; then
+        commit=$(git -C "$REPO_DIR" rev-parse --verify "$given^{commit}") \
+            && [[ $commit == "$(git -C "$REPO_DIR" rev-parse --verify "$rev^{commit}")" ]] \
+            || { note "$given is not the commit of ${image##*/} in $REPO_DIR" >&2; return; }
+    fi
     printf '%s\n' "$image"
 }
 
