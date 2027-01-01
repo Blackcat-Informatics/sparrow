@@ -123,15 +123,28 @@ require_socket_length() {
 limited to 107. Choose a shorter data_dir (for a test instance, a shorter SCRATCH)"
 }
 
+# kept_image NAME [REV]: the kept image of NAME for a revision, or the newest one. Prints nothing when
+# there is none. An image's name holds an abbreviated commit, so a longer form of the same commit, such
+# as the full one in an order, is shortened until it names an image.
+kept_image() {
+    local name=$1 rev=${2:-} image
+    if [[ -z $rev ]]; then
+        find "$SPARROW_BIN" -maxdepth 1 -type f -name "$name-schema*-*" -printf '%T@ %p\n' \
+            | sort -n | tail -n 1 | cut -d' ' -f2-
+        return
+    fi
+    while true; do
+        image=$(find "$SPARROW_BIN" -maxdepth 1 -type f -name "$name-schema*-$rev" | head -n 1)
+        [[ -z $image && $rev =~ ^[0-9a-f]{8,40}$ ]] || break
+        rev=${rev%?}
+    done
+    printf '%s\n' "$image"
+}
+
 # The kept image pair for a revision, or the newest pair in ./bin. Prints "DAEMON CLI".
 select_images() {
     local rev=${1:-} daemon cli
-    if [[ -n $rev ]]; then
-        daemon=$(find "$SPARROW_BIN" -maxdepth 1 -type f -name "sparrowd-schema*-$rev" | head -n 1)
-    else
-        daemon=$(find "$SPARROW_BIN" -maxdepth 1 -type f -name 'sparrowd-schema*-*' -printf '%T@ %p\n' \
-            | sort -n | tail -n 1 | cut -d' ' -f2-)
-    fi
+    daemon=$(kept_image sparrowd "$rev")
     [[ -n $daemon ]] || die "no sparrowd image${rev:+ for $rev} in $SPARROW_BIN; run make install-bin"
     cli=$SPARROW_BIN/sparrow-${daemon##*/sparrowd-}
     [[ -f $cli ]] || die "no CLI image $cli to match $daemon"

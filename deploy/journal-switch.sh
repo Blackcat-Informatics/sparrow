@@ -162,12 +162,7 @@ if [[ $MODE == rollback ]]; then
     image=$LIBEXEC/$previous
     note "rolling back to $previous"
 else
-    if [[ -n $REV ]]; then
-        image=$(find "$SPARROW_BIN" -maxdepth 1 -type f -name "sparrow-journal-schema*-$REV" | head -n 1)
-    else
-        image=$(find "$SPARROW_BIN" -maxdepth 1 -type f -name 'sparrow-journal-schema*-*' -printf '%T@ %p\n' \
-            | sort -n | tail -n 1 | cut -d' ' -f2-)
-    fi
+    image=$(kept_image sparrow-journal "$REV")
     [[ -n $image ]] || die "no sparrow-journal image${REV:+ for $REV} in $SPARROW_BIN; run make install-bin"
 fi
 verify_image "$image" 'usage: sparrow-journal'
