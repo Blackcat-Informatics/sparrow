@@ -491,7 +491,7 @@ fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
         assert_eq!(checked(&grown), read_whole(&grown), "zero bytes from {at}");
         if at >= header {
             assert!(
-                super::scan::is_paged(cut),
+                super::scan::is_paged(cut, SEQUENCE),
                 "cut at {at} needs the whole read"
             );
         }
@@ -513,7 +513,8 @@ fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
     }
 }
 
-/// INVARIANT: a segment long enough to hold a parity frame is checked page by page, whole and cut.
+/// INVARIANT: a segment long enough to hold a parity frame is checked page by page, whole and cut,
+/// and a changed byte of the parity frame gives what the whole read gives.
 #[test]
 fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -534,8 +535,36 @@ fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
     let bytes = file_bytes(dir.path());
     assert!(bytes.len() > 4 << 20, "{} bytes", bytes.len());
     for part in [&bytes[..], &bytes[..bytes.len() - 5]] {
-        assert!(super::scan::is_paged(part), "{} bytes", part.len());
+        assert!(
+            super::scan::is_paged(part, SEQUENCE),
+            "{} bytes",
+            part.len()
+        );
         assert_eq!(checked(part), read_whole(part), "{} bytes", part.len());
+    }
+    let mut parity = None;
+    let length = u64::try_from(bytes.len()).expect("a length");
+    super::scan::frames(
+        &mut std::io::Cursor::new(&bytes),
+        length,
+        |kind, range, _| {
+            if kind == purrdf::gts::v2::FrameType::Parity {
+                parity.get_or_insert(range);
+            }
+        },
+    )
+    .expect("a slice reads")
+    .expect("the segment is sound");
+    let parity = parity.expect("a parity frame");
+    // The fields before the payload, a few bytes of the payload, and the fields behind it.
+    let fields = (parity.start..parity.start + 60).step_by(3);
+    let payload = parity.clone().step_by(parity.len() / 8);
+    let behind = (parity.end - 40..parity.end).step_by(3);
+    let mut changed = bytes;
+    for at in fields.chain(payload).chain(behind) {
+        changed[at] ^= 0x01;
+        assert_eq!(checked(&changed), read_whole(&changed), "parity byte {at}");
+        changed[at] ^= 0x01;
     }
 }
 
@@ -543,6 +572,7 @@ fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
 fn read_whole(bytes: &[u8]) -> Result<super::scan::Checked, String> {
     read(bytes, SEQUENCE)
         .map(|segment| super::scan::Checked {
+            file_bytes: u64::try_from(bytes.len()).expect("a length"),
             pages: segment.pages.len(),
             records: segment.records(),
             least_received_ms: segment.least_received_ms,
@@ -555,7 +585,34 @@ fn read_whole(bytes: &[u8]) -> Result<super::scan::Checked, String> {
 
 /// What the paged check of `bytes` gives.
 fn checked(bytes: &[u8]) -> Result<super::scan::Checked, String> {
-    super::scan::check(bytes, SEQUENCE).map_err(|error| error.to_string())
+    super::scan::check(&mut std::io::Cursor::new(bytes), SEQUENCE).map_err(|error| match error {
+        super::scan::CheckError::Refused(error) => error.to_string(),
+        super::scan::CheckError::Read(error) => panic!("a slice reads: {error}"),
+    })
+}
+
+/// What the recovery of a file that holds `bytes` keeps and drops. INVARIANT: where the recovery
+/// that holds one frame at a time decides, the recovery that holds the file decides the same.
+fn inspect(bytes: &[u8]) -> Result<super::SegmentRecovery, super::RecoverError> {
+    let whole = super::recover::inspect(bytes);
+    let by_frame =
+        super::recover::inspect_by_frame(&mut std::io::Cursor::new(bytes)).expect("a slice reads");
+    if let Some(by_frame) = by_frame {
+        assert_eq!(
+            whole.as_ref().ok(),
+            Some(&by_frame),
+            "a file of {} bytes: {whole:?}",
+            bytes.len()
+        );
+    }
+    whole
+}
+
+/// Whether the recovery of a file that holds `bytes` holds one frame at a time.
+fn is_inspected_by_frame(bytes: &[u8]) -> bool {
+    super::recover::inspect_by_frame(&mut std::io::Cursor::new(bytes))
+        .expect("a slice reads")
+        .is_some()
 }
 
 /// The records of the file bytes, as text.
@@ -915,8 +972,9 @@ mod recovery {
     use std::path::PathBuf;
 
     use super::{
-        super::{RecoverError, SegmentRecovery, recover::inspect, recover_pages},
-        Format, SEQUENCE, SegmentBatch, SegmentSource, append, file_bytes, read, writer_in,
+        super::{RecoverError, SegmentRecovery, recover_pages},
+        Format, SEQUENCE, SegmentBatch, SegmentSource, append, file_bytes, inspect,
+        is_inspected_by_frame, read, writer_in,
     };
 
     /// A file of two flushes, and the length after the first.
@@ -1078,6 +1136,10 @@ mod recovery {
             framed.windows(frame.len()).any(|window| window == frame),
             "the record is stored as it is"
         );
+        for cut in header..=full.len() {
+            assert!(is_inspected_by_frame(&full[..cut]), "cut at {cut}");
+        }
+        // The cut record of `framed` holds a frame, so the whole read decides about that file.
         for file in [&full, &framed] {
             for cut in header..=file.len() {
                 let kept = inspect(&file[..cut]).expect("a cut file recovers");
@@ -1174,14 +1236,14 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     for at in 0..bytes.len() {
         let cut = &bytes[..at];
         assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
-        let recovery = super::recover::inspect(cut).expect("a cut file recovers");
+        let recovery = inspect(cut).expect("a cut file recovers");
         assert_eq!(
             recovery.kept_bytes + recovery.dropped_bytes,
             u64::try_from(at).expect("a length"),
             "cut at {at}"
         );
     }
-    assert!(super::scan::is_paged(bytes));
+    assert!(super::scan::is_paged(bytes, SEQUENCE));
     let first = usize::try_from(ends[0]).expect("an offset");
     let mut damaged = bytes.to_vec();
     damaged[first - 40] ^= 0xff;

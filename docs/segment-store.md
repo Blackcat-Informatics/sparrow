@@ -351,9 +351,16 @@ sequence still yields a higher sequence.
 
 ## 4. Recovery at open
 
-- `open` checks the segment of the highest sequence and decodes its pages one at a
-  time, so the memory it takes does not follow their decoded size. Damage, other than
-  a torn tail, goes to the segment reader, which holds every page and names the damage.
+- `open` checks the segment of the highest sequence with one frame of the file held at a
+  time, and decodes its pages one at a time. The memory it takes follows the largest frame
+  and the number of pages, and not the length of the file or the decoded size of its pages.
+  The recovery of a torn tail reads the file in the same way. Damage, other than
+  a torn tail, goes to the segment reader, which holds the file and every page and names the
+  damage. A cut record that itself holds a whole GTS frame goes to the segment reader too.
+- The check verifies every link, commit and payload. It does not compare the shards of a
+  parity frame with the frames they cover, and it does not check the spacing of commits and
+  parity frames that the stream profile states. A read of a segment for a search has the
+  same limits.
   A segment that the state file does not describe is read in the same way. The highest
   segment is the one that was open when the last store stopped. The next flush
   creates a new segment of a higher sequence.

@@ -663,13 +663,16 @@ step dominates. Its cost has two parts:
 - loading the standard text analyzer from `text_lexicon_dir`, about 1 to 1.5 s in a
   release build;
 - checking the highest segment, which reads the whole file and decodes its pages to
-  count records and to find a torn tail. This check takes about 2 s per 39 MB of
-  open segment. The segment size ceiling is 256 MiB, so a segment that fills costs
-  correspondingly more at the next start.
+  count records and to find a torn tail. In a release build this takes about 0.6 s for
+  each 100 MB of the file and 0.1 ms for each page: 1.7 s for a file of 275 MB with
+  60 pages, and 3.7 s for a file of 83 MB with 30,000 pages. The recovery of a torn tail
+  then walks the file once more, at about the same cost.
 
-The expected start from entry to serving is therefore about 4 s for a release build
-with a 39 MB open segment, plus about 2 s for each further 39 MB of open segment. A
-debug build takes about three times as long. The check reads the whole open segment
+The check holds one frame of the file at a time and about 4 kB for each page. It raises the
+peak memory by 9 MB for the file of 275 MB and by 121 MB for the file with 30,000 pages. A
+damaged segment is read whole, which takes more than twice the size of the file.
+
+A debug build takes about three times as long. The check reads the whole open segment
 on purpose: it is the step that establishes the record count and the valid length
 before any write or query, so a start of this length is not a fault.
 

@@ -8,7 +8,7 @@ use std::{
     error::Error as StdError,
     fmt,
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -21,7 +21,7 @@ use purrdf::gts::v2::{
 use super::{
     error::{Cause, SegmentDamage, SegmentError},
     reader::{Opening, ReadFailure, opening, without_zero_tail},
-    scan::holds_linked_frame,
+    scan::{self, holds_linked_frame},
 };
 
 /// The bytes given to PurRDF's forward reader at a time.
@@ -160,10 +160,31 @@ impl Scan {
         }
     }
 
-    fn frame(&mut self, kind: Option<u64>, offset: u64, length: u64) {
+    /// Before the first frame, `header` bytes into the file.
+    const fn behind_header(header: u64) -> Self {
+        Self {
+            open_quads: None,
+            keep: header,
+            frames_end: header,
+            units_lost: 0,
+            unclean_frames: 0,
+        }
+    }
+
+    /// What to keep and drop of a file of `length` bytes whose frames were all seen.
+    fn recovery(&self, length: u64) -> SegmentRecovery {
+        let kept = self.keep.min(length);
+        SegmentRecovery {
+            kept_bytes: kept,
+            dropped_bytes: length - kept,
+            units_lost: self.units_lost,
+            torn_bytes: length.saturating_sub(self.frames_end),
+        }
+    }
+
+    fn frame(&mut self, kind: Option<FrameType>, offset: u64, length: u64) {
         let end = offset.saturating_add(length);
         self.frames_end = self.frames_end.max(end);
-        let kind = kind.and_then(FrameType::from_code);
         self.settle_quads(kind == Some(FrameType::Quads));
         match kind {
             Some(FrameType::Quads) => self.open_quads = Some((end, 0)),
@@ -211,13 +232,43 @@ pub fn recover_pages(path: &Path) -> Result<SegmentRecovery, RecoverError> {
         .write(true)
         .open(path)
         .map_err(io_error("open"))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io_error("read"))?;
-    let recovery = inspect(&bytes)?;
+    let recovery = if let Some(recovery) = inspect_by_frame(&mut file).map_err(io_error("read"))? {
+        recovery
+    } else {
+        let mut bytes = Vec::new();
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .map_err(io_error("read"))?;
+        inspect(&bytes)?
+    };
     if !recovery.is_whole() {
         truncate(&file, recovery.kept_bytes).map_err(io_error("truncate"))?;
     }
     Ok(recovery)
+}
+
+/// What a recovery of the file `source` keeps and drops, found with one frame of it held at a time.
+/// `None` when the file holds anything but verified frames and at most one cut item behind them;
+/// [`inspect`] decides about such a file.
+pub(super) fn inspect_by_frame(
+    source: &mut (impl Read + Seek),
+) -> io::Result<Option<SegmentRecovery>> {
+    let length = source.seek(SeekFrom::End(0))?;
+    let mut found = None::<Scan>;
+    let end = scan::frames(source, length, |kind, range, rows| {
+        let at = |place| u64::try_from(place).unwrap_or(u64::MAX);
+        let scan = found.get_or_insert_with(|| Scan::behind_header(at(range.start)));
+        scan.frame(Some(kind), at(range.start), at(range.len()));
+        if let Some((_, held)) = &mut scan.open_quads {
+            *held = at(rows);
+        }
+    })?;
+    Ok(end.map(|end| {
+        let mut scan =
+            found.unwrap_or_else(|| Scan::behind_header(u64::try_from(end).unwrap_or(u64::MAX)));
+        scan.finish();
+        scan.recovery(length)
+    }))
 }
 
 /// What a recovery of a file that holds `bytes` keeps and drops.
@@ -244,13 +295,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
         Opening::Foreign => return Err(RecoverError::Damaged(SegmentDamage::NotGenerationTwo)),
     };
     let header_length = u64::try_from(header).unwrap_or(u64::MAX);
-    let mut scan = Scan {
-        open_quads: None,
-        keep: header_length,
-        frames_end: header_length,
-        units_lost: 0,
-        unclean_frames: 0,
-    };
+    let mut scan = Scan::behind_header(header_length);
     // Zero bytes can complete a cut frame, so PurRDF does not get the ones at the end.
     let body = without_zero_tail(bytes);
     let mut stream = Stream::new(ReadCapacity::default());
@@ -273,13 +318,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<SegmentRecovery, RecoverError> {
             at: scan.frames_end,
         }));
     }
-    let kept = scan.keep.min(length);
-    Ok(SegmentRecovery {
-        kept_bytes: kept,
-        dropped_bytes: length - kept,
-        units_lost: scan.units_lost,
-        torn_bytes: length.saturating_sub(scan.frames_end),
-    })
+    Ok(scan.recovery(length))
 }
 
 /// Set the file's length and make the new length durable.
@@ -306,7 +345,7 @@ fn observe(scan: &mut Scan, event: Event<'_>) {
                 && !stopped
                 && commit.is_none_or(|check| check.valid);
             if clean {
-                scan.frame(frame_type, offset, length);
+                scan.frame(frame_type.and_then(FrameType::from_code), offset, length);
             } else {
                 scan.unclean_frames += 1;
             }
