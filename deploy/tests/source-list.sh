@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 #
 # Checks that deploy/source-list.py follows a listing through an unfinished build and several pages,
-# states a list that the store could not read in full, keeps an existing file, and refuses a comparison
-# with the saved store itself. A stub CLI stands in for the daemon; the replacement of a real store is
-# tested with the daemon's suite. Prints PASS, or names the failed check and exits 1.
+# states a list that the store could not read in full, keeps an existing file, and refuses an unusable
+# list or answer and a comparison with the saved store itself. A stub CLI stands in for the daemon; the
+# replacement of a real store is tested with the daemon's suite. Prints PASS, or names the failed check
+# and exits 1.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/source-list-test.XXXXXX")
@@ -29,6 +30,7 @@ case $store${8:+ $9} in
     'old build') rows=$(row one) next='"last"' ;;
     'old last') rows=$(row two) ;;
     new) rows="$(row one), $(row two)" ;;
+    odd) rows='{"source_id": "one"}' ;;
     gap) rows="$(row one), $(row two)" unread=3 ;;
     *) exit 2 ;;
 esac
@@ -61,4 +63,9 @@ run 1 compare partial new
 grep -q '^INCOMPLETE: the list of the saved store' "$work/out" || fail 'the gap of the saved list is not stated'
 printf '{}\n' > "$work/other"
 run 2 compare other new
+printf '{"format": "sparrow-source-list-v1", "store_id": "store:old", "unread": {}}\n' > "$work/short"
+run 2 compare short new
+grep -q 'refused: .* lacks a part' "$work/out" || fail 'the unusable list is not stated'
+run 2 compare list odd
+grep -q 'refused: an answer of the store lacks a part' "$work/out" || fail 'the unusable answer is not stated'
 echo "source-list: PASS"
