@@ -663,13 +663,31 @@ step dominates. Its cost has two parts:
 - loading the standard text analyzer from `text_lexicon_dir`, about 1 to 1.5 s in a
   release build;
 - checking the highest segment, which reads the whole file and decodes its pages to
-  count records and to find a torn tail. This check takes about 2 s per 39 MB of
-  open segment. The segment size ceiling is 256 MiB, so a segment that fills costs
-  correspondingly more at the next start.
+  count records and to find a torn tail. Its cost follows the number of pages and records
+  more than the size of the file. The recovery of a torn tail then walks the file once more.
 
-The expected start from entry to serving is therefore about 4 s for a release build
-with a 39 MB open segment, plus about 2 s for each further 39 MB of open segment. A
-debug build takes about three times as long. The check reads the whole open segment
+The check holds one frame of the file at a time and the rows of every page: about 3 kB for
+each page, and about 28 bytes more for each record with a source time. These are measurements
+of a release build with the allocator settings of the unit, for three files of 267 MB, which
+is near the ceiling of the segment size:
+
+| Pages | Records | Rise of the peak memory | Time |
+| --- | --- | --- | --- |
+| 804 | 1,883,772 | 53 MB | 5.0 s |
+| 152,504 | 1,525,040 | 525 MB | 13.4 s |
+| 651,392 | 651,392 | 1,879 MB | 35.9 s |
+
+The last file has one record of 256 bytes on each page, which is the shape of many sources that
+send single records. A start on such a file comes close to a `MemoryHigh` of 2 GiB.
+
+A damaged segment is read whole, so that the refusal names the damage. That read holds the file,
+its decoded pages and its rows. With one changed byte in the last page it raised the peak memory
+by 1.3 GB, 1.9 GB and 3.8 GB for the three files above, and by 5.8 GB for a file of 267 MB that
+holds 2.6 GB of JSON lines. This can exceed the `MemoryMax` of 4 GiB in the unit; the system then
+ends the daemon before it logs the damage. When a start ends that way, suspect the highest
+segment.
+
+A debug build takes about three times as long. The check reads the whole open segment
 on purpose: it is the step that establishes the record count and the valid length
 before any write or query, so a start of this length is not a fault.
 

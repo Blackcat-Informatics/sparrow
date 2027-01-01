@@ -17,7 +17,10 @@ use std::{
 use super::{ArchiveCopy, directory::STATE_NAME, directory::STATE_TEMP};
 use crate::{
     Error,
-    segment::{SegmentClosed, SegmentSequence, scan},
+    segment::{
+        SegmentClosed, SegmentSequence,
+        scan::{self, CheckError},
+    },
 };
 
 /// The first line of the state file. It names the format version.
@@ -232,19 +235,16 @@ impl Catalog {
                     )
                 })?;
         }
-        let bytes = fs::read(&path).map_err(|error| {
-            Error::new(
+        let checked = scan::check_file(&path, sequence).map_err(|error| match error {
+            CheckError::Read(error) => Error::new(
                 "STORAGE_FAILURE",
                 format!("could not read {}: {error}", path.display()),
-            )
-        })?;
-        let length = bytes.len();
-        let checked = scan::check(&bytes, sequence).map_err(|error| {
-            Error::from(error).with_context(&format!(
+            ),
+            CheckError::Refused(error) => Error::from(error).with_context(&format!(
                 "the segment {} is refused and blocks the store until it is moved out of the \
                  directory",
                 path.display()
-            ))
+            )),
         })?;
         if recover {
             tracing::info!(
@@ -254,19 +254,10 @@ impl Catalog {
                 "a segment the state file does not describe is read to its last valid frame"
             );
         }
-        drop(bytes);
         let length = if recover && (checked.trailing_bytes > 0 || checked.unnamed_blobs > 0) {
             super::directory::recover_torn_tail(&self.dir, sequence)?
         } else {
-            u64::try_from(length).map_err(|_| {
-                Error::new(
-                    "STORAGE_FAILURE",
-                    format!(
-                        "the segment {} is longer than the catalogue can hold",
-                        path.display()
-                    ),
-                )
-            })?
+            checked.file_bytes
         };
         self.set_entry(
             sequence,

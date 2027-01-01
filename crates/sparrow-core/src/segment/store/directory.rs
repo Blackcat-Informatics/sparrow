@@ -12,7 +12,10 @@ use std::{
 
 use crate::{
     Error,
-    segment::{RecoverError, SegmentSequence, recover_pages, scan},
+    segment::{
+        RecoverError, SegmentSequence, recover_pages,
+        scan::{self, CheckError},
+    },
 };
 
 /// The name of the lock file.
@@ -144,7 +147,7 @@ pub(super) fn lock(dir: &Path) -> Result<File, Error> {
     }
 }
 
-/// Check the segment `sequence` page by page, holding no decoded page. A segment with bytes after
+/// Check the segment `sequence`, holding one frame of it at a time. A segment with bytes after
 /// its last whole page, or with units whose envelope was cut, is recovered by
 /// [`recover_torn_tail`]; any other segment the reader refuses blocks the open.
 ///
@@ -155,13 +158,7 @@ pub(super) fn lock(dir: &Path) -> Result<File, Error> {
 /// The file is neither removed nor rewritten by a refusal.
 pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(u64, u64), Error> {
     let path = dir.join(sequence.file_name());
-    let bytes = fs::read(&path).map_err(|error| {
-        Error::new(
-            "STORAGE_FAILURE",
-            format!("could not read {}: {error}", path.display()),
-        )
-    })?;
-    match scan::check(&bytes, sequence) {
+    match scan::check_file(&path, sequence) {
         Ok(checked) => {
             let records = checked.records;
             tracing::info!(
@@ -173,21 +170,15 @@ pub(super) fn check_segment(dir: &Path, sequence: SegmentSequence) -> Result<(u6
                 "the highest segment is read to its last valid frame"
             );
             if checked.trailing_bytes == 0 && checked.unnamed_blobs == 0 {
-                let length = u64::try_from(bytes.len()).map_err(|_| {
-                    Error::new(
-                        "STORAGE_FAILURE",
-                        format!(
-                            "the segment {} is longer than a file can hold",
-                            path.display()
-                        ),
-                    )
-                })?;
-                return Ok((length, records));
+                return Ok((checked.file_bytes, records));
             }
-            drop(bytes);
             Ok((recover_torn_tail(dir, sequence)?, records))
         }
-        Err(error) => Err(Error::from(error).with_context(&format!(
+        Err(CheckError::Read(error)) => Err(Error::new(
+            "STORAGE_FAILURE",
+            format!("could not read {}: {error}", path.display()),
+        )),
+        Err(CheckError::Refused(error)) => Err(Error::from(error).with_context(&format!(
             "the highest segment {} is refused and stays in place; move it out of the \
              directory to open the store",
             path.display()

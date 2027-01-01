@@ -474,15 +474,32 @@ fn a_scan_of_every_page_agrees_with_the_whole_read_on_any_damage() {
 /// whole read.
 #[test]
 fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
+    check_agrees_on_any_damage(&[&["first", "second"], &["third"]], 3);
+}
+
+/// INVARIANT: damage in one of two copies of a page is refused, although rows can be read from the
+/// other copy.
+#[test]
+fn the_paged_check_refuses_damage_in_a_repeated_page() {
+    check_agrees_on_any_damage(&[&["same"], &["same"]], 2);
+}
+
+/// Compare the check with the whole read for every cut and every changed byte of a segment of
+/// `flushes`, which holds `records` records.
+fn check_agrees_on_any_damage(flushes: &[&[&str]], records: u64) {
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
-    append(&mut writer, 1, &["first", "second"]).expect("a healthy flush");
-    append(&mut writer, 2, &["third"]).expect("a healthy flush");
+    for (at, lines) in (1..).zip(flushes) {
+        append(&mut writer, at, lines).expect("a healthy flush");
+    }
     writer.close().expect("a clean close");
     let bytes = file_bytes(dir.path());
 
     let header = super::reader::HEADERS[1].len();
-    assert_eq!(checked(&bytes).expect("the segment is sound").records, 3);
+    assert_eq!(
+        checked(&bytes).expect("the segment is sound").records,
+        records
+    );
     for at in 0..=bytes.len() {
         let cut = &bytes[..at];
         assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
@@ -491,7 +508,7 @@ fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
         assert_eq!(checked(&grown), read_whole(&grown), "zero bytes from {at}");
         if at >= header {
             assert!(
-                super::scan::is_paged(cut),
+                super::scan::is_paged(cut, SEQUENCE),
                 "cut at {at} needs the whole read"
             );
         }
@@ -513,7 +530,8 @@ fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
     }
 }
 
-/// INVARIANT: a segment long enough to hold a parity frame is checked page by page, whole and cut.
+/// INVARIANT: a segment long enough to hold a parity frame is checked page by page, whole and cut,
+/// and a changed byte of the parity frame gives what the whole read gives.
 #[test]
 fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -534,8 +552,36 @@ fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
     let bytes = file_bytes(dir.path());
     assert!(bytes.len() > 4 << 20, "{} bytes", bytes.len());
     for part in [&bytes[..], &bytes[..bytes.len() - 5]] {
-        assert!(super::scan::is_paged(part), "{} bytes", part.len());
+        assert!(
+            super::scan::is_paged(part, SEQUENCE),
+            "{} bytes",
+            part.len()
+        );
         assert_eq!(checked(part), read_whole(part), "{} bytes", part.len());
+    }
+    let mut parity = None;
+    let length = u64::try_from(bytes.len()).expect("a length");
+    super::scan::frames(
+        &mut std::io::Cursor::new(&bytes),
+        length,
+        |kind, range, _| {
+            if kind == purrdf::gts::v2::FrameType::Parity {
+                parity.get_or_insert(range);
+            }
+        },
+    )
+    .expect("a slice reads")
+    .expect("the segment is sound");
+    let parity = parity.expect("a parity frame");
+    // The fields before the payload, a few bytes of the payload, and the fields behind it.
+    let fields = (parity.start..parity.start + 60).step_by(3);
+    let payload = parity.clone().step_by(parity.len() / 8);
+    let behind = (parity.end - 40..parity.end).step_by(3);
+    let mut changed = bytes;
+    for at in fields.chain(payload).chain(behind) {
+        changed[at] ^= 0x01;
+        assert_eq!(checked(&changed), read_whole(&changed), "parity byte {at}");
+        changed[at] ^= 0x01;
     }
 }
 
@@ -543,6 +589,7 @@ fn a_segment_with_a_parity_frame_is_checked_page_by_page() {
 fn read_whole(bytes: &[u8]) -> Result<super::scan::Checked, String> {
     read(bytes, SEQUENCE)
         .map(|segment| super::scan::Checked {
+            file_bytes: u64::try_from(bytes.len()).expect("a length"),
             pages: segment.pages.len(),
             records: segment.records(),
             least_received_ms: segment.least_received_ms,
@@ -555,7 +602,34 @@ fn read_whole(bytes: &[u8]) -> Result<super::scan::Checked, String> {
 
 /// What the paged check of `bytes` gives.
 fn checked(bytes: &[u8]) -> Result<super::scan::Checked, String> {
-    super::scan::check(bytes, SEQUENCE).map_err(|error| error.to_string())
+    super::scan::check(&mut std::io::Cursor::new(bytes), SEQUENCE).map_err(|error| match error {
+        super::scan::CheckError::Refused(error) => error.to_string(),
+        super::scan::CheckError::Read(error) => panic!("a slice reads: {error}"),
+    })
+}
+
+/// What the recovery of a file that holds `bytes` keeps and drops. INVARIANT: where the recovery
+/// that holds one frame at a time decides, the recovery that holds the file decides the same.
+fn inspect(bytes: &[u8]) -> Result<super::SegmentRecovery, super::RecoverError> {
+    let whole = super::recover::inspect(bytes);
+    let by_frame =
+        super::recover::inspect_by_frame(&mut std::io::Cursor::new(bytes)).expect("a slice reads");
+    if let Some(by_frame) = by_frame {
+        assert_eq!(
+            whole.as_ref().ok(),
+            Some(&by_frame),
+            "a file of {} bytes: {whole:?}",
+            bytes.len()
+        );
+    }
+    whole
+}
+
+/// Whether the recovery of a file that holds `bytes` holds one frame at a time.
+fn is_inspected_by_frame(bytes: &[u8]) -> bool {
+    super::recover::inspect_by_frame(&mut std::io::Cursor::new(bytes))
+        .expect("a slice reads")
+        .is_some()
 }
 
 /// The records of the file bytes, as text.
@@ -915,8 +989,9 @@ mod recovery {
     use std::path::PathBuf;
 
     use super::{
-        super::{RecoverError, SegmentRecovery, recover::inspect, recover_pages},
-        Format, SEQUENCE, SegmentBatch, SegmentSource, append, file_bytes, read, writer_in,
+        super::{RecoverError, SegmentRecovery, recover_pages},
+        Format, SEQUENCE, SegmentBatch, SegmentSource, append, file_bytes, inspect,
+        is_inspected_by_frame, read, writer_in,
     };
 
     /// A file of two flushes, and the length after the first.
@@ -1014,6 +1089,60 @@ mod recovery {
         assert_eq!(recovery.units_lost, 0);
     }
 
+    /// INVARIANT: a linked frame whose page does not have the digest it is named by refuses the
+    /// recovery, which would drop that frame with the tail.
+    #[test]
+    fn a_page_under_a_wrong_digest_refuses_the_recovery() {
+        use purrdf::gts::v2::{FrameField, FrameType, Header, Item};
+        fn item(bytes: &[u8]) -> Item<'_> {
+            Item::first(bytes).expect("an item").expect("an item")
+        }
+
+        let (full, first) = two_flushes();
+        let length = u64::try_from(full.len()).expect("a length");
+        let mut page = None;
+        super::super::scan::frames(
+            &mut std::io::Cursor::new(&full),
+            length,
+            |kind, range, _| {
+                if kind == FrameType::Blob {
+                    page = Some(range);
+                }
+            },
+        )
+        .expect("a slice reads")
+        .expect("the file is sound");
+        let page = page.expect("the page of the second flush");
+        // The file ends behind the page, so no row names it.
+        let mut changed = full[..page.end].to_vec();
+        let registry = Header::decode(item(&full))
+            .expect("a header")
+            .registry_version();
+        // An identifier is the last 32 bytes of its frame but one.
+        let before = *full[..page.start - 1].last_chunk().expect("an identifier");
+        let frame = item(&full[page.clone()])
+            .frame()
+            .expect("a frame")
+            .expect("a frame");
+        let content = frame.field(FrameField::Content);
+        let at = full[page.clone()]
+            .windows(content.len())
+            .position(|window| window == content)
+            .expect("the content");
+        changed[page.start + at + 5] ^= 1;
+        let identifier = item(&changed[page.clone()])
+            .frame()
+            .expect("a frame")
+            .expect("a frame")
+            .check_link(&before, None, registry)
+            .computed_identifier
+            .expect("an identifier");
+        changed[page.end - 33..page.end - 1].copy_from_slice(&identifier);
+        assert!(page.start >= first);
+        inspect(&changed).expect_err("the page is not the one its digest names");
+        assert!(!is_inspected_by_frame(&changed));
+    }
+
     /// INVARIANT: no change of one byte before the last frame drops anything. A changed length can
     /// claim the bytes that follow, which looks like a cut end; the file is refused then.
     #[test]
@@ -1078,6 +1207,10 @@ mod recovery {
             framed.windows(frame.len()).any(|window| window == frame),
             "the record is stored as it is"
         );
+        for cut in header..=full.len() {
+            assert!(is_inspected_by_frame(&full[..cut]), "cut at {cut}");
+        }
+        // The cut record of `framed` holds a frame, so the whole read decides about that file.
         for file in [&full, &framed] {
             for cut in header..=file.len() {
                 let kept = inspect(&file[..cut]).expect("a cut file recovers");
@@ -1174,14 +1307,14 @@ fn a_file_written_by_an_earlier_purrdf_release_reads_and_recovers_whole() {
     for at in 0..bytes.len() {
         let cut = &bytes[..at];
         assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
-        let recovery = super::recover::inspect(cut).expect("a cut file recovers");
+        let recovery = inspect(cut).expect("a cut file recovers");
         assert_eq!(
             recovery.kept_bytes + recovery.dropped_bytes,
             u64::try_from(at).expect("a length"),
             "cut at {at}"
         );
     }
-    assert!(super::scan::is_paged(bytes));
+    assert!(super::scan::is_paged(bytes, SEQUENCE));
     let first = usize::try_from(ends[0]).expect("an offset");
     let mut damaged = bytes.to_vec();
     damaged[first - 40] ^= 0xff;

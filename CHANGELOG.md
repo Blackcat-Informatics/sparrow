@@ -26,6 +26,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- The start-up check of the newest segment, and the recovery of its torn tail, hold one frame of the file
+  at a time and the rows of its pages, and no longer the file and its decoded pages. For a segment of 267 MB
+  with 804 pages the check raises the peak memory by 53 MB and not by 803 MB. With 152,504 pages it is
+  525 MB and not 1,147 MB.
 - A segment store keeps one copy of a producer batch that is sent again because its answer was lost. The
   repeat is answered with the segment receipt of the first acceptance. Other bytes under the same sequences
   are refused with `CONFLICT`. The store knows the last batch of each producer instance, also after a restart
