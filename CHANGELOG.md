@@ -19,6 +19,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Changed
 
+- `make install-bin` builds the kept images in the `image` Cargo profile, with thin link-time optimization and
+  one codegen unit, whatever a host sets for its release builds.
 - The console of `sparrow-client` waits on two kinds of stream where it did not wait before. On a named
   pipe, or a pipe opened by a path such as `/dev/stderr`, a line waits for a free page even when the last
   page has room for it, so `flush` can wait for the reader up to one page earlier. On a pipe, socket or

@@ -336,8 +336,8 @@ make install-bin
 ls -l bin/
 ```
 
-`make install-bin` refuses an uncommitted tree. It builds the release daemon,
-CLI and recovery probe and copies them into `./bin` as
+`make install-bin` refuses an uncommitted tree. It builds the daemon,
+CLI and recovery probe in the `image` profile of `Cargo.toml` and copies them into `./bin` as
 `sparrowd-schemaN-REV`, `sparrow-schemaN-REV` and
 `sparrow-recovery-schemaN-REV`, with the lexicon bundle as
 `bin/lexicons-PURRDF_REV/`. `./bin` is ignored by Git. A cold release build
