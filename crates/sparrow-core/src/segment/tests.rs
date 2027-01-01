@@ -474,15 +474,32 @@ fn a_scan_of_every_page_agrees_with_the_whole_read_on_any_damage() {
 /// whole read.
 #[test]
 fn the_paged_check_agrees_with_the_whole_read_on_any_damage() {
+    check_agrees_on_any_damage(&[&["first", "second"], &["third"]], 3);
+}
+
+/// INVARIANT: damage in one of two copies of a page is refused, although rows can be read from the
+/// other copy.
+#[test]
+fn the_paged_check_refuses_damage_in_a_repeated_page() {
+    check_agrees_on_any_damage(&[&["same"], &["same"]], 2);
+}
+
+/// Compare the check with the whole read for every cut and every changed byte of a segment of
+/// `flushes`, which holds `records` records.
+fn check_agrees_on_any_damage(flushes: &[&[&str]], records: u64) {
     let dir = tempfile::tempdir().expect("a directory");
     let (mut writer, _faults) = writer_in(dir.path());
-    append(&mut writer, 1, &["first", "second"]).expect("a healthy flush");
-    append(&mut writer, 2, &["third"]).expect("a healthy flush");
+    for (at, lines) in (1..).zip(flushes) {
+        append(&mut writer, at, lines).expect("a healthy flush");
+    }
     writer.close().expect("a clean close");
     let bytes = file_bytes(dir.path());
 
     let header = super::reader::HEADERS[1].len();
-    assert_eq!(checked(&bytes).expect("the segment is sound").records, 3);
+    assert_eq!(
+        checked(&bytes).expect("the segment is sound").records,
+        records
+    );
     for at in 0..=bytes.len() {
         let cut = &bytes[..at];
         assert_eq!(checked(cut), read_whole(cut), "cut at {at}");
@@ -1070,6 +1087,60 @@ mod recovery {
             (first, 5, 5)
         );
         assert_eq!(recovery.units_lost, 0);
+    }
+
+    /// INVARIANT: a linked frame whose page does not have the digest it is named by refuses the
+    /// recovery, which would drop that frame with the tail.
+    #[test]
+    fn a_page_under_a_wrong_digest_refuses_the_recovery() {
+        use purrdf::gts::v2::{FrameField, FrameType, Header, Item};
+        fn item(bytes: &[u8]) -> Item<'_> {
+            Item::first(bytes).expect("an item").expect("an item")
+        }
+
+        let (full, first) = two_flushes();
+        let length = u64::try_from(full.len()).expect("a length");
+        let mut page = None;
+        super::super::scan::frames(
+            &mut std::io::Cursor::new(&full),
+            length,
+            |kind, range, _| {
+                if kind == FrameType::Blob {
+                    page = Some(range);
+                }
+            },
+        )
+        .expect("a slice reads")
+        .expect("the file is sound");
+        let page = page.expect("the page of the second flush");
+        // The file ends behind the page, so no row names it.
+        let mut changed = full[..page.end].to_vec();
+        let registry = Header::decode(item(&full))
+            .expect("a header")
+            .registry_version();
+        // An identifier is the last 32 bytes of its frame but one.
+        let before = *full[..page.start - 1].last_chunk().expect("an identifier");
+        let frame = item(&full[page.clone()])
+            .frame()
+            .expect("a frame")
+            .expect("a frame");
+        let content = frame.field(FrameField::Content);
+        let at = full[page.clone()]
+            .windows(content.len())
+            .position(|window| window == content)
+            .expect("the content");
+        changed[page.start + at + 5] ^= 1;
+        let identifier = item(&changed[page.clone()])
+            .frame()
+            .expect("a frame")
+            .expect("a frame")
+            .check_link(&before, None, registry)
+            .computed_identifier
+            .expect("an identifier");
+        changed[page.end - 33..page.end - 1].copy_from_slice(&identifier);
+        assert!(page.start >= first);
+        inspect(&changed).expect_err("the page is not the one its digest names");
+        assert!(!is_inspected_by_frame(&changed));
     }
 
     /// INVARIANT: no change of one byte before the last frame drops anything. A changed length can

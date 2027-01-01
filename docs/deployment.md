@@ -663,14 +663,23 @@ step dominates. Its cost has two parts:
 - loading the standard text analyzer from `text_lexicon_dir`, about 1 to 1.5 s in a
   release build;
 - checking the highest segment, which reads the whole file and decodes its pages to
-  count records and to find a torn tail. In a release build this takes about 0.6 s for
-  each 100 MB of the file and 0.1 ms for each page: 1.7 s for a file of 275 MB with
-  60 pages, and 3.7 s for a file of 83 MB with 30,000 pages. The recovery of a torn tail
-  then walks the file once more, at about the same cost.
+  count records and to find a torn tail. Its cost follows the number of pages and records
+  more than the size of the file. The recovery of a torn tail then walks the file once more.
 
-The check holds one frame of the file at a time and about 4 kB for each page. It raises the
-peak memory by 9 MB for the file of 275 MB and by 121 MB for the file with 30,000 pages. A
-damaged segment is read whole, which takes more than twice the size of the file.
+The check holds one frame of the file at a time and the rows of every page: about 3 kB for
+each page, and about 28 bytes more for each record with a source time. These are measurements
+of a release build with the allocator settings of the unit, for three files of 267 MB, which
+is near the ceiling of the segment size:
+
+| Pages | Records | Rise of the peak memory | Time |
+| --- | --- | --- | --- |
+| 804 | 1,883,772 | 53 MB | 5.0 s |
+| 152,504 | 1,525,040 | 525 MB | 13.4 s |
+| 651,392 | 651,392 | 1,879 MB | 35.9 s |
+
+The last file has one record of 256 bytes on each page, which is the shape of many sources that
+send single records. A start on such a file comes close to a `MemoryHigh` of 2 GiB. A damaged
+segment is read whole, which takes two to nine times the size of the file.
 
 A debug build takes about three times as long. The check reads the whole open segment
 on purpose: it is the step that establishes the record count and the valid length

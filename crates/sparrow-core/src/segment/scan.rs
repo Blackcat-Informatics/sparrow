@@ -15,15 +15,15 @@ use std::{
 use purrdf::gts::v2::{
     DefinitionFindings, FormedBudget, FrameEnvelope, FrameField, FrameType, Header, Item, ItemKind,
     LinkState, PayloadBudget, PayloadCapacity, PayloadState, RdfFold, ReadCapacity, RowFindings,
-    SegmentDictionary, SegmentVerifier, ValueStore,
+    SegmentDictionary, SegmentVerifier, ValueName, ValueStore,
     forward::{WalkEnd, walk_structure},
 };
 
 use super::{
     error::{PageFault, SegmentDamage, SegmentError},
     reader::{
-        Digest, Envelope, HEADERS, SegmentEndState, SegmentPage, envelopes_of, read, whole,
-        without_zero_tail,
+        Digest, Envelope, HEADERS, SegmentEndState, SegmentPage, envelopes_of, for_each_envelope,
+        read, whole, without_zero_tail,
     },
     types::SegmentSequence,
 };
@@ -330,12 +330,12 @@ pub(super) fn check_file(path: &Path, sequence: SegmentSequence) -> Result<Check
 
 /// Check a segment file as [`read`] does, holding one frame of it at a time.
 ///
-/// The memory this takes follows the largest frame and the rows of the pages, not the length of
-/// the file or the decoded size of its pages. Only a file that is sound up to its end or to one cut
+/// The memory this takes follows the largest frame and the rows of all pages, which PurRDF holds
+/// until the segment ends, and not the bytes of the pages. Only a file that is sound up to its end or to one cut
 /// item is checked that way. Any other is left to [`read`], which holds the file and its decoded
 /// pages and names the damage.
 ///
-/// Every link, commit and payload is verified. As with [`open`], the stream profile is not
+/// Every link, commit and payload is verified, each copy of a page and a page without rows too. As with [`open`], the stream profile is not
 /// checked, and the shards of a parity frame are not compared with the frames they cover.
 ///
 /// # Errors
@@ -374,31 +374,39 @@ fn check_paged(
     let Some(paged) = paged(source, file_bytes)? else {
         return Ok(None);
     };
-    let Ok(envelopes) = envelopes_of(&paged.rdf, sequence) else {
-        return Ok(None);
-    };
     let mut unnamed = paged.places.keys().copied().collect::<HashSet<_>>();
-    let pages = envelopes.len();
-    let least_received_ms = envelopes.iter().map(|page| page.received_ms.0).min();
-    let greatest_received_ms = envelopes.iter().map(|page| page.received_ms.1).max();
-    let mut records = 0_u64;
-    let mut stored = Vec::new();
-    for (number, envelope) in (0_u64..).zip(envelopes) {
-        unnamed.remove(&envelope.digest);
-        let Some(count) = paged.records(source, &mut stored, number, envelope)? else {
-            return Ok(None);
-        };
-        records = records.saturating_add(count);
-    }
-    Ok(Some(Checked {
+    let mut checked = Checked {
         file_bytes,
-        pages,
-        records,
-        least_received_ms,
-        greatest_received_ms,
+        pages: 0,
+        records: 0,
+        least_received_ms: None,
+        greatest_received_ms: None,
         trailing_bytes: paged.trailing_bytes,
-        unnamed_blobs: u64::try_from(unnamed.len()).unwrap_or(u64::MAX),
-    }))
+        unnamed_blobs: 0,
+    };
+    let mut stored = Vec::new();
+    let pages = for_each_envelope(&paged.rdf, sequence, |number, envelope| {
+        unnamed.remove(&envelope.digest);
+        let (least, greatest) = envelope.received_ms;
+        checked.pages += 1;
+        checked.least_received_ms = Some(
+            checked
+                .least_received_ms
+                .map_or(least, |held| held.min(least)),
+        );
+        checked.greatest_received_ms = checked.greatest_received_ms.max(Some(greatest));
+        let records = paged.records(source, &mut stored, number, envelope)?;
+        checked.records = checked.records.saturating_add(records);
+        Ok(())
+    });
+    match pages {
+        Ok(()) => {
+            checked.unnamed_blobs = u64::try_from(unnamed.len()).unwrap_or(u64::MAX);
+            Ok(Some(checked))
+        }
+        Err(CheckError::Refused(_)) => Ok(None),
+        Err(CheckError::Read(error)) => Err(error),
+    }
 }
 
 /// What the rows of a closed segment say about it as a whole.
@@ -446,7 +454,8 @@ pub(super) fn is_paged(bytes: &[u8], sequence: SegmentSequence) -> bool {
 /// The rows of a segment file that is at most cut at its end, and where its pages are.
 struct Paged {
     rdf: RdfFold,
-    places: HashMap<Digest, Vec<Place>>,
+    /// The first copy of each page.
+    places: HashMap<Digest, Place>,
     registry: std::num::NonZeroU64,
     /// The bytes after the last whole frame.
     trailing_bytes: usize,
@@ -454,36 +463,39 @@ struct Paged {
 
 impl Paged {
     /// Read the page `number` that `envelope` describes into `stored`, verify it and count its
-    /// records. `None` when no stored copy of the page is sound.
+    /// records.
     fn records(
         &self,
         source: &mut (impl Read + Seek),
         stored: &mut Vec<u8>,
         number: u64,
         envelope: Envelope,
-    ) -> io::Result<Option<u64>> {
-        let capacity = ReadCapacity::default().payload;
-        for place in self.places.get(&envelope.digest).into_iter().flatten() {
-            let start = u64::try_from(place.range.start).map_err(io::Error::other)?;
-            source.seek(SeekFrom::Start(start))?;
-            stored.resize(place.range.len(), 0);
-            source.read_exact(stored)?;
-            if let Ok(Some(bytes)) = place.page_bytes(stored, self.registry, capacity) {
-                let page = envelope.page(number, bytes).ok();
-                return Ok(page.map(|page| page.record_count()));
-            }
-        }
-        Ok(None)
+    ) -> Result<u64, CheckError> {
+        // The walk verified every copy of the page, so the first one serves.
+        let place = self
+            .places
+            .get(&envelope.digest)
+            .ok_or_else(|| no_blob(number))?;
+        let start = u64::try_from(place.range.start).map_err(io::Error::other)?;
+        source.seek(SeekFrom::Start(start))?;
+        stored.resize(place.range.len(), 0);
+        source.read_exact(stored)?;
+        let bytes = place
+            .page_bytes(stored, self.registry, ReadCapacity::default().payload)?
+            .ok_or(SegmentError::Damaged(SegmentDamage::FrameFailures {
+                count: 1,
+            }))?;
+        Ok(envelope.page(number, bytes)?.record_count())
     }
 }
 
 /// Find the rows and the pages of a file of `file_bytes` bytes. `None` as [`walk_file`].
 fn paged(source: &mut (impl Read + Seek), file_bytes: u64) -> io::Result<Option<Paged>> {
-    let mut places = HashMap::<Digest, Vec<Place>>::new();
+    let mut places = HashMap::new();
     let walked = walk_file(source, file_bytes, |range, folded| {
         if let Some((digest, frame)) = &folded.page {
             let place = Place::of(range, frame)?;
-            places.entry(*digest).or_default().push(place);
+            places.entry(*digest).or_insert(place);
         }
         Some(())
     })?;
@@ -499,18 +511,14 @@ fn paged(source: &mut (impl Read + Seek), file_bytes: u64) -> io::Result<Option<
 }
 
 /// Give `on_frame` the type, the place and the number of rows of each frame of a file of
-/// `file_bytes` bytes, in order, and return where the last whole frame ends. The payload of every
-/// frame is verified. `None` as [`walk_file`], and `on_frame` may have got some frames then.
+/// `file_bytes` bytes, in order, and return where the last whole frame ends. `None` as
+/// [`walk_file`], and `on_frame` may have got some frames then.
 pub(super) fn frames(
     source: &mut (impl Read + Seek),
     file_bytes: u64,
     mut on_frame: impl FnMut(FrameType, Range<usize>, usize),
 ) -> io::Result<Option<usize>> {
-    let capacity = ReadCapacity::default().payload;
     let walked = walk_file(source, file_bytes, |range, folded| {
-        if let Some((_, frame)) = &folded.page {
-            payload(frame, folded.registry, capacity).ok()??;
-        }
         on_frame(folded.kind, range, folded.rows);
         Some(())
     })?;
@@ -520,6 +528,7 @@ pub(super) fn frames(
 /// Walk the frames of a file of `file_bytes` bytes with one of them held at a time, and return the
 /// walk and where the last whole frame ends. `None` when `on_frame` returns it, and unless the file
 /// has the header of a segment writer and holds verified frames up to its end or to one cut item.
+/// The payload of every frame is verified, whether or not a row names it.
 fn walk_file(
     source: &mut (impl Read + Seek),
     file_bytes: u64,
@@ -547,7 +556,8 @@ fn walk_file(
                 let folded = Item::first(window.take(length))
                     .ok()
                     .flatten()
-                    .and_then(|item| walk.item(item));
+                    .and_then(|item| walk.item(item))
+                    .filter(|folded| folded.is_verified(walk.registry));
                 if folded.and_then(|folded| on_frame(range, &folded)).is_none() {
                     return Ok(None);
                 }
@@ -786,7 +796,19 @@ struct Folded<'a> {
     rows: usize,
     /// The digest and the frame of a page, whose payload is not verified.
     page: Option<(Digest, FrameEnvelope<'a>)>,
-    registry: std::num::NonZeroU64,
+}
+
+impl Folded<'_> {
+    /// Whether the payload of a page has the digest that its frame declares for it, and the digest
+    /// that rows name it by. The walk verified the payload of any other frame.
+    fn is_verified(&self, registry: std::num::NonZeroU64) -> bool {
+        self.page.as_ref().is_none_or(|(digest, frame)| {
+            payload(frame, registry, ReadCapacity::default().payload)
+                .ok()
+                .flatten()
+                .is_some_and(|bytes| ValueName::of(&bytes).digest == *digest)
+        })
+    }
 }
 
 impl Walk {
@@ -843,7 +865,6 @@ impl Walk {
             kind,
             rows: 0,
             page: None,
-            registry: self.registry,
         };
         match kind {
             FrameType::Terms => {

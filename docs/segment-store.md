@@ -352,18 +352,19 @@ sequence still yields a higher sequence.
 ## 4. Recovery at open
 
 - `open` checks the segment of the highest sequence with one frame of the file held at a
-  time, and decodes its pages one at a time. The memory it takes follows the largest frame
-  and the number of pages, and not the length of the file or the decoded size of its pages.
-  The recovery of a torn tail reads the file in the same way. Damage, other than
-  a torn tail, goes to the segment reader, which holds the file and every page and names the
-  damage. A cut record that itself holds a whole GTS frame goes to the segment reader too.
-- The check verifies every link, commit and payload. It does not compare the shards of a
-  parity frame with the frames they cover, and it does not check the spacing of commits and
-  parity frames that the stream profile states. A read of a segment for a search has the
-  same limits.
-  A segment that the state file does not describe is read in the same way. The highest
+  time, and decodes its pages one at a time. It holds the rows of every page until the end, so
+  the memory it takes follows the largest frame and the number of pages and records, and not
+  the bytes of the pages. [Start time](deployment.md#start-time) gives measurements. Damage,
+  other than a torn tail, goes to the segment reader, which holds the file and every page and
+  names the damage. A cut record that itself holds a whole GTS frame goes to the segment reader
+  too. A segment that the state file does not describe is read in the same way, and so is the
+  file in the recovery of a torn tail. The highest
   segment is the one that was open when the last store stopped. The next flush
   creates a new segment of a higher sequence.
+- The check verifies every link, commit and payload, also of a page that another page repeats
+  and of a page without rows. It does not compare the shards of a parity frame with the frames
+  they cover, and it does not check the spacing of commits and parity frames that the stream
+  profile states.
 - `open` reads each other segment only when the state file does not describe it (section
   4.1). A segment that the state file describes is not read at open.
 - A segment that ends in a torn tail is recovered at open. The tail is a torn frame, a

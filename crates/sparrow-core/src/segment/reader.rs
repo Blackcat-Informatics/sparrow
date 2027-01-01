@@ -760,6 +760,21 @@ pub(super) fn envelopes_of(
     rdf: &RdfFold,
     sequence: SegmentSequence,
 ) -> Result<Vec<Envelope>, SegmentError> {
+    let mut envelopes = Vec::new();
+    for_each_envelope(rdf, sequence, |_, envelope| {
+        envelopes.push(envelope);
+        Ok::<_, SegmentError>(())
+    })?;
+    Ok(envelopes)
+}
+
+/// Give `each` the number and the envelope of each page, in the order and under the rules of
+/// [`envelopes_of`], with one envelope held at a time.
+pub(super) fn for_each_envelope<E: From<SegmentError>>(
+    rdf: &RdfFold,
+    sequence: SegmentSequence,
+    mut each: impl FnMut(u64, Envelope) -> Result<(), E>,
+) -> Result<(), E> {
     let rows = collect_rows(rdf, sequence)?;
     let objects = Objects {
         rdf,
@@ -769,14 +784,14 @@ pub(super) fn envelopes_of(
             .map(|(id, value)| (*id, value))
             .collect(),
     };
-    let mut envelopes = Vec::with_capacity(rows.len());
     let mut next_ordinal = 0_u64;
     for (expected, (number, rows)) in (0_u64..).zip(rows) {
         if number != expected {
             return Err(damaged(SegmentDamage::PageNumbers {
                 expected,
                 found: number,
-            }));
+            })
+            .into());
         }
         let envelope = objects
             .envelope(&rows)
@@ -788,12 +803,13 @@ pub(super) fn envelopes_of(
                     expected: next_ordinal,
                     found: envelope.first,
                 },
-            ));
+            )
+            .into());
         }
         next_ordinal = next_ordinal
             .checked_add(envelope.records)
             .ok_or_else(|| page_damaged(number, PageFault::WrongObject("records")))?;
-        envelopes.push(envelope);
+        each(number, envelope)?;
     }
-    Ok(envelopes)
+    Ok(())
 }
