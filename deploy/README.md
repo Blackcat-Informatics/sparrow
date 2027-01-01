@@ -61,6 +61,9 @@ The window starts the installed system daemon, `sparrow.service`, on a new segme
 existing one. It stops the development user unit first and restarts it on the way back. It does not
 install or enable the file shipper.
 
+When the new store replaces one that producers send to, save its sources first
+([Replacing a store](#replacing-a-store)).
+
 `deploy/window-start.sh --rev REV --store DIR --archive DIR [--rehearse]` requires:
 
 - `--store DIR`: an absent directory on the state volume, `/mnt/xfs-2/sparrow/store-live` for the
@@ -132,6 +135,7 @@ lives.
 | `journal-switch.sh` | The image switch of the journal forwarder; `--rollback` swaps back. |
 | `check.sh` | Post-deploy verification. |
 | `activate-sources.sh` | Activation of producers, one source after the other, each proven by a record in the store. |
+| `source-list.py` | The sources of a store, saved before [its replacement](#replacing-a-store) and compared after it. |
 | `test-instance.sh` | A disposable unprivileged test instance for rehearsing the scripts. |
 | `lib.sh` | Code shared by the scripts above. |
 | `systemd/` | `sparrow.service`, `sparrow-journal@.service`. |
@@ -683,6 +687,44 @@ store and intake back to `sparrow:sparrow` (`chown -R`), then reapplying the int
 repository does not document the ACL commands, so restoring them is a manual step. A rerun of
 `install.sh` re-owns the two directories through tmpfiles but not the files beneath them.
 `deploy/tests/uninstall.sh` checks it in staging mode.
+
+## Replacing a store
+
+A store registers a source with its first record. A new store therefore cannot name a source that stopped
+at the replacement: it has no entry that could look old. `deploy/source-list.py` carries the list of
+sources over in a file.
+
+1. After the producers have stopped sending, and while the daemon of the old store still runs, save
+   its sources:
+
+   ```bash
+   sudo deploy/source-list.py save /root/sparrow-sources-before.json
+   ```
+
+   Keep the file outside every directory that the replacement clears. An existing file is not overwritten.
+2. Replace the store: [MIGRATION.md](../MIGRATION.md) for an installation that is cleared, or the
+   [window](#window-first-start-on-an-empty-segment-store) for a new store beside the old one.
+3. When the producers have had time to send, compare:
+
+   ```bash
+   sudo deploy/source-list.py compare /root/sparrow-sources-before.json
+   ```
+
+   It prints a `SILENT` line for each saved source without a record in the new store, with the time
+   before which the old store received its last one. Look into each: the producer can have stopped, be quiet, or
+   hold a spool that is bound to the old store. Run the command again until each is explained.
+
+Both commands use the private socket of the configuration. `--socket /run/sparrow-query/query.sock`
+works without root. They only read the store. The first listing after a start can read segments whole, so
+it can take minutes on a large store.
+
+Exit 0 means that the list is saved, or that each saved source has a record. Exit 1 means that a source
+is silent, or that an `INCOMPLETE` line states what the store could not read: a source with records only
+there is missing from that list. Exit 2 means that there was no usable answer, and no file was written.
+
+The comparison goes by source name, so it cannot show one silent process among several that send under the
+same source. [Sources silent since a store
+replacement](../docs/interfaces.md#sources-silent-since-a-store-replacement) lists what it can miss.
 
 ## Moving a store
 

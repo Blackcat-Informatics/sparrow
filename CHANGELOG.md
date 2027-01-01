@@ -14,6 +14,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
   end when the stream stops accepting bytes, and `Console::stream_state` gives the time since then and the
   lines that wait.
 
+- `deploy/source-list.py` saves the sources of a store before it is replaced, and names each one that has no
+  record in the new store. A source that stopped sending at the replacement was not reported before.
+
 ### Changed
 
 - The console of `sparrow-client` waits on two kinds of stream where it did not wait before. On a named
