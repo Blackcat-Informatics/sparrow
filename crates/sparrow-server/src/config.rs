@@ -419,6 +419,7 @@ impl ServerConfig {
             config.disk_budget,
             config.maintenance_reserve,
             config.min_free_bytes,
+            (config.max_records, config.max_pin_members),
         )?;
         if config.socket_path.parent() != Some(config.data_dir.as_path()) {
             return Err("socket_path must be directly inside the private data_dir".into());
@@ -990,7 +991,7 @@ mod tests {
         )
         .unwrap();
         let error = config.reload_storage_limits(&path).unwrap_err().to_string();
-        assert!(error.contains("disk_budget"), "{error}");
+        assert!(error.contains("disk budget"), "{error}");
         assert_eq!(config.disk_budget, 268_435_456);
     }
 

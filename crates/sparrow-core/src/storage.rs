@@ -556,13 +556,8 @@ impl Config {
             self.disk_budget,
             self.maintenance_reserve,
             self.min_free_bytes,
+            (self.max_records, self.max_pin_members),
         )?;
-        if self.max_records == 0 || self.max_pin_members == 0 {
-            return Err(Error::new(
-                "INVALID_ARGUMENT",
-                "supply positive operation limits",
-            ));
-        }
         if let Some(policy) = &self.archive {
             policy.validate()?;
         }
@@ -571,23 +566,27 @@ impl Config {
     }
 }
 
-/// Validate the configured storage limits, in bytes, before a store is opened.
+/// Validate the configured limits of a store before it is opened. `operations` has the most records
+/// and the most pin members of one operation.
 ///
 /// # Errors
 /// `INVALID_ARGUMENT` when the reserve is under 1 MiB, the budget does not exceed the reserve, or the
-/// free-space floor is zero.
+/// free-space floor or an operation limit is zero.
 pub fn validate_storage_limits(
     disk_budget: u64,
     maintenance_reserve: u64,
     min_free_bytes: u64,
+    operations: (usize, usize),
 ) -> Result<(), Error> {
     if maintenance_reserve < 1024 * 1024
         || disk_budget <= maintenance_reserve
+        || operations.0 == 0
+        || operations.1 == 0
         || min_free_bytes == 0
     {
         return Err(Error::new(
             "INVALID_ARGUMENT",
-            "supply a positive min_free_bytes and a disk_budget exceeding a maintenance_reserve of at least 1 MiB",
+            "supply positive operation limits, a positive free-space floor and a disk budget exceeding a maintenance reserve of at least 1 MiB",
         ));
     }
     Ok(())

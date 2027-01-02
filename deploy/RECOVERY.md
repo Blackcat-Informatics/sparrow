@@ -243,11 +243,15 @@ operator diagnoses it and resets the unit.
 ## Newest segment damaged
 
 - Symptom: the unit does not come up after a crash or a disk fault, and systemd starts it again and again. The
-  journal has `sparrowd: start failed: EVIDENCE_UNAVAILABLE`, with `the highest segment PATH is refused and stays
-  in place; move it out of the directory to open the store`.
+  journal has `sparrowd: start failed:` with one of these, and both end in `move it out of the directory to
+  open the store`:
+  - `EVIDENCE_UNAVAILABLE`, `the highest segment PATH is refused and stays in place`;
+  - `STORAGE_FAILURE`, `could not recover the torn tail of PATH`.
 - A large damaged file can need more memory at the start than `MemoryMax`. The kernel then kills the daemon
   before it names the file: `systemctl show -p Result sparrow.service` gives `oom-kill`. An intact newest
-  segment of the largest size raised the peak by under 600 MB, so look at this file first.
+  segment of the largest size that the daemon writes raised the peak by under 600 MB, so look at this file
+  first. One that an image without the page limit wrote can need about 1.9 GB
+  ([Start time](../docs/deployment.md#start-time)).
 - Effect: the daemon does not serve. Producers with a spool keep their records.
 - Diagnose: the file is the one with the highest number in `segment_store_path`:
   `sudo ls /mnt/xfs-2/sparrow/store-live/segments | grep 'gts$' | sort | tail -1`. When the journal names a file, it
@@ -265,10 +269,14 @@ operator diagnoses it and resets the unit.
   sudo deploy/check.sh
   ```
 
-- The store then serves every other segment and takes new records. **It does not report the records of the
-  moved file as missing:** a search over their time finds nothing and names no gap. Record the number of the
-  file and its time range. The number is a time in Unix milliseconds, at or shortly before the first record.
-- Reversible: yes, while the file is kept. The store refuses it again when it is put back as the highest one.
+- After an `oom-kill` nothing has confirmed the damage. If the start fails in the same way without the file,
+  stop the unit, put both files back before any start succeeds, and look for another cause.
+- The store then serves every other segment and takes new records. **It does not report the loss of a segment that
+  was open at the crash:** a search over its time finds nothing and names no gap. Record the number of the
+  file and its time range. The number is a time in Unix milliseconds, at or shortly before the first record. A
+  segment that was closed and is in the catalogue is reported as damaged.
+- Keep the file, and do not put it back after a start without it. The store then refuses it at any
+  position, and the daemon is down again.
 
 ## Rollback
 
