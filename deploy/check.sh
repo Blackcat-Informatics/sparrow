@@ -4,9 +4,10 @@
 #
 # Post-deploy verification of a running Sparrow: the unit, the installed and running images,
 # the permissions of the sockets and the store, a connection to the ingest socket, the
-# daemon's typed status (pressure, durability, recorded receipts, store identity, watches), the
+# daemon's typed status (pressure, durability, recorded receipts, archive, store identity, watches), the
 # unit's systemd-analyze exposure, and AppArmor confinement and denials.
-# Exit 0: every check passed. 1: a check failed. 2: nothing failed, but a check needs root or the
+# Exit 0: every check passed. 1: a check failed. 2: nothing failed, but a check needs root, no archive
+# pass has ended since the start, or the
 # kernel can have dropped audit lines, so that a denial can be missing from its log.
 set -euo pipefail
 umask 022
@@ -121,6 +122,17 @@ print("none" if v is None else v["unrecorded"] + " " + v["last_segment"] + " " +
         none) ;;
         0\ *) pass "no batch stored without its receipt since the daemon started" ;;
         *) fail "batches stored without their receipt (count, latest segment, cause): $receipts" ;;
+    esac
+    # An image without an archive worker reports nothing to check. The worker reports its first pass when it ends.
+    archive=$(python3 -I -c 'import json,sys
+v = json.load(sys.stdin).get("archive_worker")
+f = v and v["failure"]
+print("none" if v is None else "ok" if f is None and v["phase"] != "not_configured" else "early" if f is None else f["code"] + " since " + str(f["since"]) + ": " + f["reason"])' <<<"$status")
+    case $archive in
+        none) ;;
+        ok) pass "no archive failure" ;;
+        early) ! grep -q '^\[archive\]' "$SPARROW_CONFIG" || unchecked "the archive: no pass has ended since the start" ;;
+        *) fail "archive: $archive (RECOVERY.md, \"Archive share unavailable\")" ;;
     esac
     if [[ -z $EXPECTED_STORE ]]; then
         schema=$(status_field schema_version <<<"$status")

@@ -9,6 +9,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Added
 
+- `deploy/check.sh` fails when `status` reports a failure of the archive, such as a share that is not
+  mounted, and names its code, start and cause.
+
 - The console of `sparrow-client` reports a local stream that accepts no bytes.
   `ConsoleWriter::flush_unless_blocked` and `ConsoleWriter::write_unless_blocked` wait for the worker and
   end when the stream stops accepting bytes, and `Console::stream_state` gives the time since then and the
@@ -34,6 +37,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- `deploy/start.sh` and `deploy/restart.sh` refuse a configuration that the selected image does not accept,
+  before they stop or install anything. An unknown key stopped a healthy daemon before, and the way back
+  failed on the same file.
+- `sparrowd --check-config` also refuses storage limits that no store opens with, and a configuration
+  without an `[archive]` table. Both passed the check and failed the start. A daemon that waits for space
+  and reads its limits again keeps the old ones when the new ones are impossible, and names the cause.
 - The AppArmor profile lets the daemon read the block size of the store's disk, which RocksDB does at each
   start. `deploy/check.sh` reports AppArmor denials as not checked, and exits 2, when the kernel can have
   dropped audit lines since the start. It reported no denials then.

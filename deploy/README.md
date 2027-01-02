@@ -527,6 +527,11 @@ Images of one schema can differ in the segment files they read. `start.sh`, `res
 file in `segment_store_path` with the versions that the image names in its usage line. They refuse
 an image that does not name one of them, and state the version. The running daemon stays as it is.
 
+`start.sh` and `restart.sh` (with `--rollback` too) also run the selected image with `--check-config` on
+`/etc/sparrow/server.toml`, and refuse when it does not accept the file. Both images read the same file, so
+after a stop the way back would fail on it too. The check opens no store and reaches no mount: an archive
+directory that the running unit cannot write shows only after the switch.
+
 `sudo deploy/stop.sh` stops the service through the drain and reports what it
 still held.
 

@@ -65,6 +65,7 @@ verify_image "$daemon" 'usage: sparrowd --config'
 verify_image "$cli" 'usage: sparrow'
 refuse_schema_downgrade "$daemon"
 refuse_unread_segments "$daemon"
+refuse_configuration "$daemon"
 refuse_start_limit
 if [[ $MODE != rollback ]]; then
     daemon=$(install_image "$daemon") || exit 1
