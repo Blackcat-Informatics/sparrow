@@ -14,6 +14,8 @@ pub(super) enum RollCause {
     Records,
     /// The segment reached its byte bound.
     Bytes,
+    /// The segment reached its page bound.
+    Pages,
     /// The segment reached its age bound.
     Age,
     /// A segment counter would pass its range.
@@ -29,6 +31,8 @@ pub struct RollCounts {
     pub records: u64,
     /// Segments closed at the byte bound.
     pub bytes: u64,
+    /// Segments closed at the page bound.
+    pub pages: u64,
     /// Segments closed at the age bound.
     pub age: u64,
     /// Segments closed because a segment counter would pass its range.
@@ -43,6 +47,7 @@ impl RollCounts {
         let counter = match cause {
             RollCause::Records => &mut self.records,
             RollCause::Bytes => &mut self.bytes,
+            RollCause::Pages => &mut self.pages,
             RollCause::Age => &mut self.age,
             RollCause::Exhausted => &mut self.exhausted,
             RollCause::Failure => &mut self.failure,

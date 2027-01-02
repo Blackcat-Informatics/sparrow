@@ -678,14 +678,18 @@ is near the ceiling of the segment size:
 | 651,392 | 651,392 | 1,879 MB | 35.9 s |
 
 The last file has one record of 256 bytes on each page, which is the shape of many sources that
-send single records. A start on such a file comes close to a `MemoryHigh` of 2 GiB.
+send single records. The daemon does not write such a file: a segment closes at 65,536 pages, and
+only its last flush can pass that, by up to 65,536 pages when each record has a page of its own.
+A file of 275 MB at that edge, with 131,071 pages and 4,194,241 records that all have a source
+time, raised the peak memory by 582 MB. The check took 13.2 s on a busy host.
 
 A damaged segment is read whole, so that the refusal names the damage. That read holds the file,
 its decoded pages and its rows. With one changed byte in the last page it raised the peak memory
 by 1.3 GB, 1.9 GB and 3.8 GB for the three files above, and by 5.8 GB for a file of 267 MB that
-holds 2.6 GB of JSON lines. This can exceed the `MemoryMax` of 4 GiB in the unit; the system then
-ends the daemon before it logs the damage. When a start ends that way, suspect the highest
-segment.
+holds 2.6 GB of JSON lines. The page bound does not limit this: a file of 105 MB with 65,536 pages
+and 2.3 GB of JSON lines raised it by 4.9 GB. This can exceed the `MemoryMax` of 4 GiB in the
+unit; the system then ends the daemon before it logs the damage. When a start ends that way,
+suspect the highest segment.
 
 A debug build takes about three times as long. The check reads the whole open segment
 on purpose: it is the step that establishes the record count and the valid length

@@ -39,7 +39,7 @@ and deployment restrictions describe the current binary.
 The segment store is a directory of live segments written by one writer thread.
 `SegmentStore` in `sparrow-core` takes requests from any number of
 `StoreAppender` handles through a bounded queue, appends them to the one open
-segment with `SegmentWriter`, and rolls the segment on records, bytes or age. A sync
+segment with `SegmentWriter`, and rolls the segment on records, bytes, pages or age. A sync
 thread syncs the open segment on a timer, and the writer thread closes each rolled
 segment itself. This document is the contract of the store. The stored format of each
 segment is in [Segment format](segment-format.md); the [glossary](glossary.md)
@@ -354,7 +354,8 @@ sequence still yields a higher sequence.
 - `open` checks the segment of the highest sequence with one frame of the file held at a
   time, and decodes its pages one at a time. It holds the rows of every page until the end, so
   the memory it takes follows the largest frame and the number of pages and records, and not
-  the bytes of the pages. [Start time](deployment.md#start-time) gives measurements. Damage,
+  the bytes of the pages. The page bound limits that memory: a segment holds at most one flush
+  more than 65,536 pages. [Start time](deployment.md#start-time) gives measurements. Damage,
   other than a torn tail, goes to the segment reader, which holds the file and every page and
   names the damage. A cut record that itself holds a whole GTS frame goes to the segment reader
   too. A segment that the state file does not describe is read in the same way, and so is the
@@ -612,8 +613,8 @@ framing failure.
   reading. The next flush is stamped again.
 - A segment's age runs from the receipt time of its first flush. A clock reading
   earlier than that is an age of zero. A segment with no record does not roll.
-- Roll: when its records or its file length reach their bounds after a flush, or its
-  age reaches its bound at any wake, the writer thread closes the segment itself. The
+- Roll: when its records, its file length or its pages reach their bounds after a flush, or
+  its age reaches its bound at any wake, the writer thread closes the segment itself. The
   next flush creates the next segment. The answers to a flush go out before the roll's
   fsync. The writer thread waits for that fsync before it takes the next request, so
   intake stops for its length; this cost is accepted only once the measured stall at a
@@ -742,6 +743,7 @@ each start of the daemon, so a zero says nothing about the segments written befo
 | --- | --- |
 | records in a segment | 4,194,304 |
 | file length of a segment | 256 MiB |
+| pages in a segment | 65,536 |
 | age of a segment | 1 hour |
 | retention of a closed segment after its least receipt time | 30 days |
 | sync interval | 2 seconds |

@@ -102,6 +102,10 @@ pub struct StoreConfig {
     pub segment_records: u64,
     /// A segment closes once its file is this many bytes, header included.
     pub segment_bytes: u64,
+    /// A segment closes once it holds this many pages. The check of a segment at open holds the
+    /// rows of every page, so this bounds its memory. The last flush can pass the bound by the
+    /// pages it writes, at most one for each of its records.
+    pub segment_pages: u64,
     /// A segment closes once this long has passed since the receipt time of its
     /// first flush, measured on the store's [`Clock`].
     pub segment_age: Duration,
@@ -137,6 +141,7 @@ impl Default for StoreConfig {
         Self {
             segment_records: 4 << 20,
             segment_bytes: 256 << 20,
+            segment_pages: 64 << 10,
             segment_age: Duration::from_secs(3600),
             sync_interval: Duration::from_secs(2),
             queue_requests: 256,
@@ -156,6 +161,7 @@ impl StoreConfig {
         let positive = [
             ("segment_records", self.segment_records == 0),
             ("segment_bytes", self.segment_bytes == 0),
+            ("segment_pages", self.segment_pages == 0),
             ("segment_age", self.segment_age.is_zero()),
             ("sync_interval", self.sync_interval.is_zero()),
             ("queue_requests", self.queue_requests == 0),

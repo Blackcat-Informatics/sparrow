@@ -21,6 +21,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 - `make install-bin` builds the kept images in the `image` Cargo profile, with thin link-time optimization and
   one codegen unit, whatever a host sets for its release builds.
+- A segment closes at 65,536 pages, besides its limits on records, bytes and age, so that the start-up
+  check of the newest segment holds a limited number of page rows. `StoreConfig::segment_pages` sets the
+  limit, and `RollCounts::pages` counts the segments closed by it.
 - The console of `sparrow-client` waits on two kinds of stream where it did not wait before. On a named
   pipe, or a pipe opened by a path such as `/dev/stderr`, a line waits for a free page even when the last
   page has room for it, so `flush` can wait for the reader up to one page earlier. On a pipe, socket or
