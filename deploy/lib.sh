@@ -302,6 +302,28 @@ unit_active() {
     "${SYSTEMCTL[@]}" is-active --quiet "$SPARROW_UNIT"
 }
 
+# What the kernel log on standard input says about denials of the daemon's AppArmor profile since
+# START, in Unix seconds: "denied N", "incomplete" when it holds none but can lack one, or "none". The
+# log is that of journalctl -o short-unix, from at least 10 seconds before START.
+#
+# The kernel logs at most 10 audit lines in 5 seconds, together with other messages under the same
+# limit, and drops the rest. It reports the number with the next message under that limit after the 5
+# seconds, whichever function sends it. So 10 messages in 5 seconds can hide a loss until a later
+# audit line.
+apparmor_log_answer() {
+    awk -v start="$1" '
+        { at[NR % 10] = $1 }
+        NR >= 10 && $1 - at[(NR + 1) % 10] <= 5 { burst = $1 }
+        / audit: / { audit = $1 }
+        $1 < start { next }
+        /apparmor="DENIED".*profile="sparrow"/ { denied++ }
+        /: [0-9]+ callbacks suppressed/ || /audit_lost=[0-9]/ || / audit: .*(limit exceeded|audit_backlog=)/ { dropped = 1 }
+        END {
+            if (burst + 5 >= start && burst && audit <= burst + 5) dropped = 1
+            print denied ? "denied " denied : dropped ? "incomplete" : "none"
+        }'
+}
+
 # The daemon's typed status over its private socket, as JSON on stdout. A daemon that accepts the
 # connection and does not answer within STATUS_SECONDS counts as a failure.
 status_json() {

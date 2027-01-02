@@ -61,6 +61,8 @@ profile sparrow flags=(attach_disconnected) {
   @{PROC}/@{pid}/task/@{tid}/comm rw,
   @{PROC}/sys/kernel/random/uuid r,
   @{sys}/devices/system/cpu/{online,possible,present} r,
+  # The block size of the store's disk, which RocksDB reads when it opens the database.
+  @{sys}/devices/**/queue/logical_block_size r,
 
   # Time zones for timestamps.
   /etc/localtime r,
