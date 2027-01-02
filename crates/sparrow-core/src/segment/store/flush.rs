@@ -145,6 +145,7 @@ pub(super) struct Core {
     dir: PathBuf,
     segment_records: u64,
     segment_bytes: u64,
+    segment_pages: u64,
     /// The age bound in milliseconds.
     segment_age_ms: u64,
     clock: Arc<dyn Clock>,
@@ -202,6 +203,7 @@ impl Core {
             dir,
             segment_records: config.segment_records,
             segment_bytes: config.segment_bytes,
+            segment_pages: config.segment_pages,
             segment_age_ms: u64::try_from(config.segment_age.as_millis()).unwrap_or(u64::MAX),
             clock,
             create,
@@ -664,7 +666,7 @@ impl Core {
         });
     }
 
-    /// Close the open segment when it has reached its record or byte bound.
+    /// Close the open segment when it has reached its record, byte or page bound.
     fn roll_if_full(&mut self) {
         let Some(open) = self.open.as_ref() else {
             return;
@@ -673,6 +675,8 @@ impl Core {
             self.retire(RollCause::Records);
         } else if open.writer.bytes() >= self.segment_bytes {
             self.retire(RollCause::Bytes);
+        } else if open.writer.pages() >= self.segment_pages {
+            self.retire(RollCause::Pages);
         }
     }
 

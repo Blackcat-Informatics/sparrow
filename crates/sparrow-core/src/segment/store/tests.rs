@@ -70,6 +70,7 @@ fn config() -> StoreConfig {
     StoreConfig {
         segment_records: u64::MAX,
         segment_bytes: u64::MAX,
+        segment_pages: u64::MAX,
         segment_age: Duration::from_secs(60),
         sync_interval: Duration::from_secs(3600),
         ..StoreConfig::default()
@@ -324,6 +325,28 @@ fn a_segment_rolls_when_it_reaches_the_record_bound() {
     assert!(seq(&third) > seq(&first));
     assert_eq!(fixture.stored(seq(&first)), ["a", "b", "c", "d", "e"]);
     assert_eq!(fixture.stored(seq(&third)), ["f"]);
+}
+
+/// INVARIANT: a segment closes when its page count reaches the bound, and not before, whatever
+/// number of records the pages hold.
+#[test]
+fn a_segment_rolls_when_it_reaches_the_page_bound() {
+    let fixture = Fixture::new(StoreConfig {
+        segment_pages: 2,
+        ..config()
+    });
+    let first = fixture.append(&["a", "b", "c"]).expect("appended");
+    fixture.store.tick();
+    assert_eq!(fixture.store.stats().rolls.pages, 0, "below the bound");
+    let second = fixture.append(&["d"]).expect("appended");
+    assert_eq!(seq(&second), seq(&first));
+    fixture.store.tick();
+    let stats = fixture.store.stats();
+    assert_eq!(stats.rolls.pages, 1);
+    assert_eq!(stats.rolls.records + stats.rolls.bytes + stats.rolls.age, 0);
+    let third = fixture.append(&["e"]).expect("appended");
+    assert!(seq(&third) > seq(&first));
+    assert_eq!(fixture.stored(seq(&first)), ["a", "b", "c", "d"]);
 }
 
 /// INVARIANT: a segment closes when its file length reaches the byte bound, and not

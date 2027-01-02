@@ -327,6 +327,7 @@ fn stats_json(stats: &StoreStats) -> Object {
             Object::new()
                 .with("records", stats.rolls.records)
                 .with("bytes", stats.rolls.bytes)
+                .with("pages", stats.rolls.pages)
                 .with("age", stats.rolls.age)
                 .with("exhausted", stats.rolls.exhausted)
                 .with("failure", stats.rolls.failure),
@@ -355,6 +356,7 @@ fn judge(args: &Args, sent: &Sent, elapsed: Duration, shutdown: &StoreShutdown) 
     let percent = rate / args.rate as f64 * 100.0;
     let rolled = stats.rolls.records
         + stats.rolls.bytes
+        + stats.rolls.pages
         + stats.rolls.age
         + stats.rolls.exhausted
         + stats.rolls.failure;
