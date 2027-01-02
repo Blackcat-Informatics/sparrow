@@ -32,14 +32,16 @@ fn arguments(args: &[String]) -> Result<(&str, Mode), Box<dyn std::error::Error>
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    // `--check-config FILE` validates the configuration the daemon would start with and exits,
+    // `--check-config FILE` validates the configuration a normal daemon would start with and exits,
     // without opening a store or binding a socket. Exit status 78 names an invalid configuration.
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, path] = arguments.as_slice()
         && flag == "--check-config"
     {
-        return match sparrow_server::ServerConfig::read(Path::new(path)) {
-            Ok(_) => {
+        return match sparrow_server::ServerConfig::read(Path::new(path))
+            .and_then(|config| config.check_archive_destination())
+        {
+            Ok(()) => {
                 eprintln!("sparrowd: configuration is valid: {path}");
                 std::process::ExitCode::SUCCESS
             }

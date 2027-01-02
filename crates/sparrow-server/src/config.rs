@@ -415,6 +415,11 @@ impl ServerConfig {
             return Err("max_rpc_connections must be 1..256".into());
         }
         sparrow_core::validate_import_journal_limit(config.max_import_journals)?;
+        sparrow_core::validate_storage_limits(
+            config.disk_budget,
+            config.maintenance_reserve,
+            config.min_free_bytes,
+        )?;
         if config.socket_path.parent() != Some(config.data_dir.as_path()) {
             return Err("socket_path must be directly inside the private data_dir".into());
         }
@@ -978,6 +983,15 @@ mod tests {
         );
         assert_eq!(config.disk_budget, 268_435_456);
         assert_eq!(config.max_records, 10_000);
+        // A budget that no store opens with is refused here too, and the limits stay.
+        std::fs::write(
+            &path,
+            text.replace("disk_budget = 134217728", "disk_budget = 1"),
+        )
+        .unwrap();
+        let error = config.reload_storage_limits(&path).unwrap_err().to_string();
+        assert!(error.contains("disk_budget"), "{error}");
+        assert_eq!(config.disk_budget, 268_435_456);
     }
 
     /// INVARIANT: the removed `max_artifact_bytes` knob refuses startup with an

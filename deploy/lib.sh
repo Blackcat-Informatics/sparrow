@@ -185,6 +185,14 @@ verify_image() {
     [[ $output == *"$expected"* ]] || die "$image did not run on this host: $output"
 }
 
+# Refuse a configuration that IMAGE does not accept. The image that ran before reads the same file, so
+# after a stop neither would start. The check opens no store.
+refuse_configuration() {
+    local image=$1 answer
+    answer=$("$image" --check-config "$SPARROW_CONFIG" 2>&1) \
+        || die "${image##*/} does not accept $SPARROW_CONFIG, and nothing was changed: $answer"
+}
+
 # Replace a symbolic link atomically (rename over it).
 swap_link() {
     local link=$1 target=$2 next

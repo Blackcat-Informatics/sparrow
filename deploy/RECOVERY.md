@@ -240,6 +240,36 @@ operator diagnoses it and resets the unit.
   store to get past a refusal.
 - Reversible: yes; a refused open changes nothing.
 
+## Newest segment damaged
+
+- Symptom: the unit does not come up after a crash or a disk fault, and systemd starts it again and again. The
+  journal has `sparrowd: start failed: EVIDENCE_UNAVAILABLE`, with `the highest segment PATH is refused and stays
+  in place; move it out of the directory to open the store`.
+- A large damaged file can need more memory at the start than `MemoryMax`. The kernel then kills the daemon
+  before it names the file: `systemctl show -p Result sparrow.service` gives `oom-kill`. An intact newest
+  segment of the largest size raised the peak by under 600 MB, so look at this file first.
+- Effect: the daemon does not serve. Producers with a spool keep their records.
+- Diagnose: the file is the one with the highest number in `segment_store_path`:
+  `sudo ls /mnt/xfs-2/sparrow/store-live/segments | grep 'gts$' | sort | tail -1`. When the journal names a file, it
+  must be the same one.
+- Recover: stop the unit, then move that file and the `.receipts` file of the same number out of the
+  directory. Keep both: the file is the only copy of its records unless the archive has it. Start the image
+  that ran before.
+
+  ```bash
+  sudo deploy/stop.sh
+  sudo install -d -m 0700 -o sparrow -g sparrow /mnt/xfs-2/sparrow/damaged
+  sudo mv /mnt/xfs-2/sparrow/store-live/segments/NUMBER.gts \
+      /mnt/xfs-2/sparrow/store-live/segments/NUMBER.receipts /mnt/xfs-2/sparrow/damaged/
+  sudo deploy/start.sh --rev REV
+  sudo deploy/check.sh
+  ```
+
+- The store then serves every other segment and takes new records. **It does not report the records of the
+  moved file as missing:** a search over their time finds nothing and names no gap. Record the number of the
+  file and its time range. The number is a time in Unix milliseconds, at or shortly before the first record.
+- Reversible: yes, while the file is kept. The store refuses it again when it is put back as the highest one.
+
 ## Rollback
 
 Before rolling back to an image that predates expanded import admission,

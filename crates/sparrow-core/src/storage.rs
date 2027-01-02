@@ -552,15 +552,15 @@ impl Config {
                 "buffered_flush_interval_ms must be 1000..60000",
             ));
         }
-        if self.maintenance_reserve < 1024 * 1024
-            || self.disk_budget <= self.maintenance_reserve
-            || self.max_records == 0
-            || self.max_pin_members == 0
-            || self.min_free_bytes == 0
-        {
+        validate_storage_limits(
+            self.disk_budget,
+            self.maintenance_reserve,
+            self.min_free_bytes,
+        )?;
+        if self.max_records == 0 || self.max_pin_members == 0 {
             return Err(Error::new(
                 "INVALID_ARGUMENT",
-                "supply positive operation limits, a positive free-space floor and a disk budget exceeding a maintenance reserve of at least 1 MiB",
+                "supply positive operation limits",
             ));
         }
         if let Some(policy) = &self.archive {
@@ -569,6 +569,28 @@ impl Config {
         import::validate_import_journal_limit(self.max_import_journals)?;
         Ok(())
     }
+}
+
+/// Validate the configured storage limits, in bytes, before a store is opened.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` when the reserve is under 1 MiB, the budget does not exceed the reserve, or the
+/// free-space floor is zero.
+pub fn validate_storage_limits(
+    disk_budget: u64,
+    maintenance_reserve: u64,
+    min_free_bytes: u64,
+) -> Result<(), Error> {
+    if maintenance_reserve < 1024 * 1024
+        || disk_budget <= maintenance_reserve
+        || min_free_bytes == 0
+    {
+        return Err(Error::new(
+            "INVALID_ARGUMENT",
+            "supply a positive min_free_bytes and a disk_budget exceeding a maintenance_reserve of at least 1 MiB",
+        ));
+    }
+    Ok(())
 }
 
 /// A complete artifact occurrence and its source provenance.

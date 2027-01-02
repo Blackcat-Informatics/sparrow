@@ -124,7 +124,7 @@ chmod +x "$work/stub/systemctl" "$work/stub/mv"
 # image SCHEMA KIND: a daemon and a CLI. The CLI of a mute image never answers, and the CLI of an
 # other-store image names another store.
 image() {
-    local store=store:one mute='' reads=''
+    local store=store:one mute='' reads='' refuses=''
     [[ $2 != other* ]] || store=store:two
     [[ $2 != mute* && $2 != wait* ]] || mute='sleep 30'
     # shellcheck disable=SC2016  # the CLI expands it
@@ -132,7 +132,9 @@ image() {
     # shellcheck disable=SC2016  # the CLI expands it
     [[ $2 != replays && $2 != fills ]] || mute='[ "$(grep -c "^start.*-'$2'\$" "$WORK_STUB/calls")" -lt 2 ] || sleep 30'
     [[ $2 != reader* ]] || reads='; reads segment registry versions 1 3'
-    printf '#!/bin/sh\necho "usage: sparrowd --config %s%s"\n' "$2" "$reads" > "$work/bin/sparrowd-schema$1-$2"
+    # shellcheck disable=SC2016  # the daemon expands it
+    [[ $2 != refuses ]] || refuses='[ "$1" != --check-config ] || { echo "unknown field in $2"; exit 78; }'
+    printf '#!/bin/sh\n%s\necho "usage: sparrowd --config %s%s"\n' "$refuses" "$2" "$reads" > "$work/bin/sparrowd-schema$1-$2"
     cat > "$work/bin/sparrow-schema$1-$2" <<CLI
 #!/bin/sh
 [ \$# -gt 0 ] || { echo "usage: sparrow $2"; exit 0; }
@@ -141,7 +143,7 @@ echo '{"store_id":"$store","schema_version":$1,"pressure":{"phase":"ready"},"dur
 CLI
     chmod +x "$work/bin/"*"-schema$1-$2"
 }
-for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 signal" "7 deaflinger" "7 replays" "7 fills" "7 stuck" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
+for spec in "7 older" "7 good" "7 next" "7 crash" "7 deaf" "7 mute" "7 other" "7 once" "7 late" "7 wait" "7 unclean" "7 litter" "7 halfstop" "7 signal" "7 deaflinger" "7 replays" "7 fills" "7 stuck" "7 refuses" "7 reader" "7 readerwrites" "7 readerfails" "7 readerdeaf" "8 crash8" "8 mute8" "8 wait8"; do
     read -r schema kind <<<"$spec"
     image "$schema" "$kind"
 done
@@ -249,6 +251,13 @@ sed -i "s/^\(ingest_socket_path = \)\"\(.*\)\"/\1'\2'/" "$work/server.toml"
 expect "an unreadable ingest path" 1 active schema7-good schema7-older --rev next
 grep -qx stop "$work/calls" && fail "an unreadable ingest path: the old daemon was stopped"
 sed -i "s/^\(ingest_socket_path = \)'\(.*\)'/\1\"\2\"/" "$work/server.toml"
+
+# The same for a configuration that the new image does not accept, with --rollback too.
+begin good; expect "a configuration the image refuses" 1 active schema7-good schema7-older --rev refuses
+[[ $(tail -n 1 "$work/out") == *"unknown field in $work/server.toml" ]] || fail "a configuration the image refuses: the cause is not named"
+ln -sfn sparrowd-schema7-refuses "$libexec/sparrowd.previous"; ln -sfn sparrow-schema7-refuses "$libexec/sparrow.previous"
+expect "a rollback to an image that refuses the configuration" 1 active schema7-good schema7-refuses --rollback
+grep -qx stop "$work/calls" && fail "a configuration the image refuses: the old daemon was stopped"
 
 # check.sh reads the process behind the unit, so a stub process is never the installed image.
 begin good

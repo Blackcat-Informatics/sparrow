@@ -122,6 +122,16 @@ print("none" if v is None else v["unrecorded"] + " " + v["last_segment"] + " " +
         0\ *) pass "no batch stored without its receipt since the daemon started" ;;
         *) fail "batches stored without their receipt (count, latest segment, cause): $receipts" ;;
     esac
+    # An image without an archive worker reports nothing to check.
+    archive=$(python3 -I -c 'import json,sys
+v = json.load(sys.stdin).get("archive_worker")
+f = v and v["failure"]
+print("none" if v is None else "ok" if f is None else f["code"] + " since " + str(f["since"]) + ": " + f["reason"])' <<<"$status")
+    case $archive in
+        none) ;;
+        ok) pass "no archive failure" ;;
+        *) fail "archive: $archive (RECOVERY.md, \"Archive share unavailable\")" ;;
+    esac
     if [[ -z $EXPECTED_STORE ]]; then
         schema=$(status_field schema_version <<<"$status")
         pass "store $store, schema $schema"
