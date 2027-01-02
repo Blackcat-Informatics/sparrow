@@ -302,6 +302,14 @@ unit_active() {
     "${SYSTEMCTL[@]}" is-active --quiet "$SPARROW_UNIT"
 }
 
+# What the kernel log on standard input says about denials of the daemon's AppArmor profile:
+# "denied N", "incomplete" when it holds none but the kernel dropped audit lines, or "none".
+apparmor_log_answer() {
+    awk '/apparmor="DENIED".*profile="sparrow"/ { denied++ }
+        /kauditd_printk_skb: [0-9]+ callbacks suppressed/ || /audit_lost=[0-9]/ { dropped++ }
+        END { print denied ? "denied " denied : dropped ? "incomplete" : "none" }'
+}
+
 # The daemon's typed status over its private socket, as JSON on stdout. A daemon that accepts the
 # connection and does not answer within STATUS_SECONDS counts as a failure.
 status_json() {

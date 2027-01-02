@@ -34,6 +34,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0
 
 ### Fixed
 
+- The AppArmor profile lets the daemon read the block size of the store's disk, which RocksDB does at each
+  start. `deploy/check.sh` reports AppArmor denials as not checked, and exits 2, when the kernel dropped audit
+  lines since the start. It reported no denials then.
 - The deploy scripts that take `--rev` accept the full commit of a kept image, not only the abbreviation in
   its name. A longer form that is not the image's commit in the repository is refused.
 - The start-up check of the newest segment, and the recovery of its torn tail, hold one frame of the file

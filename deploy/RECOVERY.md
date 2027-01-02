@@ -192,6 +192,10 @@ operator diagnoses it and resets the unit.
   Each line names the operation, the path (`name=`) and the requested access.
   `sudo aa-status | grep sparrow` shows whether the profile is loaded and in
   enforce mode.
+- Incomplete log: the kernel limits the audit lines it logs and drops the rest when another
+  profile causes many. `check.sh` then reports the denials as not checked. The line
+  `kauditd_printk_skb: N callbacks suppressed` in `journalctl -k` shows it. A denial that the
+  log does hold still fails the check.
 - Recover: a new path the daemon must use (a new syslog listener, a moved
   archive) belongs in `apparmor/sparrow`; commit it and run
   `sudo deploy/install.sh`, which reloads the profile, then restart. An exec

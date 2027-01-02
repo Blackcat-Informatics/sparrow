@@ -441,7 +441,8 @@ check passes: the unit, the installed image against the kept one and the running
 connection to the ingest socket, socket and store modes, pressure, durability, no batch stored
 without its receipt since the daemon started, store identity, each watch's root, the unit's
 security exposure and AppArmor confinement with no denials.
-Exit 2 means a check needed root.
+Exit 2 means that nothing failed but a check could not be made: it needed root, or the kernel
+dropped audit lines since the start, so that its log cannot show that there was no denial.
 
 ### 8. Activate the sources
 

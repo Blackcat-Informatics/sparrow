@@ -6,7 +6,8 @@
 # the permissions of the sockets and the store, a connection to the ingest socket, the
 # daemon's typed status (pressure, durability, recorded receipts, store identity, watches), the
 # unit's systemd-analyze exposure, and AppArmor confinement and denials.
-# Exit 0: every check passed. 1: a check failed. 2: nothing failed, but a check needs root.
+# Exit 0: every check passed. 1: a check failed. 2: nothing failed, but a check needs root or the
+# kernel dropped audit lines, so that a denial can be missing from its log.
 set -euo pipefail
 umask 022
 
@@ -163,8 +164,13 @@ if [[ $SPARROW_SCOPE == system ]]; then
         label=$(cat "/proc/$pid/attr/apparmor/current" 2>/dev/null || cat "/proc/$pid/attr/current")
         if [[ $label == 'sparrow (enforce)' ]]; then pass "confined by $label"; else fail "AppArmor label: $label"; fi
         since=$(systemctl show -p ActiveEnterTimestamp --value "$SPARROW_UNIT")
-        denials=$(journalctl -k --since "$since" --no-pager -o cat | grep -c 'apparmor="DENIED".*profile="sparrow"' || true)
-        if ((denials == 0)); then pass "no AppArmor denials since $since"; else fail "$denials AppArmor denial(s) since $since (RECOVERY.md)"; fi
+        if ! answer=$(journalctl -k --since "$since" --no-pager -o cat | apparmor_log_answer); then answer=unreadable; fi
+        case $answer in
+            none) pass "no AppArmor denials since $since" ;;
+            denied\ *) fail "${answer#denied } AppArmor denial(s) since $since (RECOVERY.md)" ;;
+            incomplete) unchecked "AppArmor denials: the log holds none since $since, but the kernel dropped audit lines" ;;
+            *) fail "the kernel log could not be read for AppArmor denials" ;;
+        esac
     fi
 else
     unchecked "AppArmor (a user-scope test unit has no profile)"
