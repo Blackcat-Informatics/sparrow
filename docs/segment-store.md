@@ -719,7 +719,7 @@ the follow's subscription fills and drops; the publish path never waits on it.
 
 `stats` returns a snapshot of: the requests, records and record bytes appended; the
 flushes; the pages written; the most records in one flush; the segments closed before
-shutdown by cause (records, bytes, age, exhausted, failure); the roll time, which is
+shutdown by cause (records, bytes, pages, age, exhausted, failure); the roll time, which is
 the time the writer thread spends closing rolled segments, as section 6 states; the syncs and their total time; the requests
 refused for a record over the record bound; the segments
 failed by a write or an encoding; the segments counted as failed syncs; the records

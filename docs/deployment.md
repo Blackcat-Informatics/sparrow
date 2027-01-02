@@ -679,9 +679,10 @@ is near the ceiling of the segment size:
 
 The last file has one record of 256 bytes on each page, which is the shape of many sources that
 send single records. The daemon does not write such a file: a segment closes at 65,536 pages, and
-only its last flush can pass that, by up to 65,536 pages when each record has a page of its own.
-A file of 275 MB at that edge, with 131,071 pages and 4,194,241 records that all have a source
-time, raised the peak memory by 582 MB. The check took 13.2 s on a busy host.
+only its last flush can pass that, by at most one page for each of its records. A release without
+this limit could write one, so the first start after an upgrade from it can still cost as much.
+A file of 275 MB with a last flush of 65,536 pages, which has 131,071 pages and 4,194,241 records
+that all have a source time, raised the peak memory by 582 MB. The check took 13.2 s on a busy host.
 
 A damaged segment is read whole, so that the refusal names the damage. That read holds the file,
 its decoded pages and its rows. With one changed byte in the last page it raised the peak memory

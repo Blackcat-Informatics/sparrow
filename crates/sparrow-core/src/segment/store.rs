@@ -5,7 +5,7 @@
 //!
 //! [`SegmentStore`] owns a directory, appends the requests of every
 //! [`StoreAppender`] through a bounded queue to one open segment, and rolls the
-//! segment on records, bytes or age. A sync thread syncs the open segment on a
+//! segment on records, bytes, pages or age. A sync thread syncs the open segment on a
 //! timer. The writer thread closes each rolled segment itself. The contract is in
 //! `docs/segment-store.md`.
 
